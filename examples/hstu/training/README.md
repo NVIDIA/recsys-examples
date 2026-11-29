@@ -103,6 +103,10 @@ Set either projection's precision to `"fp8"` independently. The default
 the recipe for enabled FP8 projections.
 
 - `"per-tensor"` (default) uses Transformer Engine current scaling.
+- `"delayed"` uses Transformer Engine per-tensor delayed scaling. Each
+  projection keeps its own amax history with `reduce_amax=False` to avoid
+  collectives on ranks with no packed tokens. A fresh layer starts a new
+  history when resuming from a checkpoint.
 - `"block-1x128-1x128"`, `"block-1x128-128x128"`, and
   `"block-128x128-1x128"` use FP32 block scales. The first block size applies
   to activations and the second to weights.

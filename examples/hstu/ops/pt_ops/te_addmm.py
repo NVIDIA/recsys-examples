@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
@@ -11,6 +13,49 @@ import torch.nn.functional as F
 
 if TYPE_CHECKING:
     from transformer_engine.common.recipe import Recipe
+
+
+def _delayed_recipe() -> Recipe:
+    from transformer_engine.common.recipe import DelayedScaling, Format
+
+    # Some data-parallel ranks can have no packed rows and skip the GEMM.
+    # shortcut: History resets on load until HSTU checkpoints TE recipe state.
+    return DelayedScaling(
+        fp8_format=Format.HYBRID, reduce_amax=False, backward_override=None
+    )
+
+
+@contextmanager
+def _autocast(recipe: Recipe) -> Iterator[None]:
+    from transformer_engine.pytorch import autocast
+    from transformer_engine.pytorch.quantization import FP8GlobalStateManager
+
+    if (
+        recipe.delayed()
+        and FP8GlobalStateManager.is_fp8_enabled()
+        and FP8GlobalStateManager.get_fp8_recipe() == recipe
+    ):
+        # Re-entering autocast would save and restore TE's first-module flag.
+        yield
+        return
+
+    grad_enabled = torch.is_grad_enabled()
+    # TE updates delayed amax history on scope exit when grad mode is enabled.
+    with (
+        torch.set_grad_enabled(grad_enabled or recipe.delayed()),
+        autocast(enabled=True, recipe=recipe),
+        torch.set_grad_enabled(grad_enabled),
+    ):
+        yield
+
+
+def delayed_projection_scope(
+    scaling: str, precision: str | None
+) -> AbstractContextManager[None]:
+    """Advance delayed histories once across a stack of HSTU projections."""
+    if scaling == "delayed" and precision is not None:
+        return _autocast(_delayed_recipe())
+    return nullcontext()
 
 
 class TEProjection:
@@ -29,6 +74,10 @@ class TEProjection:
             self._linear.train(mode)
         return self
 
+    def autocast_scope(self) -> AbstractContextManager[None]:
+        """Group delayed projections in a standalone fused operation."""
+        return _autocast(self._recipe) if self._recipe.delayed() else nullcontext()
+
     def __call__(
         self,
         x: torch.Tensor,
@@ -38,8 +87,6 @@ class TEProjection:
         record_backward: bool = False,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None]:
         """Return the projection and optional TE autograd state for its GEMM."""
-        from transformer_engine.pytorch import autocast
-
         rows = x.size(0)
         if rows == 0:
             return x.new_empty((0, w.size(1))), None
@@ -47,10 +94,7 @@ class TEProjection:
         record_backward = record_backward and self.fp8_backward
         x_leaf = x.detach().requires_grad_(record_backward)
         w_leaf = w.detach().requires_grad_(record_backward)
-        with (
-            torch.set_grad_enabled(record_backward),
-            autocast(enabled=True, recipe=self._recipe),
-        ):
+        with torch.set_grad_enabled(record_backward), _autocast(self._recipe):
             padding = (-rows) % 16
             padded_x = F.pad(x_leaf, (0, 0, 0, padding)) if padding else x_leaf
             parameters = {"weight": w_leaf.t().contiguous()}
@@ -71,7 +115,7 @@ class TEProjection:
 class ProjectionRecipe:
     """Stock TE recipe for a projection and its CUDA Graph support."""
 
-    scaling: Literal["current", "block"]
+    scaling: Literal["current", "delayed", "block"]
     block_scaling: tuple[int, int] | None = None
     supports_cuda_graph: bool = False
 
@@ -100,6 +144,8 @@ class ProjectionRecipe:
                 w_block_scaling_dim=w_block_dim,
                 backward_override=None,
             )
+        elif self.scaling == "delayed":
+            recipe = _delayed_recipe()
         else:
             recipe = Float8CurrentScaling(
                 fp8_format=Format.HYBRID, backward_override=None
@@ -119,6 +165,7 @@ class ProjectionRecipe:
 _PROJECTION_RECIPES = {
     ("fp8", 9): {
         "per-tensor": ProjectionRecipe("current"),
+        "delayed": ProjectionRecipe("delayed"),
         "block-1x128-1x128": ProjectionRecipe(
             "block", (1, 1), supports_cuda_graph=True
         ),
