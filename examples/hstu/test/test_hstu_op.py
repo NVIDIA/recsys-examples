@@ -745,6 +745,7 @@ def test_fused_hstu_op(
         pytest.param(
             True, True, -1, "per-tensor", False, False, id="per-tensor-forward-only"
         ),
+        pytest.param(True, True, -1, "delayed", True, True, id="delayed"),
         pytest.param(
             True, True, -1, "block-1x128-128x128", False, False, id="block-forward-only"
         ),

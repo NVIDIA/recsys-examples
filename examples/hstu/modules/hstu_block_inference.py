@@ -10,7 +10,7 @@ from modules.hstu_processor import HSTUBlockPostprocessor, HSTUBlockPreprocessor
 from modules.jagged_data import JaggedData
 from modules.paged_hstu_infer_layer import PagedHSTUInferLayer
 from modules.transformer_infer_layer import TransformerInferLayer
-from ops.pt_ops.te_addmm import get_projection_recipe
+from ops.pt_ops.te_addmm import delayed_projection_scope, get_projection_recipe
 from recsys_kvcache_manager.host_kvstorage_manager import HostKVBackend
 from torchrec.sparse.jagged_tensor import JaggedTensor
 
@@ -248,10 +248,15 @@ class HSTUBlockInference(torch.nn.Module):
     ) -> torch.Tensor:
         if self._hstu_graph is None or not use_cudagraph or jd.scaling_seqlen != -1:
             hidden_data = hidden_states
-            for hstu_layer in self._attention_layers:
-                hidden_data = hstu_layer.forward_naive(
-                    batch_size, num_tokens, hidden_data, jd, kv_cache_metadata
-                )
+            with delayed_projection_scope(
+                self.config.projection_scaling,
+                self.config.up_projection_precision
+                or self.config.down_projection_precision,
+            ):
+                for hstu_layer in self._attention_layers:
+                    hidden_data = hstu_layer.forward_naive(
+                        batch_size, num_tokens, hidden_data, jd, kv_cache_metadata
+                    )
             return hidden_data
         else:
             return self.predict_cudagraph(
@@ -287,21 +292,26 @@ class HSTUBlockInference(torch.nn.Module):
             if kv_cache_metadata is not None:
                 kv_cache_metadata.new_history_nnz = num_tokens
             hidden_data = hidden_states
-            for hstu_layer in self._attention_layers:
-                hstu_layer.forward_input(
-                    batch_size,
-                    num_tokens,
-                    hidden_data,
-                    jagged_metadata,
-                    kv_cache_metadata,
-                )
-                hidden_data = hstu_layer.forward_output(
-                    batch_size,
-                    num_tokens,
-                    hidden_data,
-                    jagged_metadata,
-                    kv_cache_metadata,
-                )
+            with delayed_projection_scope(
+                self.config.projection_scaling,
+                self.config.up_projection_precision
+                or self.config.down_projection_precision,
+            ):
+                for hstu_layer in self._attention_layers:
+                    hstu_layer.forward_input(
+                        batch_size,
+                        num_tokens,
+                        hidden_data,
+                        jagged_metadata,
+                        kv_cache_metadata,
+                    )
+                    hidden_data = hstu_layer.forward_output(
+                        batch_size,
+                        num_tokens,
+                        hidden_data,
+                        jagged_metadata,
+                        kv_cache_metadata,
+                    )
             return hidden_data
 
     def predict_cudagraph(
