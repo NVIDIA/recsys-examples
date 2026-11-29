@@ -811,7 +811,12 @@ def test_fused_hstu_op_fp8(
         operator = getattr(torch.ops.fbgemm, name)
 
         def call(*args, **kwargs):
-            attention_calls.append((name, args[q_index].dtype, kwargs["quant_mode"]))
+            mode = (
+                args[18]
+                if name == "hstu_varlen_fwd_90" and len(args) > 18
+                else kwargs.get("quant_mode", -1)
+            )
+            attention_calls.append((name, args[q_index].dtype, mode))
             return operator(*args, **kwargs)
 
         monkeypatch.setattr(torch.ops.fbgemm, name, call)
