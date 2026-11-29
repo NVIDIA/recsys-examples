@@ -1,169 +1,131 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-from collections.abc import Callable
-from dataclasses import dataclass
-from functools import partial
+from __future__ import annotations
 
-import nvtx
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal
+
 import torch
 import torch.nn.functional as F
 
-
-def _quantize(
-    tensor: torch.Tensor,
-    *,
-    columnwise: bool,
-    gradient: bool = False,
-    block_scaling_dim: int | None = None,
-) -> torch.Tensor:
-    with nvtx.annotate("fp8 projection quantizer setup"):
-        from transformer_engine.pytorch import DType
-
-        dtype = DType.kFloat8E5M2 if gradient else DType.kFloat8E4M3
-        if block_scaling_dim is None:
-            from transformer_engine.pytorch import Float8CurrentScalingQuantizer
-
-            # Current scaling also needs rowwise storage for columnwise operands.
-            quantizer = Float8CurrentScalingQuantizer(
-                dtype, tensor.device, rowwise=True, columnwise=columnwise
-            )
-        else:
-            from transformer_engine.pytorch import Float8BlockQuantizer
-
-            quantizer = Float8BlockQuantizer(
-                dtype,
-                rowwise=True,
-                columnwise=columnwise,
-                block_scaling_dim=block_scaling_dim,
-            )
-    with nvtx.annotate("fp8 projection contiguous operand"):
-        contiguous = tensor.contiguous()
-    with nvtx.annotate("fp8 projection quantize operand"):
-        return quantizer(contiguous)
+if TYPE_CHECKING:
+    from transformer_engine.common.recipe import Recipe
 
 
-def te_fp8_addmm_silu_fwd(
-    x: torch.Tensor,
-    w: torch.Tensor,
-    y: torch.Tensor | None,
-    silu: bool = False,
-    *,
-    block_scaling: tuple[int, int] | None = None,
-) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Compute a BF16 projection and optional SiLU using an FP8 GEMM."""
-    rows = x.size(0)
-    if rows == 0:
-        z = x.new_empty((0, w.size(1)))
-        return z, F.silu(z) if silu else None
+class TEProjection:
+    """Apply a TE linear module to the existing HSTU projection parameters."""
 
-    from transformer_engine.pytorch.cpp_extensions import general_gemm
+    def __init__(
+        self, linear: torch.nn.Module, recipe: Recipe, *, fp8_backward: bool
+    ) -> None:
+        self._linear = linear
+        self._recipe = recipe
+        self.fp8_backward = fp8_backward
 
-    x_block_dim, w_block_dim = block_scaling or (None, None)
-    # Pad within the projection so neither attention offsets nor loss rows change.
-    padding = (-rows) % 16
-    if padding:
-        with nvtx.annotate("fp8 projection pad forward input"):
-            padded_x = F.pad(x, (0, 0, 0, padding))
-        x_fp8 = _quantize(padded_x, columnwise=False, block_scaling_dim=x_block_dim)
-        del padded_x
-    else:
-        x_fp8 = _quantize(x, columnwise=False, block_scaling_dim=x_block_dim)
-    if w_block_dim is None:
-        w_fp8 = _quantize(w, columnwise=True)
-        layout = "NN"
-    else:
-        # Quantize [out, in] weights so the K blocks are contiguous for TN.
-        w_fp8 = _quantize(w.t(), columnwise=False, block_scaling_dim=w_block_dim)
-        layout = "TN"
-    if y is None or y.ndim == 1:
-        z, *_ = general_gemm(w_fp8, x_fp8, layout=layout, out_dtype=x.dtype, bias=y)
-    else:
-        if padding:
-            with nvtx.annotate("fp8 projection pad residual"):
-                residual = F.pad(y, (0, 0, 0, padding))
-        else:
-            with nvtx.annotate("fp8 projection clone residual"):
-                residual = y.contiguous().clone()
-        z, *_ = general_gemm(
-            w_fp8,
-            x_fp8,
-            layout=layout,
-            out_dtype=x.dtype,
-            out=residual,
-            accumulate=True,
-        )
-    z = z[:rows]
-    return z, F.silu(z) if silu else None
+    def train(self, mode: bool) -> TEProjection:
+        """Synchronize the unregistered TE module with the owning layer."""
+        if self._linear.training != mode:
+            self._linear.train(mode)
+        return self
 
+    def __call__(
+        self,
+        x: torch.Tensor,
+        w: torch.Tensor,
+        y: torch.Tensor | None,
+        *,
+        record_backward: bool = False,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None]:
+        """Return the projection and optional TE autograd state for its GEMM."""
+        from transformer_engine.pytorch import autocast
 
-def _quantize_fp8_per_row(tensor: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    fp8_dtype = torch.float8_e4m3fn
-    fp8_max = torch.finfo(fp8_dtype).max
-    with nvtx.annotate("fp8 projection contiguous operand"):
-        tensor = tensor.to(dtype=torch.float32, memory_format=torch.contiguous_format)
-    with nvtx.annotate("fp8 projection quantize operand"):
-        scale = tensor.abs().amax(dim=1, keepdim=True) / fp8_max
-        scale = torch.where(scale == 0, 1.0, scale)
-        quantized = (tensor / scale).clamp(-fp8_max, fp8_max).to(fp8_dtype)
-    return quantized, scale
+        rows = x.size(0)
+        if rows == 0:
+            return x.new_empty((0, w.size(1))), None
 
+        record_backward = record_backward and self.fp8_backward
+        x_leaf = x.detach().requires_grad_(record_backward)
+        w_leaf = w.detach().requires_grad_(record_backward)
+        with (
+            torch.set_grad_enabled(record_backward),
+            autocast(enabled=True, recipe=self._recipe),
+        ):
+            padding = (-rows) % 16
+            padded_x = F.pad(x_leaf, (0, 0, 0, padding)) if padding else x_leaf
+            parameters = {"weight": w_leaf.t().contiguous()}
+            if y is not None and y.ndim == 1:
+                parameters["bias"] = y.detach()
 
-def rowwise_fp8_addmm_silu_fwd(
-    x: torch.Tensor, w: torch.Tensor, y: torch.Tensor | None, silu: bool = False
-) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Use one E4M3 scale per activation row and weight output channel."""
-    if x.size(0) == 0:
-        z = x.new_empty((0, w.size(1)))
-        return z, F.silu(z) if silu else None
+            out = torch.func.functional_call(self._linear, parameters, (padded_x,))[
+                :rows
+            ]
 
-    x_fp8, x_scale = _quantize_fp8_per_row(x)
-    weight_fp8, weight_scale = _quantize_fp8_per_row(w.t())
-    bias = y.contiguous() if y is not None and y.ndim == 1 else None
-    z = F.scaled_mm(
-        x_fp8,
-        weight_fp8.t(),
-        x_scale,
-        F.ScalingType.RowWise,
-        weight_scale.t(),
-        F.ScalingType.RowWise,
-        bias=bias,
-        output_dtype=x.dtype,
-        use_fast_accum=True,
-    )
-    if y is not None and bias is None:
-        z = z + y
-    return z, F.silu(z) if silu else None
+        value = out.detach()
+        if y is not None and y.ndim == 2:
+            value = value + y.detach()
+        return value, (out, x_leaf, w_leaf) if record_backward else None
 
 
 @dataclass(frozen=True)
 class ProjectionRecipe:
-    """Projection forward kernel and supported execution paths."""
+    """Stock TE recipe for a projection and its CUDA Graph support."""
 
-    forward: Callable[..., tuple[torch.Tensor, torch.Tensor | None]]
-    supports_fp8_backward: bool = False
+    scaling: Literal["current", "block"]
+    block_scaling: tuple[int, int] | None = None
     supports_cuda_graph: bool = False
+
+    def build(
+        self,
+        weight: torch.Tensor,
+        *,
+        bias: bool,
+        fp8_backward: bool = False,
+        training: bool = False,
+    ) -> TEProjection:
+        """Create a projection that borrows the layer's existing parameters."""
+        from transformer_engine.common.recipe import (
+            Float8BlockScaling,
+            Float8CurrentScaling,
+            Format,
+        )
+        from transformer_engine.pytorch import Linear
+
+        if self.scaling == "block":
+            assert self.block_scaling is not None
+            x_block_dim, w_block_dim = self.block_scaling
+            recipe = Float8BlockScaling(
+                fp8_format=Format.HYBRID,
+                x_block_scaling_dim=x_block_dim,
+                w_block_scaling_dim=w_block_dim,
+                backward_override=None,
+            )
+        else:
+            recipe = Float8CurrentScaling(
+                fp8_format=Format.HYBRID, backward_override=None
+            )
+
+        # Functional calls supply the real weights. The placeholders allocate no storage.
+        linear = Linear(
+            in_features=weight.size(0),
+            out_features=weight.size(1),
+            bias=bias,
+            params_dtype=weight.dtype,
+            device="meta",
+        ).train(training)
+        return TEProjection(linear, recipe, fp8_backward=fp8_backward)
 
 
 _PROJECTION_RECIPES = {
     ("fp8", 9): {
-        "per-tensor": ProjectionRecipe(
-            te_fp8_addmm_silu_fwd, supports_fp8_backward=True
-        ),
-        "rowwise": ProjectionRecipe(
-            rowwise_fp8_addmm_silu_fwd, supports_cuda_graph=True
-        ),
+        "per-tensor": ProjectionRecipe("current"),
         "block-1x128-1x128": ProjectionRecipe(
-            partial(te_fp8_addmm_silu_fwd, block_scaling=(1, 1)),
-            supports_cuda_graph=True,
+            "block", (1, 1), supports_cuda_graph=True
         ),
         "block-1x128-128x128": ProjectionRecipe(
-            partial(te_fp8_addmm_silu_fwd, block_scaling=(1, 2)),
-            supports_cuda_graph=True,
+            "block", (1, 2), supports_cuda_graph=True
         ),
-        "block-128x128-1x128": ProjectionRecipe(
-            partial(te_fp8_addmm_silu_fwd, block_scaling=(2, 1))
-        ),
+        "block-128x128-1x128": ProjectionRecipe("block", (2, 1)),
     }
 }
 
@@ -193,31 +155,3 @@ def get_projection_recipe(
     raise ValueError(
         f"Unsupported HSTU {precision.upper()} projection scaling {scaling!r}{device}"
     )
-
-
-def te_fp8_linear_bwd(
-    x: torch.Tensor, w: torch.Tensor, dz: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute BF16 input and weight gradients using FP8 GEMMs."""
-    rows = x.size(0)
-    if rows == 0:
-        return torch.empty_like(x), torch.zeros_like(w)
-
-    from transformer_engine.pytorch.cpp_extensions import general_gemm
-
-    padding = (-rows) % 16
-    if padding:
-        with nvtx.annotate("fp8 projection pad backward operands"):
-            x = F.pad(x, (0, 0, 0, padding))
-            dz = F.pad(dz, (0, 0, 0, padding))
-    x_fp8 = _quantize(x, columnwise=True)
-    w_fp8 = _quantize(w, columnwise=False)
-    dz_fp8 = _quantize(dz, columnwise=True, gradient=True)
-    # TN computes dz @ w.T and NT computes x.T @ dz.
-    dx, *_ = general_gemm(
-        w_fp8, dz_fp8, layout="TN", out_dtype=x.dtype, use_split_accumulator=True
-    )
-    dw, *_ = general_gemm(
-        dz_fp8, x_fp8, layout="NT", out_dtype=w.dtype, use_split_accumulator=True
-    )
-    return dx[:rows], dw

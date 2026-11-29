@@ -455,7 +455,8 @@ class MixedPrecisionArgs:
     up_projection_precision: HSTUProjectionPrecision = None
     down_projection_precision: HSTUProjectionPrecision = None
     projection_scaling: str = "per-tensor"
-    linear_fp8_backward: bool = False
+    up_projection_precision_backward: HSTUProjectionPrecision = None
+    down_projection_precision_backward: HSTUProjectionPrecision = None
     attention_quant_mode: int = -1
 
 

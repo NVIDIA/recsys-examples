@@ -20,15 +20,16 @@ import hstu  # noqa: F401 – registers torch.ops.fbgemm.*
 import hstu.hstu_ops_gpu  # noqa: F401 – registers fake impls for torch.export
 import nvtx
 import torch
+import torch.nn.functional as F
 from commons.utils.clear_tensor_data import clear_tensor_data
 from configs import KernelBackend
-from configs.hstu_config import HOPPER_ATTENTION_QUANT_MODES, HSTUProjectionPrecision
+from configs.hstu_config import HOPPER_ATTENTION_QUANT_MODES
 from modules.hstu_attention import (
     hopper_hstu_attn_fwd,
     prepare_hopper_fp8_attention_metadata,
     quantize_hopper_attention_backward_operands,
 )
-from ops.pt_ops.te_addmm import ProjectionRecipe, get_projection_recipe
+from ops.pt_ops.te_addmm import TEProjection
 from ops.pt_ops.torch_addmm import torch_addmm_silu_fwd
 from ops.triton_ops.triton_addmm import triton_addmm_silu_bwd, triton_addmm_silu_fwd
 from ops.triton_ops.triton_hstu_attention import (
@@ -130,9 +131,9 @@ class FusedHSTULayerFunction(torch.autograd.Function):
         recompute_input_layernorm: bool = False,
         recompute_input_silu: bool = False,
         attention_quant_mode: int = -1,
-        up_projection_recipe: Optional[ProjectionRecipe] = None,
-        down_projection_recipe: Optional[ProjectionRecipe] = None,
-        linear_fp8_backward: bool = False,
+        up_projection: Optional[TEProjection] = None,
+        down_projection: Optional[TEProjection] = None,
+        record_projection_backward: bool = False,
     ) -> torch.Tensor:
         """Forward pass of the fused HSTU layer.
         Args:
@@ -165,21 +166,15 @@ class FusedHSTULayerFunction(torch.autograd.Function):
             recompute_input_layernorm (bool): Whether to recompute the input layer norm. Defaults to False.
             recompute_input_silu (bool): Whether to recompute the input silu. Defaults to False.
             attention_quant_mode (int): FBGEMM Hopper attention quantization mode, or -1 for unquantized attention.
-            up_projection_recipe (Optional[ProjectionRecipe]): Quantized UVQK projection.
-            down_projection_recipe (Optional[ProjectionRecipe]): Quantized output projection.
-            linear_fp8_backward (bool): Use FP8 gradients for enabled per-tensor FP8 projections.
+            up_projection (Optional[TEProjection]): FP8 UVQK projection.
+            down_projection (Optional[TEProjection]): FP8 output projection.
+            record_projection_backward (bool): Save TE gradients when requested.
         Returns:
             torch.Tensor: Output tensor of shape [T, hidden_size]
         """
         ctx.attn_backend = attn_backend
         # A data-parallel rank can have no valid tokens in a jagged batch.
         ctx.attention_quant_mode = attention_quant_mode if input.shape[0] else -1
-        ctx.up_projection_fp8_backward = (
-            up_projection_recipe is not None and linear_fp8_backward
-        )
-        ctx.down_projection_fp8_backward = (
-            down_projection_recipe is not None and linear_fp8_backward
-        )
         ctx.learnable_input_norm = input_norm_weight is not None
         ctx.learnable_output_norm = output_norm_weight is not None
         ctx.eps = ln_eps
@@ -216,12 +211,18 @@ class FusedHSTULayerFunction(torch.autograd.Function):
         ]
         ctx.split_arg_list = _split_arg_list
         addmm_silu_fwd = _get_addmm_silu_fwd_impl(input.device)
-        up_projection = (
-            up_projection_recipe.forward if up_projection_recipe else addmm_silu_fwd
-        )
-        down_projection = (
-            down_projection_recipe.forward if down_projection_recipe else addmm_silu_fwd
-        )
+
+        def _projection_fwd(projection, name, x, w, y, silu):
+            if projection is None:
+                return addmm_silu_fwd(x=x, w=w, y=y, silu=silu)
+
+            z, gradient_graph = projection(
+                x, w, y, record_backward=record_projection_backward
+            )
+            if gradient_graph is not None:
+                for key, tensor in zip(("output", "input", "weight"), gradient_graph):
+                    saved_tensor_map[f"{name}_te_{key}"] = tensor
+            return z, F.silu(z) if silu else None
 
         def _ln_linear_silu_fwd(
             input, ln_weight, ln_bias, linear_weight, linear_bias, ln_eps
@@ -254,11 +255,8 @@ class FusedHSTULayerFunction(torch.autograd.Function):
             ctx.input_num_warps = input_num_warps
             # 2. linear & silu
             # bias is 1D
-            linear_uvqk, silu_linear_uvqk = up_projection(
-                x=normed_input,
-                w=linear_weight,
-                y=linear_bias,
-                silu=True,
+            linear_uvqk, silu_linear_uvqk = _projection_fwd(
+                up_projection, "up", normed_input, linear_weight, linear_bias, silu=True
             )
             # for gemm backward
             saved_tensor_map.update(
@@ -269,7 +267,7 @@ class FusedHSTULayerFunction(torch.autograd.Function):
                     "linear_uvqk_weight": linear_weight,
                 }
             )
-            if recompute_input_layernorm:
+            if recompute_input_layernorm and "up_te_output" not in saved_tensor_map:
                 clear_tensor_data(normed_input, clear_storage=True)
                 del normed_input
             saved_tensor_map.update(
@@ -489,12 +487,7 @@ class FusedHSTULayerFunction(torch.autograd.Function):
             x,
             w,
         ):
-            y, _ = down_projection(
-                x=x,
-                w=w,
-                y=residual,
-                silu=False,
-            )
+            y, _ = _projection_fwd(down_projection, "down", x, w, residual, silu=False)
             saved_tensor_map.update(
                 {
                     "linear_proj_input": x,
@@ -612,7 +605,7 @@ class FusedHSTULayerFunction(torch.autograd.Function):
                 is_y_1d=False,
                 wgrad_stream=wgrad_stream,
                 wgrad_event=wgrad_event,
-                linear_fp8=ctx.down_projection_fp8_backward,
+                projection_grad_graph=projection_grad_graphs.get("down"),
             )
 
             return grad_x, grad_w, grad_residual
@@ -897,7 +890,7 @@ class FusedHSTULayerFunction(torch.autograd.Function):
                 silu=True,
                 wgrad_stream=wgrad_stream,
                 wgrad_event=wgrad_event,
-                linear_fp8=ctx.up_projection_fp8_backward,
+                projection_grad_graph=projection_grad_graphs.get("up"),
             )
             # # 2. ln
             grad_input, grad_ln_weight, grad_ln_bias = triton_weighted_layer_norm_bwd(
@@ -925,6 +918,14 @@ class FusedHSTULayerFunction(torch.autograd.Function):
         saved_tensor_name = ctx.saved_tensor_name
         saved_tensors = ctx.saved_tensors
         saved_tensor_map = OrderedDict(zip(saved_tensor_name, saved_tensors))
+        projection_grad_graphs = {
+            name: tuple(
+                saved_tensor_map[f"{name}_te_{key}"]
+                for key in ("output", "input", "weight")
+            )
+            for name in ("up", "down")
+            if f"{name}_te_output" in saved_tensor_map
+        }
         duvqk = torch.empty_like(saved_tensor_map["silu_input"])
         pre_du, pre_dv, pre_dq, pre_dk = duvqk.split(ctx.split_arg_list, dim=-1)
         with nvtx.annotate("hstu linear_residual bwd", color="YELLOW"):
@@ -1024,7 +1025,7 @@ class FusedHSTULayerFunction(torch.autograd.Function):
                 ).contiguous()
 
         with nvtx.annotate("ln_linear_silu bwd", color="RED"):
-            if ctx.recompute_input_layernorm:
+            if ctx.recompute_input_layernorm and "up" not in projection_grad_graphs:
                 (
                     normed_input,
                     _,
@@ -1138,10 +1139,8 @@ def fused_hstu_op(
     recompute_input_layernorm: bool = False,
     recompute_input_silu: bool = False,
     attention_quant_mode: int = -1,
-    up_projection_precision: HSTUProjectionPrecision = None,
-    down_projection_precision: HSTUProjectionPrecision = None,
-    projection_scaling: str = "per-tensor",
-    linear_fp8_backward: bool = False,
+    up_projection: Optional[TEProjection] = None,
+    down_projection: Optional[TEProjection] = None,
 ):
     """Apply the fused HSTU layer with optional Hopper FP8 kernels."""
     if (
@@ -1151,24 +1150,18 @@ def fused_hstu_op(
         raise ValueError(
             "Hopper attention quantization mode must be an integer from -1 to 5"
         )
-    projection_enabled = (
-        up_projection_precision is not None or down_projection_precision is not None
-    )
-    up_projection_recipe = down_projection_recipe = None
-    if projection_enabled or attention_quant_mode != -1:
+    if (
+        attention_quant_mode != -1
+        or up_projection is not None
+        or down_projection is not None
+    ):
         if input.dtype != torch.bfloat16 or input.device.type != "cuda":
             raise ValueError("Quantized HSTU requires CUDA and BF16 inputs")
-        sm = torch.cuda.get_device_capability(input.device)[0]
-        if attention_quant_mode != -1 and sm != 9:
+        if (
+            attention_quant_mode != -1
+            and torch.cuda.get_device_capability(input.device)[0] != 9
+        ):
             raise ValueError("FP8 HSTU attention requires Hopper")
-        if up_projection_precision is not None:
-            up_projection_recipe = get_projection_recipe(
-                up_projection_precision, projection_scaling, sm
-            )
-        if down_projection_precision is not None:
-            down_projection_recipe = get_projection_recipe(
-                down_projection_precision, projection_scaling, sm
-            )
     if attention_quant_mode != -1 and (
         attn_backend != KernelBackend.CUTLASS
         or linear_dim_per_head != attention_dim_per_head
@@ -1178,17 +1171,15 @@ def fused_hstu_op(
             "FP8 requires CUTLASS attention and "
             "equal Q/K/V head dimensions of 64, 128, or 256"
         )
-    if projection_enabled and linear_fp8_backward:
-        if any(
-            recipe is not None and not recipe.supports_fp8_backward
-            for recipe in (up_projection_recipe, down_projection_recipe)
-        ):
-            raise ValueError("FP8 projection backward requires per-tensor scaling")
-        if wgrad_stream is not None:
+    for projection in (up_projection, down_projection):
+        if projection is None:
+            continue
+        if projection.fp8_backward and wgrad_stream is not None:
             raise ValueError(
                 "FP8 HSTU projection backward requires synchronous weight gradients"
             )
-    out = FusedHSTULayerFunction.apply(
+        projection.train(training)
+    return FusedHSTULayerFunction.apply(
         input,
         seqlen_offsets,
         max_seqlen,
@@ -1219,9 +1210,7 @@ def fused_hstu_op(
         recompute_input_layernorm,
         recompute_input_silu,
         attention_quant_mode,
-        up_projection_recipe,
-        down_projection_recipe,
-        linear_fp8_backward,
+        up_projection,
+        down_projection,
+        torch.is_grad_enabled(),
     )
-
-    return out
