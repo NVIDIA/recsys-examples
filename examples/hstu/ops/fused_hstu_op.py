@@ -22,11 +22,11 @@ import nvtx
 import torch
 from commons.utils.clear_tensor_data import clear_tensor_data
 from configs import KernelBackend
+from configs.hstu_config import validate_hopper_attention_quant_mode
 from modules.hstu_attention import (
     hopper_hstu_attn_fwd,
     prepare_hopper_fp8_attention_metadata,
     quantize_hopper_attention_operands,
-    validate_hopper_attention_quant_mode,
 )
 from ops.pt_ops.te_addmm import get_fp8_addmm_silu_fwd
 from ops.pt_ops.torch_addmm import torch_addmm_silu_fwd
