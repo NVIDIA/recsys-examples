@@ -19,7 +19,11 @@ from typing import List, Optional
 
 import torch
 
-from .hstu_config import HSTUPreprocessingConfig, PositionEncodingConfig
+from .hstu_config import (
+    HSTUPreprocessingConfig,
+    PositionEncodingConfig,
+    validate_hopper_attention_quant_mode,
+)
 
 
 @unique
@@ -126,6 +130,7 @@ class InferenceHSTUConfig:
         assert self.target_group_size == 1
         if self.backbone not in ("hstu", "transformer"):
             raise ValueError(f"Unknown inference backbone: {self.backbone}")
+        validate_hopper_attention_quant_mode(self.attention_quant_mode)
         if (
             self.up_projection_fp8
             or self.down_projection_fp8

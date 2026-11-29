@@ -166,6 +166,35 @@ def test_hstu_process_inference(backbone):
         dense.load_state_dict({"_hstu_block.unknown": torch.zeros(1)}, strict=False)
 
 
+@pytest.mark.parametrize("config_kind", ["training", "inference"])
+@pytest.mark.parametrize(
+    "overrides,error",
+    [
+        ({"attention_quant_mode": 6}, "Hopper attention quantization mode"),
+        ({"attention_quant_mode": True}, "Hopper attention quantization mode"),
+    ],
+)
+def test_hstu_rejects_invalid_precision_config(config_kind, overrides, error):
+    from configs import get_hstu_config, get_inference_hstu_config
+
+    config_args = dict(
+        hidden_size=128, num_layers=1, num_attention_heads=2, dtype=torch.bfloat16
+    )
+    with pytest.raises(ValueError, match=error):
+        if config_kind == "training":
+            get_hstu_config(
+                **config_args, kv_channels=64, is_inference=True, **overrides
+            )
+        else:
+            get_inference_hstu_config(
+                **config_args,
+                head_dim=64,
+                max_batch_size=2,
+                max_seq_len=32,
+                **overrides,
+            )
+
+
 @pytest.mark.parametrize(
     "precision,error",
     [

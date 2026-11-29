@@ -23,14 +23,6 @@ from configs import KernelBackend
 from hstu import hstu_attn_varlen_func
 
 
-def validate_hopper_attention_quant_mode(quant_mode: int) -> None:
-    """Reject IDs that the Hopper wrapper would silently run unquantized."""
-    if type(quant_mode) is not int or not -1 <= quant_mode <= 5:
-        raise ValueError(
-            "Hopper attention quantization mode must be an integer from -1 to 5"
-        )
-
-
 def prepare_hopper_fp8_attention_metadata(
     quant_mode: int,
     offsets: torch.Tensor,
