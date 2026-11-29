@@ -26,7 +26,6 @@ from commons.utils.clear_tensor_data import clear_tensor_data
 from configs import KernelBackend
 from configs.hstu_config import HOPPER_ATTENTION_QUANT_MODES
 from modules.hstu_attention import (
-    hopper_hstu_attn_fwd,
     prepare_hopper_fp8_attention_metadata,
     quantize_hopper_attention_backward_operands,
 )
@@ -190,7 +189,6 @@ class FusedHSTULayerFunction(torch.autograd.Function):
         ctx.residual = residual
         ctx.wgrad_stream = wgrad_stream
         ctx.wgrad_event = wgrad_event
-        ctx.recompute_input_layernorm = recompute_input_layernorm
         ctx.recompute_input_silu = recompute_input_silu
         saved_tensor_map = OrderedDict()
         if attn_backend == KernelBackend.TRITON:
@@ -213,17 +211,22 @@ class FusedHSTULayerFunction(torch.autograd.Function):
         ctx.split_arg_list = _split_arg_list
         addmm_silu_fwd = _get_addmm_silu_fwd_impl(input.device)
 
-        def _projection_fwd(projection, name, x, w, y, silu):
+        def _projection_fwd(projection, name, x, w, y, silu, recompute_input=False):
             if projection is None:
-                return addmm_silu_fwd(x=x, w=w, y=y, silu=silu)
-
-            z, gradient_graph = projection(
-                x, w, y, record_backward=record_projection_backward
-            )
-            if gradient_graph is not None:
-                for key, tensor in zip(("output", "input", "weight"), gradient_graph):
-                    saved_tensor_map[f"{name}_te_{key}"] = tensor
-            return z, F.silu(z) if silu else None
+                z, activation = addmm_silu_fwd(x=x, w=w, y=y, silu=silu)
+                gradient_graph = None
+            else:
+                z, gradient_graph = projection(
+                    x, w, y, record_backward=record_projection_backward
+                )
+                activation = F.silu(z) if silu else None
+            if gradient_graph is None:
+                if recompute_input:
+                    clear_tensor_data(x, clear_storage=True)
+                gradient_graph = (None, None if recompute_input else x, w)
+            for key, tensor in zip(("te_output", "input", "weight"), gradient_graph):
+                saved_tensor_map[f"{name}_{key}"] = tensor
+            return z, activation
 
         def _ln_linear_silu_fwd(
             input, ln_weight, ln_bias, linear_weight, linear_bias, ln_eps
@@ -257,20 +260,14 @@ class FusedHSTULayerFunction(torch.autograd.Function):
             # 2. linear & silu
             # bias is 1D
             linear_uvqk, silu_linear_uvqk = _projection_fwd(
-                up_projection, "up", normed_input, linear_weight, linear_bias, silu=True
+                up_projection,
+                "linear_uvqk",
+                normed_input,
+                linear_weight,
+                linear_bias,
+                silu=True,
+                recompute_input=recompute_input_layernorm,
             )
-            # for gemm backward
-            saved_tensor_map.update(
-                {
-                    "linear_uvqk_input": normed_input
-                    if not recompute_input_layernorm
-                    else None,
-                    "linear_uvqk_weight": linear_weight,
-                }
-            )
-            if recompute_input_layernorm and "up_te_output" not in saved_tensor_map:
-                clear_tensor_data(normed_input, clear_storage=True)
-                del normed_input
             saved_tensor_map.update(
                 {
                     "silu_input": linear_uvqk,
@@ -364,7 +361,7 @@ class FusedHSTULayerFunction(torch.autograd.Function):
                     None,
                     None,  # rab, func
                 )
-            elif sm_major_version == 9:
+            elif sm_major_version == 9 and ctx.attention_quant_mode != -1:
                 (
                     seq_offsets_q,
                     num_contexts,
@@ -372,18 +369,52 @@ class FusedHSTULayerFunction(torch.autograd.Function):
                 ) = prepare_hopper_fp8_attention_metadata(
                     ctx.attention_quant_mode, seq_offsets_q, num_contexts, num_targets
                 )
-                jagged_attn_output = hopper_hstu_attn_fwd(
+                with torch.cuda.device(q.device):
+                    jagged_attn_output = hstu.hstu_attn_varlen_func(
+                        q,
+                        k,
+                        v,
+                        seq_offsets_q,
+                        seq_offsets_q,
+                        None,
+                        None,
+                        max_seqlen_q,
+                        max_seqlen_q,
+                        scaling_seqlen,
+                        num_contexts,
+                        num_targets,
+                        target_group_size=target_group_size,
+                        window_size=(-1, 0),
+                        alpha=alpha,
+                        quant_mode=ctx.attention_quant_mode,
+                    )
+            elif sm_major_version == 9:
+                assert q.dtype in (
+                    torch.bfloat16,
+                    torch.float16,
+                ), f"Hopper fwd expects bfloat16 or float16, got {q.dtype}"
+                output_dtype = 0 if q.dtype == torch.bfloat16 else 1
+                jagged_attn_output, _ = torch.ops.fbgemm.hstu_varlen_fwd_90(
                     q,
                     k,
                     v,
                     seq_offsets_q,
+                    seq_offsets_q,
+                    None,
+                    None,  # seqused_q, seqused_k
+                    max_seqlen_q,
                     max_seqlen_q,
                     scaling_seqlen,
                     num_contexts,
                     num_targets,
                     target_group_size,
+                    -1,
+                    0,
                     alpha,
-                    ctx.attention_quant_mode,
+                    None,
+                    None,  # rab, func
+                    -1,
+                    output_dtype,  # quant_mode, output_dtype
                 )
             elif sm_major_version == 10:
                 assert q.dtype in (
@@ -483,20 +514,6 @@ class FusedHSTULayerFunction(torch.autograd.Function):
             )
             return y
 
-        def _linear_residual_fwd(
-            residual,
-            x,
-            w,
-        ):
-            y, _ = _projection_fwd(down_projection, "down", x, w, residual, silu=False)
-            saved_tensor_map.update(
-                {
-                    "linear_proj_input": x,
-                    "linear_proj_weight": w,
-                }
-            )
-            return y
-
         with nvtx.annotate("hstu ln+linear_bias+silu fwd", color="RED"):
             act_linear_uvqk = _ln_linear_silu_fwd(
                 input=input,
@@ -574,10 +591,13 @@ class FusedHSTULayerFunction(torch.autograd.Function):
         with nvtx.annotate("hstu linear_residual fwd", color="YELLOW"):
             # Note that when residual is off, there might be slightly perf loss due to the tensor construction
             residual_tensor = torch.zeros_like(input) if not ctx.residual else input
-            out = _linear_residual_fwd(
-                residual=residual_tensor,
-                x=y,
-                w=linear_proj_weight,
+            out, _ = _projection_fwd(
+                down_projection,
+                "linear_proj",
+                y,
+                linear_proj_weight,
+                residual_tensor,
+                silu=False,
             )
         ctx.save_for_backward(*saved_tensor_map.values())
         ctx.saved_tensor_name = list(saved_tensor_map.keys())
@@ -589,27 +609,6 @@ class FusedHSTULayerFunction(torch.autograd.Function):
         grad_output,
     ) -> Tuple[Optional[torch.Tensor], ...]:
         """Compute input and parameter gradients for the fused HSTU layer."""
-
-        def _linear_residual_bwd(
-            grad_output,
-            x,
-            w,
-            wgrad_stream: Optional[torch.cuda.Stream] = None,
-            wgrad_event: Optional[torch.cuda.Event] = None,
-        ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-            # triton_addmm_silu_bwd are cublas-based even though the name starts with triton
-            grad_x, grad_w, grad_residual = triton_addmm_silu_bwd(
-                x=x,
-                w=w,
-                z=None,  # silu is False, and thus z is not used
-                grad_output=grad_output,
-                is_y_1d=False,
-                wgrad_stream=wgrad_stream,
-                wgrad_event=wgrad_event,
-                projection_grad_graph=projection_grad_graphs.get("down"),
-            )
-
-            return grad_x, grad_w, grad_residual
 
         def _norm_mul_dropout_bwd(
             dy: torch.Tensor,
@@ -891,7 +890,7 @@ class FusedHSTULayerFunction(torch.autograd.Function):
                 silu=True,
                 wgrad_stream=wgrad_stream,
                 wgrad_event=wgrad_event,
-                projection_grad_graph=projection_grad_graphs.get("up"),
+                projection_output=saved_tensor_map["linear_uvqk_te_output"],
             )
             # # 2. ln
             grad_input, grad_ln_weight, grad_ln_bias = triton_weighted_layer_norm_bwd(
@@ -919,14 +918,6 @@ class FusedHSTULayerFunction(torch.autograd.Function):
         saved_tensor_name = ctx.saved_tensor_name
         saved_tensors = ctx.saved_tensors
         saved_tensor_map = OrderedDict(zip(saved_tensor_name, saved_tensors))
-        projection_grad_graphs = {
-            name: tuple(
-                saved_tensor_map[f"{name}_te_{key}"]
-                for key in ("output", "input", "weight")
-            )
-            for name in ("up", "down")
-            if f"{name}_te_output" in saved_tensor_map
-        }
         duvqk = torch.empty_like(saved_tensor_map["silu_input"])
         pre_du, pre_dv, pre_dq, pre_dk = duvqk.split(ctx.split_arg_list, dim=-1)
         with nvtx.annotate("hstu linear_residual bwd", color="YELLOW"):
@@ -934,12 +925,15 @@ class FusedHSTULayerFunction(torch.autograd.Function):
                 grad_output,
                 grad_linear_proj_weight,
                 grad_proj_residual,
-            ) = _linear_residual_bwd(
-                grad_output=grad_output,
+            ) = triton_addmm_silu_bwd(
                 x=saved_tensor_map["linear_proj_input"],
                 w=saved_tensor_map["linear_proj_weight"],
+                z=None,
+                grad_output=grad_output,
+                is_y_1d=False,
                 wgrad_stream=ctx.wgrad_stream,
                 wgrad_event=ctx.wgrad_event,
+                projection_output=saved_tensor_map["linear_proj_te_output"],
             )
         if ctx.recompute_input_silu:
             silu_input = saved_tensor_map["silu_input"]
@@ -1026,7 +1020,7 @@ class FusedHSTULayerFunction(torch.autograd.Function):
                 ).contiguous()
 
         with nvtx.annotate("ln_linear_silu bwd", color="RED"):
-            if ctx.recompute_input_layernorm and "up" not in projection_grad_graphs:
+            if saved_tensor_map["linear_uvqk_input"] is None:
                 (
                     normed_input,
                     _,

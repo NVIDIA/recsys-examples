@@ -218,7 +218,7 @@ def get_inference_hstu_config(
     attention_quant_mode: int = -1,
 ) -> InferenceHSTUConfig:
     """
-    Create the HSTU configuration.
+    Create the HSTU configuration. See InferenceHSTUConfig for precision options.
 
     Args:
         hidden_size (int): The hidden dimension size.
@@ -236,10 +236,6 @@ def get_inference_hstu_config(
         position_encoding_config (Optional[PositionEncodingConfig], optional): Position embedding config. Defaults to None.
         contextual_max_seqlen (int, optional): The (maximum) length of contextual features.
         backbone (str, optional): Dense inference backbone, hstu or transformer. Defaults to hstu.
-        up_projection_precision (str, optional): Use "fp8" for the HSTU UVQK projection or None for the model dtype.
-        down_projection_precision (str, optional): Use "fp8" for the HSTU output projection or None for the model dtype.
-        projection_scaling (str, optional): Named scaling recipe for enabled HSTU projections.
-        attention_quant_mode (int, optional): Native Hopper FBGEMM mode for uncached HSTU attention, or -1.
         transformer_ffn_dim (Optional[int], optional): Transformer feed-forward width. Defaults to four times hidden_size.
         hstu_preprocessing_config (Optional[HSTUPreprocessingConfig], optional): HSTU preprocessing config. Defaults to None.
         transformer_fp8_linear (bool, optional): Run the Transformer projections as FP8 DeepGEMM GEMMs; needs bf16 and cannot be exported. Defaults to False.

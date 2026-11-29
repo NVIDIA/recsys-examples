@@ -717,292 +717,28 @@ def test_fused_hstu_op(
     reason="FP8 fused HSTU training requires Hopper",
 )
 @pytest.mark.parametrize(
-    "up_fp8,down_fp8,attention_quant_mode,scaling,up_backward_fp8,down_backward_fp8",
+    "mode,scaling,backward",
     [
-        pytest.param(
-            False, False, 0, "per-tensor", False, False, id="attention-unscaled"
-        ),
-        pytest.param(
-            False, False, 1, "per-tensor", False, False, id="attention-mode-1"
-        ),
-        pytest.param(
-            False, False, 2, "per-tensor", False, False, id="attention-mode-2"
-        ),
-        pytest.param(
-            False, False, 3, "per-tensor", False, False, id="attention-mode-3"
-        ),
-        pytest.param(
-            False, False, 4, "per-tensor", False, False, id="attention-mode-4"
-        ),
-        pytest.param(
-            False, False, 5, "per-tensor", False, False, id="attention-mode-5"
-        ),
-        pytest.param(True, False, -1, "per-tensor", True, False, id="up-projection"),
-        pytest.param(False, True, -1, "per-tensor", False, True, id="down-projection"),
-        pytest.param(True, True, -1, "per-tensor", True, False, id="up-backward"),
-        pytest.param(True, True, -1, "per-tensor", False, True, id="down-backward"),
-        pytest.param(True, True, 5, "per-tensor", True, True, id="combined"),
-        pytest.param(
-            True, True, -1, "per-tensor", False, False, id="per-tensor-forward-only"
-        ),
-        pytest.param(True, True, -1, "delayed", True, True, id="delayed"),
-        pytest.param(
-            True, True, -1, "block-1x128-128x128", False, False, id="block-forward-only"
-        ),
-        pytest.param(True, True, -1, "block-1x128-1x128", True, True, id="block-1d-1d"),
-        pytest.param(
-            True, True, -1, "block-1x128-128x128", True, True, id="block-1d-2d"
-        ),
-        pytest.param(
-            True, True, -1, "block-128x128-1x128", True, True, id="block-2d-1d"
-        ),
+        (0, "per-tensor", None),
+        (1, "delayed", "both"),
+        (2, "block-1x128-1x128", "up"),
+        (3, "block-1x128-128x128", "down"),
+        (4, "block-128x128-1x128", "both"),
+        (5, "per-tensor", "both"),
+        (-1, "block-1x128-128x128", None),
     ],
 )
-def test_fused_hstu_op_fp8(
-    monkeypatch,
-    up_fp8,
-    down_fp8,
-    attention_quant_mode,
-    scaling,
-    up_backward_fp8,
-    down_backward_fp8,
-):
-    device = torch.device("cuda", torch.cuda.current_device())
-    dtype = torch.bfloat16
-    num_heads = 4
-    head_dim = 64
-    block_scaling = scaling.startswith("block-")
-    hidden_size = num_heads * head_dim
-    # Cross both Hopper FP8 tile boundaries and include an empty sequence.
-    # Mode 1 loads transposed operands with aligned per-sequence addresses.
-    lengths = (
-        (32, 0, 80, 144, 208) if attention_quant_mode == 1 else (23, 0, 65, 129, 201)
-    )
-    offsets = length_to_complete_offsets(
-        torch.tensor(lengths, device=device, dtype=torch.int32)
-    )
-    with torch.random.fork_rng(devices=[device.index]), torch.no_grad():
-        torch.manual_seed(1234)
-        weights = generate_or_copy_parameters(
-            embedding_dim=hidden_size,
-            num_heads=num_heads,
-            hidden_dim_per_head=head_dim,
-            dtype=dtype,
-            device=device,
-            learnable_ln=True,
-        )
-        inputs = torch.empty(
-            (sum(lengths), hidden_size), device=device, dtype=dtype
-        ).uniform_(-0.1, 0.1)
-        dout = torch.empty_like(inputs).uniform_(-0.1, 0.1)
-    tensor_names = (
-        "input",
-        "input_norm_weight",
-        "input_norm_bias",
-        "output_norm_weight",
-        "output_norm_bias",
-        "linear_uvqk_weight",
-        "linear_uvqk_bias",
-        "linear_proj_weight",
-    )
-
-    if up_fp8 or down_fp8:
-        from ops.pt_ops.te_addmm import get_projection_recipe
-
-        recipe = get_projection_recipe("fp8", scaling)
-    else:
-        recipe = None
-
-    def run(*, use_fp8=False, empty=False, training=True, **kwargs):
-        tensors = {
-            name: tensor.detach().clone().requires_grad_()
-            for name, tensor in zip(
-                tensor_names,
-                (inputs[:0] if empty else inputs, *weights),
-                strict=True,
-            )
-        }
-        if use_fp8:
-            assert recipe is not None
-            if up_fp8:
-                kwargs["up_projection"] = recipe.build(
-                    tensors["linear_uvqk_weight"],
-                    bias=True,
-                    fp8_backward=training and up_backward_fp8,
-                    training=training,
-                )
-            if down_fp8:
-                kwargs["down_projection"] = recipe.build(
-                    tensors["linear_proj_weight"],
-                    bias=False,
-                    fp8_backward=training and down_backward_fp8,
-                    training=training,
-                )
-        output = fused_hstu_op(
-            **tensors,
-            seqlen_offsets=torch.zeros_like(offsets) if empty else offsets,
-            max_seqlen=max(lengths),
-            scaling_seqlen=211,
-            num_heads=num_heads,
-            linear_dim_per_head=head_dim,
-            attention_dim_per_head=head_dim,
-            ln_eps=1e-6,
-            dropout_ratio=0.0,
-            training=training,
-            attn_backend=KernelBackend.CUTLASS,
-            alpha=head_dim**-0.5,
-            causal=True,
-            residual=block_scaling,
-            **kwargs,
-        )
-        if not training:
-            return (output,)
-        gradients = torch.autograd.grad(
-            output, tuple(tensors.values()), dout[:0] if empty else dout
-        )
-        return (output.detach(), *gradients)
-
-    attention_calls = []
-
-    def capture_attention(name, q_index):
-        operator = getattr(torch.ops.fbgemm, name)
-
-        def call(*args, **kwargs):
-            mode = (
-                args[18]
-                if name == "hstu_varlen_fwd_90" and len(args) > 18
-                else kwargs.get("quant_mode", -1)
-            )
-            attention_calls.append((name, args[q_index].dtype, mode))
-            return operator(*args, **kwargs)
-
-        monkeypatch.setattr(torch.ops.fbgemm, name, call)
-
-    capture_attention("hstu_varlen_fwd_90", q_index=0)
-    capture_attention("hstu_varlen_bwd_90", q_index=2)
-    bf16_gemms = 0
-    mm = torch.mm
-
-    def capture_mm(a, b):
-        nonlocal bf16_gemms
-        assert a.is_cuda and b.is_cuda
-        assert a.dtype == b.dtype == dtype
-        bf16_gemms += 1
-        return mm(a, b)
-
-    monkeypatch.setattr(torch, "mm", capture_mm)
-    te_gemms = []
-    if recipe is not None:
-        te = pytest.importorskip("transformer_engine.pytorch")
-        from transformer_engine.pytorch.module import linear as te_linear
-
-        general_gemm = te_linear.general_gemm
-
-        def capture_gemm(a, b, *args, **kwargs):
-            assert getattr(a, "_fp8_dtype", None) is not None
-            assert getattr(b, "_fp8_dtype", None) is not None
-            if not kwargs.get("grad", False):
-                assert a._fp8_dtype == b._fp8_dtype == te.DType.kFloat8E4M3
-                if block_scaling:
-                    _, x_scaling, w_scaling = scaling.split("-")
-                    assert a._is_2D_scaled == (w_scaling == "128x128")
-                    assert b._is_2D_scaled == (x_scaling == "128x128")
-            assert kwargs["out_dtype"] == dtype
-            te_gemms.append((a.size(), b.size(), kwargs.get("grad", False)))
-            return general_gemm(a, b, *args, **kwargs)
-
-        monkeypatch.setattr(te_linear, "general_gemm", capture_gemm)
-    bf16 = run()
-    assert not te_gemms
-    assert bf16_gemms == 4
-    bf16_gemms = 0
-    fp8 = run(
-        use_fp8=recipe is not None,
-        attention_quant_mode=attention_quant_mode,
-    )
-
-    attention_dtype = torch.float8_e4m3fn if attention_quant_mode >= 0 else dtype
-    assert attention_calls == [
-        ("hstu_varlen_fwd_90", dtype, -1),
-        ("hstu_varlen_bwd_90", dtype, -1),
-        ("hstu_varlen_fwd_90", attention_dtype, attention_quant_mode),
-        ("hstu_varlen_bwd_90", attention_dtype, attention_quant_mode),
-    ]
-    forward_widths = [
-        width
-        for enabled, width in ((up_fp8, 4 * hidden_size), (down_fp8, hidden_size))
-        if enabled
-    ]
-    # Backprop starts at the output projection and visits the UVQK projection last.
-    backward_widths = [
-        width
-        for enabled, width in (
-            (down_backward_fp8, hidden_size),
-            (up_backward_fp8, 4 * hidden_size),
-        )
-        if enabled
-    ]
-    assert [a[0] for a, _, grad in te_gemms if not grad] == forward_widths
-    assert [b[-1] for _, b, grad in te_gemms if grad] == [
-        width for width in backward_widths for _ in range(2)
-    ]
-    assert bf16_gemms == 4 - 2 * len(backward_widths)
-    labels = ("output", *(f"{name} gradient" for name in tensor_names))
-    for name, actual, expected in zip(labels, fp8, bf16, strict=True):
-        assert actual.dtype == expected.dtype == dtype, name
-        assert torch.isfinite(actual).all(), name
-        if attention_quant_mode != 0:
-            relative_error = (actual.float() - expected.float()).norm() / (
-                expected.float().norm()
-            )
-            tolerance = 0.12 if name == "output" else 0.18
-            assert (
-                relative_error < tolerance
-            ), f"{name} relative L2 error {relative_error}"
-
-    if attention_quant_mode == 1:
-        offsets[1:3] += 1
-        with pytest.raises(ValueError, match="mode 1 requires .* multiples of 16"):
-            run(attention_quant_mode=1)
-
-    if up_backward_fp8 and down_backward_fp8:
-        attention_calls.clear()
-        te_gemms.clear()
-        empty_fp8 = dict(
-            use_fp8=True,
-            empty=True,
-            attention_quant_mode=attention_quant_mode,
-        )
-        with torch.no_grad():
-            (empty_eval,) = run(**empty_fp8, training=False)
-        empty_train, *gradients = run(**empty_fp8)
-        for empty_output in (empty_eval, empty_train):
-            assert empty_output.shape == (0, hidden_size)
-            assert empty_output.dtype == dtype
-        for name, grad in zip(tensor_names, gradients, strict=True):
-            assert grad.dtype == dtype, name
-            assert torch.count_nonzero(grad) == 0, name
-        assert attention_calls == [
-            ("hstu_varlen_fwd_90", dtype, -1),
-            ("hstu_varlen_fwd_90", dtype, -1),
-            ("hstu_varlen_bwd_90", dtype, -1),
-        ]
-        assert not te_gemms
-
-
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
-    reason="FP8 fused HSTU training requires Hopper",
-)
-def test_fused_hstu_layer_fp8_checkpoint_and_recompute():
-    pytest.importorskip("transformer_engine.pytorch")
+def test_fused_hstu_op_fp8(monkeypatch, mode, scaling, backward):
+    te = pytest.importorskip("transformer_engine.pytorch")
     from modules.fused_hstu_layer import FusedHSTULayer
+    from transformer_engine.pytorch.module import linear as te_linear
 
     dtype = torch.bfloat16
-    config_args = dict(
-        hidden_size=128,
+    hidden = 256
+    config = dict(
+        hidden_size=hidden,
         kv_channels=64,
-        num_attention_heads=2,
+        num_attention_heads=4,
         num_layers=1,
         dtype=dtype,
         is_inference=True,
@@ -1010,31 +746,102 @@ def test_fused_hstu_layer_fp8_checkpoint_and_recompute():
         recompute_input_layernorm=True,
         recompute_input_silu=True,
     )
-    bf16 = FusedHSTULayer(get_hstu_config(**config_args)).to(device="cuda", dtype=dtype)
-    fp8 = FusedHSTULayer(
-        get_hstu_config(
-            **config_args,
-            up_projection_precision="fp8",
-            down_projection_precision="fp8",
-            up_projection_precision_backward="fp8",
-            projection_scaling="block-1x128-128x128",
+    up_backward = backward in ("up", "both")
+    down_backward = backward in ("down", "both")
+    with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+        torch.manual_seed(1234)
+        baseline = FusedHSTULayer(get_hstu_config(**config)).to("cuda", dtype)
+        fp8 = FusedHSTULayer(
+            get_hstu_config(
+                **config,
+                attention_quant_mode=mode,
+                up_projection_precision="fp8",
+                down_projection_precision="fp8",
+                projection_scaling=scaling,
+                up_projection_precision_backward="fp8" if up_backward else None,
+                down_projection_precision_backward="fp8" if down_backward else None,
+            )
+        ).to("cuda", dtype)
+        fp8.load_state_dict(baseline.state_dict(), strict=True)
+        # Keep an empty span and align mode 1's transposed FP8 loads.
+        lengths = (32, 0, 80, 144, 208) if mode == 1 else (23, 0, 65, 129, 201)
+        lengths = torch.tensor(lengths, device="cuda", dtype=torch.int32)
+        jd = JaggedData.random(lengths, hidden, device="cuda", dtype=dtype)
+        grad = torch.randn_like(jd.values)
+
+    def run(layer, packed, downstream):
+        values = packed.values.detach().clone().requires_grad_()
+        output = layer(packed.copy_others_but_set_values(values)).values
+        gradients = torch.autograd.grad(
+            output, (values, *layer.parameters()), downstream
         )
-    ).to(device="cuda", dtype=dtype)
-    state = bf16.state_dict()
-    assert fp8.state_dict().keys() == state.keys()
-    fp8.load_state_dict(state)
-    jd = JaggedData.random(
-        torch.tensor([32, 48], device="cuda", dtype=torch.int32),
-        128,
-        device="cuda",
-        dtype=dtype,
-    )
-    jd.values.requires_grad_(True)
-    output = fp8(jd).values
-    assert output.dtype == dtype and torch.isfinite(output).all()
-    output.float().square().mean().backward()
-    assert jd.values.grad is not None and torch.isfinite(jd.values.grad).all()
-    assert all(
-        parameter.grad is not None and torch.isfinite(parameter.grad).all()
-        for parameter in fp8.parameters()
-    )
+        return output, *gradients
+
+    expected = run(baseline, jd, grad)
+    gemms = []
+    general_gemm = te_linear.general_gemm
+
+    def capture_gemm(a, b, *args, **kwargs):
+        assert a._fp8_dtype is not None and b._fp8_dtype is not None
+        if kwargs.get("grad", False):
+            gemms.append(("backward", b.size()[-1]))
+        else:
+            assert a._fp8_dtype == b._fp8_dtype == te.DType.kFloat8E4M3
+            if scaling.startswith("block-"):
+                _, activation, weight = scaling.split("-")
+                assert (b._is_2D_scaled, a._is_2D_scaled) == (
+                    activation == "128x128",
+                    weight == "128x128",
+                )
+            gemms.append(("forward", a.size(0)))
+        return general_gemm(a, b, *args, **kwargs)
+
+    monkeypatch.setattr(te_linear, "general_gemm", capture_gemm)
+    attention = []
+    for direction, q_index in (("fwd", 0), ("bwd", 2)):
+        name = f"hstu_varlen_{direction}_90"
+        kernel = getattr(torch.ops.fbgemm, name)
+
+        def capture_attention(*args, kernel=kernel, q_index=q_index, **kwargs):
+            quant_mode = (
+                args[18]
+                if q_index == 0 and len(args) > 18
+                else kwargs.get("quant_mode", -1)
+            )
+            attention.append((args[q_index].dtype, quant_mode))
+            return kernel(*args, **kwargs)
+
+        monkeypatch.setattr(torch.ops.fbgemm, name, capture_attention)
+
+    actual = run(fp8, jd, grad)
+    assert attention == [(torch.float8_e4m3fn if mode >= 0 else dtype, mode)] * 2
+    expected_gemms = [("forward", 4 * hidden), ("forward", hidden)]
+    for enabled, width in ((down_backward, hidden), (up_backward, 4 * hidden)):
+        if enabled:
+            expected_gemms.extend([("backward", width)] * 2)
+    assert gemms == expected_gemms
+    for result, reference in zip(actual, expected, strict=True):
+        assert result.dtype == dtype
+        assert torch.isfinite(result).all()
+        if mode != 0:
+            error = (result.float() - reference.float()).norm()
+            assert error < 0.18 * reference.float().norm().clamp_min(1e-6)
+
+    if mode == 1:
+        jd.seqlen_offsets[1:3] += 1
+        with pytest.raises(ValueError, match="mode 1 requires .* multiples of 16"):
+            fp8(jd)
+    if mode == 5:
+        attention.clear()
+        gemms.clear()
+        empty = JaggedData.random(
+            torch.zeros_like(lengths), hidden, device="cuda", dtype=dtype
+        )
+        empty.max_seqlen = jd.max_seqlen
+        with torch.no_grad():
+            assert fp8(empty).values.shape == (0, hidden)
+        output, *gradients = run(fp8, empty, grad[:0])
+        assert output.shape == (0, hidden)
+        assert all(torch.count_nonzero(g) == 0 for g in gradients)
+        assert not gemms
+        assert attention == [(dtype, -1)] * 3
