@@ -119,48 +119,6 @@ class ProjectionRecipe:
     block_scaling: tuple[int, int] | None = None
     supports_cuda_graph: bool = False
 
-    def build(
-        self,
-        weight: torch.Tensor,
-        *,
-        bias: bool,
-        fp8_backward: bool = False,
-        training: bool = False,
-    ) -> TEProjection:
-        """Create a projection that borrows the layer's existing parameters."""
-        from transformer_engine.common.recipe import (
-            Float8BlockScaling,
-            Float8CurrentScaling,
-            Format,
-        )
-        from transformer_engine.pytorch import Linear
-
-        if self.scaling == "block":
-            assert self.block_scaling is not None
-            x_block_dim, w_block_dim = self.block_scaling
-            recipe = Float8BlockScaling(
-                fp8_format=Format.HYBRID,
-                x_block_scaling_dim=x_block_dim,
-                w_block_scaling_dim=w_block_dim,
-                backward_override=None,
-            )
-        elif self.scaling == "delayed":
-            recipe = _delayed_recipe()
-        else:
-            recipe = Float8CurrentScaling(
-                fp8_format=Format.HYBRID, backward_override=None
-            )
-
-        # Functional calls supply the real weights. The placeholders allocate no storage.
-        linear = Linear(
-            in_features=weight.size(0),
-            out_features=weight.size(1),
-            bias=bias,
-            params_dtype=weight.dtype,
-            device="meta",
-        ).train(training)
-        return TEProjection(linear, recipe, fp8_backward=fp8_backward)
-
 
 _PROJECTION_RECIPES = {
     ("fp8", 9): {
@@ -202,3 +160,50 @@ def get_projection_recipe(
     raise ValueError(
         f"Unsupported HSTU {precision.upper()} projection scaling {scaling!r}{device}"
     )
+
+
+def build_projection(
+    precision: str | None,
+    scaling: str,
+    weight: torch.Tensor,
+    *,
+    bias: bool,
+    fp8_backward: bool = False,
+    training: bool = False,
+    sm_major: int | None = None,
+) -> TEProjection | None:
+    """Build an adapter only for a projection configured to use FP8."""
+    if precision is None:
+        return None
+    recipe_config = get_projection_recipe(precision, scaling, sm_major)
+
+    from transformer_engine.common.recipe import (
+        Float8BlockScaling,
+        Float8CurrentScaling,
+        Format,
+    )
+    from transformer_engine.pytorch import Linear
+
+    if recipe_config.scaling == "block":
+        assert recipe_config.block_scaling is not None
+        x_block_dim, w_block_dim = recipe_config.block_scaling
+        recipe = Float8BlockScaling(
+            fp8_format=Format.HYBRID,
+            x_block_scaling_dim=x_block_dim,
+            w_block_scaling_dim=w_block_dim,
+            backward_override=None,
+        )
+    elif recipe_config.scaling == "delayed":
+        recipe = _delayed_recipe()
+    else:
+        recipe = Float8CurrentScaling(fp8_format=Format.HYBRID, backward_override=None)
+
+    # Functional calls supply the real weights. The placeholders allocate no storage.
+    linear = Linear(
+        in_features=weight.size(0),
+        out_features=weight.size(1),
+        bias=bias,
+        params_dtype=weight.dtype,
+        device="meta",
+    ).train(training)
+    return TEProjection(linear, recipe, fp8_backward=fp8_backward)
