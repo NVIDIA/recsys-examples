@@ -15,7 +15,7 @@
 import warnings
 from dataclasses import dataclass
 from enum import Enum, unique
-from typing import Optional
+from typing import Literal, Optional
 
 import torch
 
@@ -29,12 +29,27 @@ except:
         pass
 
 
+HSTUProjectionPrecision = Literal["fp8"] | None
+
+
 def validate_hopper_attention_quant_mode(quant_mode: int) -> None:
     """Reject IDs that the Hopper wrapper would silently run unquantized."""
     if type(quant_mode) is not int or not -1 <= quant_mode <= 5:
         raise ValueError(
             "Hopper attention quantization mode must be an integer from -1 to 5"
         )
+
+
+def validate_hstu_precision(
+    up_projection_precision: HSTUProjectionPrecision,
+    down_projection_precision: HSTUProjectionPrecision,
+    attention_quant_mode: int,
+) -> None:
+    """Validate HSTU precision settings before selecting kernels."""
+    for precision in (up_projection_precision, down_projection_precision):
+        if precision not in (None, "fp8"):
+            raise ValueError(f"Unsupported HSTU projection precision: {precision!r}")
+    validate_hopper_attention_quant_mode(attention_quant_mode)
 
 
 @unique
@@ -114,8 +129,8 @@ class HSTUConfig(TransformerConfig):
       recompute_input_layernorm (bool): Flag to enable recompute input layernorm. Defaults to False.
       recompute_input_silu (bool): Flag to enable recompute input silu. Defaults to False.
       attention_quant_mode (int): Native Hopper FBGEMM mode, or -1 for unquantized attention.
-      up_projection_fp8 (bool): Enable FP8 for the UVQK projection.
-      down_projection_fp8 (bool): Enable FP8 for the output projection.
+      up_projection_precision (str, optional): Use "fp8" for the UVQK projection or None for the model dtype.
+      down_projection_precision (str, optional): Use "fp8" for the output projection or None for the model dtype.
       linear_fp8_scaling (str): Scaling for FP8 projections, "per-tensor" or "rowwise".
       linear_fp8_backward (bool): Use FP8 gradients for enabled per-tensor FP8 projections.
     """
@@ -147,17 +162,21 @@ class HSTUConfig(TransformerConfig):
     scaling_seqlen: int = -1
     disable_contextual_mask: bool = False
     attention_quant_mode: int = -1
-    up_projection_fp8: bool = False
-    down_projection_fp8: bool = False
+    up_projection_precision: HSTUProjectionPrecision = None
+    down_projection_precision: HSTUProjectionPrecision = None
     linear_fp8_scaling: str = "per-tensor"
     linear_fp8_backward: bool = False
 
     def __post_init__(self):
         super().__post_init__()
-        validate_hopper_attention_quant_mode(self.attention_quant_mode)
+        validate_hstu_precision(
+            self.up_projection_precision,
+            self.down_projection_precision,
+            self.attention_quant_mode,
+        )
         if (
-            self.up_projection_fp8
-            or self.down_projection_fp8
+            self.up_projection_precision == "fp8"
+            or self.down_projection_precision == "fp8"
             or self.attention_quant_mode != -1
         ) and (self.hstu_layer_type != HSTULayerType.FUSED or not self.bf16):
             raise ValueError("HSTU FP8 requires the BF16 fused layer (TP=1)")
@@ -190,8 +209,8 @@ def get_hstu_config(
     scaling_seqlen: int = -1,
     disable_contextual_mask: bool = False,
     attention_quant_mode: int = -1,
-    up_projection_fp8: bool = False,
-    down_projection_fp8: bool = False,
+    up_projection_precision: HSTUProjectionPrecision = None,
+    down_projection_precision: HSTUProjectionPrecision = None,
     linear_fp8_scaling: str = "per-tensor",
     linear_fp8_backward: bool = False,
 ) -> HSTUConfig:
@@ -219,8 +238,8 @@ def get_hstu_config(
         recompute_input_silu (bool, optional): Whether to recompute input silu. Defaults to False.
         is_inference (bool, optional): Whether is the inference mode
         attention_quant_mode (int, optional): Native Hopper FBGEMM mode, or -1 for unquantized attention.
-        up_projection_fp8 (bool, optional): Enable FP8 for the UVQK projection.
-        down_projection_fp8 (bool, optional): Enable FP8 for the output projection.
+        up_projection_precision (str, optional): Use "fp8" for the UVQK projection or None for the model dtype.
+        down_projection_precision (str, optional): Use "fp8" for the output projection or None for the model dtype.
         linear_fp8_scaling (str, optional): Scaling for FP8 projections, "per-tensor" or "rowwise".
         linear_fp8_backward (bool, optional): Use FP8 gradients for enabled per-tensor FP8 projections.
     Returns:
@@ -277,8 +296,8 @@ def get_hstu_config(
         scaling_seqlen=scaling_seqlen,
         disable_contextual_mask=disable_contextual_mask,
         attention_quant_mode=attention_quant_mode,
-        up_projection_fp8=up_projection_fp8,
-        down_projection_fp8=down_projection_fp8,
+        up_projection_precision=up_projection_precision,
+        down_projection_precision=down_projection_precision,
         linear_fp8_scaling=linear_fp8_scaling,
         linear_fp8_backward=linear_fp8_backward,
     )
