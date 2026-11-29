@@ -21,8 +21,9 @@ import torch
 
 from .hstu_config import (
     HSTUPreprocessingConfig,
+    HSTUProjectionPrecision,
     PositionEncodingConfig,
-    validate_hopper_attention_quant_mode,
+    validate_hstu_precision,
 )
 
 
@@ -86,8 +87,8 @@ class InferenceHSTUConfig:
         contextual_max_seqlen (int): The (maximum) length of contextual features.
         embedding_backend (EmbeddingBackend, optional): Embedding backend to use.
         backbone (str): Dense inference backbone, either hstu or transformer.
-        up_projection_fp8 (bool): Enable FP8 for the HSTU UVQK projection.
-        down_projection_fp8 (bool): Enable FP8 for the HSTU output projection.
+        up_projection_precision (str, optional): Use "fp8" for the HSTU UVQK projection or None for the model dtype.
+        down_projection_precision (str, optional): Use "fp8" for the HSTU output projection or None for the model dtype.
         linear_fp8_scaling (str): Scaling for FP8 HSTU projections, "per-tensor" or "rowwise".
         attention_quant_mode (int): Native Hopper FBGEMM mode for uncached HSTU attention, or -1.
         transformer_ffn_dim (int, optional): Transformer feed-forward width; defaults to four times hidden_size.
@@ -120,8 +121,8 @@ class InferenceHSTUConfig:
     transformer_ffn_dim: Optional[int] = None
     transformer_fp8_linear: bool = False
     transformer_attention: str = "sdpa"
-    up_projection_fp8: bool = False
-    down_projection_fp8: bool = False
+    up_projection_precision: HSTUProjectionPrecision = None
+    down_projection_precision: HSTUProjectionPrecision = None
     linear_fp8_scaling: str = "per-tensor"
     attention_quant_mode: int = -1
 
@@ -130,10 +131,14 @@ class InferenceHSTUConfig:
         assert self.target_group_size == 1
         if self.backbone not in ("hstu", "transformer"):
             raise ValueError(f"Unknown inference backbone: {self.backbone}")
-        validate_hopper_attention_quant_mode(self.attention_quant_mode)
+        validate_hstu_precision(
+            self.up_projection_precision,
+            self.down_projection_precision,
+            self.attention_quant_mode,
+        )
         if (
-            self.up_projection_fp8
-            or self.down_projection_fp8
+            self.up_projection_precision == "fp8"
+            or self.down_projection_precision == "fp8"
             or self.attention_quant_mode != -1
         ) and (self.backbone != "hstu" or not self.bf16 or self.export_mode):
             raise ValueError(
@@ -193,8 +198,8 @@ def get_inference_hstu_config(
     hstu_preprocessing_config: Optional[HSTUPreprocessingConfig] = None,
     transformer_fp8_linear: bool = False,
     transformer_attention: str = "sdpa",
-    up_projection_fp8: bool = False,
-    down_projection_fp8: bool = False,
+    up_projection_precision: HSTUProjectionPrecision = None,
+    down_projection_precision: HSTUProjectionPrecision = None,
     linear_fp8_scaling: str = "per-tensor",
     attention_quant_mode: int = -1,
 ) -> InferenceHSTUConfig:
@@ -217,8 +222,8 @@ def get_inference_hstu_config(
         position_encoding_config (Optional[PositionEncodingConfig], optional): Position embedding config. Defaults to None.
         contextual_max_seqlen (int, optional): The (maximum) length of contextual features.
         backbone (str, optional): Dense inference backbone, hstu or transformer. Defaults to hstu.
-        up_projection_fp8 (bool, optional): Enable FP8 for the HSTU UVQK projection.
-        down_projection_fp8 (bool, optional): Enable FP8 for the HSTU output projection.
+        up_projection_precision (str, optional): Use "fp8" for the HSTU UVQK projection or None for the model dtype.
+        down_projection_precision (str, optional): Use "fp8" for the HSTU output projection or None for the model dtype.
         linear_fp8_scaling (str, optional): Scaling for FP8 HSTU projections, "per-tensor" or "rowwise".
         attention_quant_mode (int, optional): Native Hopper FBGEMM mode for uncached HSTU attention, or -1.
         transformer_ffn_dim (Optional[int], optional): Transformer feed-forward width. Defaults to four times hidden_size.
@@ -261,8 +266,8 @@ def get_inference_hstu_config(
         hstu_preprocessing_config=hstu_preprocessing_config,
         transformer_fp8_linear=transformer_fp8_linear,
         transformer_attention=transformer_attention,
-        up_projection_fp8=up_projection_fp8,
-        down_projection_fp8=down_projection_fp8,
+        up_projection_precision=up_projection_precision,
+        down_projection_precision=down_projection_precision,
         linear_fp8_scaling=linear_fp8_scaling,
         attention_quant_mode=attention_quant_mode,
     )
