@@ -729,6 +729,9 @@ def test_fused_hstu_op(
         pytest.param(False, True, -1, "per-tensor", True, id="down-projection"),
         pytest.param(True, True, 5, "per-tensor", True, id="combined"),
         pytest.param(True, True, -1, "rowwise", False, id="rowwise-forward-only"),
+        pytest.param(True, True, -1, "block-1x128-1x128", False, id="block-1d-1d"),
+        pytest.param(True, True, -1, "block-1x128-128x128", False, id="block-1d-2d"),
+        pytest.param(True, True, -1, "block-128x128-1x128", False, id="block-2d-1d"),
     ],
 )
 def test_fused_hstu_op_fp8(
@@ -738,6 +741,7 @@ def test_fused_hstu_op_fp8(
     dtype = torch.bfloat16
     num_heads = 4
     head_dim = 64
+    block_scaling = scaling.startswith("block-")
     hidden_size = num_heads * head_dim
     # Cross both Hopper FP8 tile boundaries and include an empty sequence.
     # Mode 1 loads transposed operands with aligned per-sequence addresses.
@@ -795,7 +799,7 @@ def test_fused_hstu_op_fp8(
             attn_backend=KernelBackend.CUTLASS,
             alpha=head_dim**-0.5,
             causal=True,
-            residual=False,
+            residual=block_scaling,
             **kwargs,
         )
         if not training:
@@ -836,14 +840,22 @@ def test_fused_hstu_op_fp8(
     monkeypatch.setattr(torch, "mm", capture_mm)
     te_gemms = []
     rowwise_gemms = []
-    if (up_fp8 or down_fp8) and scaling == "per-tensor":
+    if (up_fp8 or down_fp8) and scaling != "rowwise":
         te = pytest.importorskip("transformer_engine.pytorch")
         te_gemm = pytest.importorskip("transformer_engine.pytorch.cpp_extensions")
         general_gemm = te_gemm.general_gemm
 
         def capture_gemm(a, b, *args, **kwargs):
-            assert isinstance(a, te.Float8Tensor)
-            assert isinstance(b, te.Float8Tensor)
+            if block_scaling:
+                _, x_scaling, w_scaling = scaling.split("-")
+                assert isinstance(a, te.Float8BlockwiseQTensor)
+                assert isinstance(b, te.Float8BlockwiseQTensor)
+                assert a._fp8_dtype == b._fp8_dtype == te.DType.kFloat8E4M3
+                assert a._is_2D_scaled == (w_scaling == "128x128")
+                assert b._is_2D_scaled == (x_scaling == "128x128")
+            else:
+                assert isinstance(a, te.Float8Tensor)
+                assert isinstance(b, te.Float8Tensor)
             assert kwargs["out_dtype"] == dtype
             te_gemms.append((kwargs["layout"], a.shape))
             return general_gemm(a, b, *args, **kwargs)
@@ -875,10 +887,10 @@ def test_fused_hstu_op_fp8(
     assert bf16_gemms == 4
     bf16_gemms = 0
     fp8 = run(
-        up_projection_fp8=up_fp8,
-        down_projection_fp8=down_fp8,
+        up_projection_precision="fp8" if up_fp8 else None,
+        down_projection_precision="fp8" if down_fp8 else None,
         attention_quant_mode=attention_quant_mode,
-        linear_fp8_scaling=scaling,
+        projection_scaling=scaling,
         linear_fp8_backward=fp8_backward,
     )
 
@@ -896,6 +908,10 @@ def test_fused_hstu_op_fp8(
     ]
     if scaling == "rowwise":
         assert rowwise_gemms == widths
+    elif block_scaling:
+        assert [(layout, shape[0]) for layout, shape in te_gemms] == [
+            ("TN", width) for width in widths
+        ]
     else:
         assert [shape[1] for layout, shape in te_gemms if layout == "NN"] == widths
         backward_layouts = [layout for layout, _ in te_gemms if layout != "NN"]
@@ -924,8 +940,8 @@ def test_fused_hstu_op_fp8(
         te_gemms.clear()
         empty_fp8 = dict(
             empty=True,
-            up_projection_fp8=True,
-            down_projection_fp8=True,
+            up_projection_precision="fp8",
+            down_projection_precision="fp8",
             attention_quant_mode=5,
             linear_fp8_backward=True,
         )

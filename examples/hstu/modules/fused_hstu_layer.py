@@ -162,9 +162,9 @@ class FusedHSTULayer(MegatronModule):
             recompute_input_layernorm=self._recompute_input_layernorm,
             recompute_input_silu=self._recompute_input_silu,
             attention_quant_mode=self.config.attention_quant_mode,
-            up_projection_fp8=self.config.up_projection_precision == "fp8",
-            down_projection_fp8=self.config.down_projection_precision == "fp8",
-            linear_fp8_scaling=self.config.linear_fp8_scaling,
+            up_projection_precision=self.config.up_projection_precision,
+            down_projection_precision=self.config.down_projection_precision,
+            projection_scaling=self.config.projection_scaling,
             linear_fp8_backward=self.config.linear_fp8_backward,
         )
         return jd.copy_others_but_set_values(values=output)

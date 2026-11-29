@@ -10,6 +10,7 @@ from modules.hstu_processor import HSTUBlockPostprocessor, HSTUBlockPreprocessor
 from modules.jagged_data import JaggedData
 from modules.paged_hstu_infer_layer import PagedHSTUInferLayer
 from modules.transformer_infer_layer import TransformerInferLayer
+from ops.pt_ops.te_addmm import get_projection_recipe
 from recsys_kvcache_manager.host_kvstorage_manager import HostKVBackend
 from torchrec.sparse.jagged_tensor import JaggedTensor
 
@@ -415,14 +416,18 @@ class HSTUBlockInference(torch.nn.Module):
             raise ValueError(
                 "FP8 HSTU attention requires inference without CUDA graphs"
             )
-        if self.config.linear_fp8_scaling == "per-tensor" and (
-            self.config.up_projection_precision == "fp8"
-            or self.config.down_projection_precision == "fp8"
+        for precision in (
+            self.config.up_projection_precision,
+            self.config.down_projection_precision,
         ):
-            # Replay can round up the token count. Padding may change a tensor-wide amax.
-            raise ValueError(
-                "CUDA graphs with FP8 HSTU projections require rowwise scaling"
-            )
+            if precision is None:
+                continue
+            recipe = get_projection_recipe(precision, self.config.projection_scaling)
+            if not recipe.supports_cuda_graph:
+                raise ValueError(
+                    "CUDA graphs with FP8 HSTU projections require a recipe "
+                    "that scales each activation row independently"
+                )
 
         # Create CUDA stream
         graph_capture_warmup_stream = torch.cuda.Stream()
