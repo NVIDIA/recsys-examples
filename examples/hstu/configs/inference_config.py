@@ -20,10 +20,10 @@ from typing import List, Optional
 import torch
 
 from .hstu_config import (
+    HOPPER_ATTENTION_QUANT_MODES,
     HSTUPreprocessingConfig,
     HSTUProjectionPrecision,
     PositionEncodingConfig,
-    validate_hstu_precision,
 )
 
 
@@ -131,11 +131,17 @@ class InferenceHSTUConfig:
         assert self.target_group_size == 1
         if self.backbone not in ("hstu", "transformer"):
             raise ValueError(f"Unknown inference backbone: {self.backbone}")
-        validate_hstu_precision(
-            self.up_projection_precision,
-            self.down_projection_precision,
-            self.attention_quant_mode,
-        )
+        # FBGEMM checks the ID only after the input was converted to FP8.
+        if (
+            type(self.attention_quant_mode) is not int
+            or self.attention_quant_mode not in HOPPER_ATTENTION_QUANT_MODES
+        ):
+            raise ValueError(
+                "Hopper attention quantization mode must be an integer from -1 to 5"
+            )
+        for precision in (self.up_projection_precision, self.down_projection_precision):
+            if precision not in (None, "fp8"):
+                raise ValueError(f"Unsupported HSTU projection precision: {precision!r}")
         if (
             self.up_projection_precision == "fp8"
             or self.down_projection_precision == "fp8"
