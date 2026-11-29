@@ -720,7 +720,7 @@ def test_fused_hstu_op(
     "mode,scaling,backward",
     [
         (0, "per-tensor", None),
-        (1, "delayed", "both"),
+        (1, "per-tensor", "both"),
         (2, "block-1x128-1x128", "up"),
         (3, "block-1x128-128x128", "down"),
         (4, "block-128x128-1x128", "both"),
@@ -803,6 +803,8 @@ def test_fused_hstu_op_fp8(monkeypatch, mode, scaling, backward):
         kernel = getattr(torch.ops.fbgemm, name)
 
         def capture_attention(*args, kernel=kernel, q_index=q_index, **kwargs):
+            if q_index == 2 and args[2].numel():
+                assert torch.equal(args[7], jd.seqlen_offsets)
             quant_mode = (
                 args[18]
                 if q_index == 0 and len(args) > 18
@@ -814,7 +816,10 @@ def test_fused_hstu_op_fp8(monkeypatch, mode, scaling, backward):
         monkeypatch.setattr(torch.ops.fbgemm, name, capture_attention)
 
     actual = run(fp8, jd, grad)
-    assert attention == [(torch.float8_e4m3fn if mode >= 0 else dtype, mode)] * 2
+    assert attention == [
+        (torch.float8_e4m3fn if mode >= 0 else dtype, mode),
+        (dtype, -1),
+    ]
     expected_gemms = [("forward", 4 * hidden), ("forward", hidden)]
     for enabled, width in ((down_backward, hidden), (up_backward, 4 * hidden)):
         if enabled:

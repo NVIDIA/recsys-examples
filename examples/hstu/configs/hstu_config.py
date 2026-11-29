@@ -29,12 +29,6 @@ except:
         pass
 
 
-HSTUProjectionPrecision = Literal["fp8"] | None
-
-
-HOPPER_ATTENTION_QUANT_MODES = range(-1, 6)
-
-
 @unique
 class HSTULayerType(Enum):
     """
@@ -111,7 +105,7 @@ class HSTUConfig(TransformerConfig):
       async_wgrad_event (torch.cuda.Event): Event for async wgrad. Defaults to None.
       recompute_input_layernorm (bool): Flag to enable recompute input layernorm. Defaults to False.
       recompute_input_silu (bool): Flag to enable recompute input silu. Defaults to False.
-      attention_quant_mode (int): Native Hopper FBGEMM mode, or -1 for unquantized attention.
+      attention_quant_mode (int): Native FBGEMM mode for forward attention, or -1 for unquantized forward.
       up_projection_precision (str, optional): Use "fp8" for the UVQK projection or None for the model dtype.
       down_projection_precision (str, optional): Use "fp8" for the output projection or None for the model dtype.
       projection_scaling (str): Named scaling recipe for enabled forward and backward projections.
@@ -146,18 +140,18 @@ class HSTUConfig(TransformerConfig):
     scaling_seqlen: int = -1
     disable_contextual_mask: bool = False
     attention_quant_mode: int = -1
-    up_projection_precision: HSTUProjectionPrecision = None
-    down_projection_precision: HSTUProjectionPrecision = None
+    up_projection_precision: Literal["fp8"] | None = None
+    down_projection_precision: Literal["fp8"] | None = None
     projection_scaling: str = "per-tensor"
-    up_projection_precision_backward: HSTUProjectionPrecision = None
-    down_projection_precision_backward: HSTUProjectionPrecision = None
+    up_projection_precision_backward: Literal["fp8"] | None = None
+    down_projection_precision_backward: Literal["fp8"] | None = None
 
     def __post_init__(self):
         super().__post_init__()
         # FBGEMM checks the ID only after the input was converted to FP8.
-        if (
-            type(self.attention_quant_mode) is not int
-            or self.attention_quant_mode not in HOPPER_ATTENTION_QUANT_MODES
+        if not (
+            type(self.attention_quant_mode) is int
+            and self.attention_quant_mode in range(-1, 6)
         ):
             raise ValueError(
                 "Hopper attention quantization mode must be an integer from -1 to 5"
@@ -218,11 +212,11 @@ def get_hstu_config(
     scaling_seqlen: int = -1,
     disable_contextual_mask: bool = False,
     attention_quant_mode: int = -1,
-    up_projection_precision: HSTUProjectionPrecision = None,
-    down_projection_precision: HSTUProjectionPrecision = None,
+    up_projection_precision: Literal["fp8"] | None = None,
+    down_projection_precision: Literal["fp8"] | None = None,
     projection_scaling: str = "per-tensor",
-    up_projection_precision_backward: HSTUProjectionPrecision = None,
-    down_projection_precision_backward: HSTUProjectionPrecision = None,
+    up_projection_precision_backward: Literal["fp8"] | None = None,
+    down_projection_precision_backward: Literal["fp8"] | None = None,
 ) -> HSTUConfig:
     """
     Create the HSTU configuration. See HSTUConfig for precision options.
