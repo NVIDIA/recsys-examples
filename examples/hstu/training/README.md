@@ -94,11 +94,9 @@ MixedPrecisionArgs.down_projection_precision = "fp8"
 MixedPrecisionArgs.projection_scaling = "per-tensor"
 ```
 
-`projection_scaling` selects TE current scaling (`"per-tensor"`, the default),
-`"delayed"`, or a block recipe (`"block-1x128-1x128"`,
-`"block-1x128-128x128"`, or `"block-128x128-1x128"`). Block sizes are listed
-in activation, weight order. Delayed amax history is rank-local and starts fresh
-on resume.
+`projection_scaling` selects TE current scaling (`"per-tensor"`, the default)
+or a block recipe (`"block-1x128-1x128"`, `"block-1x128-128x128"`, or
+`"block-128x128-1x128"`). Block sizes are listed in activation, weight order.
 
 Set `MixedPrecisionArgs.up_projection_precision_backward` or
 `MixedPrecisionArgs.down_projection_precision_backward` to `"fp8"` to use TE
@@ -106,9 +104,10 @@ backward for that FP8 projection. The default `None` uses the model dtype.
 FP8 backward requires synchronous weight gradients.
 
 `MixedPrecisionArgs.attention_quant_mode` defaults to `-1` (model dtype).
-Modes `0`–`5` enable Hopper FP8 attention with CUTLASS and matching Q/K/V head
-dimensions of 64, 128, or 256. Mode `1` requires sequence lengths divisible by
-16. [FBGEMM modes](https://github.com/jiayus-nvidia/FBGEMM/blob/d6249db5f885da62ef43d9d0b31e14e72972f264/fbgemm_gpu/experimental/hstu/hstu/cuda_hstu_attention.py#L460-L485)
+Modes `0`–`5` enable FP8 attention forward on Hopper. Attention backward uses
+BF16. FP8 forward requires CUTLASS and matching Q/K/V head dimensions of 64,
+128, or 256. Mode `1` requires sequence lengths divisible by 16.
+[FBGEMM modes](https://github.com/jiayus-nvidia/FBGEMM/blob/d6249db5f885da62ef43d9d0b31e14e72972f264/fbgemm_gpu/experimental/hstu/hstu/cuda_hstu_attention.py#L460-L485)
 
 The entrypoint for training are `pretrain_gr_retrieval.py` or `pretrain_gr_ranking.py`. We use gin-config to specify the model structure, training arguments, hyper-params etc.
 

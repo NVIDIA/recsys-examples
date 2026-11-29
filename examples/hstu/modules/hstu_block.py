@@ -1,6 +1,5 @@
 # Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
 
-from typing import Dict, Tuple
 
 import torch
 from commons.datasets.hstu_batch import HSTUBatch
@@ -12,7 +11,6 @@ from modules.fused_hstu_layer import FusedHSTULayer
 from modules.hstu_processor import HSTUBlockPostprocessor, HSTUBlockPreprocessor
 from modules.jagged_data import JaggedData
 from modules.native_hstu_layer import HSTULayer as NativeHSTULayer
-from ops.pt_ops.te_addmm import delayed_projection_scope
 from torchrec.sparse.jagged_tensor import JaggedTensor
 
 
@@ -57,9 +55,9 @@ class HSTUBlock(MegatronModule):
     @output_nvtx_hook(nvtx_tag="HSTUBlock", hook_key_or_attr_name="values")
     def forward(
         self,
-        embeddings: Dict[str, JaggedTensor],
+        embeddings: dict[str, JaggedTensor],
         batch: HSTUBatch,
-    ) -> Tuple[JaggedData, Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    ) -> tuple[JaggedData, tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
         """
         Forward pass of the HSTUBlock.
 
@@ -82,13 +80,8 @@ class HSTUBlock(MegatronModule):
             if jd.num_candidates is not None
             else torch.zeros_like(seqlen_after_preprocessor)
         )
-        with delayed_projection_scope(
-            self.config.projection_scaling,
-            self.config.up_projection_precision
-            or self.config.down_projection_precision,
-        ):
-            for hstu_layer in self._attention_layers:
-                jd = hstu_layer(jd)
+        for hstu_layer in self._attention_layers:
+            jd = hstu_layer(jd)
         return self._postprocessor(jd), (
             seqlen_after_preprocessor.detach(),
             num_contextuals_after_preprocessor.detach(),
