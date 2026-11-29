@@ -26,7 +26,7 @@ from modules.hstu_attention import (
     prepare_hopper_fp8_attention_metadata,
 )
 from modules.jagged_data import JaggedData
-from ops.pt_ops.te_addmm import get_fp8_addmm_silu_fwd
+from ops.pt_ops.te_addmm import get_projection_recipe
 from ops.pt_ops.torch_addmm import torch_addmm_silu_fwd
 from ops.triton_ops.triton_addmm import triton_addmm_silu_fwd
 from ops.triton_ops.triton_layer_norm import triton_weighted_layer_norm_fwd
@@ -93,23 +93,27 @@ class PagedHSTUInferLayer(torch.nn.Module):
             else torch.float32
         )
         device = torch.cuda.current_device()
-        up_projection_fp8 = config.up_projection_precision == "fp8"
-        down_projection_fp8 = config.down_projection_precision == "fp8"
-        if (
-            up_projection_fp8 or down_projection_fp8 or self._attention_quant_mode != -1
-        ) and torch.cuda.get_device_capability(device)[0] != 9:
-            raise ValueError("HSTU FP8 inference requires Hopper")
+        sm = torch.cuda.get_device_capability(device)[0]
+        if self._attention_quant_mode != -1 and sm != 9:
+            raise ValueError("FP8 HSTU attention inference requires Hopper")
         if self._attention_quant_mode != -1 and config.head_dim not in (64, 128, 256):
             raise ValueError(
                 "Hopper FP8 HSTU attention requires head_dim 64, 128, or 256"
             )
-        fp8_projection = (
-            get_fp8_addmm_silu_fwd(config.linear_fp8_scaling)
-            if up_projection_fp8 or down_projection_fp8
+        self._up_projection = (
+            get_projection_recipe(
+                config.up_projection_precision, config.projection_scaling, sm
+            ).forward
+            if config.up_projection_precision is not None
             else None
         )
-        self._up_projection_fp8 = fp8_projection if up_projection_fp8 else None
-        self._down_projection_fp8 = fp8_projection if down_projection_fp8 else None
+        self._down_projection = (
+            get_projection_recipe(
+                config.down_projection_precision, config.projection_scaling, sm
+            ).forward
+            if config.down_projection_precision is not None
+            else None
+        )
 
         # linear_uvqk
         self._linear_uvqk = torch.nn.Linear(
@@ -186,7 +190,6 @@ class PagedHSTUInferLayer(torch.nn.Module):
             requires_grad=False,
         )
 
-        sm = torch.cuda.get_device_properties(0).major
         self.addmm_silu_impl = _select_addmm_silu_impl(sm)
 
     @staticmethod
@@ -199,8 +202,8 @@ class PagedHSTUInferLayer(torch.nn.Module):
         return tensor[: batch_size + 1] if is_offsets else tensor[:batch_size]
 
     def uvqk_addmm_impl(self, input_data, num_tokens):
-        if self._up_projection_fp8 is not None:
-            _, silu_output_data = self._up_projection_fp8(
+        if self._up_projection is not None:
+            _, silu_output_data = self._up_projection(
                 input_data,
                 self._linear_uvqk.weight.T,
                 self._linear_uvqk.bias,
@@ -220,7 +223,7 @@ class PagedHSTUInferLayer(torch.nn.Module):
         return silu_output_data
 
     def uvqk_addmm_inplace_impl(self, input_data, silu_output_data, num_tokens):
-        if self._up_projection_fp8 is not None:
+        if self._up_projection is not None:
             silu_output_data.copy_(self.uvqk_addmm_impl(input_data, num_tokens))
         elif num_tokens >= 1024:  # fusion impl
             self.addmm_silu_impl(
@@ -241,8 +244,8 @@ class PagedHSTUInferLayer(torch.nn.Module):
             F.silu(silu_output_data, inplace=True)
 
     def proj_addmm_impl(self, input_data, residual, num_tokens):
-        if self._down_projection_fp8 is not None:
-            output_data, _ = self._down_projection_fp8(
+        if self._down_projection is not None:
+            output_data, _ = self._down_projection(
                 input_data, self._linear_proj.weight.T, residual
             )
         elif residual is None:
@@ -263,7 +266,7 @@ class PagedHSTUInferLayer(torch.nn.Module):
         return output_data
 
     def proj_addmm_inplace_impl(self, input_data, residual, output_data, num_tokens):
-        if self._down_projection_fp8 is not None or residual is None:
+        if self._down_projection is not None or residual is None:
             output_data.copy_(self.proj_addmm_impl(input_data, residual, num_tokens))
         elif num_tokens >= 1024:  # fusion impl
             self.addmm_silu_impl(

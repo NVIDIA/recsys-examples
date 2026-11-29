@@ -114,7 +114,7 @@ class HSTUConfig(TransformerConfig):
       attention_quant_mode (int): Native Hopper FBGEMM mode, or -1 for unquantized attention.
       up_projection_precision (str, optional): Use "fp8" for the UVQK projection or None for the model dtype.
       down_projection_precision (str, optional): Use "fp8" for the output projection or None for the model dtype.
-      linear_fp8_scaling (str): Scaling for FP8 projections, "per-tensor" or "rowwise".
+      projection_scaling (str): Named scaling recipe for enabled projections.
       linear_fp8_backward (bool): Use FP8 gradients for enabled per-tensor FP8 projections.
     """
 
@@ -147,7 +147,7 @@ class HSTUConfig(TransformerConfig):
     attention_quant_mode: int = -1
     up_projection_precision: HSTUProjectionPrecision = None
     down_projection_precision: HSTUProjectionPrecision = None
-    linear_fp8_scaling: str = "per-tensor"
+    projection_scaling: str = "per-tensor"
     linear_fp8_backward: bool = False
 
     def __post_init__(self):
@@ -160,14 +160,26 @@ class HSTUConfig(TransformerConfig):
             raise ValueError(
                 "Hopper attention quantization mode must be an integer from -1 to 5"
             )
-        for precision in (self.up_projection_precision, self.down_projection_precision):
-            if precision not in (None, "fp8"):
-                raise ValueError(f"Unsupported HSTU projection precision: {precision!r}")
-        if (
-            self.up_projection_precision == "fp8"
-            or self.down_projection_precision == "fp8"
-            or self.attention_quant_mode != -1
-        ) and (self.hstu_layer_type != HSTULayerType.FUSED or not self.bf16):
+        projection_precisions = [
+            precision
+            for precision in (
+                self.up_projection_precision,
+                self.down_projection_precision,
+            )
+            if precision is not None
+        ]
+        if projection_precisions:
+            from ops.pt_ops.te_addmm import get_projection_recipe
+
+            for precision in projection_precisions:
+                recipe = get_projection_recipe(precision, self.projection_scaling)
+                if self.linear_fp8_backward and not recipe.supports_fp8_backward:
+                    raise ValueError(
+                        "FP8 projection backward requires per-tensor scaling"
+                    )
+        if (projection_precisions or self.attention_quant_mode != -1) and (
+            self.hstu_layer_type != HSTULayerType.FUSED or not self.bf16
+        ):
             raise ValueError("HSTU FP8 requires the BF16 fused layer (TP=1)")
 
 
@@ -200,7 +212,7 @@ def get_hstu_config(
     attention_quant_mode: int = -1,
     up_projection_precision: HSTUProjectionPrecision = None,
     down_projection_precision: HSTUProjectionPrecision = None,
-    linear_fp8_scaling: str = "per-tensor",
+    projection_scaling: str = "per-tensor",
     linear_fp8_backward: bool = False,
 ) -> HSTUConfig:
     """
@@ -229,7 +241,7 @@ def get_hstu_config(
         attention_quant_mode (int, optional): Native Hopper FBGEMM mode, or -1 for unquantized attention.
         up_projection_precision (str, optional): Use "fp8" for the UVQK projection or None for the model dtype.
         down_projection_precision (str, optional): Use "fp8" for the output projection or None for the model dtype.
-        linear_fp8_scaling (str, optional): Scaling for FP8 projections, "per-tensor" or "rowwise".
+        projection_scaling (str, optional): Named scaling recipe for enabled projections.
         linear_fp8_backward (bool, optional): Use FP8 gradients for enabled per-tensor FP8 projections.
     Returns:
         HSTUConfig: The HSTU configuration object.
@@ -287,6 +299,6 @@ def get_hstu_config(
         attention_quant_mode=attention_quant_mode,
         up_projection_precision=up_projection_precision,
         down_projection_precision=down_projection_precision,
-        linear_fp8_scaling=linear_fp8_scaling,
+        projection_scaling=projection_scaling,
         linear_fp8_backward=linear_fp8_backward,
     )

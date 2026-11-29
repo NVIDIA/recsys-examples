@@ -89,7 +89,7 @@ class InferenceHSTUConfig:
         backbone (str): Dense inference backbone, either hstu or transformer.
         up_projection_precision (str, optional): Use "fp8" for the HSTU UVQK projection or None for the model dtype.
         down_projection_precision (str, optional): Use "fp8" for the HSTU output projection or None for the model dtype.
-        linear_fp8_scaling (str): Scaling for FP8 HSTU projections, "per-tensor" or "rowwise".
+        projection_scaling (str): Named scaling recipe for enabled HSTU projections.
         attention_quant_mode (int): Native Hopper FBGEMM mode for uncached HSTU attention, or -1.
         transformer_ffn_dim (int, optional): Transformer feed-forward width; defaults to four times hidden_size.
         transformer_fp8_linear (bool): Run the Transformer projections as FP8 DeepGEMM GEMMs; needs bf16 and cannot be exported.
@@ -123,7 +123,7 @@ class InferenceHSTUConfig:
     transformer_attention: str = "sdpa"
     up_projection_precision: HSTUProjectionPrecision = None
     down_projection_precision: HSTUProjectionPrecision = None
-    linear_fp8_scaling: str = "per-tensor"
+    projection_scaling: str = "per-tensor"
     attention_quant_mode: int = -1
 
     def __post_init__(self):
@@ -139,14 +139,22 @@ class InferenceHSTUConfig:
             raise ValueError(
                 "Hopper attention quantization mode must be an integer from -1 to 5"
             )
-        for precision in (self.up_projection_precision, self.down_projection_precision):
-            if precision not in (None, "fp8"):
-                raise ValueError(f"Unsupported HSTU projection precision: {precision!r}")
-        if (
-            self.up_projection_precision == "fp8"
-            or self.down_projection_precision == "fp8"
-            or self.attention_quant_mode != -1
-        ) and (self.backbone != "hstu" or not self.bf16 or self.export_mode):
+        projection_precisions = [
+            precision
+            for precision in (
+                self.up_projection_precision,
+                self.down_projection_precision,
+            )
+            if precision is not None
+        ]
+        if projection_precisions:
+            from ops.pt_ops.te_addmm import get_projection_recipe
+
+            for precision in projection_precisions:
+                get_projection_recipe(precision, self.projection_scaling)
+        if (projection_precisions or self.attention_quant_mode != -1) and (
+            self.backbone != "hstu" or not self.bf16 or self.export_mode
+        ):
             raise ValueError(
                 "HSTU FP8 requires the BF16 HSTU backbone in PyTorch inference"
             )
@@ -206,7 +214,7 @@ def get_inference_hstu_config(
     transformer_attention: str = "sdpa",
     up_projection_precision: HSTUProjectionPrecision = None,
     down_projection_precision: HSTUProjectionPrecision = None,
-    linear_fp8_scaling: str = "per-tensor",
+    projection_scaling: str = "per-tensor",
     attention_quant_mode: int = -1,
 ) -> InferenceHSTUConfig:
     """
@@ -230,7 +238,7 @@ def get_inference_hstu_config(
         backbone (str, optional): Dense inference backbone, hstu or transformer. Defaults to hstu.
         up_projection_precision (str, optional): Use "fp8" for the HSTU UVQK projection or None for the model dtype.
         down_projection_precision (str, optional): Use "fp8" for the HSTU output projection or None for the model dtype.
-        linear_fp8_scaling (str, optional): Scaling for FP8 HSTU projections, "per-tensor" or "rowwise".
+        projection_scaling (str, optional): Named scaling recipe for enabled HSTU projections.
         attention_quant_mode (int, optional): Native Hopper FBGEMM mode for uncached HSTU attention, or -1.
         transformer_ffn_dim (Optional[int], optional): Transformer feed-forward width. Defaults to four times hidden_size.
         hstu_preprocessing_config (Optional[HSTUPreprocessingConfig], optional): HSTU preprocessing config. Defaults to None.
@@ -274,6 +282,6 @@ def get_inference_hstu_config(
         transformer_attention=transformer_attention,
         up_projection_precision=up_projection_precision,
         down_projection_precision=down_projection_precision,
-        linear_fp8_scaling=linear_fp8_scaling,
+        projection_scaling=projection_scaling,
         attention_quant_mode=attention_quant_mode,
     )

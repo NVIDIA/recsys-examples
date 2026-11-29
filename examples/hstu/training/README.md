@@ -93,20 +93,23 @@ NetworkArgs.dtype_str = "bfloat16"
 NetworkArgs.kernel_backend = "cutlass"
 MixedPrecisionArgs.up_projection_precision = "fp8"
 MixedPrecisionArgs.down_projection_precision = "fp8"
-MixedPrecisionArgs.linear_fp8_scaling = "rowwise"
+MixedPrecisionArgs.projection_scaling = "rowwise"
 ```
 
 Set either projection's precision to `"fp8"` independently. The default
-`None` uses the model dtype. `MixedPrecisionArgs.linear_fp8_scaling` selects
+`None` uses the model dtype. `MixedPrecisionArgs.projection_scaling` selects
 the recipe for enabled FP8 projections.
 
 - `"per-tensor"` (default) uses Transformer Engine current scaling.
   Set `MixedPrecisionArgs.linear_fp8_backward = True` to enable FP8 backward
   with synchronous weight gradients.
-- `"rowwise"` uses one scale per activation row and weight output channel,
-  with BF16 backward.
+- `"rowwise"` uses one scale per activation row and weight output channel.
+- `"block-1x128-1x128"`, `"block-1x128-128x128"`, and
+  `"block-128x128-1x128"` use FP32 block scales. The first block size applies
+  to activations and the second to weights.
 
-Both recipes use the same checkpoint format.
+Row-wise and block recipes use BF16 projection backward. The recipes share
+the same checkpoint format.
 
 `MixedPrecisionArgs.attention_quant_mode` selects the native Hopper FBGEMM
 mode independently. The default `-1` uses the model dtype. Mode `5` uses
