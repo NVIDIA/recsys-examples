@@ -149,7 +149,9 @@ class InferenceDenseModule(torch.nn.Module):
             and hstu_config.attention_quant_mode != -1
             and kvcache_config is not None
         ):
-            raise ValueError("FP8 HSTU attention requires inference without a KV cache")
+            raise ValueError(
+                "[FBGEMM]: HSTU attention does not yet support FP8 KV-cache"
+            )
         if self._use_exportable:
             assert isinstance(
                 hstu_config, HSTUConfig

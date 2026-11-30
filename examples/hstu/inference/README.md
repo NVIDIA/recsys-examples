@@ -148,12 +148,12 @@ bash ./inference/launch_and_test_triton_python_backend.sh --help
 
 ## FP8 HSTU inference on Hopper
 
-Use the same FP8 projection settings for BF16 HSTU inference on Hopper.
-CUDA Graphs support block recipes with `1x128` activation blocks.
-[Projection Gin settings](../training/README.md#start-training)
+FP8 can be used alongside base BF16 HSTU models to perform inference on Hopper (cc90).
+See [projection Gin settings](../training/README.md#start-training)
 
 For FP8 attention, set `MixedPrecisionArgs.attention_quant_mode` and pass `--disable_kvcache`.
-[TODO]: support FP8 KV-cache
+
+**TODO** Support FP8 KV-cache. [Issue #457](https://github.com/NVIDIA/recsys-examples/issues/457)
 
 ## Consistency Check for Inference
 
