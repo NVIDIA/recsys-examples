@@ -207,6 +207,7 @@ class PagedHSTUInferLayer(torch.nn.Module):
                 input_data,
                 self._linear_uvqk.weight.T,
                 self._linear_uvqk.bias,
+                num_tokens=num_tokens,
             )
             silu_output_data = F.silu(output_data)
         elif not self._export_mode and num_tokens >= 2048:  # fusion impl
@@ -249,6 +250,7 @@ class PagedHSTUInferLayer(torch.nn.Module):
                 input_data,
                 self._linear_proj.weight.T,
                 residual,
+                num_tokens=num_tokens,
             )
         elif residual is None:
             output_data = self._linear_proj(input_data)
@@ -292,7 +294,10 @@ class PagedHSTUInferLayer(torch.nn.Module):
         return output_data
 
     def norm_mul_impl(self, jagged_attn_output, user, enable_fusion):
-        if not self._export_mode and enable_fusion:  # fusion impl
+        pad_output = (
+            self._down_projection is not None and jagged_attn_output.size(0) % 16 != 0
+        )
+        if not self._export_mode and (enable_fusion or pad_output):
             parallel_input, _, _, _, _, _ = triton_layer_norm_mul_dropout_fwd(
                 x=jagged_attn_output,
                 u=user,
@@ -301,6 +306,10 @@ class PagedHSTUInferLayer(torch.nn.Module):
                 eps=self._eps,
                 dropout_ratio=0.0,
                 training=False,
+                seed=None if enable_fusion else 0,
+                row_alignment=16 if pad_output else 1,
+                # Preserve the intermediate cast used by eager norm then multiply.
+                round_norm=not enable_fusion,
             )
         else:  # non fusion impl
             parallel_input = user * F.layer_norm(
@@ -439,13 +448,24 @@ class PagedHSTUInferLayer(torch.nn.Module):
             raise ValueError(
                 "[FBGEMM]: HSTU attention does not yet support FP8 KV-cache"
             )
-        normed_input = F.layer_norm(
-            layer_input,
-            normalized_shape=[self._embedding_dim],
-            weight=self._input_layernorm_weight,
-            bias=self._input_layernorm_bias,
-            eps=self._eps,
-        )
+        if self._up_projection is not None or self._down_projection is not None:
+            layer_input = layer_input[:num_tokens]
+        if self._up_projection is not None and num_tokens % 16 != 0:
+            normed_input, _, _, _, _ = triton_weighted_layer_norm_fwd(
+                x=layer_input,
+                weight=self._input_layernorm_weight,
+                bias=self._input_layernorm_bias,
+                eps=self._eps,
+                row_alignment=16,
+            )
+        else:
+            normed_input = F.layer_norm(
+                layer_input,
+                normalized_shape=[self._embedding_dim],
+                weight=self._input_layernorm_weight,
+                bias=self._input_layernorm_bias,
+                eps=self._eps,
+            )
 
         mixed_uvqk = self.uvqk_addmm_impl(normed_input, num_tokens)
         (user, value, query, key) = torch.split(
@@ -542,6 +562,7 @@ class PagedHSTUInferLayer(torch.nn.Module):
             weight=self._input_layernorm_weight,
             bias=self._input_layernorm_bias,
             eps=self._eps,
+            row_alignment=16 if self._up_projection is not None else 1,
         )
 
         self.uvqk_addmm_inplace_impl(

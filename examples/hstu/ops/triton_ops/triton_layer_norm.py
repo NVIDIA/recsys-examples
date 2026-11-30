@@ -39,6 +39,7 @@ def _layer_norm_fwd(
     Y,
     Mean,
     Rstd,
+    N,
     D,
     eps,
     stride_x,
@@ -46,11 +47,16 @@ def _layer_norm_fwd(
     TRAINING: tl.constexpr,
     BLOCK_D: tl.constexpr,
     COMPUTE_MEAN_AND_RSTD: tl.constexpr,
+    PAD_OUTPUT: tl.constexpr = False,
 ):
     row = tl.program_id(0)
-    X += row.to(tl.int64) * stride_x
     Y += row.to(tl.int64) * stride_y
     cols = tl.arange(0, BLOCK_D)
+    if PAD_OUTPUT:
+        if row >= N:
+            tl.store(Y + cols, 0.0, mask=cols < D)
+            return
+    X += row.to(tl.int64) * stride_x
     x = tl.load(X + cols, mask=cols < D, other=0.0).to(tl.float32)
 
     if COMPUTE_MEAN_AND_RSTD:
@@ -84,6 +90,7 @@ def _weighted_layer_norm_fwd(
     B,
     Mean,
     Rstd,
+    N,
     D,
     eps,
     stride_x,
@@ -92,11 +99,16 @@ def _weighted_layer_norm_fwd(
     TRAINING: tl.constexpr,
     BLOCK_D: tl.constexpr,
     COMPUTE_MEAN_AND_RSTD: tl.constexpr,
+    PAD_OUTPUT: tl.constexpr = False,
 ):
     row = tl.program_id(0)
-    X += row.to(tl.int64) * stride_x
     Y += row.to(tl.int64) * stride_y
     cols = tl.arange(0, BLOCK_D)
+    if PAD_OUTPUT:
+        if row >= N:
+            tl.store(Y + cols, 0.0, mask=cols < D)
+            return
+    X += row.to(tl.int64) * stride_x
     x = tl.load(X + cols, mask=cols < D, other=0.0).to(tl.float32)
 
     if COMPUTE_MEAN_AND_RSTD:
@@ -326,6 +338,7 @@ def triton_weighted_layer_norm_fwd(
     eps: float,
     mean: Optional[torch.Tensor] = None,
     rstd: Optional[torch.Tensor] = None,
+    row_alignment: int = 1,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
     assert x.dim() == 2, f"x.dim() == {x.dim()}, expected 2"
     x = switch_to_contiguous_if_needed(x)
@@ -338,7 +351,8 @@ def triton_weighted_layer_norm_fwd(
         assert weight.numel() == D
         assert bias.numel() == D
 
-    y = torch.empty_like(x)
+    output_rows = triton.cdiv(N, row_alignment) * row_alignment
+    y = torch.empty_like(x) if output_rows == N else x.new_empty((output_rows, D))
     compute_mean_and_rstd = mean is None or rstd is None
     if mean is None:
         mean = torch.empty((N,), dtype=torch.float32, device=x.device)
@@ -356,13 +370,14 @@ def triton_weighted_layer_norm_fwd(
         return y, mean, rstd, BLOCK_D, num_warps
     if learnable:
         # pyre-ignore[28]
-        torch.library.wrap_triton(_weighted_layer_norm_fwd)[(N,)](
+        torch.library.wrap_triton(_weighted_layer_norm_fwd)[(output_rows,)](
             x,
             y,
             weight,
             bias,
             mean,
             rstd,
+            N,
             D,
             eps,
             x.stride(0),
@@ -371,15 +386,17 @@ def triton_weighted_layer_norm_fwd(
             TRAINING=True,
             BLOCK_D=BLOCK_D,
             COMPUTE_MEAN_AND_RSTD=compute_mean_and_rstd,
+            PAD_OUTPUT=output_rows != N,
             num_warps=num_warps,
         )
     else:
         # pyre-ignore[28]
-        torch.library.wrap_triton(_layer_norm_fwd)[(N,)](
+        torch.library.wrap_triton(_layer_norm_fwd)[(output_rows,)](
             x,
             y,
             mean,
             rstd,
+            N,
             D,
             eps,
             x.stride(0),
@@ -387,6 +404,7 @@ def triton_weighted_layer_norm_fwd(
             TRAINING=True,
             BLOCK_D=BLOCK_D,
             COMPUTE_MEAN_AND_RSTD=compute_mean_and_rstd,
+            PAD_OUTPUT=output_rows != N,
             num_warps=num_warps,
         )
     return y, mean, rstd, BLOCK_D, num_warps
@@ -816,6 +834,7 @@ class SwishLayerNormFunction(torch.autograd.Function):
             bias,
             mean,
             rstd,
+            N,
             D,
             eps,
             x.stride(0),
