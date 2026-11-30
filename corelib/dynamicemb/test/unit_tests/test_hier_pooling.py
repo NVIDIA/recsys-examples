@@ -182,10 +182,15 @@ def check(weighted, embedding_dim, output_dtype, rank, world_size, local_size, d
             # promote the public output to FP32 after pooling.
             assert fwd.call_args.args[1].dtype == output_dtype.as_dtype()
             outputs = (expected, local_output, hier_output)
+            # The long bag adds 1,026 rows. Serial and tiled FP32 sums can
+            # differ by order 1,026 * eps even with identical lookup rows.
+            step_rtol = (
+                max(rtol, 1026 * torch.finfo(torch.float32).eps) if step == 1 else rtol
+            )
             for actual in outputs[1:]:
                 assert actual.keys() == expected.keys()
                 torch.testing.assert_close(
-                    actual.values(), expected.values(), atol=1e-4, rtol=rtol
+                    actual.values(), expected.values(), atol=1e-4, rtol=step_rtol
                 )
             grad = torch.arange(expected.values().numel(), device=device).reshape_as(
                 expected.values()
