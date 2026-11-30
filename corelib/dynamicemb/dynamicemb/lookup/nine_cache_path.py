@@ -26,6 +26,7 @@ from dynamicemb.key_value_table import (
     _select,
     score_source,
 )
+from dynamicemb.state.mixed_dim_buffers import padded_values
 from dynamicemb.types import CopyMode, MultiTableAdmitter
 from dynamicemb_extensions import EvictStrategy, PaddedBufferView, flagged_compact
 
@@ -103,6 +104,8 @@ def prefetch_nine_cache_path(
                 CopyMode.VALUE,
                 miss_score_input,  # positionally: a store names the parameter itself
             )
+            # An external store returns the rows as a tensor, one of ours as a PaddedBuffer.
+            values = padded_values(values)
 
         # 4. Admit the new ones (a key the store has was admitted before)
         is_new = ~in_store
