@@ -16,7 +16,7 @@
 """``erase_by_score_async`` on a model TorchRec has sharded.
 
 Run with ``torchrun --nproc_per_node 2``. The model is a ``DistributedModelParallel``
-around an ``EmbeddingCollection`` of dynamicemb tables sharded row-wise: every key lives
+around a sequence or pooled collection of dynamicemb tables sharded row-wise: every key lives
 on the rank its hash picks, so no rank holds a table, and the call has to find the fused
 tables inside the wrapper, erase on each rank what that rank holds, and add it up.
 
@@ -84,7 +84,7 @@ def _device() -> torch.device:
     return torch.device(f"cuda:{torch.cuda.current_device()}")
 
 
-def _model(strategy, use_index_dedup=False, hbm_scale=1.0):
+def _model(strategy, use_index_dedup=False, hbm_scale=1.0, is_pooled=False):
     names = [idx_to_name(0, i) for i in range(NUM_TABLES)]
     model = create_model(
         num_embedding_collections=1,
@@ -93,6 +93,7 @@ def _model(strategy, use_index_dedup=False, hbm_scale=1.0):
         optimizer_kwargs=get_optimizer_kwargs("sgd"),
         score_strategy=strategy,
         use_index_dedup=use_index_dedup,
+        is_pooled=is_pooled,
         global_hbm_budget_scale=hbm_scale,
     )
     return model, [f for f, _ in names], [t for _, t in names]
@@ -171,10 +172,12 @@ def _expect(model, table_names, keys, what: str) -> None:
     )
 
 
-def check_erase(case: str, use_index_dedup: bool) -> None:
+def check_erase(case: str, use_index_dedup: bool, is_pooled: bool = False) -> None:
     strategy, asked, per_key = CASES[case]
-    model, feature_names, table_names = _model(strategy, use_index_dedup)
-    label = f"{case}, dedup={use_index_dedup}"
+    model, feature_names, table_names = _model(
+        strategy, use_index_dedup, is_pooled=is_pooled
+    )
+    label = f"{case}, dedup={use_index_dedup}, pooled={is_pooled}"
     assert get_dynamic_emb_module(model), "the call would find no table in the model"
 
     _train(model, feature_names, OLD_KEYS, per_key, OLD_SCORE)
@@ -229,6 +232,7 @@ if __name__ == "__main__":
         check_erase(case, use_index_dedup=True)
         check_erase_beside_training(case)
         check_erase_beside_training(case, hbm_scale=0.0)
+    check_erase("per table", use_index_dedup=True, is_pooled=True)
     dist.barrier()
     if dist.get_rank() == 0:
         print("test_erase_distributed: all cases passed", flush=True)
