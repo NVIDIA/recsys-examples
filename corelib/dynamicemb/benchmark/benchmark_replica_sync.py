@@ -22,15 +22,12 @@ from dynamicemb import (
     get_table_value_bytes,
 )
 from dynamicemb.dump_load import get_dynamic_emb_module
-from dynamicemb.key_value_table import (
-    DynamicEmbStorage,
-    get_find_score_arg,
-    load_from_flat_single_table,
-)
+from dynamicemb.key_value_table import DynamicEmbStorage
 from dynamicemb.planner import (
     DynamicEmbeddingShardingPlanner,
     DynamicEmbParameterConstraints,
 )
+from dynamicemb.score.args import get_find_score_arg
 from dynamicemb.shard import DynamicEmbeddingBagCollectionSharder
 from fbgemm_gpu.split_embedding_configs import EmbOptimType
 from torchrec.distributed.model_parallel import DMPCollection
@@ -138,7 +135,7 @@ class TableFixture:
             )
             if not found.all().item():
                 raise RuntimeError(f"Missing rows in table {self.table_id}")
-            actual = load_from_flat_single_table(state, rows, self.table_id)
+            actual = state.buffers.load(self.table_id, rows)
             torch.testing.assert_close(actual, self.expected[batch], rtol=0, atol=0)
 
 

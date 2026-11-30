@@ -101,13 +101,15 @@ def get_optimizer_kwargs(optimizer_type: str) -> Dict[str, Any]:
         raise ValueError("unknown optimizer type")
 
 
-def get_score_strategy(score_strategy_str: str) -> DynamicEmbScoreStrategy:
+def get_score_strategy(score_strategy_str: str) -> ScoreStrategy:
     if score_strategy_str == "timestamp":
         return DynamicEmbScoreStrategy.TIMESTAMP
     elif score_strategy_str == "step":
         return DynamicEmbScoreStrategy.STEP
     elif score_strategy_str == "lfu":
         return DynamicEmbScoreStrategy.LFU
+    elif score_strategy_str == "lru_lfu":
+        return (DynamicEmbScoreStrategy.TIMESTAMP, DynamicEmbScoreStrategy.LFU)
     else:
         raise ValueError(f"Invalid score strategy: {score_strategy_str}")
 
@@ -123,7 +125,7 @@ def assert_batched_dynamicemb_storage_class(
     - Must be :class:`DynamicEmbStorage` or :class:`HybridStorage`.
     - With ``--caching``: expect ``DynamicEmbStorage`` (backing store under cache).
     - No cache and ``global_hbm_budget_scale < 1``: expect ``HybridStorage``
-      (StorageMode DEFAULT / two-tier).
+      (the generic prefetch path / two-tier).
     - No cache and full budget: expect single-tier ``DynamicEmbStorage``.
     """
     for _, _, sharded_module in find_sharded_modules(model, ""):
@@ -399,7 +401,9 @@ def apply_dmp(
                 mode=DynamicEmbInitializerMode.CONSTANT,
                 value=TABLE_INITIALIZER_VALUE,
             ),
-            bucket_capacity=table_bucket_capacity(dist_type),  # keep same to the bucket capacity from get_table_value_bytes
+            bucket_capacity=table_bucket_capacity(
+                dist_type
+            ),  # keep same to the bucket capacity from get_table_value_bytes
             caching=caching,
             admit_strategy=admit_strategy,
             **table_output_dist.get(eb_config.name, {}),

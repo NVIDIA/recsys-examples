@@ -68,6 +68,7 @@ TABLES = ["t0", "t1"]
 EMBEDDING_DIM = 8
 NUM_EMBEDDINGS = 1 << 16
 INIT_VALUE = 0.125
+INITIAL_ACCUMULATOR = 0.375
 KEYS_PER_REPLICA = 4
 # --grow: a table starts at GROW_CAPACITY and doubles past a load factor of 0.5.
 # Each replica trains GROW_KEYS_PER_SHARD keys a shard of its own once, which
@@ -104,7 +105,7 @@ def _layout(args, table):
     return EMBEDDING_DIM, DTYPES[args.embedding_dtype], args.score_strategy
 
 
-def _build(args) -> DMPCollection:
+def _build(args, initial_accumulator=INITIAL_ACCUMULATOR) -> DMPCollection:
     ebc = torchrec.EmbeddingBagCollection(
         device=torch.device("meta"),
         tables=[
@@ -147,7 +148,9 @@ def _build(args) -> DMPCollection:
             "output_dtype": SparseType.FP32,
             "optimizer": OPTIMIZERS[args.optimizer],
             "learning_rate": 0.05,
-            "initial_accumulator_value": 0.375 if args.optimizer == "adagrad" else 0.0,
+            "initial_accumulator_value": (
+                initial_accumulator if args.optimizer == "adagrad" else 0.0
+            ),
         }
     )
     # The plan is for one sharding group; DMPCollection remaps it to each replica.
@@ -319,7 +322,12 @@ def check_sync(args) -> None:
         model,
         active_tables=TABLES[:1] if args.mixed_tables and rank == 0 else TABLES,
     )
-    sync = DynamicEmbReplicaSync(model)
+    # Force several payload slabs across both tables during mixed-table growth.
+    sync = (
+        DynamicEmbReplicaSync(model, max_staging_bytes=8192)
+        if args.grow and args.mixed_tables
+        else DynamicEmbReplicaSync(model)
+    )
     before = _gather_replicas(model, _rows(model))
     states = [kernel.tables.tables[0] for kernel in get_dynamic_emb_module(model)]
     generations = [state.key_map_generation for state in states]
@@ -389,16 +397,31 @@ def check_checkpoint(args) -> None:
         expected = len(TABLES) * args.sharding_group_size
         assert len(key_files) == expected, (expected, sorted(key_files))
 
-    loaded = _build(args)
+    # Construct and use the synchronizer before the load. The checkpoint
+    # restores the writer's initial accumulator for new rows on each replica.
+    loaded = _build(args, initial_accumulator=1.0)
+    sync = DynamicEmbReplicaSync(loaded)
+    assert all(table.union_keys == 0 for table in sync.sync())
     DynamicEmbLoad(args.save_path, loaded, optim=True)
+    if args.optimizer == "adagrad":
+        for kernel in get_dynamic_emb_module(loaded):
+            assert kernel.optimizer.get_initial_optimizer_state() == INITIAL_ACCUMULATOR
     got = _rows(loaded)
     for name in TABLES:
         assert sorted(got[name]) == sorted(first[name]), (name, sorted(got[name]))
         for key, (emb, opt, _) in first[name].items():
             assert got[name][key][:2] == (emb, opt), (name, key, got[name][key])
-    sync = DynamicEmbReplicaSync(loaded)
     sync.mark_synced()
     assert all(table.union_keys == 0 for table in sync.sync())
+
+    replica = dist.get_rank(_replica_group(loaded))
+    keys = [10000 + replica * KEYS_PER_REPLICA + i for i in range(KEYS_PER_REPLICA)]
+    _train(args, loaded, keys)
+    touched = set().union(*_gather_replicas(loaded, keys))
+    before = _gather_replicas(loaded, _rows(loaded))
+    stats = {table.table_name: table for table in sync.sync()}
+    after = _gather_replicas(loaded, _rows(loaded))
+    _check_rows(args, loaded, before, after, stats, dict.fromkeys(TABLES, touched))
 
 
 def check_reject(args) -> None:

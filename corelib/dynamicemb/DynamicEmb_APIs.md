@@ -979,9 +979,19 @@ Fields declared first (through `device_id`) are **planner/runtime-heavy**: `Dyna
             (same ``bucket_capacity`` you pass into ``get_sharded_table_capacity``, e.g. ``128`` or ``MAX_BUCKET_CAPACITY``),
             then multiply by a cache ratio or scale if desired. The planner overwrites **per-rank**
             ``local_hbm_for_values`` to ``ceil(global_hbm_for_values / world_size)``.
+        global_ddr_for_values : int
+            Total host memory (DDR) for the values of the ``DynamicEmbStorage`` tier of a caching table, in bytes.
+            Default is 0 (unset). Only read with ``caching=True`` **and** an ``external_storage``, where it selects the
+            cache path (see ``external_storage``); ignored, with a warning, without one. The planner overwrites
+            **per-rank** ``local_ddr_for_values`` to ``ceil(global_ddr_for_values / fanout)``.
         external_storage: Storage
             The external storage/ParamterServer which inherits the interface of Storage, and can be configured per table.
             If not provided, will using DynamicEmbeddingTable as the Storage.
+            With ``caching=True`` the cache path follows from it: without an ``external_storage``, or with one and a
+            ``global_ddr_for_values``, the **inclusive** path (HBM cache ⊂ ``DynamicEmbStorage``, which owns the scores;
+            the PS, if any, sits below the storage and receives what it evicts); with one and no
+            ``global_ddr_for_values``, the **NINE** path (HBM cache + PS, no ``DynamicEmbStorage``; the cache owns the
+            scores). ``NO_EVICTION`` is not supported with an ``external_storage``.
         index_type : Optional[torch.dtype], optional
             Index type of sparse features, will be set to DEFAULT_INDEX_TYPE(torch.int64) by default.
         admit_strategy : Optional[AdmissionStrategy], optional
@@ -1481,7 +1491,7 @@ The call returns at once with a handle; the scan runs on a thread of its own, on
 **Behavior**
 - *Which tables.* Those whose score strategy has the one you name as a member, so `CUSTOMIZED` takes `CUSTOMIZED` and `(NO_EVICTION, CUSTOMIZED)` tables, and `PRECISE_CUSTOMIZED` takes `PRECISE_CUSTOMIZED` and `(NO_EVICTION, PRECISE_CUSTOMIZED)` tables. A table that is `NO_EVICTION` alone keeps no score and is never picked; naming `NO_EVICTION` is an error. With no table that qualifies the call is not an error: the handle is done at once and says `(0, 0)`. A table that keeps two score words (`(TIMESTAMP, LFU)`, in either order) is taken by both `TIMESTAMP` and `LFU`, and the one you name is the word compared: `TIMESTAMP` its last-access timestamp (an expiry, whatever the key's frequency), `LFU` its frequency (whatever its age). The other word is not looked at, and an erased key loses both. `table_names` narrows the call to the tables you name, each of which must qualify; a name that is in no module, a table that does not qualify, or an empty list is an error, raised before anything starts. With `strict=False` a name that no module of this rank holds is skipped instead, so the same call works on every rank when a table is not on every rank (`TABLE_ROW_WISE`); a held name that does not qualify is still an error. Tables that need different thresholds take one call each (example below).
 - *The threshold.* A key is erased when its score is **strictly below** `threshold`, an int in `[0, 2**64)`, in the unit the score has: the number you set or gave per key, a step, a frequency, or for `TIMESTAMP` the device clock, in ns, which you read with `dynamicemb.device_timestamp()` on the tables' device. An `LFU` frequency is the raw access count: it never decays (a `score_function` only changes how evictions rank), and a key just admitted starts at its first count, so an erase by `LFU` alone also removes the keys that came in recently. A frequency floor usually wants an age condition with it, which this call does not combine. For `(NO_EVICTION, CUSTOMIZED)` and `(NO_EVICTION, PRECISE_CUSTOMIZED)` tables the scores of the keys you keep must be at least 1: an erased slot is cleared to 0, so a key scored 0 ties with one.
-- *Layouts.* Supported: GPU-only tables, and a cache over host storage (only the storage behind the cache is erased; the cache is neither read nor changed, so a key it still holds can be written back when the cache lets it go). Refused when a table of the module would be scanned: host-only tables, `HybridStorage`, and any layout with an `external_storage`.
+- *Layouts.* Supported: GPU-only tables, host-only tables (no HBM for values, `caching=False`), and a cache over host storage (only the storage behind the cache is erased; the cache is neither read nor changed, so a key it still holds can be written back when the cache lets it go). Refused when a table of the module would be scanned: `HybridStorage`, and any layout with an `external_storage`. Host-only tables pin no key: a key a batch is using can be erased between its forward and backward if its score is below the threshold, and that batch's update to it is then dropped (it is never `spared`). Not handled: if a later forward inserts the key again before that backward runs, the backward writes the erased row's updated embedding and optimizer state over the new row (the score is kept). Nothing raises; the row holds those values until the later batch's backward writes it, and a forward, dump or evaluation in between reads them. A loop that runs each backward before the next forward never hits this.
 - *What is spared.* Best effort. A key a prefetched batch is using -- from its prefetch to its backward -- is not erased even if its score is below the threshold; it is counted as spared instead. A key whose score is raised or lowered while the scan runs is erased or not by the score it has when the scan reaches it. If the table is expanded while it is scanned (the training inserted more keys than it has room for), that table is scanned again from its first bucket.
 - *What it overlaps.* Forward, backward and prefetch. **Not** dump, load, `incremental_dump`, `replay_increment`, `pop_evicted_keys`, `pop_erased_keys` or evaluation: call `wait()` on the handle first; this is not checked. The prefetch of a batch waits for the chunk the scan is in and the few it has in flight, not for the whole scan.
 - *Which stream.* By default each module makes one stream of its own and keeps it, and the scan overlaps the training. You can pass a stream of the tables' device. The one the training runs on, the default stream or the prefetch stream also work, but the scan is then queued among the training's kernels, does not overlap them, and a `UserWarning` says so.
@@ -1766,8 +1776,12 @@ class MultiTableAdmitter(abc.ABC):
 
         ``frequencies`` is how often each key occurred in *this batch*, where
         the module counts occurrences at all; None means treat each key as one.
-        It is an increment, not a running total -- any total is the admitter's
-        own to keep.
+        On input it is an increment, not a running total -- any total is
+        the admitter's own to keep. It is a copy made for this call and it is
+        where an answer goes back: an admitter that keeps a running total
+        overwrites it in place with each key's total (this batch included),
+        which a table that evicts by LFU takes as the score the key is inserted
+        with; one that keeps none leaves it as it is.
         """
 
     def state(self) -> Optional[Counter]:
@@ -1793,6 +1807,10 @@ class MultiTableAdmitter(abc.ABC):
 `FrequencyAdmissionStrategy` admits a key once it has been seen often enough,
 and carries the counter it accumulates into, so admission is configured in one
 place. Its admitter erases a key from that counter the moment it is admitted.
+On a table that evicts by LFU (`LFU`, or `(TIMESTAMP, LFU)` in either order) it
+also writes each key's running count over its score, so an admitted key's score
+includes the occurrences it waited with and it ranks as if it had been in the
+table since it was first seen.
 
 ```python
 class FrequencyAdmissionStrategy(AdmissionStrategy):
@@ -1936,6 +1954,16 @@ dynamicemb supports caching hot embeddings on GPU memory, and you can prefetch k
 
 dynamicemb supports external storage once `external_storage` in `DynamicEmbTableOptions` inherits the `Storage` interface under [types.py](./dynamicemb/types.py). 
 Refer to demo `PyDictStorage` in [unit test](./test/test_batched_dynamic_embedding_tables_v2.py) for detailed usage.
+
+With `caching=True` an `external_storage` takes one of two places, chosen by `global_ddr_for_values`:
+
+| `external_storage` | `global_ddr_for_values` | Cache path | Tiers | Scores owned by |
+|---|---|---|---|---|
+| unset | (ignored) | inclusive | cache ⊂ `DynamicEmbStorage` (whole table) | the storage |
+| set | > 0 | inclusive | cache ⊂ `DynamicEmbStorage` (`local_ddr_for_values`) ⊂ PS | the storage |
+| set | unset | NINE | cache + PS | the cache (a single `score_strategy`; not a compound one) |
+
+The inclusive path ranks the cache by timestamp only. The NINE path (non-inclusive, non-exclusive: the PS is opaque, so a key can be in both) keeps the table's own `score_strategy` in the cache and writes each evicted key to the PS with its score. `NO_EVICTION` is not supported with an `external_storage`, and neither is a compound `score_strategy` (e.g. `(TIMESTAMP, LFU)`) on the NINE path, which keeps one score word per key; evaluation does not read a PS that sits below the storage (inclusive + PS) and raises, while NINE evaluates through cache and PS. Async erase and `incremental_dump` support the inclusive path without a PS only.
 
 
 ## Table expansion

@@ -112,7 +112,7 @@ def test_refused_keys_stop_the_prefetch_and_keep_the_storage():
     # initial value, and kept it: the prefetch raised before it wrote back.
     table_ids = torch.zeros_like(keys)
     found = model._storage.find(keys, table_ids, copy_mode=CopyMode.EMBEDDING)
-    founds, values = found[5], found[7]
+    founds, values = found[5], found[7].values
     assert bool(founds.all())
     expected = (keys % 100000).float()[:, None].expand(-1, DIM)
     torch.testing.assert_close(values, expected, rtol=0, atol=0)

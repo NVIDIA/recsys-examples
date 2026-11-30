@@ -72,6 +72,11 @@ class ExtendableBuffer(abc.ABC):
     def tensor(self) -> torch.Tensor:
         """Return the buffer as a tensor (multidimensional when possible)."""
 
+    @property
+    @abc.abstractmethod
+    def shape(self) -> Tuple[int, ...]:
+        """The logical shape, read without making a tensor."""
+
     def numel(self) -> int:
         """Return current number of elements (num_bytes() // element_size)."""
         return self.num_bytes() // self.element_size
@@ -130,6 +135,48 @@ class DeviceExtendableBuffer(ExtendableBuffer):
         new_logical_numel = _shape_to_numel(self._shape) + numel_add
         self.vmm_tensor.extend(new_logical_numel)
         self._shape = _merge_extend_shape(self._shape, shape, numel_add)
+
+
+class FixedDeviceBuffer(ExtendableBuffer):
+    """A device buffer that never grows: the cache's row pool.
+
+    It has the buffer interface so it can sit where a table's value buffer does
+    (``MixedDimBuffers``, the memory report, the kernels that address rows through
+    it), but a cache's capacity is fixed at construction, so there is nothing to
+    extend: it is a plain tensor, not an extendable (VMM) mapping.
+    """
+
+    def __init__(
+        self,
+        shape: Union[List[int], Tuple[int, ...]],
+        dtype: torch.dtype,
+        device: torch.device = None,
+    ):
+        if _shape_to_numel(shape) == 0:
+            raise ValueError("shape must have positive total size")
+        self._shape = tuple(int(d) for d in shape)
+        self._dtype = dtype
+        self._device = device
+        self._tensor = torch.zeros(self._shape, dtype=dtype, device=device)
+
+    def is_device_buffer(self) -> bool:
+        return True
+
+    def tensor(self) -> torch.Tensor:
+        return self._tensor
+
+    def extend(self, shape: Union[List[int], Tuple[int, ...]]) -> None:
+        raise NotImplementedError("a cache's row pool has a fixed capacity")
+
+    def num_bytes(self) -> int:
+        return self._tensor.numel() * self.element_size
+
+    def allocated_bytes(self) -> int:
+        return self.num_bytes()
+
+    @property
+    def shape(self) -> Tuple[int, ...]:
+        return self._shape
 
 
 class HostExtendableBuffer(ExtendableBuffer):

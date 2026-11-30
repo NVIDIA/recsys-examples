@@ -28,8 +28,9 @@ from typing import List, Sequence
 import torch
 import torch.distributed as dist
 from dynamicemb.dump_load import get_dynamic_emb_module
-from dynamicemb.dynamicemb_config import score_strategy_has_timestamp_column
 from dynamicemb.key_value_table import DynamicEmbStorage
+from dynamicemb.score.strategy import score_strategy_has_timestamp_column
+from dynamicemb.state.mixed_dim_buffers import PaddedBuffer
 from dynamicemb.types import DynamicEmbInitializerMode
 from dynamicemb.utils import encode_table_values
 from dynamicemb_extensions import device_timestamp, table_scatter_score_blocks
@@ -97,21 +98,18 @@ def _install_missing(storage, keys, values, scores):
     key_map = state.key_index_map
     ids = torch.cat([torch.full_like(k, t) for t, k in enumerate(keys) if k.numel()])
     flat_keys = torch.cat(keys).to(key_map.key_type)
-    padded = torch.empty(
-        total, state.value_dim, device=state.device, dtype=state.emb_dtype
+    buffers = state.buffers
+    padded = PaddedBuffer.empty(
+        buffers.padded_buffer_view(), total, buffers.dtype, state.device
     )
-    # Fused storage takes the optimizer columns at the maximum embedding width.
     offset = 0
-    for emb_dim, rows in zip(state.table_emb_dims_cpu, values):
+    for emb_dim, rows in zip(buffers.emb_dims_list, values):
         if rows.size(0):
-            target = padded.narrow(0, offset, rows.size(0))
-            target[:, :emb_dim].copy_(rows[:, :emb_dim])
-            opt_width = rows.size(1) - emb_dim
-            target[:, state.emb_dim : state.emb_dim + opt_width].copy_(
-                rows[:, emb_dim:]
-            )
+            batch = slice(offset, offset + rows.size(0))
+            padded.emb()[batch, :emb_dim].copy_(rows[:, :emb_dim])
+            padded.state()[batch, : rows.size(1) - emb_dim].copy_(rows[:, emb_dim:])
             offset += rows.size(0)
-    storage.insert(flat_keys, ids, padded)
+    storage.insert(flat_keys, ids, padded.values)
     slots = key_map.slots_of(flat_keys, ids)
     absolute = slots + key_map.table_bucket_offsets_[ids] * key_map.bucket_capacity_
     table_scatter_score_blocks(
@@ -175,24 +173,46 @@ class DynamicEmbReplicaSync:
         self.threshold = 0
         self._routes = []
         self._generations = None
-        self._names = []
-        self._fresh = []
-        self._layouts = []
-        for kernel in self.kernels:
-            state = kernel.tables.tables[0]
+
+    def _refresh_views(self):
+        states = [kernel.tables.tables[0] for kernel in self.kernels]
+        # Growing a value buffer replaces its flat view. Loading a checkpoint
+        # can change the optimizer state used for a replica that lacks a key.
+        generations = [
+            (
+                state.key_map_generation,
+                state.buffers.flat_tables_view(),
+                state.optimizer.get_initial_optimizer_state(),
+            )
+            for state in states
+        ]
+        if generations == self._generations:
+            return
+        self._names, self._fresh, self._layouts = [], [], []
+        self._values, self._buckets, self._rows, self._sizes = [], [], [], []
+        for kernel, state in zip(self.kernels, states):
             key_map = state.key_index_map
+            buffers = state.buffers
+            offsets = key_map.table_bucket_offsets_cpu_.tolist()
+            cap = key_map.bucket_capacity_
+            width = cap * sum(key_map.fields_byte_)
             for i, name in enumerate(kernel.table_names):
-                emb = state.table_emb_dims_cpu[i]
+                start, end = offsets[i : i + 2]
+                self._values.append(buffers.tensor(i))
+                self._buckets.append(
+                    key_map.table_storage_[start * width : end * width]
+                )
+                self._rows.append(key_map.rows_[start * cap : end * cap])
+                self._sizes.append(key_map.bucket_sizes[start:end])
+                emb = buffers.emb_dim(i)
                 initializer = state.options_list[i].initializer_args
                 constant = initializer.mode == DynamicEmbInitializerMode.CONSTANT
                 fresh = torch.empty(
-                    (1, state.table_value_dims_cpu[i]),
-                    dtype=state.emb_dtype,
-                    device=state.device,
+                    (1, buffers.value_dim(i)), dtype=buffers.dtype, device=state.device
                 )
                 if constant:
                     initial = torch.tensor([initializer.value], device=state.device)
-                    fresh[:, :emb] = encode_table_values(initial, state.emb_dtype)
+                    fresh[:, :emb] = encode_table_values(initial, buffers.dtype)
                 state.optimizer.reset_optimizer_states(fresh[:, emb:], emb_dims=emb)
                 self._names.append(name)
                 self._fresh.append(fresh)
@@ -200,35 +220,13 @@ class DynamicEmbReplicaSync:
                     (
                         emb,
                         state.optimizer.get_ckpt_state_dim(emb),
-                        state.optimizer.get_state_dtype(state.emb_dtype).itemsize,
-                        key_map.bucket_capacity_,
+                        state.optimizer.get_state_dtype(buffers.dtype).itemsize,
+                        cap,
                         key_map.num_scores_,
                         constant,
                         key_map.global_capacities_[i],
                     )
                 )
-
-    def _refresh_views(self):
-        """Refresh table slices when a rehash or value-buffer extension changes them."""
-        states = [kernel.tables.tables[0] for kernel in self.kernels]
-        generations = [
-            (s.key_map_generation, s.value_buffer_generation) for s in states
-        ]
-        if generations == self._generations:
-            return
-        self._values, self._buckets, self._rows, self._sizes = [], [], [], []
-        for state in states:
-            key_map = state.key_index_map
-            offsets = key_map.table_bucket_offsets_cpu_.tolist()
-            cap = key_map.bucket_capacity_
-            width = cap * sum(key_map.fields_byte_)
-            for table, start, end in zip(state.tables, offsets, offsets[1:]):
-                self._values.append(table.tensor())
-                self._buckets.append(
-                    key_map.table_storage_[start * width : end * width]
-                )
-                self._rows.append(key_map.rows_[start * cap : end * cap])
-                self._sizes.append(key_map.bucket_sizes[start:end])
         self._generations = generations
 
     def mark_synced(self) -> None:
@@ -242,10 +240,10 @@ class DynamicEmbReplicaSync:
 
     def sync(self) -> List[TableSyncStats]:
         """Merge every row touched on any replica since the last sync into all replicas."""
+        self._refresh_views()
         if not self._names:
             self.mark_synced()
             return []
-        self._refresh_views()
         (
             counts,
             self._routes,
