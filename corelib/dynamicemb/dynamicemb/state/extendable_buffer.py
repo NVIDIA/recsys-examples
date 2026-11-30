@@ -72,6 +72,11 @@ class ExtendableBuffer(abc.ABC):
     def tensor(self) -> torch.Tensor:
         """Return the buffer as a tensor (multidimensional when possible)."""
 
+    @property
+    @abc.abstractmethod
+    def shape(self) -> Tuple[int, ...]:
+        """The logical shape, read without making a tensor."""
+
     def numel(self) -> int:
         """Return current number of elements (num_bytes() // element_size)."""
         return self.num_bytes() // self.element_size

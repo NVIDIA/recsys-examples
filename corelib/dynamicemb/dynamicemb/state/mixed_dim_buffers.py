@@ -176,14 +176,19 @@ class MixedDimBuffers:
             for rows, vd in zip(row_capacities, self.value_dims_list)
         ]
         self.ptrs = self._base_pointers()
+        self._flat_view = self._make_flat_view()
 
     # -- views --------------------------------------------------------------
 
     def flat_tables_view(self) -> FlatTablesView:
         """The tables' own buffers as the kernels take them. A row is the embedding
         (``emb_dims[t]`` wide for table ``t``) followed by the optimizer state, ``value_dims[t]``
-        wide in all. Made on demand from the current pointers; ``ptrs`` is refreshed in place
-        when a buffer grows, so a view taken earlier sees the new pointers too."""
+        wide in all. Built at construction and again whenever a buffer grows (``grow_to``),
+        so it always holds the current pointers; ``ptrs`` is also refreshed in place, so a
+        view taken before a growth sees the new pointers too."""
+        return self._flat_view
+
+    def _make_flat_view(self) -> FlatTablesView:
         return FlatTablesView(
             self.ptrs,
             self.value_dims,
@@ -229,7 +234,7 @@ class MixedDimBuffers:
         return self._buffers[table].tensor()
 
     def num_rows(self, table: int) -> int:
-        return int(self._buffers[table].tensor().size(0))
+        return self._buffers[table].shape[0]
 
     def num_bytes(self, table: int) -> int:
         """The size of a table's buffer in bytes, rows and optimizer state both."""
@@ -245,6 +250,7 @@ class MixedDimBuffers:
             return False
         self._buffers[table].extend((num_rows - have, self.value_dims_list[table]))
         self.ptrs.copy_(self._base_pointers())
+        self._flat_view = self._make_flat_view()
         return True
 
     def emb_dim(self, table: int) -> int:

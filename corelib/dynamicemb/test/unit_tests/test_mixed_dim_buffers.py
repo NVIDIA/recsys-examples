@@ -206,7 +206,9 @@ def test_an_extendable_buffer_grows_and_keeps_its_rows(kind):
 
     before = b.flat_tables_view()  # taken before the growth
     assert not b.grow_to(1, 10)  # it has 48 already
+    assert b.flat_tables_view() is before  # nothing changed, so nothing is rebuilt
     assert b.grow_to(1, 100)
+    assert b.flat_tables_view() is not before  # a growth rebuilds the view
     assert b.num_rows(1) >= 100
     # the pointers the kernels use follow the buffers, in a view taken earlier too
     assert b.ptrs.tolist() == [b.tensor(t).data_ptr() for t in range(2)]
