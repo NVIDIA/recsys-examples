@@ -1787,11 +1787,10 @@ class HybridStorage:
                 evicted_scores,
             ) = _insert_and_evict_keys(self._hbm, keys, tids, file_scores)
 
-            evicted_values = self._hbm.buffers.load_to_padded(
-                evicted_indices,
-                evicted_table_ids,
-                copy_mode=CopyMode.VALUE,
-            )
+            # Every key here is of ``table_id``, so the evicted rows are too: load them at
+            # the table's own width, as ``values`` is, since the kernel takes one row
+            # stride for both.
+            evicted_values = self._hbm.buffers.load(table_id, evicted_indices)
             select_insert_failed_values(evicted_indices, values, evicted_values)
             self._hbm.buffers.store(table_id, ins_indices, values)
 
@@ -1800,7 +1799,8 @@ class HybridStorage:
                     self._host,
                     evicted_keys,
                     evicted_table_ids,
-                    evicted_values,
+                    # ``insert`` takes padded rows.
+                    self._hbm.buffers.pad(table_id, evicted_values),
                     evicted_scores,
                 )
 

@@ -288,6 +288,19 @@ class MixedDimBuffers:
             encode_table_values(values, self.dtype),
         )
 
+    def pad(self, table: int, values: torch.Tensor) -> torch.Tensor:
+        """Value rows of one table at exactly its width, ``[n, value_dim]``, as padded rows,
+        ``[n, max_value_dim]`` (the layout ``load_to_padded`` returns): the embedding in the
+        first columns and the optimizer state from ``max_emb_dim`` on. The columns the table
+        does not use are zero."""
+        emb = self.emb_dims_list[table]
+        out = values.new_zeros(values.size(0), self.max_value_dim)
+        out[:, :emb] = values[:, :emb]
+        out[:, self.max_emb_dim : self.max_emb_dim + values.size(1) - emb] = values[
+            :, emb:
+        ]
+        return out
+
     def load(self, table: int, rows: torch.Tensor) -> torch.Tensor:
         """The whole value rows of one table at exactly its width, no padding: ``[n, value_dim]``."""
         rows = self._on_device_rows(rows)

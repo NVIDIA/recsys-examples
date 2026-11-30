@@ -166,6 +166,25 @@ def test_loading_and_storing_whole_rows_of_one_table():
     assert tuple(empty.shape) == (0, b.max_value_dim)
 
 
+def test_pad_puts_a_tables_rows_where_load_to_padded_finds_them():
+    b = make()
+    rows = idx([5, 6, 7])
+    for table, emb in ((0, 4), (1, 8)):
+        vals = torch.randn(3, b.value_dim(table), device="cuda")
+        b.store(table, rows, vals)
+        padded = b.pad(table, vals)
+        assert tuple(padded.shape) == (3, b.max_value_dim)
+        got = b.load_to_padded(rows, idx([table] * 3), CopyMode.VALUE)
+        # Only the columns the table uses are written by a load; compare those.
+        state = b.value_dim(table) - emb
+        torch.testing.assert_close(padded[:, :emb], got[:, :emb])
+        torch.testing.assert_close(
+            padded[:, b.max_emb_dim : b.max_emb_dim + state],
+            got[:, b.max_emb_dim : b.max_emb_dim + state],
+        )
+        assert padded[:, emb : b.max_emb_dim].eq(0).all()
+
+
 def test_a_one_dimensional_value_is_a_column():
     b = make(emb_dims=(1, 1), value_dims=(1, 1))
     rows = idx([0, 1])
