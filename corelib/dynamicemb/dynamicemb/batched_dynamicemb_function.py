@@ -38,7 +38,7 @@ from dynamicemb.key_value_table import (
 )
 from dynamicemb.lookup.embedding_layout import EmbeddingLayout
 from dynamicemb.optimizer import BaseDynamicEmbeddingOptimizer
-from dynamicemb.state.mixed_dim_buffers import PaddedBuffer
+from dynamicemb.state.mixed_dim_buffers import PaddedBuffer, padded_values
 from dynamicemb.state.storage_layout import CachePolicy, StorageLayout
 from dynamicemb.types import CopyMode, MultiTableAdmitter
 from dynamicemb.utils import decode_table_values, gradient_dtype
@@ -428,7 +428,7 @@ def _lookup_next_tier(
         return in_next
     with torch.cuda.nvtx.range("op:next_tier_find"):
         result = next_tier.find(asked_keys, asked_tids, copy_mode=CopyMode.VALUE)
-    found, found_values = result[5], result[7]
+    found, found_values = result[5], padded_values(result[7])
     in_next[asked[found]] = True
     values[asked[found]] = found_values[found]
     return in_next
@@ -1223,7 +1223,12 @@ def _generic_forward_path(
                 score_source(evict_strategy, accumulated_frequency, key_scores),
             )
 
-        unique_values = PaddedBuffer(found_values, padded_view)
+        # Ours return the rows as a PaddedBuffer, an external storage a tensor.
+        unique_values = (
+            found_values
+            if isinstance(found_values, PaddedBuffer)
+            else PaddedBuffer(found_values, padded_view)
+        )
         key_persisted = founds.clone()
 
         if h_num_missing == 0:

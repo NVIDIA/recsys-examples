@@ -105,6 +105,7 @@ from dynamicemb.state.key_index_ops import (  # noqa: F401 (re-exported)
     _insert_and_evict_keys,
     _insert_key_values,
 )
+from dynamicemb.state.mixed_dim_buffers import PaddedBuffer, padded_values
 from dynamicemb.state.table_state import (  # noqa: F401 (re-exported)
     NO_EVICTION_LOAD_FACTOR,
     DynamicEmbTableState,
@@ -139,7 +140,7 @@ from torch import Tensor
 # ---------------------------------------------------------------------------
 
 
-class DynamicEmbCache(Cache):
+class DynamicEmbCache:
     def __init__(
         self,
         options: List[DynamicEmbTableOptions],
@@ -279,7 +280,7 @@ class DynamicEmbCache(Cache):
 # ---------------------------------------------------------------------------
 
 
-class DynamicEmbStorage(Storage):
+class DynamicEmbStorage:
     def __init__(
         self,
         options: List[DynamicEmbTableOptions],
@@ -524,7 +525,7 @@ class DynamicEmbStorage(Storage):
         Optional[torch.Tensor],
         torch.Tensor,
         torch.Tensor,
-        torch.Tensor,
+        PaddedBuffer,
     ]:
         result = _find_keys(
             self._state,
@@ -543,8 +544,11 @@ class DynamicEmbStorage(Storage):
             indices,
         ) = result
         flat_rows = indices
-        values = self._state.buffers.load_to_padded(
-            flat_rows, table_ids, copy_mode=copy_mode
+        values = PaddedBuffer(
+            self._state.buffers.load_to_padded(
+                flat_rows, table_ids, copy_mode=copy_mode
+            ),
+            self._state.buffers.padded_buffer_view(copy_mode),
         )
 
         return (
@@ -1018,7 +1022,7 @@ class DynamicEmbStorage(Storage):
 # ---------------------------------------------------------------------------
 
 
-class HybridStorage(Storage):
+class HybridStorage:
     """Two-tier storage: HBM (GPU) table + host table, disjoint partitions."""
 
     def __init__(
@@ -1161,7 +1165,7 @@ class HybridStorage(Storage):
         Optional[torch.Tensor],
         torch.Tensor,
         torch.Tensor,
-        torch.Tensor,
+        PaddedBuffer,
     ]:
         if (
             score_input is not None
@@ -1188,8 +1192,9 @@ class HybridStorage(Storage):
         ) = result_hbm
 
         flat_hbm = indices_hbm
-        values = self._hbm.buffers.load_to_padded(
-            flat_hbm, table_ids, copy_mode=copy_mode
+        values = PaddedBuffer(
+            self._hbm.buffers.load_to_padded(flat_hbm, table_ids, copy_mode=copy_mode),
+            self._hbm.buffers.padded_buffer_view(copy_mode),
         )
 
         if h_num_missing_hbm == 0:
@@ -1228,7 +1233,9 @@ class HybridStorage(Storage):
 
         host_found_mask = founds_host
         if host_found_mask.any():
-            values[missing_indices_hbm[host_found_mask]] = host_vals[host_found_mask]
+            values.values[missing_indices_hbm[host_found_mask]] = host_vals[
+                host_found_mask
+            ]
 
         founds_combined = founds_hbm.clone()
         founds_combined[missing_indices_hbm[host_found_mask]] = True
@@ -1971,6 +1978,7 @@ def _eval_lookup_storage(
         table_ids,
         copy_mode=CopyMode.EMBEDDING,
     )
+    embs = padded_values(embs)
 
     if h_num_missing > 0:
         initializer(embs, keys, table_ids, missing_indices)
@@ -2013,6 +2021,7 @@ def _eval_lookup_cached(
         missing_table_ids,
         copy_mode=CopyMode.EMBEDDING,
     )
+    storage_embs = padded_values(storage_embs)
 
     if h_num_missing_in_storage > 0:
         initializer(

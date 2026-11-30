@@ -110,6 +110,12 @@ class PaddedBuffer:
         return self.values[:, self.view.max_emb_dim :]
 
 
+def padded_values(rows) -> torch.Tensor:
+    """The tensor of what a ``find`` returned: a ``PaddedBuffer`` from our own storages, a
+    bare tensor from an external one, whose interface is the tensor."""
+    return rows.values if isinstance(rows, PaddedBuffer) else rows
+
+
 class MixedDimBuffers:
     """One ``[rows, value_dim]`` buffer per table, and what the row kernels need of them.
 
@@ -181,12 +187,19 @@ class MixedDimBuffers:
             self.dtype,
         )
 
-    def padded_buffer_view(self) -> PaddedBufferView:
-        """A padded buffer of these tables -- ``[n, max_value_dim]`` rows, each the embedding
-        padded to ``max_emb_dim`` and followed by the optimizer state, as ``load_to_padded``
-        returns -- seen by the dimensions alone."""
+    def padded_buffer_view(
+        self, copy_mode: CopyMode = CopyMode.VALUE
+    ) -> PaddedBufferView:
+        """A padded buffer of these tables, seen by the dimensions alone: what
+        ``load_to_padded`` returns for ``copy_mode``. For ``CopyMode.VALUE`` that is
+        ``[n, max_value_dim]`` rows, each the embedding padded to ``max_emb_dim`` and
+        followed by the optimizer state; for ``CopyMode.EMBEDDING`` the embedding alone,
+        ``[n, max_emb_dim]``, which is a buffer without optimizer state."""
+        max_value_dim = (
+            self.max_emb_dim if copy_mode == CopyMode.EMBEDDING else self.max_value_dim
+        )
         return PaddedBufferView(
-            self.emb_dims, self.max_emb_dim, self.max_value_dim, self.all_dims_vec4
+            self.emb_dims, self.max_emb_dim, max_value_dim, self.all_dims_vec4
         )
 
     def _base_pointers(self) -> torch.Tensor:

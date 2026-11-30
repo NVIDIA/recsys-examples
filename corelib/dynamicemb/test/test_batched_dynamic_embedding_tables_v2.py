@@ -538,6 +538,7 @@ def _assert_storage_export_matches_find_embeddings(
                     _,
                     emb_find,
                 ) = storage.find(keys, tids, CopyMode.EMBEDDING)
+                emb_find = emb_find.values
                 assert h_miss == 0, (
                     f"storage table_id={tid}: find reports {h_miss} missing keys "
                     "that export still lists"
@@ -747,7 +748,7 @@ def _assert_bdebt_storage_cache_merged_export_matches_lookup(
                     assert bool(
                         sf.all()
                     ), f"table_id={tid}: storage.find must hit all keys absent from cache"
-                    emb_live[miss] = sv
+                    emb_live[miss] = sv.values
                 torch.testing.assert_close(ref, emb_live, rtol=1e-5, atol=1e-5)
     finally:
         storage.training = saved_st
