@@ -145,7 +145,14 @@ class MixedDimBuffers:
         self.emb_dims_list: List[int] = [int(d) for d in emb_dims]
         self.value_dims_list: List[int] = [int(d) for d in value_dims]
         self.max_emb_dim = max(self.emb_dims_list)
-        self.max_value_dim = max(self.value_dims_list)
+        if any(v < e for e, v in zip(self.emb_dims_list, self.value_dims_list)):
+            raise ValueError("a value row is at least as wide as its embedding")
+        # The width of a padded row: the embedding padded to max_emb_dim, then the widest
+        # optimizer state. That is not max(value_dims) when a table with a narrow embedding
+        # has a wide state (e.g. dims (4, 8), value dims (12, 8): table 0 needs 8 + 8).
+        self.max_value_dim = self.max_emb_dim + max(
+            v - e for e, v in zip(self.emb_dims_list, self.value_dims_list)
+        )
         # Rows of every table are read in units of 4 elements when all of them allow it.
         self.all_dims_vec4 = all(d % 4 == 0 for d in self.emb_dims_list) and all(
             v % 4 == 0 for v in self.value_dims_list
@@ -255,8 +262,7 @@ class MixedDimBuffers:
         only for ``CopyMode.EMBEDDING`` (``max_emb_dim`` columns), the whole value row
         otherwise (``max_value_dim`` columns). A value row is laid out as the embedding,
         padded to ``max_emb_dim``, followed by the optimizer state; columns a table does
-        not use are uninitialized. The widest row needs ``max_emb_dim`` plus the largest
-        optimizer width to fit in ``max_value_dim``."""
+        not use are uninitialized."""
         if copy_mode == CopyMode.EMBEDDING:
             width, kernel = self.max_emb_dim, _load_emb
         else:

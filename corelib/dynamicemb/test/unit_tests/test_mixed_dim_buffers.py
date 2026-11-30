@@ -43,7 +43,8 @@ def idx(x) -> torch.Tensor:
 def test_dimensions_and_view():
     b = make()
     assert b.num_tables == 2 and b.kind == "fixed" and b.on_device
-    assert b.max_emb_dim == 8 and b.max_value_dim == 12
+    # Table 0 has 8 floats of state, which start after the padded 8-wide embedding.
+    assert b.max_emb_dim == 8 and b.max_value_dim == 16
     assert [b.emb_dim(t) for t in range(2)] == [4, 8]
     assert [b.value_dim(t) for t in range(2)] == [12, 8]
     assert [b.num_rows(t) for t in range(2)] == [32, 48]
@@ -52,11 +53,11 @@ def test_dimensions_and_view():
 
     view = b.flat_tables_view()
     assert view.dtype == torch.float32
-    assert view.max_emb_dim == 8 and view.max_value_dim == 12 and view.all_dims_vec4
+    assert view.max_emb_dim == 8 and view.max_value_dim == 16 and view.all_dims_vec4
     assert view.value_dims.tolist() == [12, 8] and view.emb_dims.tolist() == [4, 8]
     assert view.ptrs.tolist() == [b.tensor(t).data_ptr() for t in range(2)]
     padded = b.padded_buffer_view()
-    assert padded.max_emb_dim == 8 and padded.max_value_dim == 12
+    assert padded.max_emb_dim == 8 and padded.max_value_dim == 16
     assert padded.emb_dims.tolist() == [4, 8] and padded.all_dims_vec4
     assert tuple(b.tensor(0).shape) == (32, 12) and tuple(b.tensor(1).shape) == (48, 8)
     # What load_to_padded(EMBEDDING) returns has no optimizer state.
@@ -65,10 +66,23 @@ def test_dimensions_and_view():
     assert emb_only.emb_dims.tolist() == [4, 8]
 
 
+def test_a_padded_row_fits_the_widest_state_after_the_widest_embedding():
+    b = make()
+    rows = idx([0, 1, 2])
+    table_ids = idx([0, 0, 1])
+    out = b.load_to_padded(rows, table_ids, CopyMode.VALUE)
+    assert tuple(out.shape) == (3, 16)
+    assert b.padded_buffer_view().max_value_dim == 16
+    # No table's value row can be wider than a padded one.
+    assert b.max_value_dim >= max(b.value_dims_list)
+
+
 def test_the_constructor_checks_its_inputs():
     dev = torch.device("cuda", torch.cuda.current_device())
     with pytest.raises(ValueError, match="one embedding dim"):
         MixedDimBuffers([4], [4, 8], [8], torch.float32, dev, "fixed")
+    with pytest.raises(ValueError, match="at least as wide"):
+        MixedDimBuffers([8], [4], [8], torch.float32, dev, "fixed")
     with pytest.raises(ValueError, match="kind"):
         MixedDimBuffers([4], [4], [8], torch.float32, dev, "nope")
 
@@ -148,7 +162,8 @@ def test_loading_and_storing_whole_rows_of_one_table():
     # nothing to do, nothing to fail
     assert tuple(b.load(0, rows[:0]).shape) == (0, 12)
     b.store(0, rows[:0], torch.empty(0, 12, device="cuda"))
-    assert tuple(b.load_to_padded(rows[:0], rows[:0], CopyMode.VALUE).shape) == (0, 12)
+    empty = b.load_to_padded(rows[:0], rows[:0], CopyMode.VALUE)
+    assert tuple(empty.shape) == (0, b.max_value_dim)
 
 
 def test_a_one_dimensional_value_is_a_column():
