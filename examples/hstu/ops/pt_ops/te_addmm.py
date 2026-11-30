@@ -76,9 +76,9 @@ class ProjectionRecipe:
     supports_cuda_graph: bool = False
 
 
-# TODO: extend with other cc's and precisions in the future
 # table of supported lower-precision scaling recipes from TE
 _SCALING_RECIPES = {
+    # TODO: extend with other cc's and precisions in the future
     ("fp8", 9): {
         "per-tensor": ProjectionRecipe(),
         "block-1x128-1x128": ProjectionRecipe((1, 1), supports_cuda_graph=True),
@@ -95,7 +95,7 @@ def get_projection_recipe(
     if not any(dtype == precision for dtype, _ in _SCALING_RECIPES):
         raise ValueError(f"Unsupported HSTU projection precision: {precision!r}")
     if not isinstance(scaling, str):
-        raise ValueError(
+        raise TypeError(
             f"Unsupported HSTU {precision.upper()} projection scaling: {scaling!r}"
         )
     if sm_major is None and torch.cuda.is_available():

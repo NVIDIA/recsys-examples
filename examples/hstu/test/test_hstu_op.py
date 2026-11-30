@@ -757,9 +757,9 @@ def test_fused_hstu_op_fp8(monkeypatch, mode, scaling, backward):
                 attention_quant_mode=mode,
                 up_projection_precision="fp8",
                 down_projection_precision="fp8",
-                projection_scaling=scaling,
                 up_projection_precision_backward="fp8" if up_backward else None,
                 down_projection_precision_backward="fp8" if down_backward else None,
+                projection_scaling_mode=scaling,
             )
         ).to("cuda", dtype)
         fp8.load_state_dict(baseline.state_dict(), strict=True)

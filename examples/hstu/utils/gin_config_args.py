@@ -453,9 +453,9 @@ class MixedPrecisionArgs:
 
     up_projection_precision: Literal["fp8"] | None = None
     down_projection_precision: Literal["fp8"] | None = None
-    projection_scaling: str = "per-tensor"
     up_projection_precision_backward: Literal["fp8"] | None = None
     down_projection_precision_backward: Literal["fp8"] | None = None
+    projection_scaling_mode: str = "per-tensor"
     attention_quant_mode: int = -1
 
 

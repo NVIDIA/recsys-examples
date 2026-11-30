@@ -118,7 +118,7 @@ class FusedHSTULayer(MegatronModule):
         torch.nn.init.xavier_uniform_(self._linear_proj_weight)
         self._up_projection = build_projection(
             config.up_projection_precision,
-            config.projection_scaling,
+            config.projection_scaling_mode,
             self._linear_uvqk_weight,
             bias=True,
             fp8_backward=config.up_projection_precision_backward == "fp8",
@@ -126,7 +126,7 @@ class FusedHSTULayer(MegatronModule):
         )
         self._down_projection = build_projection(
             config.down_projection_precision,
-            config.projection_scaling,
+            config.projection_scaling_mode,
             self._linear_proj_weight,
             bias=False,
             fp8_backward=config.down_projection_precision_backward == "fp8",
@@ -141,7 +141,6 @@ class FusedHSTULayer(MegatronModule):
 
     @output_nvtx_hook(nvtx_tag="FusedHSTULayer")
     def forward(self, jd: JaggedData) -> JaggedData:
-        """Apply the fused HSTU layer to packed jagged values."""
         input = jd.values
         output = fused_hstu_op(
             input=input,
