@@ -328,7 +328,7 @@ class ReplayStats:
 | `src/table_operation/insert.cu` | `table_scatter_keys_at_slots` implementation |
 | `src/table_operation/table.cuh` / `table.cu` | declaration + pybind registration |
 | `dynamicemb/scored_hashtable.py` | `LinearBucketTable.scatter_keys_at_slots` |
-| `dynamicemb/state/value_rows.py` | dump-side `slot_index` / `_split_value_row` |
+| `dynamicemb/state/value_rows.py` | dump-side `_encode_slot_index` / `_split_value_row` |
 | `dynamicemb/checkpoint/state_dump.py` | generalised all-gather |
 | `dynamicemb/key_value_table.py` | storage-level `replay_increment` / `erase_keys` |
 | `dynamicemb/score/checkpoint_columns.py` | `_dump_score_block` (+ age transform); `_fresh_score_block` |
