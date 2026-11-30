@@ -17,6 +17,30 @@ The workflow covers five stages:
 For lower-level build and deployment details, see the
 [HSTU KV-cache AOTI setup guide](./guide_to_hstu_aoti_inference_setup.md).
 
+### KV-cache runtime and request lifetime
+
+The shared [runtime YAML](./kvcache_cpp_runtime.yaml) configures corelib's
+native KV-cache runtime for Python export, native C++ replay and Triton.
+
+The exported graph calls the operators in this order:
+
+1. `lookup` and `allocate`.
+2. `onboard_launch`, before embedding, so a CPU-tier restore overlaps it.
+3. `onboard_wait`, just before HSTU attention.
+4. `offload_launch` and `request_finish(logits, ticket)`, after the final logits.
+
+- `offload_launch` publishes new complete history pages to the FlexKV CPU tier
+  in the background. Export with `--no_offload_to_cpu` for a GPU-only cache.
+- The request commits at `offload_launch`, or at `request_finish` without it;
+  a request that fails earlier is rolled back. `request_finish` returns the
+  logits, which keeps both operators in the exported graph.
+- Model instances on different threads share the runtime and run
+  concurrently; requests for the same user run one after another. The C++
+  replay runs two instances with `KVCACHE_CPP_INSTANCES=2`.
+
+The runtime and its tests are described in the
+[corelib README](../../../corelib/recsys_kvcache_manager/README.md#native-kv-cache-runtime).
+
 ---
 
 ## Scope
@@ -91,15 +115,15 @@ contract family.
 ## Environment
 
 1. PyTorch export, C++ replay, and development use the image built from
-   `docker/Dockerfile`. It extends NVIDIA PyTorch 26.05
-   (`nvcr.io/nvidia/pytorch:26.05-py3`) with the repository's FBGEMM, FlexKV,
+   `docker/Dockerfile`. It extends NVIDIA PyTorch 26.07
+   (`nvcr.io/nvidia/pytorch:26.07-py3`) with the repository's FBGEMM, FlexKV,
    HSTU, DynamicEmb, commons, KV-cache manager, and isolated NVE 26.05 and
    submodule-backed default versions. The image selects the default. See
    the HSTU example [README](../README.md) for broader context.
 
 2. Triton Server testing uses `docker/Dockerfile.tritonserver`, based on NVIDIA
-   Triton Server 26.06 (`nvcr.io/nvidia/tritonserver:26.06-py3`). It copies the
-   custom PyTorch backend, PyTorch installation, FlexKV, NVE 26.05, HSTU,
+   Triton Server 26.07 (`nvcr.io/nvidia/tritonserver:26.07-py3`) and its
+   PyTorch backend. It copies the PyTorch installation, FlexKV, NVE 26.05, HSTU,
    FBGEMM, custom-operator libraries, and Triton client dependencies from the
    AOTI development image.
 
