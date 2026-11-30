@@ -62,6 +62,9 @@ def test_dimensions_and_view():
     assert tuple(b.tensor(0).shape) == (32, 12) and tuple(b.tensor(1).shape) == (48, 8)
     # What load_to_padded(EMBEDDING) returns has no optimizer state.
     emb_only = b.padded_buffer_view(CopyMode.EMBEDDING)
+    assert emb_only is b.padded_buffer_view(CopyMode.EMBEDDING)  # built once
+    assert emb_only is not b.padded_buffer_view(CopyMode.VALUE)
+    assert b.padded_buffer_view() is b.padded_buffer_view(CopyMode.VALUE)
     assert emb_only.max_emb_dim == 8 and emb_only.max_value_dim == 8
     assert emb_only.emb_dims.tolist() == [4, 8]
 

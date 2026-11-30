@@ -177,6 +177,11 @@ class MixedDimBuffers:
         ]
         self.ptrs = self._base_pointers()
         self._flat_view = self._make_flat_view()
+        # Only the dims decide a padded buffer's view, and a growth leaves them alone.
+        self._padded_views = {
+            mode: self._make_padded_view(mode)
+            for mode in (CopyMode.VALUE, CopyMode.EMBEDDING)
+        }
 
     # -- views --------------------------------------------------------------
 
@@ -206,7 +211,11 @@ class MixedDimBuffers:
         ``load_to_padded`` returns for ``copy_mode``. For ``CopyMode.VALUE`` that is
         ``[n, max_value_dim]`` rows, each the embedding padded to ``max_emb_dim`` and
         followed by the optimizer state; for ``CopyMode.EMBEDDING`` the embedding alone,
-        ``[n, max_emb_dim]``, which is a buffer without optimizer state."""
+        ``[n, max_emb_dim]``, which is a buffer without optimizer state. Built at
+        construction: the dims do not change when a buffer grows."""
+        return self._padded_views[copy_mode]
+
+    def _make_padded_view(self, copy_mode: CopyMode) -> PaddedBufferView:
         max_value_dim = (
             self.max_emb_dim if copy_mode == CopyMode.EMBEDDING else self.max_value_dim
         )

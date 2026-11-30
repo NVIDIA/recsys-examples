@@ -1393,8 +1393,8 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
                 )
                 if not direct:
                     with torch.cuda.nvtx.range("op:load_from_flat"):
-                        unique_embs = state.buffers.load_to_padded(  # Value buffer: address by row (the slot, for a
-                            # cache).
+                        # Value buffer: address by row (the slot, for a cache).
+                        unique_embs = state.buffers.load_to_padded(
                             prefetch_state.value_row_indices,
                             prefetch_state.unique_table_ids,
                             copy_mode=CopyMode.EMBEDDING,
