@@ -17,7 +17,7 @@ import os
 import random
 import shutil
 from itertools import product
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import click
 import hier_switch
@@ -49,16 +49,21 @@ from dynamicemb.key_ownership import hashed_shard_capacity, murmur3_fmix64
 from dynamicemb.key_value_table import DynamicEmbStorage, HybridStorage
 from dynamicemb.planner import get_planner
 from dynamicemb.scored_hashtable import ScoreArg, ScorePolicy
-from dynamicemb.shard import DynamicEmbeddingCollectionSharder
+from dynamicemb.shard import (
+    DynamicEmbeddingBagCollectionSharder,
+    DynamicEmbeddingCollectionSharder,
+)
 from dynamicemb.shard.input_dist import dist_type_codes
 from dynamicemb.types import MAX_BUCKET_CAPACITY, AdmissionStrategy
-from dynamicemb.utils import TORCHREC_TYPES
 from fbgemm_gpu.split_embedding_configs import EmbOptimType, SparseType
 from torchrec import DataType
 from torchrec.distributed.model_parallel import DistributedModelParallel
-from torchrec.modules.embedding_configs import EmbeddingConfig
-from torchrec.modules.embedding_modules import EmbeddingCollection
-from torchrec.sparse.jagged_tensor import KeyedJaggedTensor
+from torchrec.modules.embedding_configs import EmbeddingBagConfig, EmbeddingConfig
+from torchrec.modules.embedding_modules import (
+    EmbeddingBagCollection,
+    EmbeddingCollection,
+)
+from torchrec.sparse.jagged_tensor import KeyedJaggedTensor, KeyedTensor
 
 # Constant value every table in these tests initializes its embeddings with.
 # Tests that assert on embedding values compare against it.
@@ -301,7 +306,7 @@ def generate_sparse_feature(
 class TestModel(nn.Module):
     def __init__(
         self,
-        embedding_modules: List[EmbeddingCollection],
+        embedding_modules: List[Union[EmbeddingCollection, EmbeddingBagCollection]],
     ):
         super().__init__()
         self.embedding_modules = nn.ModuleList(embedding_modules)
@@ -311,7 +316,7 @@ class TestModel(nn.Module):
         self.output_dist_to_check: List[Tuple[List[str], Dict[str, Any]]] = []
 
     def forward(self, kjt: KeyedJaggedTensor) -> torch.Tensor:
-        embeddings_dict = [
+        outputs = [
             embedding_module(kjt).wait() for embedding_module in self.embedding_modules
         ]
         if self.training and self.output_dist_to_check:
@@ -319,9 +324,11 @@ class TestModel(nn.Module):
                 hier_switch.check_path(self, options, tables=tables)
             self.output_dist_to_check = []
         embeddings = []
-        for embedding_dict in embeddings_dict:
-            for embedding in embedding_dict.values():
-                embeddings.append(embedding.values())
+        for output in outputs:
+            if isinstance(output, KeyedTensor):
+                embeddings.extend(output.to_dict().values())
+            else:
+                embeddings.extend(embedding.values() for embedding in output.values())
         return torch.cat(embeddings, dim=0)
 
 
@@ -338,16 +345,16 @@ def apply_dmp(
     global_hbm_budget_scale: float = 1.0,
     table_option_overrides: Optional[Dict[str, Dict[str, Any]]] = None,
     data_parallel_table_names: Sequence[str] = (),
+    is_pooled: bool = False,
 ):
     """``table_option_overrides`` maps a table name to ``DynamicEmbTableOptions``
     fields that replace the ones every table otherwise shares, for a collection
     whose tables are not configured alike."""
-    eb_configs: List[EmbeddingConfig] = []
-    collection_configs: List[List[EmbeddingConfig]] = []
-    for _, m in model.named_modules():
-        if type(m) in TORCHREC_TYPES:
-            eb_configs.extend(m.embedding_configs())
-            collection_configs.append(m.embedding_configs())
+    collection_configs = [
+        m.embedding_bag_configs() if is_pooled else m.embedding_configs()
+        for m in model.embedding_modules
+    ]
+    eb_configs = [config for configs in collection_configs for config in configs]
 
     world_size = dist.get_world_size()
     # The row-wise tables of a collection are one sharding, so they get the
@@ -356,6 +363,8 @@ def apply_dmp(
     overrides = table_option_overrides or {}
     collection_output_dist: List[Tuple[List[str], Dict[str, Any]]] = []
     for configs in collection_configs:
+        if is_pooled and not use_index_dedup:
+            continue  # Owner pooling uses the TorchRec output dist.
         row_wise = [c for c in configs if c.name not in data_parallel_table_names]
         if not row_wise:
             continue
@@ -423,7 +432,12 @@ def apply_dmp(
     fused_params["output_dtype"] = SparseType.FP32
     fused_params.update(optimizer_kwargs)
 
-    sharder = DynamicEmbeddingCollectionSharder(
+    sharder_cls = (
+        DynamicEmbeddingBagCollectionSharder
+        if is_pooled
+        else DynamicEmbeddingCollectionSharder
+    )
+    sharder = sharder_cls(
         fused_params=fused_params,
         use_index_dedup=use_index_dedup,
     )
@@ -470,7 +484,10 @@ def create_model(
     global_hbm_budget_scale: float = 1.0,
     table_option_overrides: Optional[Dict[str, Dict[str, Any]]] = None,
     data_parallel_table: bool = False,
+    is_pooled: bool = False,
 ):
+    config_cls = EmbeddingBagConfig if is_pooled else EmbeddingConfig
+    collection_cls = EmbeddingBagCollection if is_pooled else EmbeddingCollection
     ebc_list = []
     data_parallel_table_names = []
     for embedding_collection_id in range(num_embedding_collections):
@@ -482,7 +499,7 @@ def create_model(
                 embedding_collection_id
             )
             eb_configs.append(
-                EmbeddingConfig(
+                config_cls(
                     name=table_name,
                     embedding_dim=embedding_dim,
                     num_embeddings=100,
@@ -496,7 +513,7 @@ def create_model(
                 embedding_collection_id, embedding_id
             )
             eb_configs.append(
-                EmbeddingConfig(
+                config_cls(
                     name=embedding_name,
                     embedding_dim=embedding_dim,
                     num_embeddings=num_embedding,
@@ -505,7 +522,7 @@ def create_model(
                 )
             )
         ebc_list.append(
-            EmbeddingCollection(
+            collection_cls(
                 device=torch.device("meta"),
                 tables=eb_configs,
             )
@@ -527,6 +544,7 @@ def create_model(
         global_hbm_budget_scale=global_hbm_budget_scale,
         table_option_overrides=table_option_overrides,
         data_parallel_table_names=data_parallel_table_names,
+        is_pooled=is_pooled,
     )
     return model
 
@@ -629,7 +647,12 @@ def assert_dist_type_path(model: nn.Module, expected_dist_type: str) -> None:
     seen_input_dist = False
 
     for _, _, sharded_module in find_sharded_modules(model):
-        for sharding in sharded_module._sharding_type_to_sharding.values():
+        shardings = (
+            sharded_module._embedding_shardings
+            if hasattr(sharded_module, "_embedding_shardings")
+            else sharded_module._sharding_type_to_sharding.values()
+        )
+        for sharding in shardings:
             if hasattr(sharding, "_dist_type_per_feature"):
                 assert set(sharding._dist_type_per_feature.values()) == {
                     expected_dist_type
@@ -696,8 +719,14 @@ def assert_dist_type_path(model: nn.Module, expected_dist_type: str) -> None:
 )
 @click.option("--optim", type=bool, required=True)
 @click.option("--counter", type=bool, required=True)
+@click.option(
+    "--pooled",
+    is_flag=True,
+    help="Train and checkpoint pooled embeddings with index dedup.",
+)
 @click.option("--table-scope", type=str, default="", show_default=True)
 def test_model_load_dump(
+    pooled: bool,
     num_embedding_collections: int,
     num_embeddings: str,
     multi_hot_sizes: str,
@@ -742,6 +771,8 @@ def test_model_load_dump(
         embedding_dim=embedding_dim,
         optimizer_kwargs=optimizer_kwargs,
         score_strategy=score_strategy_,
+        is_pooled=pooled,
+        use_index_dedup=pooled,
         dist_type=dist_type,
         admit_strategy=FrequencyAdmissionStrategy(
             threshold=2 if counter else 1,
@@ -788,6 +819,8 @@ def test_model_load_dump(
             embedding_dim=embedding_dim,
             optimizer_kwargs=optimizer_kwargs,
             score_strategy=score_strategy_,
+            is_pooled=pooled,
+            use_index_dedup=pooled,
             dist_type=dist_type,
             admit_strategy=FrequencyAdmissionStrategy(
                 threshold=2 if counter else 1,
