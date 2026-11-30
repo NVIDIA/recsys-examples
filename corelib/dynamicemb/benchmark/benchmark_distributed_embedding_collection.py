@@ -81,7 +81,6 @@ from dynamicemb.planner import (
 from dynamicemb.shard import (
     DynamicEmbeddingBagCollectionSharder,
     DynamicEmbeddingCollectionSharder,
-    LocalDynamicEmbeddingBagCollectionSharder,
     ShardedDynamicEmbeddingBagCollection,
     ShardedDynamicEmbeddingCollection,
     quiesce,
@@ -94,12 +93,12 @@ from fbgemm_gpu.split_embedding_configs import SparseType
 from torch.autograd import DeviceType
 from torch.autograd.profiler import record_function
 from torchrec.distributed.embedding import EmbeddingCollectionAwaitable
-from torchrec.distributed.embeddingbag import EmbeddingBagCollectionAwaitable
 from torchrec.distributed.embedding_sharding import (
     FusedKJTListSplitsAwaitable,
     KJTListAwaitable,
     KJTListSplitsAwaitable,
 )
+from torchrec.distributed.embeddingbag import EmbeddingBagCollectionAwaitable
 from torchrec.distributed.model_parallel import DistributedModelParallel
 from torchrec.distributed.planner import Topology
 from torchrec.distributed.sharding.rw_sequence_sharding import RwSequenceEmbeddingDist
@@ -356,9 +355,8 @@ def build_model(
 ) -> DistributedModelParallel:
     """The EC of ``cfg`` on ``output_dist``, in an :class:`EmbeddingModel`."""
     pooled = cfg.pooling != "none"
-    # Regular EBC always exchanges pooled bags. Only the local sharder can
-    # use a hierarchical transport; leave explicit capacity on the options
-    # so the regular sharder can warn that it is ignored.
+    # Without index dedup the owners exchange pooled bags. Preserve any
+    # explicit capacity so the sharder can warn that it is ignored.
     table_output_dist = (
         "torchrec" if pooled and not cfg.use_index_dedup else output_dist
     )
@@ -420,14 +418,14 @@ def build_model(
         "learning_rate": cfg.learning_rate,
         "output_dtype": _OUTPUT_DTYPES[cfg.output_dtype],
     }
-    if pooled and cfg.use_index_dedup:
-        sharder = LocalDynamicEmbeddingBagCollectionSharder(fused_params=fused_params)
-    elif pooled:
-        sharder = DynamicEmbeddingBagCollectionSharder(fused_params=fused_params)
-    else:
-        sharder = DynamicEmbeddingCollectionSharder(
-            fused_params=fused_params, use_index_dedup=cfg.use_index_dedup
-        )
+    sharder_type = (
+        DynamicEmbeddingBagCollectionSharder
+        if pooled
+        else DynamicEmbeddingCollectionSharder
+    )
+    sharder = sharder_type(
+        fused_params=fused_params, use_index_dedup=cfg.use_index_dedup
+    )
     model = EmbeddingModel(ec, pooled)
     plan = planner.collective_plan(model, [sharder], dist.GroupMember.WORLD)
     return DistributedModelParallel(

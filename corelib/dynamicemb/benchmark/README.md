@@ -868,7 +868,7 @@ commits after it.
 
 #### Pooled communication sweep
 
-For row-wise pooled training, choose the sharder with `--use_index_dedup`
+For row-wise pooled training, enable requester-side pooling with `--use_index_dedup`
 and the transport for deduplicated rows with `--output_dist`. Each timing
 below includes the forward pass, backward pass, and SGD update.
 

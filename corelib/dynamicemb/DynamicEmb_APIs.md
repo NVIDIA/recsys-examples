@@ -239,33 +239,28 @@ With `use_index_dedup=True` and an LFU score strategy or an admission strategy, 
 
 A training call on the hierarchical dist (`output_dist="hierarchical"` or `"auto"`) deduplicates the sharding's keys in the same way whatever `use_index_dedup` is, and its tables count the keys as on TorchRec's dists under the same flag: without it the keys carry the counts for LFU tables alone, and an admission strategy of a table that does not evict by LFU counts each key once per call. Tables that clip gradients need `use_index_dedup=True` there ([docs/hier_output_dist.md](./docs/hier_output_dist.md), sections 6 and 7.4).
 
-## Choosing a sharder for pooled embeddings
+## Choosing communication for pooled embeddings
 
-For row-wise `EmbeddingBagCollection` training, the sharder selects which
-rows cross the network. `EmbeddingBagConfig.pooling` selects SUM or MEAN
+For row-wise `EmbeddingBagCollection` training, the `use_index_dedup` flag on
+`DynamicEmbeddingBagCollectionSharder` selects which rows cross the network. `EmbeddingBagConfig.pooling` selects SUM or MEAN
 independently on each table.
 
-| Sharder | Table option | Rows communicated |
+| `use_index_dedup` | Table option | Rows communicated |
 | --- | --- | --- |
-| `DynamicEmbeddingBagCollectionSharder` | Default | The owners pool their contributions and TorchRec reduce-scatters the pooled rows. A configured `output_dist_capacity` produces a warning. |
-| `LocalDynamicEmbeddingBagCollectionSharder` | `output_dist="torchrec"` (default) | The requester deduplicates keys per table. TorchRec exchanges unique rows and the requester pools its original bags. |
-| `LocalDynamicEmbeddingBagCollectionSharder` | `output_dist="hierarchical"` and `output_dist_capacity` | The requester deduplicates keys per table. The hierarchical dist fetches unique rows and pools the original bags. |
+| `False` (default) | Any | The owners pool their contributions and TorchRec reduce-scatters the pooled rows. A configured `output_dist_capacity` produces a warning. |
+| `True` | `output_dist="torchrec"` (default) | The requester deduplicates keys per table. TorchRec exchanges unique rows and the requester pools its original bags. |
+| `True` | `output_dist="hierarchical"` and `output_dist_capacity` | The requester deduplicates keys per table. The hierarchical dist fetches unique rows and pools the original bags. |
 
 ```python
 from dynamicemb.shard import (
     DynamicEmbeddingBagCollectionSharder,
     DynamicEmbeddingCollectionSharder,
-    LocalDynamicEmbeddingBagCollectionSharder,
 )
 
-if pooled and use_index_dedup:
-    sharder = LocalDynamicEmbeddingBagCollectionSharder(fused_params=fused_params)
-elif pooled:
-    sharder = DynamicEmbeddingBagCollectionSharder(fused_params=fused_params)
-else:
-    sharder = DynamicEmbeddingCollectionSharder(
-        fused_params=fused_params, use_index_dedup=use_index_dedup
-    )
+sharder_type = (
+    DynamicEmbeddingBagCollectionSharder if pooled else DynamicEmbeddingCollectionSharder
+)
+sharder = sharder_type(fused_params=fused_params, use_index_dedup=use_index_dedup)
 ```
 
 ## DynamicEmbCheckMode
@@ -1900,8 +1895,8 @@ Due to limited resources, the dynamic embedding table does not pre allocate memo
 For a row-wise `EmbeddingCollection`, set
 `DynamicEmbTableOptions(output_dist="hierarchical", output_dist_capacity=...)`
 to use the hierarchical dist. A row-wise `EmbeddingBagCollection` uses those
-same table options with `LocalDynamicEmbeddingBagCollectionSharder`.
-See [Choosing a sharder for pooled embeddings](#choosing-a-sharder-for-pooled-embeddings).
+same table options with `DynamicEmbeddingBagCollectionSharder(use_index_dedup=True)`.
+See [Choosing communication for pooled embeddings](#choosing-communication-for-pooled-embeddings).
 Evaluation, mixed embedding dimensions, and variable-stride batches use
 TorchRec's pooled distribution.
 

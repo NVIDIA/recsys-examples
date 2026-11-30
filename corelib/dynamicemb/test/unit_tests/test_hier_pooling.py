@@ -5,6 +5,7 @@
 import os
 import sys
 import warnings
+from functools import partial
 from unittest.mock import patch
 
 import torch
@@ -21,15 +22,12 @@ from dynamicemb.planner import (
     DynamicEmbeddingShardingPlanner,
     DynamicEmbParameterConstraints,
 )
-from dynamicemb.shard import (
-    DynamicEmbeddingBagCollectionSharder,
-    LocalDynamicEmbeddingBagCollectionSharder,
-    quiesce,
-)
+from dynamicemb.shard import DynamicEmbeddingBagCollectionSharder, quiesce
 from dynamicemb.shard.hier_output_dist import _PooledOutputFunction
+from fbgemm_gpu.split_embedding_configs import SparseType
 from torchrec.distributed.model_parallel import DistributedModelParallel
-from torchrec.distributed.sharding.rw_sequence_sharding import RwSequenceEmbeddingDist
 from torchrec.distributed.planner import Topology
+from torchrec.distributed.sharding.rw_sequence_sharding import RwSequenceEmbeddingDist
 from torchrec.distributed.types import ShardingType
 from torchrec.modules.embedding_configs import PoolingType
 
@@ -37,19 +35,28 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "benchmar
 from benchmark_utils import init_distributed  # noqa: E402
 
 
-def model(sharder_type, output_dist, weighted, device, world_size, local_size):
+def model(
+    use_index_dedup,
+    output_dist,
+    weighted,
+    device,
+    world_size,
+    local_size,
+    embedding_dim,
+    output_dtype,
+):
     tables = [
         torchrec.EmbeddingBagConfig(
             name="shared",
             feature_names=["a", "b"],
-            embedding_dim=32,
+            embedding_dim=embedding_dim,
             num_embeddings=65536,
             pooling=PoolingType.SUM,
         ),
         torchrec.EmbeddingBagConfig(
             name="other",
             feature_names=["c"],
-            embedding_dim=32,
+            embedding_dim=embedding_dim,
             num_embeddings=65536,
             pooling=PoolingType.SUM if weighted else PoolingType.MEAN,
         ),
@@ -76,8 +83,13 @@ def model(sharder_type, output_dist, weighted, device, world_size, local_size):
         )
         for table in tables
     }
-    sharder = sharder_type(
-        fused_params={"optimizer": EmbOptimType.SGD, "learning_rate": 1.0}
+    sharder = DynamicEmbeddingBagCollectionSharder(
+        use_index_dedup=use_index_dedup,
+        fused_params={
+            "optimizer": EmbOptimType.SGD,
+            "learning_rate": 1.0,
+            "output_dtype": output_dtype,
+        },
     )
     planner = DynamicEmbeddingShardingPlanner(
         topology=Topology(
@@ -111,32 +123,38 @@ def batch(rank, weighted, device, long_bag=False):
     )
 
 
-def check(weighted, rank, world_size, local_size, device):
-    # Even explicitly requesting a hierarchical window cannot silently change
-    # which representation the regular EBC sharder communicates.
+def check(weighted, embedding_dim, output_dtype, rank, world_size, local_size, device):
+    # Disabling index dedup selects owner pooling even with a hierarchical window.
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         reference = model(
-            DynamicEmbeddingBagCollectionSharder,
+            False,
             "hierarchical",
             weighted,
             device,
             world_size,
             local_size,
+            embedding_dim,
+            output_dtype,
         )
     assert any("output_dist_capacity" in str(w.message) for w in caught)
     local, hierarchical = [
         model(
-            LocalDynamicEmbeddingBagCollectionSharder,
+            True,
             mode,
             weighted,
             device,
             world_size,
             local_size,
+            embedding_dim,
+            output_dtype,
         )
         for mode in ("torchrec", "hierarchical")
     ]
     models = (reference, local, hierarchical)
+    # Owner pooling rounds each rank's partial bag before reduce-scatter.
+    # Requester pooling rounds the full bag after the reduction.
+    rtol = max(1e-5, 2 * torch.finfo(output_dtype.as_dtype()).eps)
     with (
         patch.object(
             _PooledOutputFunction, "forward", wraps=_PooledOutputFunction.forward
@@ -152,19 +170,34 @@ def check(weighted, rank, world_size, local_size, device):
         ) as row_exchange,
     ):
         for step in range(3):
-            outputs = [
-                m(batch(rank, weighted, device, long_bag=(step == 1))) for m in models
-            ]
-            expected = outputs[0]
+            inputs = partial(batch, rank, weighted, device, long_bag=(step == 1))
+
+            expected = reference(inputs())
+            assert (fwd.call_count, row_exchange.call_count) == (step, step)
+            local_output = local(inputs())
+            assert (fwd.call_count, row_exchange.call_count) == (step, step + 1)
+            hier_output = hierarchical(inputs())
+            assert (fwd.call_count, row_exchange.call_count) == (step + 1, step + 1)
+            # Inspect the rows reaching the kernel. MEAN normalization can
+            # promote the public output to FP32 after pooling.
+            assert fwd.call_args.args[1].dtype == output_dtype.as_dtype()
+            outputs = (expected, local_output, hier_output)
             for actual in outputs[1:]:
                 assert actual.keys() == expected.keys()
                 torch.testing.assert_close(
-                    actual.values(), expected.values(), atol=1e-4, rtol=1e-5
+                    actual.values(), expected.values(), atol=1e-4, rtol=rtol
                 )
             grad = torch.arange(expected.values().numel(), device=device).reshape_as(
                 expected.values()
             )
-            if weighted:
+            if output_dtype != SparseType.FP32:
+                # Increasing row values avoid cancellation between owners.
+                # Scale the heavy step so FP16 sums stay finite and each
+                # small repeated BF16 gradient is exactly representable.
+                grad = -(1 + grad % 2).float()
+                if step == 1:
+                    grad /= 1024
+            elif weighted:
                 grad = (grad + rank + step) % 7 - 3
             else:
                 # The long bag repeats the same updated row 1024 times. Keep
@@ -185,7 +218,7 @@ def check(weighted, rank, world_size, local_size, device):
             outputs = [m(batch(rank, weighted, device)) for m in models]
             for actual in outputs[1:]:
                 torch.testing.assert_close(
-                    actual.values(), outputs[0].values(), atol=1e-4, rtol=1e-5
+                    actual.values(), outputs[0].values(), atol=1e-4, rtol=rtol
                 )
             assert fwd.call_count == row_exchange.call_count == 3
     quiesce(hierarchical)
@@ -194,8 +227,23 @@ def check(weighted, rank, world_size, local_size, device):
 if __name__ == "__main__":
     rank, world_size, local_rank, local_size = init_distributed()
     assert world_size >= 2
-    for weighted in (False, True):
-        check(weighted, rank, world_size, local_size, torch.device("cuda", local_rank))
+    for weighted, embedding_dim, output_dtype in (
+        (False, 32, SparseType.FP32),
+        (True, 32, SparseType.FP32),
+        (False, 32, SparseType.FP16),
+        (False, 32, SparseType.BF16),
+        # 40 int4 vectors require a second tile in sum_long_bags.
+        (False, 160, SparseType.FP32),
+    ):
+        check(
+            weighted,
+            embedding_dim,
+            output_dtype,
+            rank,
+            world_size,
+            local_size,
+            torch.device("cuda", local_rank),
+        )
     dist.destroy_process_group()
     if rank == 0:
         print(

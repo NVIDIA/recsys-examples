@@ -158,12 +158,15 @@ class ShardedDynamicEmbeddingBagCollection(ShardedEmbeddingBagCollection):
 
 
 class DynamicEmbeddingBagCollectionSharder(EmbeddingBagCollectionSharder):
-    """
-    DynamicEmbeddingBagCollectionSharder extends the EmbeddingBagCollectionSharder class from the TorchREC repo.
-    The usage is completely consistent with TorchREC's EmbeddingBagCollectionSharder.
+    """Shard an EBC with owner pooling or requester-side index deduplication.
+
+    With use_index_dedup=True, eligible row-wise training calls exchange
+    unique rows using the tables' output_dist and pool on the requester.
     """
 
-    collection_type = ShardedDynamicEmbeddingBagCollection
+    def __init__(self, *args, use_index_dedup: bool = False, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._use_index_dedup = use_index_dedup
 
     def shard(
         self,
@@ -174,7 +177,7 @@ class DynamicEmbeddingBagCollectionSharder(EmbeddingBagCollectionSharder):
         module_fqn: Optional[str] = None,
     ) -> ShardedEmbeddingBagCollection:
         per_key_score = collect_per_key_score(params)
-        if not self.collection_type.local_pooling and any(
+        if not self._use_index_dedup and any(
             getattr(
                 getattr(param, "dynamicemb_options", None), "output_dist_capacity", None
             )
@@ -183,11 +186,16 @@ class DynamicEmbeddingBagCollectionSharder(EmbeddingBagCollectionSharder):
         ):
             warnings.warn(
                 "DynamicEmbeddingBagCollectionSharder communicates pooled embeddings and "
-                "ignores output_dist_capacity. Use LocalDynamicEmbeddingBagCollectionSharder "
+                "ignores output_dist_capacity. Set use_index_dedup=True "
                 "to communicate unique rows and pool on the requester.",
                 stacklevel=2,
             )
-        return self.collection_type(
+        collection_type = (
+            ShardedLocalDynamicEmbeddingBagCollection
+            if self._use_index_dedup
+            else ShardedDynamicEmbeddingBagCollection
+        )
+        return collection_type(
             module=module,
             table_name_to_parameter_sharding=params,
             env=env,
@@ -306,13 +314,3 @@ class ShardedLocalDynamicEmbeddingBagCollection(ShardedDynamicEmbeddingBagCollec
     def compute_and_output_dist(self, ctx, input):
         self._prepare_sequence_lookup(ctx, input)
         return super().compute_and_output_dist(ctx, input)
-
-
-class LocalDynamicEmbeddingBagCollectionSharder(DynamicEmbeddingBagCollectionSharder):
-    """Shard an EBC with requester-side deduplication and pooling.
-
-    Row-wise training uses TorchRec sequence all-to-all or hierarchical
-    output distribution according to the tables' output_dist setting.
-    """
-
-    collection_type = ShardedLocalDynamicEmbeddingBagCollection
