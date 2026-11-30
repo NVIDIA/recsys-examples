@@ -42,7 +42,12 @@ CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 torchrun \
   ./test/unit_tests/test_pooled_embedding_fw.py --print_sharding_plan --optimizer_type "adam" --batch_size=1024 --num_embeddings_per_feature=8388608,4194304,524288,1048576
 
 
-# Test sequence embedding's backward on a single GPU with different ["use_index_dedup", "dim", "batch_size", "multi_hot_sizes"]
+# The remaining tests call the local pooled operator directly on one GPU.
+if [[ ${DYNAMICEMB_TEST_OUTPUT_DIST:-} == hierarchical ]]; then
+  exit 0
+fi
+
+# Test pooled embedding's backward on a single GPU with different ["use_index_dedup", "dim", "batch_size", "multi_hot_sizes"]
 CUDA_VISIBLE_DEVICES=0 torchrun \
   --nnodes 1 \
   --nproc_per_node 1 \

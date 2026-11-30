@@ -3181,9 +3181,8 @@ PYTHONPATH=${PYTHONPATH}:$(realpath ../) torchrun --nproc_per_node 8 -m pytest -
 ```
 
 **The existing tests on the dist.** `test/unit_test.sh`'s `hier_fwd_bwd`
-and `hier_load_dump` groups run eight files of DynamicEmb's existing tests
-again on the hierarchical dist, with their configurations unchanged:
-`test_sequence_embedding.sh`, `test_twin_module.sh`,
+and `hier_load_dump` groups rerun nine existing DynamicEmb test scripts on the hierarchical dist, including
+`test_sequence_embedding.sh`, `test_pooled_embedding.sh`, `test_twin_module.sh`,
 `erase_async/test_erase_async.sh`, `per_key_score/test_per_key_score.sh` and
 `test_lfu_scores.sh` of the `fwd_bwd` group in `hier_fwd_bwd`, and
 `admission/test_embedding_admission.sh`, `test_embedding_dump_load.sh` and
@@ -3198,11 +3197,10 @@ DYNAMICEMB_TEST_OUTPUT_DIST=hierarchical PYHKV_DEBUG_STRICT=1 bash test/unit_tes
 ```
 
 The tests read the switch through `test/unit_tests/hier_switch.py`, where
-they make the options of the tables of a sharded `EmbeddingCollection`.
+they make the options of the tables of a sharded embedding collection.
 Unset, empty or `torchrec`, it changes nothing. Set to `hierarchical`, it
 gives the tables of each collection `output_dist_capacity`
-(`DYNAMICEMB_TEST_OUTPUT_DIST_CAPACITY`, else `1 << 17`, twice the most keys
-a call of these tests has). It also gives them `output_dist="hierarchical"`
+(`DYNAMICEMB_TEST_OUTPUT_DIST_CAPACITY`, else `1 << 17`). It also gives them `output_dist="hierarchical"`
 when the dist serves the collection's row-wise sharding (more than one rank,
 DynamicEmb tables alone, rows of a multiple of 16 bytes, no `"continuous"`
 table and no score per key), and `"auto"` otherwise, which must take
@@ -3220,8 +3218,8 @@ TorchRec's dists (section 6). For a pass to mean something:
 * at the end of each test, `release()` quiesces the ops of the models given
   `"hierarchical"`, in the same order on every rank (section 4.6).
 
-On one node, 210 runs or cases take the dist: in `test_sequence_embedding.sh`,
-the run of two collections and the run with `--dynamicemb_num=4`; at 8 GPUs,
+The single-node sequence runs include the following cases. In `test_sequence_embedding.sh`,
+the two-collection run and the run with `--dynamicemb_num=4` take the dist. Other runs include, at 8 GPUs,
 the 24 sequence cases of `test_twin_module.py`, the 28 launches of
 `test_lfu_scores.sh`, the 34 cases of `test_embedding_admission.py`, the 108
 launches of `test_embedding_dump_load.sh` and 8 sequence tests of
@@ -3234,7 +3232,10 @@ TorchRec tables in the sharding (the default `--dynamicemb_num=2` of
 `test_sequence_embedding_fw.py`, and the incremental-dump cases that mix them
 with DynamicEmb tables); rows of 516 bytes (`--embedding_dim 129`); and a
 score per key (`per_key_score/`, and six models of
-`test_erase_distributed.py`). Pooled coverage is in `test/unit_tests/test_hier_pooling.py`.
+`test_erase_distributed.py`). For embedding bags, the pooled forward, twin-model training,
+and incremental-dump suites exercise hierarchical pooling for eligible row-wise
+collections with index deduplication. The dedicated
+`test/unit_tests/test_hier_pooling.py` compares all three communication paths.
 
 The node's part of a call has hooks of its own in `testing.cu`:
 
