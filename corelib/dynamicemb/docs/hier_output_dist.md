@@ -3232,9 +3232,12 @@ TorchRec tables in the sharding (the default `--dynamicemb_num=2` of
 `test_sequence_embedding_fw.py`, and the incremental-dump cases that mix them
 with DynamicEmb tables); rows of 516 bytes (`--embedding_dim 129`); and a
 score per key (`per_key_score/`, and six models of
-`test_erase_distributed.py`). For embedding bags, the pooled forward, twin-model training,
-and incremental-dump suites exercise hierarchical pooling for eligible row-wise
-collections with index deduplication. The dedicated
+`test_erase_distributed.py`). For embedding bags, the forward/backward group exercises pooled
+forward passes, twin-model training, LFU scores, and key erasure. The load/dump
+group covers admission, checkpoint roundtrips, and incremental dumps with
+pooled collections. Eligible training cases assert that they used hierarchical
+row exchange. The per-key score test verifies that owner pooling preserves
+scores when the hierarchical path falls back. The dedicated
 `test/unit_tests/test_hier_pooling.py` compares all three communication paths.
 
 The node's part of a call has hooks of its own in `testing.cu`:
