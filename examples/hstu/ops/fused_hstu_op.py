@@ -203,6 +203,7 @@ class FusedHSTULayerFunction(torch.autograd.Function):
         ]
         ctx.split_arg_list = _split_arg_list
         addmm_silu_fwd = _get_addmm_silu_fwd_impl(input.device)
+        num_tokens = input.size(0)
 
         def _projection_fwd(
             projection,
@@ -226,13 +227,17 @@ class FusedHSTULayerFunction(torch.autograd.Function):
                     x,
                     w,
                     y,
+                    num_tokens=num_tokens,
                     record_backward=record_projection_backward,
                 )
                 activation = F.silu(z) if silu else None
             if gradient_graph is None:
                 if recompute_input:
                     clear_tensor_data(x, clear_storage=True)
-                gradient_graph = (None, None if recompute_input else x, w)
+                    x = None
+                elif x.size(0) != num_tokens:
+                    x = x[:num_tokens]
+                gradient_graph = (None, x, w)
             for key, tensor in zip(("te_output", "input", "weight"), gradient_graph):
                 saved_tensor_map[f"{name}_{key}"] = tensor
             return z, activation
@@ -252,6 +257,7 @@ class FusedHSTULayerFunction(torch.autograd.Function):
                 weight=ln_weight,
                 bias=ln_bias,
                 eps=ln_eps,
+                row_alignment=16 if up_projection is not None else 1,
             )
 
             saved_tensor_map.update(
@@ -510,6 +516,7 @@ class FusedHSTULayerFunction(torch.autograd.Function):
                 training=training,
                 concat_ux=False,
                 seed=dropout_seed,
+                row_alignment=16 if down_projection is not None else 1,
             )
 
             ctx.dropout_seed = ret_seed

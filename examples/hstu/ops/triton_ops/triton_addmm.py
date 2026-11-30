@@ -298,7 +298,7 @@ def triton_addmm_silu_bwd(
         dy = dz
     if projection_output is not None:
         dx, dw = torch.autograd.grad(projection_output, (x, w), dz)
-        return dx, dw, dy
+        return dx[: dz.size(0)], dw, dy
     if wgrad_stream is not None:
         wgrad_event.record(torch.cuda.current_stream())
         # wait for dz and x to be ready
