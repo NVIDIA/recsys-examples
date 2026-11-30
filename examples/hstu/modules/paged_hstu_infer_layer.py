@@ -23,7 +23,7 @@ import torch
 import torch.nn.functional as F
 from configs import InferenceHSTUConfig
 from hstu import hstu_attn_varlen_func
-from modules.hstu_attention import prepare_hopper_fp8_attention_metadata
+from modules.hstu_attention import prepare_fp8_attention_metadata_cc90
 from modules.jagged_data import JaggedData
 from ops.pt_ops.te_addmm import build_projection
 from ops.pt_ops.torch_addmm import torch_addmm_silu_fwd
@@ -94,10 +94,12 @@ class PagedHSTUInferLayer(torch.nn.Module):
         device = torch.cuda.current_device()
         sm = torch.cuda.get_device_capability(device)[0]
         if self._attention_quant_mode != -1 and sm != 9:
-            raise ValueError("FP8 HSTU attention inference requires Hopper")
+            raise ValueError(
+                "FP8 HSTU attention inference only supported for Hopper for now"
+            )
         if self._attention_quant_mode != -1 and config.head_dim not in (64, 128, 256):
             raise ValueError(
-                "Hopper FP8 HSTU attention requires head_dim 64, 128, or 256"
+                "[FBGEMM]: Hopper FP8 HSTU attention requires head_dim 64, 128, or 256"
             )
         # linear_uvqk
         self._linear_uvqk = torch.nn.Linear(
@@ -202,7 +204,9 @@ class PagedHSTUInferLayer(torch.nn.Module):
     def uvqk_addmm_impl(self, input_data, num_tokens):
         if self._up_projection is not None:
             output_data, _ = self._up_projection(
-                input_data, self._linear_uvqk.weight.T, self._linear_uvqk.bias
+                input_data,
+                self._linear_uvqk.weight.T,
+                self._linear_uvqk.bias,
             )
             silu_output_data = F.silu(output_data)
         elif not self._export_mode and num_tokens >= 2048:  # fusion impl
@@ -242,7 +246,9 @@ class PagedHSTUInferLayer(torch.nn.Module):
     def proj_addmm_impl(self, input_data, residual, num_tokens):
         if self._down_projection is not None:
             output_data, _ = self._down_projection(
-                input_data, self._linear_proj.weight.T, residual
+                input_data,
+                self._linear_proj.weight.T,
+                residual,
             )
         elif residual is None:
             output_data = self._linear_proj(input_data)
@@ -263,7 +269,13 @@ class PagedHSTUInferLayer(torch.nn.Module):
 
     def proj_addmm_inplace_impl(self, input_data, residual, output_data, num_tokens):
         if self._down_projection is not None or residual is None:
-            output_data.copy_(self.proj_addmm_impl(input_data, residual, num_tokens))
+            output_data.copy_(
+                self.proj_addmm_impl(
+                    input_data,
+                    residual,
+                    num_tokens,
+                )
+            )
         elif num_tokens >= 1024:  # fusion impl
             self.addmm_silu_impl(
                 x=input_data,
@@ -320,33 +332,36 @@ class PagedHSTUInferLayer(torch.nn.Module):
         num_targets = jd.num_candidates[:batch_size]
         use_kvcache = kv_cache_metadata is not None
         if self._attention_quant_mode != -1 and use_kvcache:
-            raise ValueError("FP8 HSTU attention requires inference without a KV cache")
+            raise ValueError("HSTU attention does not yet support FP8 KV-cache")
         quant_mode = self._attention_quant_mode if num_tokens else -1
         if quant_mode != -1:
             if torch.cuda.is_current_stream_capturing():
                 raise ValueError(
                     "FP8 HSTU attention requires inference without CUDA graphs"
                 )
-            offsets, _, num_targets = prepare_hopper_fp8_attention_metadata(
-                quant_mode, offsets, None, num_targets
+            offsets, _, num_targets = prepare_fp8_attention_metadata_cc90(
+                quant_mode,
+                offsets,
+                None,
+                num_targets,
             )
 
         with torch.cuda.device(query.device) if quant_mode != -1 else nullcontext():
             return hstu_attn_varlen_func(
-                query,
-                key,
-                value,
-                offsets,
-                kv_cache_metadata.kv_seqlen_offsets[: batch_size + 1]
+                q=query,
+                k=key,
+                v=value,
+                cu_seqlens_q=offsets,
+                cu_seqlens_k=kv_cache_metadata.kv_seqlen_offsets[: batch_size + 1]
                 if use_kvcache
                 else offsets,
-                None,
-                None,  # seqused_q, seqused_k
-                max_seqlen,
-                max_seqlen,
-                scaling_seqlen,
-                None,  # num_contexts
-                num_targets,
+                seqused_q=None,
+                seqused_k=None,
+                max_seqlen_q=max_seqlen,
+                max_seqlen_k=max_seqlen,
+                scaling_seqlen=scaling_seqlen,
+                num_contexts=None,
+                num_targets=num_targets,
                 target_group_size=self._target_group_size,
                 window_size=(-1, 0),
                 alpha=self._alpha,
@@ -421,7 +436,9 @@ class PagedHSTUInferLayer(torch.nn.Module):
         kv_cache_metadata,
     ) -> JaggedData:
         if self._attention_quant_mode != -1 and kv_cache_metadata is not None:
-            raise ValueError("FP8 HSTU attention requires inference without a KV cache")
+            raise ValueError(
+                "[FBGEMM]: HSTU attention does not yet support FP8 KV-cache"
+            )
         normed_input = F.layer_norm(
             layer_input,
             normalized_shape=[self._embedding_dim],
