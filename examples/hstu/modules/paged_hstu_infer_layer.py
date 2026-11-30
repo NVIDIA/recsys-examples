@@ -114,7 +114,7 @@ class PagedHSTUInferLayer(torch.nn.Module):
         self._linear_uvqk_weight = self._linear_uvqk.weight.T.contiguous()
         self._up_projection = build_projection(
             config.up_projection_precision,
-            config.projection_scaling,
+            config.projection_scaling_mode,
             self._linear_uvqk.weight.T,
             bias=True,
             sm_major=sm,
@@ -163,7 +163,7 @@ class PagedHSTUInferLayer(torch.nn.Module):
         self._linear_proj_weight = self._linear_proj.weight.T.contiguous()
         self._down_projection = build_projection(
             config.down_projection_precision,
-            config.projection_scaling,
+            config.projection_scaling_mode,
             self._linear_proj.weight.T,
             bias=False,
             sm_major=sm,

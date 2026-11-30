@@ -422,7 +422,9 @@ class HSTUBlockInference(torch.nn.Module):
         ):
             if precision is None:
                 continue
-            recipe = get_projection_recipe(precision, self.config.projection_scaling)
+            recipe = get_projection_recipe(
+                precision, self.config.projection_scaling_mode
+            )
             if not recipe.supports_cuda_graph:
                 raise ValueError(
                     "CUDA graphs with FP8 HSTU projections require a recipe "
