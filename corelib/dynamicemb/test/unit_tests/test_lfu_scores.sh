@@ -314,3 +314,10 @@ for num_gpus in ${NUM_GPUS[@]}; do
     --use-index-dedup \
     --data-parallel-table || exit 1
 done
+
+# Duplicate keys in multi-hot bags must contribute their full LFU frequency
+# when the requester communicates just one row for each distinct key.
+torchrun --nnodes 1 --nproc_per_node 2 ./test/unit_tests/test_lfu_scores.py \
+  --pooled --use-index-dedup --num-embedding-collections 1 \
+  --num-embeddings 10000 --multi-hot-sizes 5 --embedding-dim 16 \
+  --optimizer-type sgd --batch-size 32 --num-iterations 10

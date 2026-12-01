@@ -341,17 +341,11 @@ def test_incremental_dump_api(
         )
 
     print("EmbeddingCollection:", ebc)
-    # Pooled collections ignore output_dist (hier_switch.py). The output is
-    # fp32 (the default).
-    output_dist_options = (
-        {}
-        if is_pooled
-        else hier_switch.options(
-            world_size=dist.get_world_size(),
-            row_bytes=4 * dim,
-            all_dynamicemb=all(use_dynamicembs),
-            score_strategies=score_strategies,
-        )
+    output_dist_options = hier_switch.options(
+        world_size=dist.get_world_size(),
+        row_bytes=4 * dim,
+        all_dynamicemb=all(use_dynamicembs),
+        score_strategies=score_strategies,
     )
     planner = get_planner(
         table_names,
@@ -365,7 +359,9 @@ def test_incremental_dump_api(
     )
 
     if is_pooled:
-        sharder = DynamicEmbeddingBagCollectionSharder(fused_params=optimizer_kwargs)
+        sharder = DynamicEmbeddingBagCollectionSharder(
+            fused_params=optimizer_kwargs, use_index_dedup=bool(output_dist_options)
+        )
     else:
         sharder = DynamicEmbeddingCollectionSharder(
             fused_params=optimizer_kwargs, use_index_dedup=False
