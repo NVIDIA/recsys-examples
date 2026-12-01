@@ -38,13 +38,25 @@ All rights reserved. # SPDX-License-Identifier: Apache-2.0
 //      the run's bucket, as many as the run has keys (at most the bucket's
 //      slots), into the run's own part of the lists: a bucket the batch has no
 //      key for is not read at all.
-//   5. The plain insert-and-evict kernel runs over the sorted words, so that the
-//      threads of a warp work on the same few buckets, with SortedRankedEvictor:
-//      a key that finds its bucket full takes the next victim of the list.
+//   5. The keys are cut into chunks of at most kLanes keys of one bucket (a
+//      chunk starts at a run start, or kLanes keys after the previous chunk
+//      start in the run), and warp_insert_and_evict gives a warp each. The warp
+//      reads the bucket's digests once, into its registers, and checks the
+//      digest of each of its keys against them with all its lanes at once. The
+//      rest of the placement (the lock, a victim taken from the list, the
+//      overflow, the outputs) is done by place_key, one lane for each key.
 //
 // A key that needs a victim is one of the keys of its bucket, so the list has an
 // entry for it, and there is no scan to fall back to (see SortedRankedEvictor
 // for what a victim that changed, or none, means).
+//
+// Why a warp: a thread that probes for its key alone reads the bucket's 64
+// digest vectors one after the other, and the threads of a warp, with keys of
+// different buckets and different matches, run few at a time (4 of 32 on
+// average, in the profile of the thread-per-key kernel). The warp reads the 64
+// vectors with two loads per lane, once for all its keys. The shortcut needs a
+// full bucket (no free slot to claim: a key not found goes to eviction); for a
+// bucket with free slots each lane probes with insert_probe as before.
 //
 // Scope: that of ranked_victims.cuh (see use_ranked_victims), whose ranking it
 // uses.
@@ -96,11 +108,11 @@ struct StartsRun {
   }
 };
 
-// The run of every bucket that has one: where it starts and how many keys it
-// has. A bucket without a run is never asked about.
+// The run of every bucket that has one (and of the bucket past the last, the
+// keys that have none): where it starts and how many keys it has. A bucket
+// without a run is never asked about.
 __global__ void describe_runs(const uint64_t *__restrict__ sorted,
                               int index_bits, int64_t batch,
-                              uint64_t num_buckets,
                               const int *__restrict__ run_starts,
                               const int *__restrict__ num_runs,
                               int *__restrict__ bucket_start,
@@ -111,10 +123,8 @@ __global__ void describe_runs(const uint64_t *__restrict__ sorted,
   const int64_t begin = run_starts[run];
   const int64_t end = run + 1 < *num_runs ? run_starts[run + 1] : batch;
   const uint64_t bucket = sorted[begin] >> index_bits;
-  if (bucket < num_buckets) {
-    bucket_start[bucket] = static_cast<int>(begin);
-    bucket_keys[bucket] = static_cast<int>(end - begin);
-  }
+  bucket_start[bucket] = static_cast<int>(begin);
+  bucket_keys[bucket] = static_cast<int>(end - begin);
 }
 
 // One block per run: the victims of the run's bucket, one for each key of the
@@ -141,6 +151,182 @@ __global__ void __launch_bounds__(kThreads) rank_run_victims(
       table, bucket, pins,
       ranked_victims::VictimList{victim_slots + begin, victim_scores + begin},
       wanted);
+}
+
+constexpr int kLanes = 32;
+
+// Whether position e of the sorted words starts a chunk: the first key of its
+// run, or kLanes keys after the start of the previous chunk of the run.
+struct StartsChunk {
+  const uint64_t *sorted;
+  int index_bits;
+  const int *bucket_start; // of the run of each bucket
+  __device__ bool operator()(int64_t e) const {
+    const uint64_t bucket = sorted[e] >> index_bits;
+    return (e - bucket_start[bucket]) % kLanes == 0;
+  }
+};
+
+// For the keys of a full bucket, one in each lane (`count` lanes have one, the
+// first ones), the slot each is in, or -1 when it is not in the bucket; the
+// result is in the lane of the key. Called by all the lanes of a warp.
+//
+// A full bucket has no free slot and no reclaimed one, so a key is in the
+// bucket iff a slot has its digest and its key. The warp reads the bucket's 1024
+// digests, 16 for each of the two loads of a lane, and for each key compares
+// the digest with its own 32 and reads the keys of the slots that agree (a
+// digest is a byte: about 4 slots agree by chance in a bucket).
+template <typename Bucket>
+__device__ int find_keys_in_full_bucket(const Bucket &bucket,
+                                        typename Bucket::KeyType key,
+                                        int64_t hash, int count) {
+  using AtomicKey = typename Bucket::AtomicKey;
+  const unsigned all_lanes = 0xffffffffu;
+  const int lane = threadIdx.x & (kLanes - 1);
+  typename Bucket::Iterator first_slot = 0;
+  const auto *vectors =
+      reinterpret_cast<const typename Bucket::DigestBuffer *>(
+          bucket.digests(first_slot));
+  const auto low = vectors[lane];             // slots lane * 16 .. + 15
+  const auto high = vectors[lane + kLanes];   // slots 512 + lane * 16 .. + 15
+  const uint32_t words[8] = {low.x,  low.y,  low.z,  low.w,
+                             high.x, high.y, high.z, high.w};
+
+  int mine = -1;
+  for (int j = 0; j < count; ++j) {
+    const auto key_j = __shfl_sync(all_lanes, key, j);
+    const auto hash_j = __shfl_sync(all_lanes, hash, j);
+    const uint32_t target =
+        Bucket::digest_to_vector(Bucket::hashcode_to_digest(hash_j));
+    int found = -1;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      int agree = Bucket::VectorComparator::compare(words[w], target);
+      int byte;
+      while (found < 0 &&
+             (byte = Bucket::VectorComparator::equal_index(agree)) >= 0) {
+        const int slot = (w / 4) * 512 + lane * 16 + (w % 4) * 4 + byte;
+        const auto in_slot = reinterpret_cast<AtomicKey *>(bucket.keys(slot))
+                                 ->load(cuda::std::memory_order_relaxed);
+        if (in_slot == key_j)
+          found = slot;
+      }
+    }
+    const unsigned hits = __ballot_sync(all_lanes, found >= 0);
+    const int slot = __shfl_sync(all_lanes, found, hits ? __ffs(hits) - 1 : 0);
+    if (lane == j)
+      mine = hits ? slot : -1;
+  }
+  return mine;
+}
+
+// One warp for each chunk of at most kLanes keys of one bucket.
+template <typename Table, typename KernelTraits>
+__global__ void __launch_bounds__(kThreads) warp_insert_and_evict(
+    Table table, int64_t const *__restrict__ table_bucket_offsets,
+    int *__restrict__ bucket_sizes,
+    typename Table::KeyType const *__restrict__ input_keys,
+    int64_t const *__restrict__ table_ids,
+    InsertResult *__restrict__ insert_results, IndexType *__restrict__ indices,
+    ScoreType *__restrict__ score_input, int64_t *__restrict__ score_output,
+    typename Table::KeyType **__restrict__ table_key_slots,
+    CounterType *evicted_counter,
+    typename Table::KeyType *__restrict__ evicted_keys,
+    int64_t *__restrict__ evicted_scores,
+    IndexType *__restrict__ evicted_indices,
+    int64_t *__restrict__ evicted_table_ids, int32_t *__restrict__ counter,
+    Table ovf_table, int *__restrict__ ovf_bucket_sizes,
+    int32_t *__restrict__ ovf_counter,
+    int64_t const *__restrict__ ovf_output_offsets, int64_t *refused,
+    ranked_victims::SortedRankedEvictor evictor,
+    const uint64_t *__restrict__ sorted, int index_bits,
+    const int *__restrict__ chunk_starts, const int *__restrict__ num_chunks) {
+  static_assert(KernelTraits::ThreadBlockDim == kThreads);
+  using Bucket = typename Table::BucketType;
+  using KeyType = typename Table::KeyType;
+  using Evictor = ranked_victims::SortedRankedEvictor;
+  static constexpr int BufferDim = KernelTraits::NumScorePerThread;
+  const unsigned all_lanes = 0xffffffffu;
+
+  const int64_t warp =
+      (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) / kLanes;
+  const int lane = threadIdx.x & (kLanes - 1);
+  if (warp >= *num_chunks)
+    return; // the same for all the lanes of the warp
+
+  const int64_t begin = chunk_starts[warp];
+  const uint64_t bucket_id = sorted[begin] >> index_bits;
+  const int64_t run_end =
+      evictor.bucket_start[bucket_id] + evictor.bucket_keys[bucket_id];
+  const int count = static_cast<int>(
+      begin + kLanes < run_end ? kLanes : run_end - begin);
+  const bool mine = lane < count;
+  const int64_t i =
+      mine ? static_cast<int64_t>(sorted[begin + lane] &
+                                  ((uint64_t{1} << index_bits) - 1))
+           : 0;
+
+  __shared__ ScoreType sm_scores[kThreads * BufferDim];
+
+  // The shortcut: the bucket is full, and its digests can be read as vectors.
+  // The lanes have to agree on it, and the size changes under other streams.
+  bool full = false;
+  if (bucket_id < table.num_buckets_) {
+    const int size = __shfl_sync(
+        all_lanes, lane == 0 ? bucket_sizes[bucket_id] : 0, 0);
+    typename Bucket::Iterator first_slot = 0;
+    full = size == table.bucket_capacity() && table.bucket_capacity() == 1024 &&
+           (reinterpret_cast<uintptr_t>(
+                table[bucket_id].digests(first_slot)) & 15) == 0;
+  }
+
+  ProbeOutcome<Bucket> probed;
+  KeyType key = KeyType();
+  int64_t hash = 0;
+  if (mine) {
+    key = input_keys[i];
+    hash = Table::hash(key);
+  }
+  if (full) {
+    Bucket bucket = table[bucket_id];
+    const int slot = find_keys_in_full_bucket(bucket, key, hash, count);
+    // As insert_probe: a key in the bucket is locked in its slot (Assign); a
+    // key that is not goes to eviction (Init).
+    probed.result = InsertResult::Init;
+    probed.iter = hash % bucket.capacity();
+    if (mine && slot >= 0) {
+      typename Bucket::Iterator in_slot = slot;
+      KeyType expected = key;
+      if (bucket.try_lock(in_slot, expected)) {
+        probed.result = InsertResult::Assign;
+        probed.iter = in_slot;
+      }
+    }
+  }
+
+  PlacedKey<Table> placed;
+  placed.evicted = false;
+  if (mine) {
+    placed = place_key<Table, KernelTraits, Evictor>(
+        i, table, table_bucket_offsets, bucket_sizes, input_keys, table_ids,
+        score_input, counter, ovf_table, ovf_bucket_sizes, ovf_counter,
+        ovf_output_offsets, /*cur_ts=*/0, sm_scores, evictor,
+        full ? &probed : nullptr);
+    store_placed<Table, KernelTraits>(i, placed, insert_results, indices,
+                                      score_output, table_key_slots, refused);
+  }
+
+  // The evictions of the warp get consecutive places in the output.
+  const unsigned evicted = __ballot_sync(all_lanes, placed.evicted);
+  CounterType first_out = 0;
+  if (lane == 0 && evicted)
+    first_out = atomicAdd(evicted_counter,
+                          static_cast<CounterType>(__popc(evicted)));
+  first_out = __shfl_sync(all_lanes, first_out, 0);
+  if (placed.evicted)
+    store_evicted<Table>(first_out + __popc(evicted & ((1u << lane) - 1)),
+                         placed, table_ids[i], evicted_keys, evicted_scores,
+                         evicted_indices, evicted_table_ids);
 }
 
 // Whether the keys can be packed with their bucket into one word.

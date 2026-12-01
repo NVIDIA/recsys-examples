@@ -527,10 +527,19 @@ template <typename Table> struct PlacedKey {
   IndexType evict_index; // the victim's slot, or -(i + 1) for Busy
 };
 
+// What a probe of the key's bucket found, when it was done by other means than
+// insert_probe (a warp probing for all its keys at once): what insert_probe
+// would have returned, and the slot it stopped at.
+template <typename Bucket> struct ProbeOutcome {
+  InsertResult result;
+  typename Bucket::Iterator iter;
+};
+
 // Places the key i: finds it, or a free slot, or evicts a victim in its bucket
 // (chosen by `evictor`), or falls back to the table's overflow area. This is
 // the part of insert_and_evict_body that does not depend on how the keys are
-// distributed over the threads of the launch.
+// distributed over the threads of the launch. `probed`, if given, is the result
+// of the probe of the key's bucket, which is then not done again.
 template <typename Table, typename KernelTraits, typename Evictor>
 __device__ __forceinline__ PlacedKey<Table> place_key(
     int64_t i, Table &table, int64_t const *__restrict__ table_bucket_offsets,
@@ -540,7 +549,8 @@ __device__ __forceinline__ PlacedKey<Table> place_key(
     int32_t *__restrict__ counter, Table &ovf_table,
     int *__restrict__ ovf_bucket_sizes, int32_t *__restrict__ ovf_counter,
     int64_t const *__restrict__ ovf_output_offsets, uint64_t cur_ts,
-    ScoreType *sm_scores, const Evictor &evictor) {
+    ScoreType *sm_scores, const Evictor &evictor,
+    const ProbeOutcome<typename Table::BucketType> *probed = nullptr) {
 
   using KeyType = typename Table::KeyType;
   using Bucket = typename Table::BucketType;
@@ -576,8 +586,13 @@ __device__ __forceinline__ PlacedKey<Table> place_key(
 
   if (table_cap > 0) {
     iter = Iter(hashcode % table.bucket_capacity());
-    insert_probe<ProbingGroupSize>(bucket, key, bucket_sizes, bucket_id, iter,
-                                   &iter, &result);
+    if (probed) {
+      result = probed->result;
+      iter = probed->iter;
+    } else {
+      insert_probe<ProbingGroupSize>(bucket, key, bucket_sizes, bucket_id, iter,
+                                     &iter, &result);
+    }
 
     {
       // Match update_counter_with_layout_kernel's global main-table index.
