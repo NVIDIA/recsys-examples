@@ -562,7 +562,7 @@ class RwSparseFeaturesDist(_RwSparseFeaturesDist):
             shard_capacity_per_feature=self._shard_capacity_tensor,
         )
 
-    def hier_setup(self, weighted: bool, index_dedup: Optional[bool]) -> bool:
+    def hier_setup(self, weighted: bool, index_dedup: bool) -> bool:
         """Whether the sharding takes its hierarchical dist; the first call
         builds it, collectively (``HierDist.setup``), with this input
         dist's rule of each feature. ``weighted``: the keys carry weights
@@ -639,7 +639,7 @@ class RwSparseFeaturesDist(_RwSparseFeaturesDist):
         )
 
 
-class RwPooledHierInputDist(RwSparseFeaturesDist):
+class RwRequesterPooledInputDist(RwSparseFeaturesDist):
     """Keep the bags on the requester and send table-unique keys to the owners."""
 
     def __init__(
@@ -648,20 +648,20 @@ class RwPooledHierInputDist(RwSparseFeaturesDist):
         table_offsets,
         frequency_counters,
         is_weighted,
-        row_inputs,
+        lookup_by_features,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
         self.register_buffer("_table_offsets", table_offsets, persistent=False)
         self._frequency_counters = frequency_counters
         self._is_weighted = is_weighted
-        self._row_inputs = row_inputs
+        self._lookup_by_features = lookup_by_features
 
     def forward(self, features):
         if not self.training or features.variable_stride_per_key():
             return super().forward(features)
         hierarchical = self.hier is not None and self.hier_setup(
-            self._frequency_counters, None
+            self._frequency_counters, True
         )
         keys, reverse, counts, lengths, offsets = deduplicate_features(
             features, self._table_offsets, self._frequency_counters, hierarchical
@@ -676,13 +676,15 @@ class RwPooledHierInputDist(RwSparseFeaturesDist):
         )
         weights = features.weights_or_none() if self._is_weighted else None
         if hierarchical:
-            context = PooledHierShardingContext(features, reverse, weights)
+            context = PooledHierShardingContext(
+                features, reverse, weights, self._lookup_by_features, self.hier
+            )
             return self.hier_forward(unique, features, reverse, context)
         # Keep the actual TorchRec awaitable (or fused-pipeline splits
         # metadata) so TorchRec fills in the sequence splits and recat.
         request = super().forward(unique)
         context = PooledSequenceShardingContext(
-            features, reverse, weights, self._row_inputs
+            features, reverse, weights, self._lookup_by_features
         )
         context.unbucketize_permute_tensor = self.unbucketize_permute_tensor
         request.local_pool_context = context

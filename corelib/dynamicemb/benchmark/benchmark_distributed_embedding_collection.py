@@ -86,7 +86,7 @@ from dynamicemb.shard import (
     quiesce,
 )
 from dynamicemb.shard.hier_output_dist import (
-    RwPooledHierEmbeddingDist,
+    RwRequesterPooledEmbeddingDist,
     RwSequenceHierEmbeddingDist,
 )
 from fbgemm_gpu.split_embedding_configs import SparseType
@@ -503,7 +503,7 @@ def _hier_dists(model) -> List:
         for module in model.modules()
         for output_dist in getattr(module, "_output_dists", []) or []
         if isinstance(
-            output_dist, (RwSequenceHierEmbeddingDist, RwPooledHierEmbeddingDist)
+            output_dist, (RwSequenceHierEmbeddingDist, RwRequesterPooledEmbeddingDist)
         )
         and output_dist._hier is not None
     ]
@@ -1206,7 +1206,7 @@ class HierTraffic:
         self.hier = None
         self.reset()
         output_dist = (
-            RwPooledHierEmbeddingDist if pooled else RwSequenceHierEmbeddingDist
+            RwRequesterPooledEmbeddingDist if pooled else RwSequenceHierEmbeddingDist
         )
         orig = output_dist.forward
         traffic = self

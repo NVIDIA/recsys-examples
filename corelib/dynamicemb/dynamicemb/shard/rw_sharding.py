@@ -72,10 +72,10 @@ from ..dynamicemb_config import (
 from ..score.kjt import get_scores
 from .hier_output_dist import (
     HierDist,
-    RwPooledHierEmbeddingDist,
+    RwRequesterPooledEmbeddingDist,
     RwSequenceHierEmbeddingDist,
 )
-from .input_dist import RwPooledHierInputDist, RwSparseFeaturesDist
+from .input_dist import RwRequesterPooledInputDist, RwSparseFeaturesDist
 
 
 def dist_type_per_feature(
@@ -378,7 +378,7 @@ class HierGroupedEmbeddingsLookup(GroupedEmbeddingsLookup):
 
 class _HierRowWiseSharding:
     def _init_customized_distributor(
-        self, sharding_infos: List[EmbeddingShardingInfo]
+        self, sharding_infos: List[EmbeddingShardingInfo], *, enable_hier: bool = True
     ) -> None:
         self._dist_type_per_feature: Dict[str, str] = dist_type_per_feature(
             sharding_infos
@@ -388,6 +388,8 @@ class _HierRowWiseSharding:
         ] = routing_params_per_feature(sharding_infos)
         self._per_key_score: bool = sharding_takes_scores(sharding_infos)
         self._hier: Optional[HierDist] = None
+        if not enable_hier:
+            return
         options = output_dist_options(sharding_infos)
         if (
             options is None
@@ -602,18 +604,17 @@ class GroupedPooledEmbeddingsLookup(_GroupedPooledEmbeddingsLookup):
             )
 
 
-class HierGroupedPooledEmbeddingsLookup(GroupedPooledEmbeddingsLookup):
+class RequesterPooledEmbeddingsLookup(GroupedPooledEmbeddingsLookup):
     """Use the same tables and optimizer for owner-row and owner-pooled calls."""
 
-    def __init__(self, hier, row_inputs, **kwargs):
+    def __init__(self, hier, lookup_by_features, **kwargs):
         # TorchRec's pooled lookup receives no requester frequency counters.
         # An LFU group still needs occurrence counts after the requester
         # deduplicates. An admission-only group counts each owner-unique key.
         for config in kwargs["grouped_configs"]:
             config.fused_params["admission_counts_occurrences"] = False
         super().__init__(**kwargs)
-        self._hier = hier
-        self._row_inputs = row_inputs
+        self._lookup_by_features = lookup_by_features
         if hier is not None:
             for module in self._emb_modules:
                 emb = module.emb_module
@@ -624,8 +625,8 @@ class HierGroupedPooledEmbeddingsLookup(GroupedPooledEmbeddingsLookup):
                 emb.output_alloc = hier.lookup_buffer
 
     def forward(self, features):
-        hierarchical = self._hier is not None and self._hier.owns(features)
-        if not hierarchical and features not in self._row_inputs:
+        lookup_rows = self._lookup_by_features.get(features)
+        if lookup_rows is None:
             return super().forward(features)
         groups = (
             [features]
@@ -642,10 +643,7 @@ class HierGroupedPooledEmbeddingsLookup(GroupedPooledEmbeddingsLookup):
             )
             for module, group in zip(self._emb_modules, groups)
         ]
-        if hierarchical:
-            return self._hier.lookup(features, lookups)
-        outputs = [lookup().reshape(-1) for lookup in lookups]
-        return outputs[0] if len(outputs) == 1 else torch.cat(outputs)
+        return lookup_rows(features, lookups)
 
 
 class RwPooledDynamicEmbeddingSharding(_HierRowWiseSharding, RwPooledEmbeddingSharding):
@@ -669,13 +667,9 @@ class RwPooledDynamicEmbeddingSharding(_HierRowWiseSharding, RwPooledEmbeddingSh
         )
 
         self._local_pooling = False
+        self._init_customized_distributor(sharding_infos, enable_hier=local_pooling)
         if not local_pooling:
-            self._dist_type_per_feature = dist_type_per_feature(sharding_infos)
-            self._routing_params_per_feature = routing_params_per_feature(sharding_infos)
-            self._per_key_score = sharding_takes_scores(sharding_infos)
-            self._hier = None
             return
-        self._init_customized_distributor(sharding_infos)
         dims = {info.embedding_config.embedding_dim for info in sharding_infos}
         self._local_pooling = (
             len(dims) == 1
@@ -697,8 +691,7 @@ class RwPooledDynamicEmbeddingSharding(_HierRowWiseSharding, RwPooledEmbeddingSh
             self._hier = None
             return
         self._dim = next(iter(dims))
-        self._row_inputs = weakref.WeakSet()
-        self._local_qcomm_codecs = qcomm_codecs_registry
+        self._lookup_by_features = weakref.WeakKeyDictionary()
 
         options = [
             (info.fused_params or {}).get("dynamicemb_options")
@@ -721,7 +714,7 @@ class RwPooledDynamicEmbeddingSharding(_HierRowWiseSharding, RwPooledEmbeddingSh
         distributor = RwSparseFeaturesDist
         kwargs = {}
         if self._local_pooling:
-            distributor = RwPooledHierInputDist
+            distributor = RwRequesterPooledInputDist
             kwargs = dict(
                 table_offsets=torch.tensor(
                     [0, *accumulate(t.num_features() for t in self.embedding_tables())],
@@ -731,7 +724,7 @@ class RwPooledDynamicEmbeddingSharding(_HierRowWiseSharding, RwPooledEmbeddingSh
                 is_weighted=self._grouped_embedding_configs[0].is_weighted,
                 frequency_counters=self._frequency_counters,
                 hier=self._hier,
-                row_inputs=self._row_inputs,
+                lookup_by_features=self._lookup_by_features,
             )
         return distributor(
             pg=self._pg,
@@ -758,9 +751,9 @@ class RwPooledDynamicEmbeddingSharding(_HierRowWiseSharding, RwPooledEmbeddingSh
         feature_processor: Optional[BaseGroupedFeatureProcessor] = None,
     ) -> BaseEmbeddingLookup:
         if self._local_pooling:
-            return HierGroupedPooledEmbeddingsLookup(
+            return RequesterPooledEmbeddingsLookup(
                 self._hier,
-                self._row_inputs,
+                self._lookup_by_features,
                 grouped_configs=self._grouped_embedding_configs,
                 pg=self._pg,
                 device=device if device is not None else self._device,
@@ -782,6 +775,6 @@ class RwPooledDynamicEmbeddingSharding(_HierRowWiseSharding, RwPooledEmbeddingSh
             self._pg,
             self._get_num_features(),
             device if device is not None else self._device,
-            qcomm_codecs_registry=self._local_qcomm_codecs,
+            qcomm_codecs_registry=self.qcomm_codecs_registry,
         )
-        return RwPooledHierEmbeddingDist(self._hier, output, sequence, self._dim)
+        return RwRequesterPooledEmbeddingDist(self._hier, output, sequence, self._dim)

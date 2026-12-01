@@ -40,8 +40,8 @@ from torchrec.sparse.jagged_tensor import KeyedJaggedTensor
 
 from ..dynamicemb_config import DynamicEmbKernel
 from ..score.kjt import without_scores
-from .hier_output_dist import PooledSequenceShardingContext
-from .input_dist import HierStartAwaitable, RwPooledHierInputDist
+from .hier_output_dist import RequesterPoolingContext
+from .input_dist import HierStartAwaitable, RwRequesterPooledInputDist
 from .per_key_score import collect_per_key_score, require_scores
 from .rw_sharding import RwPooledDynamicEmbeddingSharding
 from .twrw_sharding import TwRwPooledDynamicEmbeddingSharding
@@ -132,6 +132,12 @@ class ShardedDynamicEmbeddingBagCollection(ShardedEmbeddingBagCollection):
         """
         sharding_type = sharding_infos[0].param_sharding.sharding_type
 
+        if cls.local_pooling and sharding_type != ShardingType.ROW_WISE.value:
+            warnings.warn(
+                "use_index_dedup=True only supports row-wise sharding. "
+                f"Tables with {sharding_type} sharding use owner pooling.",
+                stacklevel=2,
+            )
         if sharding_type == ShardingType.ROW_WISE.value:
             return RwPooledDynamicEmbeddingSharding(
                 local_pooling=cls.local_pooling,
@@ -265,7 +271,7 @@ class ShardedLocalDynamicEmbeddingBagCollection(ShardedDynamicEmbeddingBagCollec
         # TorchRec keeps these lazy distributors in a plain list. A later
         # eval()/train() must select the path for this batch as well.
         for distributor in self._input_dists:
-            if isinstance(distributor, RwPooledHierInputDist):
+            if isinstance(distributor, RwRequesterPooledInputDist):
                 distributor.training = self.training
         pending = super()._distribute_bags(ctx, features)
         # EBC creates each context after calling that sharding's input dist.
@@ -283,7 +289,7 @@ class ShardedLocalDynamicEmbeddingBagCollection(ShardedDynamicEmbeddingBagCollec
         for input_dist in self._input_dists:
             input_dist.training = self.training
         self._direct_hier_input = len(self._input_dists) == 1 and isinstance(
-            self._input_dists[0], RwPooledHierInputDist
+            self._input_dists[0], RwRequesterPooledInputDist
         )
         if self._direct_hier_input:
             # Leave TorchRec in charge of remapping shared input features
@@ -300,17 +306,17 @@ class ShardedLocalDynamicEmbeddingBagCollection(ShardedDynamicEmbeddingBagCollec
                     )
 
     @staticmethod
-    def _prepare_sequence_lookup(ctx, inputs):
-        # The TorchRec sequence output dist needs lengths after the KJT
-        # all-to-all, available here on both the training and pipeline APIs.
+    def _prepare_requester_lookup(ctx, inputs):
+        # Bind the distributed keys to their transport before either compute API
+        # passes them to the shared lookup module.
         for sharding_ctx, features in zip(ctx.sharding_contexts, inputs):
-            if isinstance(sharding_ctx, PooledSequenceShardingContext):
+            if isinstance(sharding_ctx, RequesterPoolingContext):
                 sharding_ctx.prepare_lookup(features)
 
     def compute(self, ctx, dist_input):
-        self._prepare_sequence_lookup(ctx, dist_input)
+        self._prepare_requester_lookup(ctx, dist_input)
         return super().compute(ctx, dist_input)
 
     def compute_and_output_dist(self, ctx, input):
-        self._prepare_sequence_lookup(ctx, input)
+        self._prepare_requester_lookup(ctx, input)
         return super().compute_and_output_dist(ctx, input)
