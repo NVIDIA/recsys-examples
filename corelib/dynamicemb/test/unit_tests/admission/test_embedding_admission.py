@@ -327,6 +327,7 @@ def validate_non_admitted_embedding_values(
     output: torch.Tensor,
     expected_value: float,
     iteration: int,
+    bag_lengths: Optional[torch.Tensor] = None,
 ):
     """
     Validate the embedding values a rejected key is looked up with.
@@ -338,11 +339,14 @@ def validate_non_admitted_embedding_values(
     wrote them.
 
     Args:
-        output: Forward output, one row per looked-up key.
+        output: Forward output, one row per key or pooled bag.
         expected_value: The constant the owning initializer writes.
         iteration: Iteration index, for the failure message.
+        bag_lengths: Feature-major bag lengths for SUM-pooled output.
     """
     expected = torch.full_like(output, expected_value)
+    if bag_lengths is not None:
+        expected *= bag_lengths.reshape(-1, 1)
     if torch.allclose(output, expected, rtol=0, atol=1e-6):
         return
 
@@ -351,7 +355,7 @@ def validate_non_admitted_embedding_values(
     sample = output[mismatched][:8].tolist()
     raise AssertionError(
         f"Iteration {iteration}: {num_mismatched} of {output.numel()} values "
-        f"of rejected keys are not {expected_value} "
+        f"do not match the initializer {expected_value} after lookup "
         f"(range [{float(output.min())}, {float(output.max())}], "
         f"first mismatches {sample})"
     )
@@ -437,7 +441,11 @@ def validate_non_admitted_embedding_values(
     default="int64",
     help="dtype of the KJT keys.",
 )
+@click.option(
+    "--pooled", "is_pooled", is_flag=True, help="Use SUM-pooled embedding bags."
+)
 def test_admission_strategy_validation(
+    is_pooled: bool,
     num_embedding_collections: int,
     num_embeddings: str,
     multi_hot_sizes: str,
@@ -536,6 +544,7 @@ def test_admission_strategy_validation(
         ),  # Use timestamp for admission
         dist_type=dist_type,
         use_index_dedup=use_index_dedup,
+        is_pooled=is_pooled,
         caching=caching,
         cache_capacity_ratio=cache_capacity_ratio if caching else 0.1,
         admit_strategy=admission_strategy,  # Pass admission strategy
@@ -582,7 +591,10 @@ def test_admission_strategy_validation(
         torch.cuda.synchronize()
         if expect_all_rejected:
             validate_non_admitted_embedding_values(
-                ret, expected_non_admitted_value, iteration
+                ret,
+                expected_non_admitted_value,
+                iteration,
+                bag_lengths=kjt.lengths() if is_pooled else None,
             )
         loss = ret.sum() * dist.get_world_size()
         loss.backward()
@@ -611,10 +623,7 @@ def test_admission_strategy_validation(
                     f"Table {table_name}: {len(keys)} keys admitted under "
                     f"threshold={threshold}, expected none"
                 )
-        print(
-            f"✓ No key admitted; every looked-up value was "
-            f"{expected_non_admitted_value}"
-        )
+        print(f"✓ Rejected-key outputs match initializer {expected_non_admitted_value}")
 
     hier_switch.release()
     print(f"\n✓ Admission strategy test passed!")
@@ -776,6 +785,23 @@ def _build_cases():
             "optimizer_type": "sgd",
             "score_strategy": "timestamp",
             "empty_rank_iteration": 1,
+        },
+    }
+
+    # Keep the full per-key admission and frequency checks for pooled bags,
+    # including the sum of rejected rows when every key misses the threshold.
+    cases["pooled-admitted-score"] = {
+        "gpus": (2,),
+        "options": {**_FOUR_TABLES, "is_pooled": True, "score_strategy": "lfu"},
+    }
+    cases["pooled-reject-all"] = {
+        "gpus": (2,),
+        "options": {
+            **_FOUR_TABLES,
+            "is_pooled": True,
+            "threshold": 10**9,
+            "non_admitted_init_value": 0.5,
+            "expect_all_rejected": True,
         },
     }
 

@@ -78,7 +78,7 @@ bucketize by the same rule -- the supported `dist_type` values are:
 
 **Loading a checkpoint written under another `dist_type`.** A checkpoint records the `dist_type` it was dumped with. Between `roundrobin`, `hash_roundrobin` and `hash_bucket`, in any direction, a load is allowed even when the two differ: these rules all store the global key, so every rank reads every shard file and keeps the keys the table's own rule gives it, and shard 0 warns once per table. The keys then land in buckets the source never grouped them by, so a full bucket evicts: the migration may lose rows, once, where a bucket overflows. This includes `roundrobin` <-> `hash_roundrobin`, which earlier releases refused with a `ValueError`; a mistaken `dist_type` is now only a warning, and the load reads every shard file, which is slower for a large table. `continuous` is the exception: it stores shard-local ids that no other rule can re-partition, so a load across `continuous` raises `ValueError` in either direction. Load it into a table of the same `dist_type`. Dump a table at another shard count into a **new directory**: the files are named by the shard count (`..._world_size_<S>`), so a dump into a directory that still holds the files of an earlier one at another count leaves both sets, and the load refuses the table as corrupted.
 
-The hierarchical dist (`output_dist="hierarchical"`, see [Hierarchical sequence dist](#hierarchical-sequence-dist)) takes `roundrobin`, `hash_roundrobin` and `hash_bucket`; it refuses `continuous` (a `ValueError` under `"hierarchical"`, TorchRec's dists with a warning under `"auto"`). A `hash_bucket` table gives it its owner from the same global bucket: the op reads each feature's whole-table and shard capacities from the table's options, as the input distributor does.
+The hierarchical dist (`output_dist="hierarchical"`, see [Hierarchical dist](#hierarchical-dist)) takes `roundrobin`, `hash_roundrobin` and `hash_bucket`; it refuses `continuous` (a `ValueError` under `"hierarchical"`, TorchRec's dists with a warning under `"auto"`). A `hash_bucket` table gives it its owner from the same global bucket: the op reads each feature's whole-table and shard capacities from the table's options, as the input distributor does.
 
     ```python
     #How to import
@@ -238,6 +238,30 @@ With `use_index_dedup=True`, each rank deduplicates its indices per table before
 With `use_index_dedup=True` and an LFU score strategy or an admission strategy, each rank sends its deduplicated keys together with how often each one occurs (as the KJT weights), so that a table counts every occurrence.
 
 A training call on the hierarchical dist (`output_dist="hierarchical"` or `"auto"`) deduplicates the sharding's keys in the same way whatever `use_index_dedup` is, and its tables count the keys as on TorchRec's dists under the same flag: without it the keys carry the counts for LFU tables alone, and an admission strategy of a table that does not evict by LFU counts each key once per call. Tables that clip gradients need `use_index_dedup=True` there ([docs/hier_output_dist.md](./docs/hier_output_dist.md), sections 6 and 7.4).
+
+## Choosing communication for pooled embeddings
+
+For row-wise `EmbeddingBagCollection` training, the `use_index_dedup` flag on
+`DynamicEmbeddingBagCollectionSharder` selects which rows cross the network. `EmbeddingBagConfig.pooling` selects SUM or MEAN
+independently on each table.
+
+| `use_index_dedup` | Table option | Rows communicated |
+| --- | --- | --- |
+| `False` (default) | Any | The owners pool their contributions and TorchRec reduce-scatters the pooled rows. A configured `output_dist_capacity` produces a warning. |
+| `True` | `output_dist="torchrec"` (default) | The requester deduplicates keys per table. TorchRec exchanges unique rows and the requester pools its original bags. |
+| `True` | `output_dist="hierarchical"` and `output_dist_capacity` | The requester deduplicates keys per table. The hierarchical dist fetches unique rows and pools the original bags. |
+
+```python
+from dynamicemb.shard import (
+    DynamicEmbeddingBagCollectionSharder,
+    DynamicEmbeddingCollectionSharder,
+)
+
+sharder_type = (
+    DynamicEmbeddingBagCollectionSharder if pooled else DynamicEmbeddingCollectionSharder
+)
+sharder = sharder_type(fused_params=fused_params, use_index_dedup=use_index_dedup)
+```
 
 ## DynamicEmbCheckMode
 
@@ -537,10 +561,10 @@ Rules:
   `(NO_EVICTION, PRECISE_CUSTOMIZED)`. Not with `admit_strategy`. It is its own
   strategy, so it cannot be combined with LFU.
 - **Sharding.** Row-wise only (EC and EBC), on TorchRec's dists: the
-  [hierarchical sequence dist](#hierarchical-sequence-dist) carries no score, so
-  in an `EmbeddingCollection` `output_dist="hierarchical"` raises `ValueError`
+  [hierarchical dist](#hierarchical-dist) carries no score, so
+  `output_dist="hierarchical"` raises `ValueError`
   when the model is sharded (a one-rank sharding warns instead) and `"auto"`
-  takes TorchRec's dists; an `EmbeddingBagCollection` ignores `output_dist`. No
+  takes TorchRec's dists. No
   variable batch size per key
   (VBE). Tables with a host/hybrid storage tier (`HybridStorage`) are not
   supported yet. Neither is an `external_storage` that is the only
@@ -1864,9 +1888,17 @@ The switching between training and evaluation modes should be consistent with `n
 
 Due to limited resources, the dynamic embedding table does not pre allocate memory for all keys. If a key appears for the first time during training, it will be initialized immediately during the training process. Please see `initializer_args` and `eval_initializer_args` in `DynamicEmbTableOptions` for more information.
 
-## Hierarchical sequence dist
+<a id="hierarchical-sequence-dist"></a>
 
-`output_dist="hierarchical"` in `DynamicEmbTableOptions` replaces TorchRec's input and output dists of row-wise `EmbeddingCollection` shardings with DynamicEmb's hierarchical dist.
+## Hierarchical dist
+
+For a row-wise `EmbeddingCollection`, set
+`DynamicEmbTableOptions(output_dist="hierarchical", output_dist_capacity=...)`
+to use the hierarchical dist. A row-wise `EmbeddingBagCollection` uses those
+same table options with `DynamicEmbeddingBagCollectionSharder(use_index_dedup=True)`.
+See [Choosing communication for pooled embeddings](#choosing-communication-for-pooled-embeddings).
+Evaluation, mixed embedding dimensions, and variable-stride batches use
+TorchRec's pooled distribution.
 
 - Set `output_dist_capacity` from what the model's batches need: `hier_needs` and `hier_capacities` in `benchmark/benchmark_utils.py` count it.
 - Use tables of `dist_type` `roundrobin` (the default), `hash_roundrobin` or `hash_bucket`. With a `continuous` table, `"hierarchical"` raises `ValueError` at the first `input_dist()`, and `"auto"` takes TorchRec's dists ([docs/hier_output_dist.md](./docs/hier_output_dist.md), section 6).

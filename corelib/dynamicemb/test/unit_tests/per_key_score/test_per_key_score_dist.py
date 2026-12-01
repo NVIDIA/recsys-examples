@@ -86,6 +86,7 @@ from torchrec.sparse.jagged_tensor import KeyedJaggedTensor
 # test_embedding_dump_load is the fixture module the tests in unit_tests share,
 # so it stays a directory up and has to be put on the path from here.
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import hier_switch  # noqa: E402
 from test_embedding_dump_load import (  # noqa: E402
     create_model,
     get_optimizer_kwargs,
@@ -550,7 +551,7 @@ TABLE_NAMES = [f"t{i}" for i in range(NUM_TABLES)]
 FEATURE_NAMES = [f"f{i}" for i in range(NUM_TABLES)]
 
 
-def _build_ebc(device: torch.device):
+def _build_ebc(device: torch.device, output_dist_options):
     ebc = torchrec.EmbeddingBagCollection(
         device=torch.device("meta"),
         tables=[
@@ -576,6 +577,7 @@ def _build_ebc(device: torch.device):
                     mode=DynamicEmbInitializerMode.CONSTANT, value=1.0
                 ),
                 score_strategy=DynamicEmbScoreStrategy.PRECISE_CUSTOMIZED,
+                **output_dist_options,
             ),
         )
         for table in TABLE_NAMES
@@ -593,11 +595,12 @@ def _build_ebc(device: torch.device):
         debug=False,
     )
     sharder = DynamicEmbeddingBagCollectionSharder(
+        use_index_dedup=bool(output_dist_options),
         fused_params={
             "output_dtype": SparseType.FP32,
             "optimizer": EmbOptimType.EXACT_SGD,
             "learning_rate": 0.1,
-        }
+        },
     )
     plan = planner.collective_plan(ebc, [sharder], dist.GroupMember.WORLD)
     return DistributedModelParallel(
@@ -619,8 +622,14 @@ def _train_pooled(model, batch_seed: int, device: torch.device) -> None:
 
 def check_pooled_scores() -> None:
     device = torch.device(f"cuda:{torch.cuda.current_device()}")
-    model = _build_ebc(device)
     world_size = dist.get_world_size()
+    # Per-key scores require owner pooling even when requester dedup is enabled.
+    output_dist_options = hier_switch.options(
+        world_size=world_size,
+        row_bytes=4 * EMBEDDING_DIM,
+        score_strategies=[DynamicEmbScoreStrategy.PRECISE_CUSTOMIZED],
+    )
+    model = _build_ebc(device, output_dist_options)
 
     # A plain KeyedJaggedTensor is refused, not read as "no scores".
     values, lengths, _ = _batch(dist.get_rank(), 1, FEATURE_NAMES)
@@ -635,6 +644,7 @@ def check_pooled_scores() -> None:
         raise AssertionError("a plain KeyedJaggedTensor was accepted")
 
     _train_pooled(model, 1, device)
+    hier_switch.check_path(model, output_dist_options)
     expected = _expected_after(1, FEATURE_NAMES, [{} for _ in TABLE_NAMES], world_size)
     assert _table_scores(model, TABLE_NAMES) == expected
 

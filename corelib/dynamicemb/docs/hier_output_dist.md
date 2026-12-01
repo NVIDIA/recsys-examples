@@ -235,7 +235,7 @@ DynamicEmbTableOptions(
 DynamicEmbeddingCollectionSharder(...)  # use_index_dedup=True with gradient clipping
 ```
 
-It serves `ROW_WISE` sequence shardings (`EmbeddingCollection`) of
+It serves `ROW_WISE` sequence and pooled shardings of
 `"roundrobin"`, `"hash_roundrobin"` and `"hash_bucket"` tables (`dist_type`). With a
 `"continuous"` table, `"hierarchical"` raises `ValueError` at the first
 `input_dist()` and `"auto"` takes TorchRec's dists (section 6). A call on
@@ -245,8 +245,7 @@ sharder's `use_index_dedup` (section 7.4). Tables that clip gradients need
 `"continuous"` table (section 6). The op carries no score per key:
 with tables that take one (`score_strategy` `PRECISE_CUSTOMIZED`),
 `"hierarchical"` raises `ValueError` when the model is sharded and `"auto"`
-takes TorchRec's dists. Pooled
-shardings (`EmbeddingBagCollection`) ignore `output_dist`. All DynamicEmb
+takes TorchRec's dists. All DynamicEmb
 tables of one sharding must agree on `output_dist`, `output_dist_capacity`
 and `node_dedup`, whatever their `output_dist`; otherwise building the
 sharding raises `ValueError`. Tables without DynamicEmb options (plain
@@ -258,6 +257,30 @@ stays allocated. It runs in a plain training loop and under TorchRec's train
 pipelines; the loop orders its steps on its streams (sections 4.2 and 16).
 Section 5.2 shows how to choose the capacities. Call `quiesce(model)` on
 every rank before you drop a model (section 4.6).
+
+#### Pooled collections
+
+Use `DynamicEmbeddingBagCollectionSharder(use_index_dedup=True)` to deduplicate each
+requester's keys before communication and pool on the requester. Set
+`output_dist="torchrec"` to exchange unique rows with TorchRec's sequence
+all-to-all. Set `output_dist="hierarchical"` and a capacity on all tables
+of the sharding to fetch those rows over the hierarchical dist.
+With `use_index_dedup=False` (default), the sharder pools contributions on the owners
+and communicates pooled rows with reduce-scatter. It warns when given an
+`output_dist_capacity`.
+
+Set `EmbeddingBagConfig.pooling` on each table. SUM and MEAN can share a
+sharding, and weighted bags take the collection's per-sample FP32 weights.
+A supported training call fetches one row per requester-unique key into GPU
+memory. It sums the rows of each bag in FP32, writes zero for an empty bag,
+and returns the usual batch-major `KeyedTensor`. The backward maps each
+occurrence to its bag gradient and applies its weight while reducing by key.
+TorchRec's mean normalization uses the original bag lengths or weight sums.
+
+The window has a single row width. A sharding with mixed embedding dimensions
+uses TorchRec's pooled dists, as do eval calls and variable-stride batches.
+As in sequence training, all ranks must select the same path. Gradient
+clipping on a pooled sharding requires TorchRec's dists.
 
 ### 4.2 Requirements
 
@@ -3158,9 +3181,8 @@ PYTHONPATH=${PYTHONPATH}:$(realpath ../) torchrun --nproc_per_node 8 -m pytest -
 ```
 
 **The existing tests on the dist.** `test/unit_test.sh`'s `hier_fwd_bwd`
-and `hier_load_dump` groups run eight files of DynamicEmb's existing tests
-again on the hierarchical dist, with their configurations unchanged:
-`test_sequence_embedding.sh`, `test_twin_module.sh`,
+and `hier_load_dump` groups rerun nine existing DynamicEmb test scripts on the hierarchical dist, including
+`test_sequence_embedding.sh`, `test_pooled_embedding.sh`, `test_twin_module.sh`,
 `erase_async/test_erase_async.sh`, `per_key_score/test_per_key_score.sh` and
 `test_lfu_scores.sh` of the `fwd_bwd` group in `hier_fwd_bwd`, and
 `admission/test_embedding_admission.sh`, `test_embedding_dump_load.sh` and
@@ -3175,11 +3197,10 @@ DYNAMICEMB_TEST_OUTPUT_DIST=hierarchical PYHKV_DEBUG_STRICT=1 bash test/unit_tes
 ```
 
 The tests read the switch through `test/unit_tests/hier_switch.py`, where
-they make the options of the tables of a sharded `EmbeddingCollection`.
+they make the options of the tables of a sharded embedding collection.
 Unset, empty or `torchrec`, it changes nothing. Set to `hierarchical`, it
 gives the tables of each collection `output_dist_capacity`
-(`DYNAMICEMB_TEST_OUTPUT_DIST_CAPACITY`, else `1 << 17`, twice the most keys
-a call of these tests has). It also gives them `output_dist="hierarchical"`
+(`DYNAMICEMB_TEST_OUTPUT_DIST_CAPACITY`, else `1 << 17`). It also gives them `output_dist="hierarchical"`
 when the dist serves the collection's row-wise sharding (more than one rank,
 DynamicEmb tables alone, rows of a multiple of 16 bytes, no `"continuous"`
 table and no score per key), and `"auto"` otherwise, which must take
@@ -3197,8 +3218,8 @@ TorchRec's dists (section 6). For a pass to mean something:
 * at the end of each test, `release()` quiesces the ops of the models given
   `"hierarchical"`, in the same order on every rank (section 4.6).
 
-On one node, 210 runs or cases take the dist: in `test_sequence_embedding.sh`,
-the run of two collections and the run with `--dynamicemb_num=4`; at 8 GPUs,
+The single-node sequence runs include the following cases. In `test_sequence_embedding.sh`,
+the two-collection run and the run with `--dynamicemb_num=4` take the dist. Other runs include, at 8 GPUs,
 the 24 sequence cases of `test_twin_module.py`, the 28 launches of
 `test_lfu_scores.sh`, the 34 cases of `test_embedding_admission.py`, the 108
 launches of `test_embedding_dump_load.sh` and 8 sequence tests of
@@ -3211,7 +3232,13 @@ TorchRec tables in the sharding (the default `--dynamicemb_num=2` of
 `test_sequence_embedding_fw.py`, and the incremental-dump cases that mix them
 with DynamicEmb tables); rows of 516 bytes (`--embedding_dim 129`); and a
 score per key (`per_key_score/`, and six models of
-`test_erase_distributed.py`). Pooled collections ignore `output_dist`.
+`test_erase_distributed.py`). For embedding bags, the forward/backward group exercises pooled
+forward passes, twin-model training, LFU scores, and key erasure. The load/dump
+group covers admission, checkpoint roundtrips, and incremental dumps with
+pooled collections. Eligible training cases assert that they used hierarchical
+row exchange. The per-key score test verifies that owner pooling preserves
+scores when the hierarchical path falls back. The dedicated
+`test/unit_tests/test_hier_pooling.py` compares all three communication paths.
 
 The node's part of a call has hooks of its own in `testing.cu`:
 
@@ -3357,7 +3384,7 @@ on 1 and 3 CTAs, and the calls of the design's reference ports.
 
 ## 19. Limitations
 
-* **Scope**: row-wise sequence shardings of DynamicEmb tables, within the
+* **Scope**: row-wise sequence and pooled shardings of DynamicEmb tables, within the
   limits of section 4.2.
 * **The node is NCCL's LSA team** (sections 2 and 4.2), read once per group
   of ranks at the first `input_dist()`, with a short-lived NCCL

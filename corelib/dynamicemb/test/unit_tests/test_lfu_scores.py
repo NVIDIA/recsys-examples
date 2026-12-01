@@ -303,7 +303,11 @@ def validate_lfu_scores(
     default="int64",
     help="dtype of the KJT keys.",
 )
+@click.option(
+    "--pooled", "is_pooled", is_flag=True, help="Use SUM-pooled embedding bags."
+)
 def test_lfu_score_validation(
+    is_pooled: bool,
     num_embedding_collections: int,
     num_embeddings: str,
     multi_hot_sizes: str,
@@ -402,6 +406,7 @@ def test_lfu_score_validation(
         optimizer_kwargs=optimizer_kwargs,
         score_strategy=score_strategy,
         use_index_dedup=use_index_dedup,
+        is_pooled=is_pooled,
         caching=caching,
         cache_capacity_ratio=cache_capacity_ratio if caching else 0.1,
         global_hbm_budget_scale=global_hbm_budget_scale,

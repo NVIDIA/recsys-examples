@@ -321,6 +321,7 @@ class ConstructTwinModule:
 
         if isinstance(collection, EmbeddingBagCollection):
             sharder = DynamicEmbeddingBagCollectionSharder(
+                use_index_dedup=self._use_index_dedup,
                 qcomm_codecs_registry=qcomm_codecs_registry,
                 fused_params=fused_params,
             )
