@@ -67,16 +67,19 @@ def get_find_score_arg(
     score_input: Optional[torch.Tensor] = None,
     *,
     const_lookup: bool = False,
+    update_score: Optional[bool] = None,
 ) -> ScoreArg:
     """Build a ScoreArg for find/lookup operations.
 
-    When ``state.training`` is False (eval), returns CONST policy so that
-    existing scores in the hash table are never modified.
+    By default (``update_score=None``), follows ``state.training``: when False
+    (eval), returns CONST policy so that existing scores in the hash table are
+    never modified. Pass ``update_score=True`` to refresh cache-internal scores
+    on hits in standalone read-only eval mode without changing ``state.training``.
 
     When *const_lookup* is True (e.g. flush-time verification), always use the
-    same read-only CONST policy regardless of ``state.training``.
+    same read-only CONST policy regardless of ``state.training`` or ``update_score``.
 
-    When ``state.training`` is True:
+    When score updates are active:
       - LFU: ACCUMULATE with provided or default (ones) frequency.
       - LRU (GLOBAL_TIMER): no explicit value needed.
       - CUSTOMIZED / STEP: ASSIGN with ``state.score``; a CUSTOMIZED table that
@@ -93,7 +96,8 @@ def get_find_score_arg(
             name=state.score_policy.name, value=None, policy=ScorePolicy.CONST
         )
 
-    if const_lookup or not state.training:
+    should_update = state.training if update_score is None else update_score
+    if const_lookup or not should_update:
         return ScoreArg(
             name=state.score_policy.name, value=None, policy=ScorePolicy.CONST
         )

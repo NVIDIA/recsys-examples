@@ -605,6 +605,10 @@ __global__ void store_to_flat_table_kernel_vec4(
     if constexpr (NumRegions == 0) {
       int64_t copy_len = vdim < input_dim ? vdim : input_dim;
       copy_region_vec4(src_base, dst_base, copy_len);
+    } else if constexpr (NumRegions == 1) {
+      int64_t edim = table_emb_dims[table_id];
+      int64_t emb_copy = edim < input_dim ? edim : input_dim;
+      copy_region_vec4(src_base, dst_base, emb_copy);
     } else {
       int64_t edim = table_emb_dims[table_id];
       copy_region_vec4(src_base, dst_base, edim);
@@ -642,6 +646,11 @@ __global__ void store_to_flat_table_kernel(
     if constexpr (NumRegions == 0) {
       int64_t copy_len = vdim < input_dim ? vdim : input_dim;
       for (int64_t i = threadIdx.x; i < copy_len; i += blockDim.x)
+        dst_base[i] = src_base[i];
+    } else if constexpr (NumRegions == 1) {
+      int64_t edim = table_emb_dims[table_id];
+      int64_t emb_copy = edim < input_dim ? edim : input_dim;
+      for (int64_t i = threadIdx.x; i < emb_copy; i += blockDim.x)
         dst_base[i] = src_base[i];
     } else {
       int64_t edim = table_emb_dims[table_id];
@@ -830,6 +839,12 @@ void store_to_flat_table_contiguous(const FlatTablesView &view,
                                     at::Tensor indices, int64_t table_id,
                                     at::Tensor input) {
   store_to_flat_table_impl<0>(view, indices, nullptr, table_id, input);
+}
+
+void store_to_flat_table_emb(const FlatTablesView &view, at::Tensor indices,
+                             at::Tensor table_ids, at::Tensor input) {
+  store_to_flat_table_impl<1>(view, indices, get_pointer<int64_t>(table_ids),
+                              0, input);
 }
 
 void store_to_flat_table_value(const FlatTablesView &view, at::Tensor indices,
@@ -1054,6 +1069,11 @@ void bind_dyn_emb_op(py::module &m) {
         "Store to flat table: contiguous copy (NumRegions=0, single-table "
         "dump/load).",
         py::arg("view"), py::arg("indices"), py::arg("table_id"),
+        py::arg("input"));
+
+  m.def("store_to_flat_table_emb", &store_to_flat_table_emb,
+        "Store to flat table: emb-only copy (NumRegions=1, EMBEDDING mode).",
+        py::arg("view"), py::arg("indices"), py::arg("table_ids"),
         py::arg("input"));
 
   m.def("store_to_flat_table_value", &store_to_flat_table_value,
