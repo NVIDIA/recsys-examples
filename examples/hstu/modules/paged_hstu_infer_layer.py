@@ -25,7 +25,7 @@ from configs import InferenceHSTUConfig
 from hstu import hstu_attn_varlen_func
 from modules.hstu_attention import prepare_fp8_attention_metadata_cc90
 from modules.jagged_data import JaggedData
-from ops.pt_ops.te_addmm import build_projection
+from ops.pt_ops.fp8_projection import rowwise_fp8_projection
 from ops.pt_ops.torch_addmm import torch_addmm_silu_fwd
 from ops.triton_ops.triton_addmm import triton_addmm_silu_fwd
 from ops.triton_ops.triton_layer_norm import triton_weighted_layer_norm_fwd
@@ -83,6 +83,8 @@ class PagedHSTUInferLayer(torch.nn.Module):
         self._max_seqlen = config.max_seq_len
         self._export_mode = self._resolve_export_mode(config)
         self._attention_quant_mode = config.attention_quant_mode
+        self._up_projection_fp8 = config.up_projection_precision == "fp8"
+        self._down_projection_fp8 = config.down_projection_precision == "fp8"
 
         dtype = (
             torch.bfloat16
@@ -93,6 +95,8 @@ class PagedHSTUInferLayer(torch.nn.Module):
         )
         device = torch.cuda.current_device()
         sm = torch.cuda.get_device_capability(device)[0]
+        if (self._up_projection_fp8 or self._down_projection_fp8) and sm != 9:
+            raise ValueError("HSTU FP8 projections require CUDA compute capability 9.x")
         if self._attention_quant_mode != -1 and sm != 9:
             raise ValueError(
                 "FP8 HSTU attention inference only supported for Hopper for now"
@@ -114,13 +118,6 @@ class PagedHSTUInferLayer(torch.nn.Module):
             param.requires_grad = False
             param.copy_(torch.empty_like(param).uniform_(-0.5, 0.5))
         self._linear_uvqk_weight = self._linear_uvqk.weight.T.contiguous()
-        self._up_projection = build_projection(
-            config.up_projection_precision,
-            config.projection_scaling_mode,
-            self._linear_uvqk.weight.T,
-            bias=True,
-            sm_major=sm,
-        )
 
         # input norm
         if config.learnable_input_layernorm:
@@ -163,13 +160,6 @@ class PagedHSTUInferLayer(torch.nn.Module):
             param.requires_grad = False
             param.copy_(torch.randn_like(param))
         self._linear_proj_weight = self._linear_proj.weight.T.contiguous()
-        self._down_projection = build_projection(
-            config.down_projection_precision,
-            config.projection_scaling_mode,
-            self._linear_proj.weight.T,
-            bias=False,
-            sm_major=sm,
-        )
 
         # output buffer
         max_num_tokens = config.max_batch_size * config.max_seq_len
@@ -202,12 +192,11 @@ class PagedHSTUInferLayer(torch.nn.Module):
         return tensor[: batch_size + 1] if is_offsets else tensor[:batch_size]
 
     def uvqk_addmm_impl(self, input_data, num_tokens):
-        if self._up_projection is not None:
-            output_data, _ = self._up_projection(
+        if self._up_projection_fp8:
+            output_data = rowwise_fp8_projection(
                 input_data,
                 self._linear_uvqk.weight.T,
                 self._linear_uvqk.bias,
-                num_tokens=num_tokens,
             )
             silu_output_data = F.silu(output_data)
         elif not self._export_mode and num_tokens >= 2048:  # fusion impl
@@ -224,7 +213,7 @@ class PagedHSTUInferLayer(torch.nn.Module):
         return silu_output_data
 
     def uvqk_addmm_inplace_impl(self, input_data, silu_output_data, num_tokens):
-        if self._up_projection is not None:
+        if self._up_projection_fp8:
             silu_output_data.copy_(self.uvqk_addmm_impl(input_data, num_tokens))
         elif num_tokens >= 1024:  # fusion impl
             self.addmm_silu_impl(
@@ -245,12 +234,11 @@ class PagedHSTUInferLayer(torch.nn.Module):
             F.silu(silu_output_data, inplace=True)
 
     def proj_addmm_impl(self, input_data, residual, num_tokens):
-        if self._down_projection is not None:
-            output_data, _ = self._down_projection(
+        if self._down_projection_fp8:
+            output_data = rowwise_fp8_projection(
                 input_data,
                 self._linear_proj.weight.T,
                 residual,
-                num_tokens=num_tokens,
             )
         elif residual is None:
             output_data = self._linear_proj(input_data)
@@ -270,7 +258,7 @@ class PagedHSTUInferLayer(torch.nn.Module):
         return output_data
 
     def proj_addmm_inplace_impl(self, input_data, residual, output_data, num_tokens):
-        if self._down_projection is not None or residual is None:
+        if self._down_projection_fp8 or residual is None:
             output_data.copy_(
                 self.proj_addmm_impl(
                     input_data,
@@ -294,10 +282,7 @@ class PagedHSTUInferLayer(torch.nn.Module):
         return output_data
 
     def norm_mul_impl(self, jagged_attn_output, user, enable_fusion):
-        pad_output = (
-            self._down_projection is not None and jagged_attn_output.size(0) % 16 != 0
-        )
-        if not self._export_mode and (enable_fusion or pad_output):
+        if not self._export_mode and enable_fusion:  # fusion impl
             parallel_input, _, _, _, _, _ = triton_layer_norm_mul_dropout_fwd(
                 x=jagged_attn_output,
                 u=user,
@@ -306,10 +291,6 @@ class PagedHSTUInferLayer(torch.nn.Module):
                 eps=self._eps,
                 dropout_ratio=0.0,
                 training=False,
-                seed=None if enable_fusion else 0,
-                row_alignment=16 if pad_output else 1,
-                # Preserve the intermediate cast used by eager norm then multiply.
-                round_norm=not enable_fusion,
             )
         else:  # non fusion impl
             parallel_input = user * F.layer_norm(
@@ -333,6 +314,7 @@ class PagedHSTUInferLayer(torch.nn.Module):
         *,
         max_seqlen,
         scaling_seqlen,
+        target_group_size,
         kv_cache_metadata,
         kv_cache_table,
     ):
@@ -371,7 +353,7 @@ class PagedHSTUInferLayer(torch.nn.Module):
                 scaling_seqlen=scaling_seqlen,
                 num_contexts=None,
                 num_targets=num_targets,
-                target_group_size=self._target_group_size,
+                target_group_size=target_group_size,
                 window_size=(-1, 0),
                 alpha=self._alpha,
                 quant_mode=quant_mode,
@@ -448,24 +430,15 @@ class PagedHSTUInferLayer(torch.nn.Module):
             raise ValueError(
                 "[FBGEMM]: HSTU attention does not yet support FP8 KV-cache"
             )
-        if self._up_projection is not None or self._down_projection is not None:
+        if self._up_projection_fp8 or self._down_projection_fp8:
             layer_input = layer_input[:num_tokens]
-        if self._up_projection is not None and num_tokens % 16 != 0:
-            normed_input, _, _, _, _ = triton_weighted_layer_norm_fwd(
-                x=layer_input,
-                weight=self._input_layernorm_weight,
-                bias=self._input_layernorm_bias,
-                eps=self._eps,
-                row_alignment=16,
-            )
-        else:
-            normed_input = F.layer_norm(
-                layer_input,
-                normalized_shape=[self._embedding_dim],
-                weight=self._input_layernorm_weight,
-                bias=self._input_layernorm_bias,
-                eps=self._eps,
-            )
+        normed_input = F.layer_norm(
+            layer_input,
+            normalized_shape=[self._embedding_dim],
+            weight=self._input_layernorm_weight,
+            bias=self._input_layernorm_bias,
+            eps=self._eps,
+        )
 
         mixed_uvqk = self.uvqk_addmm_impl(normed_input, num_tokens)
         (user, value, query, key) = torch.split(
@@ -529,6 +502,9 @@ class PagedHSTUInferLayer(torch.nn.Module):
                 num_tokens,
                 max_seqlen=jd.max_seqlen,
                 scaling_seqlen=jd.scaling_seqlen,
+                target_group_size=self._target_group_size
+                if kv_cache_metadata is not None
+                else 1,
                 kv_cache_metadata=kv_cache_metadata,
                 kv_cache_table=kv_cache_table,
             )
@@ -562,7 +538,6 @@ class PagedHSTUInferLayer(torch.nn.Module):
             weight=self._input_layernorm_weight,
             bias=self._input_layernorm_bias,
             eps=self._eps,
-            row_alignment=16 if self._up_projection is not None else 1,
         )
 
         self.uvqk_addmm_inplace_impl(
@@ -639,6 +614,7 @@ class PagedHSTUInferLayer(torch.nn.Module):
             num_tokens,
             max_seqlen=self._max_seqlen,
             scaling_seqlen=self._max_seqlen,
+            target_group_size=1,
             kv_cache_metadata=kv_cache_metadata,
             kv_cache_table=kv_cache_table,
         )

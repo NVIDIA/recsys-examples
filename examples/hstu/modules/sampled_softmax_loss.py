@@ -30,7 +30,7 @@ import abc
 
 import torch
 import torch.nn.functional as F
-from modules.negatives_sampler import NegativesSampler
+from modules.negatives_sampler import InBatchNegativesSampler, NegativesSampler
 from modules.similarity.dot_product import DotProductSimilarity
 
 
@@ -100,14 +100,26 @@ class SampledSoftmaxLoss(AutoregressiveLoss):
         ) = self._negatives_sampler.gen_sampled_candidates(
             supervision_ids, supervision_embeddings
         )
-        sampled_ids, sampled_negative_embeddings = self._negatives_sampler(
-            positive_ids=supervision_ids,
-            num_to_sample=self._num_to_sample
-            if self._num_to_sample > 0
-            else supervision_ids.numel(),
-            sampled_candidate_ids=sampled_candidate_ids,
-            sampled_candidate_embeddings=sampled_candidate_embeddings,
+        num_to_sample = (
+            self._num_to_sample if self._num_to_sample > 0 else supervision_ids.numel()
         )
+        sampled_indices = None
+        if (
+            type(self._negatives_sampler) is InBatchNegativesSampler
+            and type(self._interaction_module) is DotProductSimilarity
+            and sampled_candidate_ids.numel() > 0
+        ):
+            sampled_indices = self._negatives_sampler.sample_indices(
+                supervision_ids, num_to_sample, sampled_candidate_ids
+            )
+            sampled_ids = sampled_candidate_ids[sampled_indices]
+        else:
+            sampled_ids, sampled_negative_embeddings = self._negatives_sampler(
+                positive_ids=supervision_ids,
+                num_to_sample=num_to_sample,
+                sampled_candidate_ids=sampled_candidate_ids,
+                sampled_candidate_embeddings=sampled_candidate_embeddings,
+            )
         positive_embeddings = self._negatives_sampler.normalize_embeddings(
             supervision_embeddings
         )
@@ -120,10 +132,15 @@ class SampledSoftmaxLoss(AutoregressiveLoss):
             )
             / self._softmax_temperature
         )
-        sampled_negatives_logits = self._interaction_module(
-            input_embeddings=output_embeddings,  # [N', D]
-            item_embeddings=sampled_negative_embeddings,  # [N', R, D]
-        )
+        if sampled_indices is None:
+            sampled_negatives_logits = self._interaction_module(
+                input_embeddings=output_embeddings,
+                item_embeddings=sampled_negative_embeddings,
+            )
+        else:
+            sampled_negatives_logits = self._interaction_module.indexed(
+                output_embeddings, sampled_candidate_embeddings, sampled_indices
+            )
         sampled_negatives_logits = torch.where(
             supervision_ids.unsqueeze(1) == sampled_ids,  # [N', R]
             -5e4,

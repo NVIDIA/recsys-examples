@@ -15,7 +15,7 @@
 import os
 from dataclasses import dataclass
 from enum import Enum, unique
-from typing import Literal, Optional
+from typing import List, Literal, Optional
 
 import torch
 
@@ -50,7 +50,7 @@ class InferenceEmbeddingConfig:
         use_dynamicemb (bool): The option for dynamic embedding.
     """
 
-    feature_names: list[str]
+    feature_names: List[str]
     table_name: str
     vocab_size: int
     dim: int
@@ -84,7 +84,6 @@ class InferenceHSTUConfig:
         backbone (str): Dense inference backbone, either hstu or transformer.
         up_projection_precision (str, optional): Use "fp8" for the HSTU UVQK projection or None for the model dtype.
         down_projection_precision (str, optional): Use "fp8" for the HSTU output projection or None for the model dtype.
-        projection_scaling_mode (str): Named scaling recipe for enabled HSTU projections.
         attention_quant_mode (int): Native Hopper FBGEMM mode for uncached HSTU attention, or -1.
         transformer_ffn_dim (int, optional): Transformer feed-forward width; defaults to four times hidden_size.
         transformer_fp8_linear (bool): Run the Transformer projections as FP8 DeepGEMM GEMMs; needs bf16 and cannot be exported.
@@ -118,7 +117,6 @@ class InferenceHSTUConfig:
     transformer_attention: str = "sdpa"
     up_projection_precision: Literal["fp8"] | None = None
     down_projection_precision: Literal["fp8"] | None = None
-    projection_scaling_mode: str = "per-tensor"
     attention_quant_mode: int = -1
 
     def __post_init__(self):
@@ -134,20 +132,18 @@ class InferenceHSTUConfig:
             raise ValueError(
                 "[FBGEMM]: Hopper attention quantization mode must be an integer from -1 to 5"
             )
-        projection_precisions = [
-            precision
-            for precision in (
-                self.up_projection_precision,
-                self.down_projection_precision,
-            )
-            if precision is not None
-        ]
-        if projection_precisions:
-            from ops.pt_ops.te_addmm import get_projection_recipe
-
-            for precision in projection_precisions:
-                get_projection_recipe(precision, self.projection_scaling_mode)
-        if (projection_precisions or self.attention_quant_mode != -1) and (
+        projections = (self.up_projection_precision, self.down_projection_precision)
+        for precision in projections:
+            if precision not in (None, "fp8"):
+                raise ValueError(
+                    f"Unsupported HSTU projection precision: {precision!r}"
+                )
+        fp8_projections = any(projections)
+        if fp8_projections and (
+            not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9
+        ):
+            raise ValueError("HSTU FP8 projections require CUDA compute capability 9.x")
+        if (fp8_projections or self.attention_quant_mode != -1) and (
             self.backbone != "hstu" or not self.bf16 or self.export_mode
         ):
             raise ValueError(
@@ -209,7 +205,6 @@ def get_inference_hstu_config(
     transformer_attention: str = "sdpa",
     up_projection_precision: Literal["fp8"] | None = None,
     down_projection_precision: Literal["fp8"] | None = None,
-    projection_scaling_mode: str = "per-tensor",
     attention_quant_mode: int = -1,
 ) -> InferenceHSTUConfig:
     """
@@ -273,6 +268,5 @@ def get_inference_hstu_config(
         transformer_attention=transformer_attention,
         up_projection_precision=up_projection_precision,
         down_projection_precision=down_projection_precision,
-        projection_scaling_mode=projection_scaling_mode,
         attention_quant_mode=attention_quant_mode,
     )

@@ -1,7 +1,7 @@
 # Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
 
 import math
-from typing import Any, Optional
+from typing import Any, Dict, Optional
 
 import torch
 from commons.datasets.hstu_batch import HSTUBatch
@@ -10,7 +10,6 @@ from modules.hstu_processor import HSTUBlockPostprocessor, HSTUBlockPreprocessor
 from modules.jagged_data import JaggedData
 from modules.paged_hstu_infer_layer import PagedHSTUInferLayer
 from modules.transformer_infer_layer import TransformerInferLayer
-from ops.pt_ops.te_addmm import get_projection_recipe
 from recsys_kvcache_manager.host_kvstorage_manager import HostKVBackend
 from torchrec.sparse.jagged_tensor import JaggedTensor
 
@@ -207,12 +206,12 @@ class HSTUBlockInference(torch.nn.Module):
                 for layer_idx in range(self.config.num_layers)
             ]
         )
-        self._hstu_graph: Optional[dict[int, Any]] = None  # type: ignore
-        self._contextual_hstu_graph: Optional[dict[int, Any]] = None  # type: ignore
+        self._hstu_graph: Optional[Dict[int, Any]] = None  # type: ignore
+        self._contextual_hstu_graph: Optional[Dict[int, Any]] = None  # type: ignore
 
     def forward(
         self,
-        embeddings: dict[str, JaggedTensor],
+        embeddings: Dict[str, JaggedTensor],
         batch: HSTUBatch,
     ) -> JaggedData:
         """
@@ -314,8 +313,7 @@ class HSTUBlockInference(torch.nn.Module):
         with torch.inference_mode():
             if batch_size not in self._hstu_graph:  # type: ignore
                 batch_size_padded = min(
-                    [k for k in self._hstu_graph.keys() if k > batch_size],  # type: ignore[union-attr]
-                    default=-1,
+                    [k for k in self._hstu_graph.keys() if k > batch_size], default=-1  # type: ignore
                 )
                 if batch_size_padded == -1:
                     raise ValueError(
@@ -417,21 +415,6 @@ class HSTUBlockInference(torch.nn.Module):
             raise ValueError(
                 "[FBGEMM]: FP8 HSTU attention requires inference without CUDA graphs"
             )
-        for precision in (
-            self.config.up_projection_precision,
-            self.config.down_projection_precision,
-        ):
-            if precision is None:
-                continue
-            recipe = get_projection_recipe(
-                precision, self.config.projection_scaling_mode
-            )
-            if not recipe.supports_cuda_graph:
-                raise ValueError(
-                    "CUDA graphs with FP8 HSTU projections require a TE recipe "
-                    "that scales each activation row independently"
-                )
-
         # Create CUDA stream
         graph_capture_warmup_stream = torch.cuda.Stream()
         graph_capture_warmup_stream.wait_stream(torch.cuda.current_stream())
@@ -501,7 +484,7 @@ class HSTUBlockInference(torch.nn.Module):
         if memory_pool is None:
             memory_pool = graph[0].pool()
 
-        for layer_idx in range(num_layers - 1):
+        for layer_idx in range(0, num_layers - 1):
             with torch.cuda.graph(graph[layer_idx + 1], pool=memory_pool):
                 static_output = self._attention_layers[layer_idx].forward_output(
                     batch_size,
@@ -532,7 +515,9 @@ class HSTUBlockInference(torch.nn.Module):
         #         static_jagged_metadata.num_candidates_offsets
         #     )
         print(
-            f"Capture cuda graphs for batch_size = {batch_size} and num_tokens = {num_tokens}"
+            "Capture cuda graphs for batch_size = {0} and num_tokens = {1}".format(
+                batch_size, num_tokens
+            )
         )
         # print((before_gmem - after_gmem), (before_gmem - after_gmem) / 1024. / 1024. / 1024.)
         return graph

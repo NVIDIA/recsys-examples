@@ -284,9 +284,7 @@ def triton_addmm_silu_bwd(
     silu: bool = False,
     wgrad_stream: Optional[torch.cuda.Stream] = None,
     wgrad_event: Optional[torch.cuda.Event] = None,
-    projection_output: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Return the input, weight, and addend gradients for addmm and optional SiLU."""
     if silu:
         assert z is not None, "z is required for silu"
         dz = torch.ops.aten.silu_backward(grad_output, z)
@@ -296,9 +294,6 @@ def triton_addmm_silu_bwd(
         dy = torch.sum(dz, dim=0)
     else:
         dy = dz
-    if projection_output is not None:
-        dx, dw = torch.autograd.grad(projection_output, (x, w), dz)
-        return dx[: dz.size(0)], dw, dy
     if wgrad_stream is not None:
         wgrad_event.record(torch.cuda.current_stream())
         # wait for dz and x to be ready
