@@ -878,6 +878,12 @@ def test_model_load_dump(
             expect_scores = expect_scores_collection[table_name]
             visited_keys = table_name_to_visited_key_dict[table_name]
 
+            if pooled:
+                # A roundtrip of empty shards would skip the optimizer check.
+                loaded = torch.tensor(len(key_to_score_dict), device="cuda")
+                dist.all_reduce(loaded)
+                assert loaded.item() > 0, f"No rows restored for {table_name}"
+
             if score_strategy == "lfu":
                 for kjt in reversed(all_kjts):
                     keys = kjt[feature_name].values().tolist()
