@@ -146,7 +146,11 @@ class InferenceHSTUConfig:
             from ops.pt_ops.te_addmm import get_projection_recipe
 
             for precision in projection_precisions:
-                get_projection_recipe(precision, self.projection_scaling_mode)
+                recipe = get_projection_recipe(precision, self.projection_scaling_mode)
+                if recipe.rowwise:
+                    raise ValueError(
+                        "HSTU rowwise FP8 projections require the fused training layer"
+                    )
         if (projection_precisions or self.attention_quant_mode != -1) and (
             self.backbone != "hstu" or not self.bf16 or self.export_mode
         ):

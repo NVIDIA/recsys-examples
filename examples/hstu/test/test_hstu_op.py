@@ -726,6 +726,7 @@ def test_fused_hstu_op(
         (4, "block-128x128-1x128", "both"),
         (5, "per-tensor", "both"),
         (-1, "block-1x128-128x128", None),
+        (-1, "rowwise", None),
     ],
 )
 def test_fused_hstu_op_fp8(monkeypatch, mode, scaling, backward):
@@ -797,6 +798,36 @@ def test_fused_hstu_op_fp8(monkeypatch, mode, scaling, backward):
         return general_gemm(a, b, *args, **kwargs)
 
     monkeypatch.setattr(te_linear, "general_gemm", capture_gemm)
+    if scaling == "rowwise":
+        from ops.pt_ops.te_addmm import RowwiseFP8Projection
+        from torch.nn import functional as F
+
+        scaled_mm = F.scaled_mm
+        scaled_addmm = getattr(F, "scaled_addmm", None)
+
+        def record_rowwise_gemm(a, b, recipe_a, recipe_b):
+            assert a.dtype == b.dtype == torch.float8_e4m3fn
+            assert recipe_a == recipe_b == F.ScalingType.RowWise
+            assert a.size(0) == jd.values.size(0)
+            gemms.append(("forward", b.size(1)))
+
+        def capture_scaled_mm(a, b, scale_a, recipe_a, scale_b, recipe_b, **kwargs):
+            record_rowwise_gemm(a, b, recipe_a, recipe_b)
+            return scaled_mm(a, b, scale_a, recipe_a, scale_b, recipe_b, **kwargs)
+
+        monkeypatch.setattr(F, "scaled_mm", capture_scaled_mm)
+        if scaled_addmm is not None:
+
+            def capture_scaled_addmm(
+                residual, a, b, scale_a, recipe_a, scale_b, recipe_b, **kwargs
+            ):
+                result = scaled_addmm(
+                    residual, a, b, scale_a, recipe_a, scale_b, recipe_b, **kwargs
+                )
+                record_rowwise_gemm(a, b, recipe_a, recipe_b)
+                return result
+
+            monkeypatch.setattr(F, "scaled_addmm", capture_scaled_addmm)
     attention = []
     for direction, q_index in (("fwd", 0), ("bwd", 2)):
         name = f"hstu_varlen_{direction}_90"
@@ -825,6 +856,13 @@ def test_fused_hstu_op_fp8(monkeypatch, mode, scaling, backward):
         if enabled:
             expected_gemms.extend([("backward", width)] * 2)
     assert gemms == expected_gemms
+    if scaling == "rowwise":
+        monkeypatch.setattr(
+            RowwiseFP8Projection, "allocate_activation", lambda self, x: None
+        )
+        standalone = run(fp8, jd, grad)
+        for result, reference in zip(actual, standalone, strict=True):
+            torch.testing.assert_close(result, reference, rtol=0.01, atol=0.01)
     for result, reference in zip(actual, expected, strict=True):
         assert result.dtype == dtype
         assert torch.isfinite(result).all()
