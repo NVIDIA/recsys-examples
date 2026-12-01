@@ -108,9 +108,6 @@ class HSTUConfig(TransformerConfig):
       attention_quant_mode (int): Native FBGEMM mode for forward attention, or -1 for unquantized forward.
       up_projection_precision (str, optional): Use "fp8" for the UVQK projection or None for the model dtype.
       down_projection_precision (str, optional): Use "fp8" for the output projection or None for the model dtype.
-      up_projection_precision_backward (str, optional): Use "fp8" for UVQK backward GEMMs or None for the model dtype.
-      down_projection_precision_backward (str, optional): Use "fp8" for output projection backward GEMMs or None for the model dtype.
-      projection_scaling_mode (str): Named scaling recipe for enabled forward and backward projections.
     """
 
     hstu_preprocessing_config: Optional[HSTUPreprocessingConfig] = None
@@ -142,9 +139,6 @@ class HSTUConfig(TransformerConfig):
     attention_quant_mode: int = -1
     up_projection_precision: Literal["fp8"] | None = None
     down_projection_precision: Literal["fp8"] | None = None
-    up_projection_precision_backward: Literal["fp8"] | None = None
-    down_projection_precision_backward: Literal["fp8"] | None = None
-    projection_scaling_mode: str = "per-tensor"
 
     def __post_init__(self):
         super().__post_init__()
@@ -156,40 +150,20 @@ class HSTUConfig(TransformerConfig):
             raise ValueError(
                 "[FBGEMM]: Hopper attention quantization mode must be an integer from -1 to 5"
             )
-        for fwd_proj_precision, bwd_proj_precision in (
-            (self.up_projection_precision, self.up_projection_precision_backward),
-            (self.down_projection_precision, self.down_projection_precision_backward),
-        ):
-            if bwd_proj_precision is not None:
-                if bwd_proj_precision != "fp8":
-                    raise ValueError(
-                        f"Unsupported HSTU projection precision: {bwd_proj_precision!r}"
-                    )
-                if fwd_proj_precision != bwd_proj_precision:
-                    # TODO: backward-only lower-precision not supported yet
-                    raise ValueError(
-                        "FP8 backward requires FP8 forward for the same HSTU projection"
-                    )
-                if self.async_wgrad or self.async_wgrad_stream is not None:
-                    raise ValueError(
-                        "FP8 HSTU projection backward requires synchronous weight gradients"
-                    )
-            if fwd_proj_precision is not None:
-                from ops.pt_ops.te_addmm import get_projection_recipe
-
-                recipe = get_projection_recipe(
-                    fwd_proj_precision, self.projection_scaling_mode
+        projections = (self.up_projection_precision, self.down_projection_precision)
+        for precision in projections:
+            if precision not in (None, "fp8"):
+                raise ValueError(
+                    f"Unsupported HSTU projection precision: {precision!r}"
                 )
-                if recipe.rowwise and bwd_proj_precision is not None:
-                    raise ValueError(
-                        "HSTU rowwise FP8 projections support forward only"
-                    )
-        if (
-            self.up_projection_precision is not None
-            or self.down_projection_precision is not None
-            or self.attention_quant_mode != -1
-        ) and (self.hstu_layer_type != HSTULayerType.FUSED or not self.bf16):
+        if ("fp8" in projections or self.attention_quant_mode != -1) and (
+            self.hstu_layer_type != HSTULayerType.FUSED or not self.bf16
+        ):
             raise ValueError("HSTU FP8 requires the BF16 fused layer")
+        if "fp8" in projections and (
+            not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9
+        ):
+            raise ValueError("FP8 HSTU projections require Hopper")
 
 
 def get_hstu_config(
@@ -221,9 +195,6 @@ def get_hstu_config(
     attention_quant_mode: int = -1,
     up_projection_precision: Literal["fp8"] | None = None,
     down_projection_precision: Literal["fp8"] | None = None,
-    up_projection_precision_backward: Literal["fp8"] | None = None,
-    down_projection_precision_backward: Literal["fp8"] | None = None,
-    projection_scaling_mode: str = "per-tensor",
 ) -> HSTUConfig:
     """
     Create the HSTU configuration. See HSTUConfig for precision options.
@@ -304,7 +275,4 @@ def get_hstu_config(
         attention_quant_mode=attention_quant_mode,
         up_projection_precision=up_projection_precision,
         down_projection_precision=down_projection_precision,
-        up_projection_precision_backward=up_projection_precision_backward,
-        down_projection_precision_backward=down_projection_precision_backward,
-        projection_scaling_mode=projection_scaling_mode,
     )

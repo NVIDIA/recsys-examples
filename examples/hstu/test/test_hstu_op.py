@@ -716,23 +716,11 @@ def test_fused_hstu_op(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
     reason="FP8 fused HSTU training requires Hopper",
 )
-@pytest.mark.parametrize(
-    "mode,scaling,backward",
-    [
-        (0, "per-tensor", None),
-        (1, "per-tensor", "both"),
-        (2, "block-1x128-1x128", "up"),
-        (3, "block-1x128-128x128", "down"),
-        (4, "block-128x128-1x128", "both"),
-        (5, "per-tensor", "both"),
-        (-1, "block-1x128-128x128", None),
-        (-1, "rowwise", None),
-    ],
-)
-def test_fused_hstu_op_fp8(monkeypatch, mode, scaling, backward):
-    te = pytest.importorskip("transformer_engine.pytorch")
+@pytest.mark.parametrize("mode", range(-1, 6))
+def test_fused_hstu_op_fp8(monkeypatch, mode):
     from modules.fused_hstu_layer import FusedHSTULayer
-    from transformer_engine.pytorch.module import linear as te_linear
+    from ops import fused_hstu_op as fused_ops
+    from torch.nn import functional as F
 
     dtype = torch.bfloat16
     hidden = 256
@@ -747,8 +735,6 @@ def test_fused_hstu_op_fp8(monkeypatch, mode, scaling, backward):
         recompute_input_layernorm=True,
         recompute_input_silu=True,
     )
-    up_backward = backward in ("up", "both")
-    down_backward = backward in ("down", "both")
     with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
         torch.manual_seed(1234)
         baseline = FusedHSTULayer(get_hstu_config(**config)).to("cuda", dtype)
@@ -758,9 +744,6 @@ def test_fused_hstu_op_fp8(monkeypatch, mode, scaling, backward):
                 attention_quant_mode=mode,
                 up_projection_precision="fp8",
                 down_projection_precision="fp8",
-                up_projection_precision_backward="fp8" if up_backward else None,
-                down_projection_precision_backward="fp8" if down_backward else None,
-                projection_scaling_mode=scaling,
             )
         ).to("cuda", dtype)
         fp8.load_state_dict(baseline.state_dict(), strict=True)
@@ -780,54 +763,32 @@ def test_fused_hstu_op_fp8(monkeypatch, mode, scaling, backward):
 
     expected = run(baseline, jd, grad)
     gemms = []
-    general_gemm = te_linear.general_gemm
+    scaled_mm = F.scaled_mm
+    scaled_addmm = getattr(F, "scaled_addmm", None)
 
-    def capture_gemm(a, b, *args, **kwargs):
-        assert a._fp8_dtype is not None and b._fp8_dtype is not None
-        if kwargs.get("grad", False):
-            gemms.append(("backward", b.size()[-1]))
-        else:
-            assert a._fp8_dtype == b._fp8_dtype == te.DType.kFloat8E4M3
-            if scaling.startswith("block-"):
-                _, activation, weight = scaling.split("-")
-                assert (b._is_2D_scaled, a._is_2D_scaled) == (
-                    activation == "128x128",
-                    weight == "128x128",
-                )
-            gemms.append(("forward", a.size(0)))
-        return general_gemm(a, b, *args, **kwargs)
+    def record_rowwise_gemm(a, b, recipe_a, recipe_b):
+        assert a.dtype == b.dtype == torch.float8_e4m3fn
+        assert recipe_a == recipe_b == F.ScalingType.RowWise
+        assert a.size(0) == jd.values.size(0)
+        gemms.append(b.size(1))
 
-    monkeypatch.setattr(te_linear, "general_gemm", capture_gemm)
-    if scaling == "rowwise":
-        from ops.pt_ops.te_addmm import RowwiseFP8Projection
-        from torch.nn import functional as F
+    def capture_scaled_mm(a, b, scale_a, recipe_a, scale_b, recipe_b, **kwargs):
+        record_rowwise_gemm(a, b, recipe_a, recipe_b)
+        return scaled_mm(a, b, scale_a, recipe_a, scale_b, recipe_b, **kwargs)
 
-        scaled_mm = F.scaled_mm
-        scaled_addmm = getattr(F, "scaled_addmm", None)
+    monkeypatch.setattr(F, "scaled_mm", capture_scaled_mm)
+    if scaled_addmm is not None:
 
-        def record_rowwise_gemm(a, b, recipe_a, recipe_b):
-            assert a.dtype == b.dtype == torch.float8_e4m3fn
-            assert recipe_a == recipe_b == F.ScalingType.RowWise
-            assert a.size(0) == jd.values.size(0)
-            gemms.append(("forward", b.size(1)))
-
-        def capture_scaled_mm(a, b, scale_a, recipe_a, scale_b, recipe_b, **kwargs):
-            record_rowwise_gemm(a, b, recipe_a, recipe_b)
-            return scaled_mm(a, b, scale_a, recipe_a, scale_b, recipe_b, **kwargs)
-
-        monkeypatch.setattr(F, "scaled_mm", capture_scaled_mm)
-        if scaled_addmm is not None:
-
-            def capture_scaled_addmm(
+        def capture_scaled_addmm(
+            residual, a, b, scale_a, recipe_a, scale_b, recipe_b, **kwargs
+        ):
+            result = scaled_addmm(
                 residual, a, b, scale_a, recipe_a, scale_b, recipe_b, **kwargs
-            ):
-                result = scaled_addmm(
-                    residual, a, b, scale_a, recipe_a, scale_b, recipe_b, **kwargs
-                )
-                record_rowwise_gemm(a, b, recipe_a, recipe_b)
-                return result
+            )
+            record_rowwise_gemm(a, b, recipe_a, recipe_b)
+            return result
 
-            monkeypatch.setattr(F, "scaled_addmm", capture_scaled_addmm)
+        monkeypatch.setattr(F, "scaled_addmm", capture_scaled_addmm)
     attention = []
     for direction, q_index in (("fwd", 0), ("bwd", 2)):
         name = f"hstu_varlen_{direction}_90"
@@ -851,15 +812,9 @@ def test_fused_hstu_op_fp8(monkeypatch, mode, scaling, backward):
         (torch.float8_e4m3fn if mode >= 0 else dtype, mode),
         (dtype, -1),
     ]
-    expected_gemms = [("forward", 4 * hidden), ("forward", hidden)]
-    for enabled, width in ((down_backward, hidden), (up_backward, 4 * hidden)):
-        if enabled:
-            expected_gemms.extend([("backward", width)] * 2)
-    assert gemms == expected_gemms
-    if scaling == "rowwise":
-        monkeypatch.setattr(
-            RowwiseFP8Projection, "allocate_activation", lambda self, x: None
-        )
+    assert gemms == [4 * hidden, hidden]
+    if mode == -1:
+        monkeypatch.setattr(fused_ops, "allocate_fp8_activation", lambda x: None)
         standalone = run(fp8, jd, grad)
         for result, reference in zip(actual, standalone, strict=True):
             torch.testing.assert_close(result, reference, rtol=0.01, atol=0.01)

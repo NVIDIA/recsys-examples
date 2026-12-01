@@ -44,7 +44,6 @@ def _ln_mul_dropout_fwd(
     B,
     Mean,
     Rstd,
-    N,
     D,
     eps,
     seed,
@@ -58,8 +57,6 @@ def _ln_mul_dropout_fwd(
     BLOCK_D: tl.constexpr,
     TRAINING: tl.constexpr,
     CONCAT_UX: tl.constexpr,
-    PAD_OUTPUT: tl.constexpr = False,
-    ROUND_NORM: tl.constexpr = False,
     FP8_OUTPUT=None,
     FP8_SCALE=None,
     WRITE_FP8: tl.constexpr = False,
@@ -70,16 +67,6 @@ def _ln_mul_dropout_fwd(
         FP8_OUTPUT += row.to(tl.int64) * D
         FP8_SCALE += row
     cols = tl.arange(0, BLOCK_D)
-    if PAD_OUTPUT:
-        if row >= N:
-            tl.store(Y + cols, 0.0, mask=cols < D)
-            if WRITE_FP8:
-                tl.store(FP8_OUTPUT + cols, 0.0, mask=cols < D)
-                tl.store(FP8_SCALE, 1.0)
-            if CONCAT_UX:
-                tl.store(Y + D + cols, 0.0, mask=cols < D)
-                tl.store(Y + 2 * D + cols, 0.0, mask=cols < D)
-            return
     X += row.to(tl.int64) * stride_x
     U += row.to(tl.int64) * stride_u0  # next rows
     # Compute mean
@@ -102,8 +89,6 @@ def _ln_mul_dropout_fwd(
     w = tl.load(W + cols, mask=mask).to(tl.float32)
     b = tl.load(B + cols, mask=mask).to(tl.float32)
     y = y * w + b
-    if ROUND_NORM:
-        y = y.to(Y.dtype.element_ty).to(tl.float32)
 
     if NUM_U_SLICES > 1:
         u_tile_offsets = tl.arange(0, NUM_U_SLICES)
@@ -394,8 +379,6 @@ def triton_layer_norm_mul_dropout_fwd(
     training: bool,
     concat_ux: bool = False,
     seed: Optional[int] = None,
-    row_alignment: int = 1,
-    round_norm: bool = False,
     *,
     fp8_output: Optional[torch.Tensor] = None,
     fp8_scale: Optional[torch.Tensor] = None,
@@ -411,15 +394,12 @@ def triton_layer_norm_mul_dropout_fwd(
     assert weight.numel() == D
     assert bias.numel() == D
     U_IS_3D = u.dim() == 3
-    output_rows = triton.cdiv(N, row_alignment) * row_alignment
     if fp8_output is not None or fp8_scale is not None:
         if concat_ux:
             raise ValueError("Row-wise FP8 output requires concat_ux=False")
-        _check_rowwise_fp8_outputs(x, output_rows, fp8_output, fp8_scale)
+        _check_rowwise_fp8_outputs(x, fp8_output, fp8_scale)
     if concat_ux:
-        y = torch.empty((output_rows, 3 * D), dtype=x.dtype, device=x.device)
-    elif output_rows != N:
-        y = x.new_empty((output_rows, D))
+        y = torch.empty((N, 3 * D), dtype=x.dtype, device=x.device)
     else:
         y = torch.empty_like(x)
     mean = torch.empty((N,), dtype=torch.float32, device=x.device)
@@ -439,7 +419,7 @@ def triton_layer_norm_mul_dropout_fwd(
     if fp8_output is None:
         kernel = torch.library.wrap_triton(kernel)
     # pyre-ignore[28]
-    kernel[(output_rows,)](
+    kernel[(N,)](
         x,
         u,
         y,
@@ -447,7 +427,6 @@ def triton_layer_norm_mul_dropout_fwd(
         bias,
         mean,
         rstd,
-        N,
         D,
         eps,
         seed,
@@ -461,8 +440,6 @@ def triton_layer_norm_mul_dropout_fwd(
         BLOCK_D=BLOCK_D,
         TRAINING=training,
         CONCAT_UX=concat_ux,
-        PAD_OUTPUT=output_rows != N,
-        ROUND_NORM=round_norm,
         FP8_OUTPUT=fp8_output,
         FP8_SCALE=fp8_scale,
         WRITE_FP8=fp8_output is not None,
