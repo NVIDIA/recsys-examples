@@ -282,7 +282,7 @@ class PagedHSTUInferLayer(torch.nn.Module):
         return output_data
 
     def norm_mul_impl(self, jagged_attn_output, user, enable_fusion):
-        if not self._export_mode and enable_fusion:
+        if not self._export_mode and enable_fusion:  # fusion impl
             parallel_input, _, _, _, _, _ = triton_layer_norm_mul_dropout_fwd(
                 x=jagged_attn_output,
                 u=user,
@@ -314,6 +314,7 @@ class PagedHSTUInferLayer(torch.nn.Module):
         *,
         max_seqlen,
         scaling_seqlen,
+        target_group_size,
         kv_cache_metadata,
         kv_cache_table,
     ):
@@ -352,7 +353,7 @@ class PagedHSTUInferLayer(torch.nn.Module):
                 scaling_seqlen=scaling_seqlen,
                 num_contexts=None,
                 num_targets=num_targets,
-                target_group_size=self._target_group_size,
+                target_group_size=target_group_size,
                 window_size=(-1, 0),
                 alpha=self._alpha,
                 quant_mode=quant_mode,
@@ -501,6 +502,9 @@ class PagedHSTUInferLayer(torch.nn.Module):
                 num_tokens,
                 max_seqlen=jd.max_seqlen,
                 scaling_seqlen=jd.scaling_seqlen,
+                target_group_size=self._target_group_size
+                if kv_cache_metadata is not None
+                else 1,
                 kv_cache_metadata=kv_cache_metadata,
                 kv_cache_table=kv_cache_table,
             )
@@ -610,6 +614,7 @@ class PagedHSTUInferLayer(torch.nn.Module):
             num_tokens,
             max_seqlen=self._max_seqlen,
             scaling_seqlen=self._max_seqlen,
+            target_group_size=1,
             kv_cache_metadata=kv_cache_metadata,
             kv_cache_table=kv_cache_table,
         )
