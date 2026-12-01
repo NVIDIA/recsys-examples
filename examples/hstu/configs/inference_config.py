@@ -15,7 +15,7 @@
 import os
 from dataclasses import dataclass
 from enum import Enum, unique
-from typing import Literal, Optional
+from typing import List, Literal, Optional
 
 import torch
 
@@ -50,7 +50,7 @@ class InferenceEmbeddingConfig:
         use_dynamicemb (bool): The option for dynamic embedding.
     """
 
-    feature_names: list[str]
+    feature_names: List[str]
     table_name: str
     vocab_size: int
     dim: int
