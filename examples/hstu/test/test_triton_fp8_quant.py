@@ -118,7 +118,7 @@ def test_bias_gelu_quant_matches_reference(m, k, ue8m0):
     "k,n,strided", [(512, 2048, False), (512, 512, False), (80, 37, True)]
 )
 def test_weight_quant_matches_reference(k, n, strided):
-    from ops.pt_ops.te_addmm import _quantize_fp8_per_row
+    from ops.pt_ops.fp8_projection import _quantize_fp8_per_row
     from ops.triton_ops.triton_fp8_weight import triton_quantize_fp8_weight
 
     generator = torch.Generator(device="cuda").manual_seed(1234)

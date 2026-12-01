@@ -1,0 +1,65 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+import torch
+import torch.nn.functional as F
+from ops.triton_ops.triton_fp8_weight import triton_quantize_fp8_weight
+
+
+def _quantize_fp8_per_row(tensor: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    fp8_dtype = torch.float8_e4m3fn
+    fp8_max = torch.finfo(fp8_dtype).max
+    tensor = tensor.to(dtype=torch.float32, memory_format=torch.contiguous_format)
+    scale = tensor.abs().amax(dim=1, keepdim=True) / fp8_max
+    scale = torch.where(scale == 0, 1.0, scale)
+    return (tensor / scale).clamp(-fp8_max, fp8_max).to(fp8_dtype), scale
+
+
+def allocate_fp8_activation(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Allocate E4M3 activation values and one FP32 descale per token."""
+    return (
+        x.new_empty(x.shape, dtype=torch.float8_e4m3fn),
+        x.new_empty((x.size(0), 1), dtype=torch.float32),
+    )
+
+
+@torch.no_grad()
+def rowwise_fp8_projection(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    y: torch.Tensor | None,
+    *,
+    quantized_input: tuple[torch.Tensor, torch.Tensor] | None = None,
+) -> torch.Tensor:
+    """Apply an FP8 projection to packed rows with an optional bias or residual."""
+    if x.size(0) == 0:
+        return x.new_empty((0, w.size(1)))
+
+    if quantized_input is None:
+        quantized_input = _quantize_fp8_per_row(x)
+    x_fp8, x_scale = quantized_input
+    w_fp8, w_scale = triton_quantize_fp8_weight(w)
+    bias = y.contiguous() if y is not None and y.ndim == 1 else None
+    residual = y if y is not None and y.ndim == 2 else None
+    rowwise = F.ScalingType.RowWise
+    gemm_args = (x_fp8, w_fp8.t(), x_scale, rowwise, w_scale.t(), rowwise)
+    if residual is not None:
+        scaled_addmm = getattr(F, "scaled_addmm", None)
+        if (
+            scaled_addmm is not None
+            and residual.shape == (x.size(0), w.size(1))
+            and residual.dtype == x.dtype
+            and residual.stride() == (w.size(1), 1)
+            and residual.data_ptr() % 16 == 0
+            and not residual.is_neg()
+        ):
+            try:
+                return scaled_addmm(residual, *gemm_args, use_fast_accum=True)
+            except NotImplementedError:
+                # Some builds route row-wise scaled_mm through CUTLASS.
+                pass
+
+    value = F.scaled_mm(
+        *gemm_args, bias=bias, output_dtype=x.dtype, use_fast_accum=True
+    )
+    return value + residual if residual is not None else value

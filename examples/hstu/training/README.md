@@ -91,21 +91,14 @@ size 1. This example uses BF16 attention and backward.
 NetworkArgs.dtype_str = "bfloat16"
 MixedPrecisionArgs.up_projection_precision = "fp8"
 MixedPrecisionArgs.down_projection_precision = "fp8"
-MixedPrecisionArgs.projection_scaling_mode = "per-tensor"
 ```
 
-Set `MixedPrecisionArgs.up_projection_precision_backward` or
-`MixedPrecisionArgs.down_projection_precision_backward` to `"fp8"` to use TE
-backward for that FP8 projection. The default `None` uses the model dtype.
-FP8 backward requires synchronous weight gradients.
-
-`projection_scaling_mode` selects TE current scaling (`"per-tensor"`, the
-default), a TE block recipe (`"block-1x128-1x128"`, `"block-1x128-128x128"`, or
-`"block-128x128-1x128"`), or `"rowwise"`. Block sizes are listed in activation,
-weight order. On Hopper, `"rowwise"` fuses activation quantization into the
-input LayerNorm and post-attention norm, gate, and dropout kernels. It uses one
-scale per token and weight output channel in `scaled_mm` and requires BF16
-projection backward.
+`MixedPrecisionArgs.projection_scaling_mode` accepts `"row-wise"` and defaults
+to it. Following the [ULTRA-HSTU paper](https://arxiv.org/abs/2602.16986), the
+input LayerNorm and post-attention norm, gate, and dropout kernels fuse
+activation quantization. The FP8 GEMMs use one scale per token and one per
+weight output channel. The output projection can also fuse the residual with
+`scaled_addmm` on supported PyTorch builds.
 
 `MixedPrecisionArgs.attention_quant_mode` defaults to `-1` (model dtype).
 Modes `0`–`5` enable FP8 attention forward on Hopper. Attention backward uses
