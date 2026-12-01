@@ -16,9 +16,13 @@ All rights reserved. # SPDX-License-Identifier: Apache-2.0
 ******************************************************************************/
 
 #include "jit/jit_link.h"
+#include "bucket_sorted_evict.cuh"
 #include "kernels.cuh"
 #include "ranked_victims.cuh"
 #include "table.cuh"
+#include <cstdlib>
+#include <string>
+#include <thrust/iterator/counting_iterator.h>
 #include <type_traits>
 
 namespace dyn_emb {
@@ -128,9 +132,94 @@ void launch_table_insert_and_evict_kernel(
         InsertKernelTraits<BLOCK_SIZE, 1, 1, CompactTileSize, 8, PolicyTypeV,
                            OutputScoreV, EnableOverflowV, ReportRefusedV>;
     const int grid = (num_total + BLOCK_SIZE - 1) / BLOCK_SIZE;
-    if (ranked_victims::use_ranked_victims(
-            num_total, table.num_buckets_, table.bucket_capacity_,
-            table.num_scores_, counter_ptr != nullptr)) {
+    // EXPERIMENT: DYNAMICEMB_CACHE_EVICT_IMPL = scan | ranked (default) |
+    // sorted picks the implementation to compare, to be removed.
+    const char *impl_env = std::getenv("DYNAMICEMB_CACHE_EVICT_IMPL");
+    const std::string impl = impl_env ? impl_env : "ranked";
+    const bool big_batch = ranked_victims::use_ranked_victims(
+        num_total, table.num_buckets_, table.bucket_capacity_,
+        table.num_scores_, counter_ptr != nullptr);
+    int index_bits = 0, bucket_bits = 0;
+    // The sorted implementation ranks only the buckets the batch has keys for,
+    // so it has no use for the batch-against-cache conditions.
+    if (impl == "sorted" && num_total > 0 &&
+        ranked_victims::can_rank_victims(table.bucket_capacity_,
+                                         table.num_scores_,
+                                         counter_ptr != nullptr) &&
+        bucket_sorted_evict::can_pack(num_total, table.num_buckets_,
+                                      index_bits, bucket_bits)) {
+      // Sort the batch by bucket, rank each bucket's victims for as many keys
+      // as it has, and let the inserts, in bucket order, take them.
+      const auto device = at::TensorOptions().device(at::kCUDA);
+      const int64_t buckets = table.num_buckets_;
+      const int64_t max_runs = std::min<int64_t>(num_total, buckets + 1);
+      auto packed = at::empty({num_total}, device.dtype(at::kLong));
+      auto sorted = at::empty({num_total}, device.dtype(at::kLong));
+      auto run_starts = at::empty({max_runs}, device.dtype(at::kInt));
+      auto num_runs = at::empty({1}, device.dtype(at::kInt));
+      auto bucket_start = at::empty({buckets}, device.dtype(at::kInt));
+      auto bucket_keys = at::empty({buckets}, device.dtype(at::kInt));
+      auto tickets = at::zeros({buckets}, device.dtype(at::kLong));
+      auto victim_slots = at::empty({num_total}, device.dtype(at::kInt));
+      auto victim_scores = at::empty({num_total}, device.dtype(at::kLong));
+      auto *packed_ptr = reinterpret_cast<uint64_t *>(packed.data_ptr());
+      auto *sorted_ptr = reinterpret_cast<uint64_t *>(sorted.data_ptr());
+      auto *scores_ptr = reinterpret_cast<ScoreType *>(victim_scores.data_ptr());
+      bucket_sorted_evict::pack_keys_by_bucket<Table>
+          <<<grid, BLOCK_SIZE, 0, stream>>>(table, table_bucket_offsets_ptr,
+                                            num_total, keys_ptr, table_ids_ptr,
+                                            index_bits, packed_ptr);
+
+      const bucket_sorted_evict::StartsRun starts_run{sorted_ptr, index_bits};
+      const auto positions = thrust::make_counting_iterator<int64_t>(0);
+      size_t sort_bytes = 0, select_bytes = 0;
+      cub::DeviceRadixSort::SortKeys(nullptr, sort_bytes, packed_ptr,
+                                     sorted_ptr, num_total, index_bits,
+                                     index_bits + bucket_bits, stream);
+      cub::DeviceSelect::If(nullptr, select_bytes, positions,
+                            run_starts.data_ptr<int>(),
+                            num_runs.data_ptr<int>(), num_total, starts_run,
+                            stream);
+      auto temp = at::empty(
+          {static_cast<int64_t>(std::max(sort_bytes, select_bytes))},
+          device.dtype(at::kByte));
+      size_t bytes = sort_bytes;
+      cub::DeviceRadixSort::SortKeys(temp.data_ptr(), bytes, packed_ptr,
+                                     sorted_ptr, num_total, index_bits,
+                                     index_bits + bucket_bits, stream);
+      bytes = select_bytes;
+      cub::DeviceSelect::If(temp.data_ptr(), bytes, positions,
+                            run_starts.data_ptr<int>(),
+                            num_runs.data_ptr<int>(), num_total, starts_run,
+                            stream);
+
+      bucket_sorted_evict::describe_runs<<<(max_runs + BLOCK_SIZE - 1) /
+                                               BLOCK_SIZE,
+                                           BLOCK_SIZE, 0, stream>>>(
+          sorted_ptr, index_bits, num_total, buckets,
+          run_starts.data_ptr<int>(), num_runs.data_ptr<int>(),
+          bucket_start.data_ptr<int>(), bucket_keys.data_ptr<int>());
+      bucket_sorted_evict::rank_run_victims<Table>
+          <<<max_runs, bucket_sorted_evict::kThreads, 0, stream>>>(
+              table, counter_ptr, sorted_ptr, index_bits, num_total,
+              run_starts.data_ptr<int>(), num_runs.data_ptr<int>(),
+              victim_slots.data_ptr<int>(), scores_ptr);
+      table_insert_and_evict_kernel<Table, KernelTraits,
+                                    ranked_victims::SortedRankedEvictor>
+          <<<grid, BLOCK_SIZE, 0, stream>>>(
+              table, table_bucket_offsets_ptr, bucket_sizes_ptr, num_total,
+              keys_ptr, table_ids_ptr, insert_results_ptr, indices_ptr,
+              score_input_ptr, score_output_ptr, table_key_slots_ptr,
+              evict_counter_ptr, evicted_keys_ptr, evicted_scores_ptr,
+              evicted_indices_ptr, evicted_table_ids_ptr, counter_ptr,
+              ovf_table, ovf_bucket_sizes_ptr, ovf_counter_ptr,
+              ovf_output_offsets_ptr, refused_ptr,
+              ranked_victims::SortedRankedEvictor{
+                  bucket_start.data_ptr<int>(), bucket_keys.data_ptr<int>(),
+                  reinterpret_cast<unsigned long long *>(tickets.data_ptr()),
+                  victim_slots.data_ptr<int>(), scores_ptr},
+              sorted_ptr, index_bits);
+    } else if (big_batch && impl != "scan") {
       // A batch that gives each bucket several inserts: rank every bucket's
       // victims once, and let the inserts take them in order.
       const auto device = at::TensorOptions().device(at::kCUDA);
