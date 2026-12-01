@@ -18,6 +18,7 @@ FWD_BWD_TEST_FILES=(
     "test/unit_tests/test_vmm_tensor.py"
     "test/unit_tests/test_mixed_dim_view.py"
     "test/unit_tests/test_mixed_dim_buffers.py"
+    "test/unit_tests/test_ranked_cache_victims.py"
     "test/unit_tests/optimizer/test_padded_buffer_optimizer.py"
     "test/unit_tests/optimizer/test_ftrl_optimizer.py"
     "test/unit_tests/optimizer/test_fp8_table_storage.py"

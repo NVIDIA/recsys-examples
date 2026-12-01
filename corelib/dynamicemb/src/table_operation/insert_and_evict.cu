@@ -17,6 +17,7 @@ All rights reserved. # SPDX-License-Identifier: Apache-2.0
 
 #include "jit/jit_link.h"
 #include "kernels.cuh"
+#include "ranked_victims.cuh"
 #include "table.cuh"
 #include <type_traits>
 
@@ -126,15 +127,47 @@ void launch_table_insert_and_evict_kernel(
     using KernelTraits =
         InsertKernelTraits<BLOCK_SIZE, 1, 1, CompactTileSize, 8, PolicyTypeV,
                            OutputScoreV, EnableOverflowV, ReportRefusedV>;
-    table_insert_and_evict_kernel<Table, KernelTraits>
-        <<<(num_total + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
-            table, table_bucket_offsets_ptr, bucket_sizes_ptr, num_total,
-            keys_ptr, table_ids_ptr, insert_results_ptr, indices_ptr,
-            score_input_ptr, score_output_ptr, table_key_slots_ptr,
-            evict_counter_ptr, evicted_keys_ptr, evicted_scores_ptr,
-            evicted_indices_ptr, evicted_table_ids_ptr, counter_ptr, ovf_table,
-            ovf_bucket_sizes_ptr, ovf_counter_ptr, ovf_output_offsets_ptr,
-            refused_ptr);
+    const int grid = (num_total + BLOCK_SIZE - 1) / BLOCK_SIZE;
+    if (ranked_victims::use_ranked_victims(
+            num_total, table.num_buckets_, table.bucket_capacity_,
+            table.num_scores_, counter_ptr != nullptr)) {
+      // A batch that gives each bucket several inserts: rank every bucket's
+      // victims once, and let the inserts take them in order.
+      const auto device = at::TensorOptions().device(at::kCUDA);
+      const int64_t buckets = table.num_buckets_;
+      const int64_t listed = buckets * ranked_victims::kRankedPerBucket;
+      auto tickets = at::empty({buckets}, device.dtype(at::kLong));
+      auto slots = at::empty({listed}, device.dtype(at::kInt));
+      auto scores = at::empty({listed}, device.dtype(at::kLong));
+      const ranked_victims::Ranking ranking{
+          reinterpret_cast<unsigned long long *>(tickets.data_ptr()),
+          slots.data_ptr<int>(),
+          reinterpret_cast<ScoreType *>(scores.data_ptr())};
+      ranked_victims::rank_bucket_victims<Table>
+          <<<buckets, ranked_victims::kThreads, 0, stream>>>(
+              table, counter_ptr, ranking);
+      table_insert_and_evict_kernel<Table, KernelTraits,
+                                    ranked_victims::RankedBucketEvictor>
+          <<<grid, BLOCK_SIZE, 0, stream>>>(
+              table, table_bucket_offsets_ptr, bucket_sizes_ptr, num_total,
+              keys_ptr, table_ids_ptr, insert_results_ptr, indices_ptr,
+              score_input_ptr, score_output_ptr, table_key_slots_ptr,
+              evict_counter_ptr, evicted_keys_ptr, evicted_scores_ptr,
+              evicted_indices_ptr, evicted_table_ids_ptr, counter_ptr,
+              ovf_table, ovf_bucket_sizes_ptr, ovf_counter_ptr,
+              ovf_output_offsets_ptr, refused_ptr,
+              ranked_victims::RankedBucketEvictor{ranking});
+    } else {
+      table_insert_and_evict_kernel<Table, KernelTraits>
+          <<<grid, BLOCK_SIZE, 0, stream>>>(
+              table, table_bucket_offsets_ptr, bucket_sizes_ptr, num_total,
+              keys_ptr, table_ids_ptr, insert_results_ptr, indices_ptr,
+              score_input_ptr, score_output_ptr, table_key_slots_ptr,
+              evict_counter_ptr, evicted_keys_ptr, evicted_scores_ptr,
+              evicted_indices_ptr, evicted_table_ids_ptr, counter_ptr,
+              ovf_table, ovf_bucket_sizes_ptr, ovf_counter_ptr,
+              ovf_output_offsets_ptr, refused_ptr);
+    }
   }
 
   table_unlock_kernel<Table>

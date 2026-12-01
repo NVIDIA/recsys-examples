@@ -276,10 +276,10 @@ insert(Bucket &bucket, KeyType key, ScoreType score,
        InsertResult result_in, typename Bucket::Iterator *iter_out,
        InsertResult *result_out, KeyType *evict_key_out,
        ScoreType *evict_score_out, int32_t *__restrict__ counter,
-       int64_t counter_offset, uint64_t cur_ts = 0) {
+       int64_t counter_offset, uint64_t cur_ts = 0,
+       Evictor evictor = Evictor{}) {
   auto iter = iter_in;
   auto result = result_in;
-  Evictor evictor;
   while (result == InsertResult::Init) {
     KeyType evict_key;
     ScoreType evict_score = Policy::score_for_compare(score);
@@ -529,7 +529,7 @@ __device__ __forceinline__ void insert_and_evict_body(
     Table ovf_table, int *__restrict__ ovf_bucket_sizes,
     int32_t *__restrict__ ovf_counter,
     int64_t const *__restrict__ ovf_output_offsets, uint64_t cur_ts,
-    int64_t *refused = nullptr) {
+    int64_t *refused = nullptr, Evictor evictor = Evictor{}) {
 
   using KeyType = typename Table::KeyType;
   using Bucket = typename Table::BucketType;
@@ -583,7 +583,7 @@ __device__ __forceinline__ void insert_and_evict_body(
         insert<ReductionGroupSize, BufferDim, Policy, Evictor>(
             bucket, key, score, bucket_sizes, bucket_id, iter, sm_scores,
             result, &iter, &result, &evict_key, &evict_score, counter,
-            counter_offset, cur_ts);
+            counter_offset, cur_ts, evictor);
       }
     }
 
@@ -715,7 +715,8 @@ __device__ __forceinline__ void insert_and_evict_body(
 // (DefaultEvictor). Unchanged ABI for all existing instantiations. The LruLfu
 // evict cubin provides its own __global__ that calls insert_and_evict_body with
 // RankedEvictor<Comparator> (see evict_lrulfu.cu).
-template <typename Table, typename KernelTraits>
+template <typename Table, typename KernelTraits,
+          typename Evictor = DefaultEvictor>
 __global__ void table_insert_and_evict_kernel(
     Table table, int64_t const *__restrict__ table_bucket_offsets,
     int *__restrict__ bucket_sizes, int64_t batch,
@@ -731,13 +732,14 @@ __global__ void table_insert_and_evict_kernel(
     int64_t *__restrict__ evicted_table_ids, int32_t *__restrict__ counter,
     Table ovf_table, int *__restrict__ ovf_bucket_sizes,
     int32_t *__restrict__ ovf_counter,
-    int64_t const *__restrict__ ovf_output_offsets, int64_t *refused) {
-  insert_and_evict_body<Table, KernelTraits, DefaultEvictor>(
+    int64_t const *__restrict__ ovf_output_offsets, int64_t *refused,
+    Evictor evictor = Evictor{}) {
+  insert_and_evict_body<Table, KernelTraits, Evictor>(
       table, table_bucket_offsets, bucket_sizes, batch, input_keys, table_ids,
       insert_results, indices, score_input, score_output, table_key_slots,
       evicted_counter, evicted_keys, evicted_scores, evicted_indices,
       evicted_table_ids, counter, ovf_table, ovf_bucket_sizes, ovf_counter,
-      ovf_output_offsets, /*cur_ts=*/0, refused);
+      ovf_output_offsets, /*cur_ts=*/0, refused, evictor);
 }
 
 template <typename Table>
