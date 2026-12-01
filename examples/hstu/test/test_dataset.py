@@ -36,6 +36,55 @@ def assert_optional_tensor_equal(a: Optional[torch.Tensor], b: Optional[torch.Te
         assert torch.allclose(a, b), f"a:{a}, b:{b}"
 
 
+@pytest.mark.parametrize(
+    "options, expected",
+    [
+        ({}, (0, None)),
+        ({"train_num_workers": 1}, (1, 2)),
+        ({"train_num_workers": 1, "prefetch_factor": 3}, (1, 3)),
+    ],
+)
+def test_hstu_training_loader_prefetch(monkeypatch, options, expected):
+    from training.trainer.utils import get_data_loader as get_training_data_loader
+    from utils.gin_config_args import DatasetArgs, TrainerArgs
+
+    dataset = torch.utils.data.TensorDataset(torch.arange(3))
+    monkeypatch.setattr(
+        "commons.datasets.hstu_sequence_dataset.get_dataset",
+        lambda **kwargs: (dataset, dataset),
+    )
+    monkeypatch.setattr(dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 1)
+    train_loader, eval_loader = get_training_data_loader(
+        "retrieval",
+        DatasetArgs(dataset_name="ml-20m", max_history_seqlen=128, **options),
+        TrainerArgs(train_batch_size=2, eval_batch_size=2),
+        num_tasks=0,
+    )
+    assert (train_loader.num_workers, train_loader.prefetch_factor) == expected
+    assert (eval_loader.num_workers, eval_loader.prefetch_factor) == (0, None)
+
+
+@pytest.mark.parametrize(
+    "num_workers, prefetch_factor, option",
+    [
+        (2, None, "train_num_workers"),
+        (0, 2, "prefetch_factor"),
+        (1, 0, "prefetch_factor"),
+    ],
+)
+def test_hstu_training_loader_invalid_prefetch(num_workers, prefetch_factor, option):
+    from utils.gin_config_args import DatasetArgs
+
+    with pytest.raises(ValueError, match=option):
+        DatasetArgs(
+            dataset_name="ml-20m",
+            max_history_seqlen=128,
+            train_num_workers=num_workers,
+            prefetch_factor=prefetch_factor,
+        )
+
+
 @pytest.mark.parametrize("batch_size", [128])
 @pytest.mark.parametrize(
     "max_seqlen,max_num_candidates", [(100, 10), (100, 100), (100, 0)]
