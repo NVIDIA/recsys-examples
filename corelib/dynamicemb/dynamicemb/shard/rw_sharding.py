@@ -23,6 +23,7 @@ from itertools import accumulate
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import torch
+import torchrec
 from fbgemm_gpu.split_table_batched_embeddings_ops_training import (
     SplitTableBatchedEmbeddingBagsCodegen,
 )
@@ -53,8 +54,6 @@ from torchrec.distributed.sharding.rw_sequence_sharding import (
 from torchrec.distributed.sharding.rw_sharding import RwPooledEmbeddingSharding
 from torchrec.distributed.types import QuantizedCommCodecs, ShardingEnv, ShardingType
 from torchrec.sparse.jagged_tensor import KeyedJaggedTensor
-
-import torchrec
 
 from ..batched_dynamicemb_compute_kernel import (
     BatchedDynamicEmbedding,
@@ -575,6 +574,25 @@ class RwSequenceDynamicEmbeddingSharding(
         return super().create_output_dist(device)
 
 
+_POOLED_PREFETCH_KERNELS = tuple(
+    kernel
+    for name in (
+        "FUSED_UVM_CACHING",
+        "KEY_VALUE",
+        "SSD_VIRTUAL_TABLE",
+        "DRAM_VIRTUAL_TABLE",
+    )
+    if (kernel := getattr(EmbeddingComputeKernel, name, None)) is not None
+)
+
+
+def _pooled_config_needs_prefetch(config: GroupedEmbeddingConfig) -> bool:
+    return any(
+        table.compute_kernel in _POOLED_PREFETCH_KERNELS
+        for table in config.embedding_tables
+    )
+
+
 class GroupedPooledEmbeddingsLookup(_GroupedPooledEmbeddingsLookup):
     def _create_embedding_kernel(
         self,
@@ -603,6 +621,82 @@ class GroupedPooledEmbeddingsLookup(_GroupedPooledEmbeddingsLookup):
                 sharding_type=sharding_type,
             )
 
+    def _group_features(
+        self, sparse_features: KeyedJaggedTensor
+    ) -> List[KeyedJaggedTensor]:
+        """The features of each lookup group."""
+        if len(self._emb_modules) == 1:
+            return [sparse_features]
+        return sparse_features.split(self._feature_splits)
+
+    def prefetch(
+        self,
+        sparse_features: KeyedJaggedTensor,
+        forward_stream: Optional[torch.cuda.Stream] = None,
+    ) -> None:
+        """TorchRec's, plus DynamicEmb groups (``CUSTOMIZED_KERNEL``).
+
+        TorchRec's pooled lookup filters groups to its own caching and virtual
+        table kernels and skips ``CUSTOMIZED_KERNEL``. Forward DynamicEmb groups
+        with their ``index_type`` and per-key scores, without reading the KJT
+        weights channel as frequency counters (owner-pooled bags carry pooling
+        weights or scores there, matching
+        :meth:`BatchedDynamicEmbeddingBag.forward`).
+        """
+        if not self._emb_modules:
+            return
+        if not any(
+            isinstance(
+                getattr(emb_op, "emb_module", None), BatchedDynamicEmbeddingTablesV2
+            )
+            or _pooled_config_needs_prefetch(emb_op.config)
+            for emb_op in self._emb_modules
+        ):
+            return
+        assert sparse_features is not None
+        for emb_op, features in zip(
+            self._emb_modules, self._group_features(sparse_features)
+        ):
+            emb = getattr(emb_op, "emb_module", None)
+            batch_size_per_feature_per_rank = (
+                features.stride_per_key_per_rank()
+                if features.variable_stride_per_key()
+                else None
+            )
+            if isinstance(emb, BatchedDynamicEmbeddingTablesV2):
+                emb.prefetch(
+                    features.values().to(emb.index_type),
+                    features.offsets().long(),
+                    forward_stream=forward_stream,
+                    batch_size_per_feature_per_rank=batch_size_per_feature_per_rank,
+                    scores=get_scores(features) if emb.per_key_score else None,
+                )
+                continue
+            if not _pooled_config_needs_prefetch(emb_op.config):
+                continue
+            if (
+                isinstance(
+                    emb,
+                    (
+                        SplitTableBatchedEmbeddingBagsCodegen,
+                        SSDTableBatchedEmbeddingBags,
+                    ),
+                )
+                and not emb.prefetch_pipeline
+            ):
+                logging.error(
+                    f"Invalid setting on {type(emb)} modules. prefetch_pipeline must "
+                    "be set to True.\nIf you don't turn on prefetch_pipeline, cache "
+                    "locations might be wrong in backward and can cause wrong results.\n"
+                )
+            if hasattr(emb, "prefetch"):
+                emb.prefetch(
+                    indices=features.values(),
+                    offsets=features.offsets(),
+                    forward_stream=forward_stream,
+                    batch_size_per_feature_per_rank=batch_size_per_feature_per_rank,
+                )
+
 
 class RequesterPooledEmbeddingsLookup(GroupedPooledEmbeddingsLookup):
     """Use the same tables and optimizer for owner-row and owner-pooled calls."""
@@ -623,6 +717,25 @@ class RequesterPooledEmbeddingsLookup(GroupedPooledEmbeddingsLookup):
                         "Hierarchical pooling requires one lookup output dtype"
                     )
                 emb.output_alloc = hier.lookup_buffer
+
+    def prefetch(
+        self,
+        sparse_features: KeyedJaggedTensor,
+        forward_stream: Optional[torch.cuda.Stream] = None,
+    ) -> None:
+        if sparse_features not in self._lookup_by_features:
+            super().prefetch(sparse_features, forward_stream=forward_stream)
+            return
+        for emb_op, features in zip(
+            self._emb_modules, self._group_features(sparse_features)
+        ):
+            emb = emb_op.emb_module
+            emb.prefetch(
+                features.values().to(emb.index_type),
+                features.offsets().long(),
+                forward_stream=forward_stream,
+                frequency_counters=features.weights_or_none(),
+            )
 
     def forward(self, features):
         lookup_rows = self._lookup_by_features.get(features)
