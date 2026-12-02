@@ -30,6 +30,7 @@ from dynamicemb.key_value_table import (
     _find_keys,
     _insert_and_evict_keys,
     _select,
+    _exchange_with_storage,
     _write_back_evicted,
     eval_lookup,
     get_find_score_arg,
@@ -38,7 +39,11 @@ from dynamicemb.key_value_table import (
 )
 from dynamicemb.lookup.embedding_layout import EmbeddingLayout
 from dynamicemb.optimizer import BaseDynamicEmbeddingOptimizer
-from dynamicemb.state.mixed_dim_buffers import PaddedBuffer, padded_values
+from dynamicemb.state.mixed_dim_buffers import (
+    PaddedBuffer,
+    can_exchange_rows,
+    padded_values,
+)
 from dynamicemb.state.storage_layout import CachePolicy, StorageLayout
 from dynamicemb.types import CopyMode, MultiTableAdmitter
 from dynamicemb.utils import decode_table_values, gradient_dtype
@@ -592,7 +597,20 @@ def _prefetch_inclusive_cache_path(
         # 4. Where each miss lives: storage, the tier below it, or nowhere (new).
         # ``values`` holds the first two's rows; new ones are filled in at 6.
         in_storage = st_founds[miss_pos]
-        values = _load_storage_values(storage, miss_slots, miss_tids)
+        # Rows storage has go to the cache from storage itself, in one kernel
+        # with the write-back of the evicted rows (step 8); only the rows storage
+        # lacks are staged in ``values``. Tables whose rows differ in width or
+        # type between the tiers take the staged route for all of them.
+        fused = can_exchange_rows(storage._state.buffers, state.buffers)
+        if fused:
+            values = torch.empty(
+                num_miss,
+                state.buffers.max_value_dim,
+                dtype=state.buffers.dtype,
+                device=device,
+            )
+        else:
+            values = _load_storage_values(storage, miss_slots, miss_tids)
         in_next = _lookup_next_tier(
             external_storage, miss_keys, miss_tids, in_storage, values
         )
@@ -701,16 +719,49 @@ def _prefetch_inclusive_cache_path(
             evicted_values = state.buffers.load_to_padded(
                 evicted_slots, evicted_tids, copy_mode=CopyMode.VALUE
             )
-        with torch.cuda.nvtx.range("op:store_to_flat"):
-            state.buffers.store_from_padded(
+        if fused:
+            # Rows storage has go to the cache from storage itself, the evicted
+            # rows go back in the same kernel; the rest (new, or from a tier below)
+            # were staged in ``values``.
+            in_storage_c = in_storage[into_cache]
+            read_rows = torch.where(in_storage_c, miss_slots[into_cache], -1)
+            _exchange_with_storage(
+                storage,
+                external_storage,
+                state.buffers,
+                read_rows,
                 cache_slots,
                 cache_tids,
-                _select(values, into_cache, num_cache == values.size(0)),
+                evicted_keys[:num_evicted],
+                evicted_tids[:num_evicted],
+                evicted_values[:num_evicted],
             )
-        if num_evicted > 0:
-            _write_back_evicted(
-                storage, external_storage, evicted_keys, evicted_tids, evicted_values
-            )
+            if num_st > 0:
+                with torch.cuda.nvtx.range("op:flagged_compact"):
+                    _, _, (staged_slots, staged_tids) = flagged_compact(
+                        ~in_storage_c, [cache_slots, cache_tids]
+                    )
+                with torch.cuda.nvtx.range("op:store_to_flat"):
+                    state.buffers.store_from_padded(
+                        staged_slots,
+                        staged_tids,
+                        _select(values, into_storage, num_st == values.size(0)),
+                    )
+        else:
+            if num_evicted > 0:
+                _write_back_evicted(
+                    storage,
+                    external_storage,
+                    evicted_keys,
+                    evicted_tids,
+                    evicted_values,
+                )
+            with torch.cuda.nvtx.range("op:store_to_flat"):
+                state.buffers.store_from_padded(
+                    cache_slots,
+                    cache_tids,
+                    _select(values, into_cache, num_cache == values.size(0)),
+                )
 
         # 9. Counter & slot mapping
         cache.increment_counter(cache_slots, cache_tids)

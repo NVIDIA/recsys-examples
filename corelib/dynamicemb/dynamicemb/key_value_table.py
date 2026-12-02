@@ -105,7 +105,12 @@ from dynamicemb.state.key_index_ops import (  # noqa: F401 (re-exported)
     _insert_and_evict_keys,
     _insert_key_values,
 )
-from dynamicemb.state.mixed_dim_buffers import PaddedBuffer, padded_values
+from dynamicemb.state.mixed_dim_buffers import (
+    PaddedBuffer,
+    can_exchange_rows,
+    exchange_rows,
+    padded_values,
+)
 from dynamicemb.state.table_state import (  # noqa: F401 (re-exported)
     NO_EVICTION_LOAD_FACTOR,
     DynamicEmbTableState,
@@ -1897,18 +1902,74 @@ def _write_back_evicted(
             )
         if num_present == keys.numel():
             return
-        if num_present == 0:
-            gone_keys, gone_tids, gone_values = keys, table_ids, values
-        else:
-            with torch.cuda.nvtx.range("op:flagged_compact"):
-                _, gone, (gone_keys, gone_tids) = flagged_compact(
-                    ~in_storage, [keys, table_ids]
-                )
-            gone_values = values[gone]
-        if next_tier is not None:
-            next_tier.insert(gone_keys, gone_tids, gone_values)
-        elif EvictedItemMode.RETAIN_KEY in st.evicted_item_mode:
-            _append_evicted(st, gone_keys, gone_tids, torch.tensor(gone_keys.numel()))
+        _spill_gone(st, next_tier, keys, table_ids, values, in_storage, num_present)
+
+
+def _exchange_with_storage(
+    storage: DynamicEmbStorage,
+    next_tier: Optional[Storage],
+    cache_buffers,
+    read_rows: torch.Tensor,
+    cache_slots: torch.Tensor,
+    cache_tids: torch.Tensor,
+    keys: torch.Tensor,
+    table_ids: torch.Tensor,
+    values: torch.Tensor,
+) -> None:
+    """The traffic of a prefetch with storage, in one kernel: ``read_rows`` (storage
+    rows, negative for an entry that has none to read) go to ``cache_slots`` of the
+    cache, and the evicted ``keys``' ``values`` go back to their storage rows. Both
+    directions of a link to host memory are busy at once, and no staging buffer holds
+    what is read. A key storage no longer has goes to ``next_tier`` as in
+    :func:`_write_back_evicted`."""
+    st = storage._state
+    num_evicted = keys.numel()
+    if num_evicted > 0:
+        found = _find_keys(st, keys, table_ids, const_lookup=True)
+        in_storage, rows = found[5], found[7]
+        write_rows = torch.where(in_storage, rows, -1)
+    else:
+        in_storage = torch.empty(0, dtype=torch.bool, device=keys.device)
+        write_rows = torch.empty(0, dtype=torch.int64, device=keys.device)
+    with torch.cuda.nvtx.range("op:exchange_rows"):
+        exchange_rows(
+            st.buffers,
+            cache_buffers,
+            read_rows,
+            cache_tids,
+            cache_slots,
+            write_rows,
+            table_ids,
+            values,
+        )
+    if num_evicted > 0 and not bool(in_storage.all()):
+        num_present = int(in_storage.sum())
+        _spill_gone(st, next_tier, keys, table_ids, values, in_storage, num_present)
+
+
+def _spill_gone(
+    st,
+    next_tier: Optional[Storage],
+    keys: torch.Tensor,
+    table_ids: torch.Tensor,
+    values: torch.Tensor,
+    in_storage: torch.Tensor,
+    num_present: int,
+) -> None:
+    """The evicted keys storage no longer has (``~in_storage``): to ``next_tier``, or
+    dropped, kept as evicted keys when storage retains them."""
+    if num_present == 0:
+        gone_keys, gone_tids, gone_values = keys, table_ids, values
+    else:
+        with torch.cuda.nvtx.range("op:flagged_compact"):
+            _, gone, (gone_keys, gone_tids) = flagged_compact(
+                ~in_storage, [keys, table_ids]
+            )
+        gone_values = values[gone]
+    if next_tier is not None:
+        next_tier.insert(gone_keys, gone_tids, gone_values)
+    elif EvictedItemMode.RETAIN_KEY in st.evicted_item_mode:
+        _append_evicted(st, gone_keys, gone_tids, torch.tensor(gone_keys.numel()))
 
 
 def flush_cache(
