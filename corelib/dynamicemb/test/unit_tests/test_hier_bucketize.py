@@ -154,6 +154,7 @@ def capacities_of(dist_types, world_size: int) -> Tuple[List[int], List[int]]:
         [shard if code == HASH_BUCKET else 0 for code in dist_types],
     )
 
+
 HEAVY = 64  # kHeavy: a row of more original rows is heavy
 
 
@@ -707,7 +708,9 @@ def run_rule_refusals() -> Dict[str, bool]:
         "hash_bucket with a zero capacity": "positive global and shard capacity"
         in why([0, 0, 1], [ROUNDROBIN, ROUNDROBIN, HASH_BUCKET], [0, 0, g], [0, 0, 0]),
         "hash_bucket over more ranks than there are": "ranks, but the sharding has 8"
-        in why([0, 0, 1], [ROUNDROBIN, ROUNDROBIN, HASH_BUCKET], [0, 0, g], [0, 0, s32]),
+        in why(
+            [0, 0, 1], [ROUNDROBIN, ROUNDROBIN, HASH_BUCKET], [0, 0, g], [0, 0, s32]
+        ),
         "two capacities in a table": "hash_bucket capacities"
         in why(
             [0, 0, 1],

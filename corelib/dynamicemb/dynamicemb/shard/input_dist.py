@@ -254,9 +254,7 @@ def bucketize_kjt_before_all2all(
         not_continuous = dist_type_t != DIST_TYPE_CODES["continuous"]
         if bool(not_continuous.any().item()):
             names = [
-                key
-                for key, bad in zip(kjt.keys(), not_continuous.tolist())
-                if bad
+                key for key, bad in zip(kjt.keys(), not_continuous.tolist()) if bad
             ]
             raise ValueError(
                 "block_bucketize_row_pos places keys by row range, which only "
@@ -473,9 +471,7 @@ class RwSparseFeaturesDist(_RwSparseFeaturesDist):
         )
         self.register_buffer(
             "_global_capacity_tensor",
-            torch.tensor(
-                self._global_capacity_list, dtype=torch.int64, device=device
-            ),
+            torch.tensor(self._global_capacity_list, dtype=torch.int64, device=device),
             persistent=False,
         )
         self.register_buffer(

@@ -32,9 +32,7 @@ def _admitter(threshold):
     strategy = FrequencyAdmissionStrategy(
         threshold=threshold, counter=KVCounter(capacity=1024)
     )
-    return FrequencyAdmissionStrategy.create_admitter(
-        [strategy], torch.device("cuda")
-    )
+    return FrequencyAdmissionStrategy.create_admitter([strategy], torch.device("cuda"))
 
 
 def _tensor(values, dtype=torch.int64):
