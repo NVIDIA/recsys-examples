@@ -616,52 +616,88 @@ def _prefetch_inclusive_cache_path(
             external_storage, miss_keys, miss_tids, in_storage, values
         )
 
-        # 5. Admit the new ones (a key from the tier below was admitted before)
-        is_new = ~(in_storage | in_next)
-        admitted = is_new.clone()
+        # 5. Admit the new ones (a key from the tier below was admitted before).
+        # With no admitter and no tier below, every miss goes into the cache and
+        # a miss storage lacks is a new one: three of the compactions below (and
+        # the reads of their counts) are the identity or the same one.
+        simple = admitter is None and external_storage is None
         non_admitted_positions: Optional[torch.Tensor] = None
-        if admitter is not None:
+        if simple:
+            num_cache = num_miss
+            into_cache = None  # every miss, in order
+            cache_keys, cache_tids, cache_pos = miss_keys, miss_tids, miss_pos
             with torch.cuda.nvtx.range("op:flagged_compact"):
                 (
-                    num_new,
-                    new_rows,
-                    (new_keys, new_tids, new_freq, new_pos),
-                ) = flagged_compact(is_new, [miss_keys, miss_tids, miss_freq, miss_pos])
-            if num_new > 0:
-                admit_mask = admitter.admit(new_keys, new_tids, new_freq)
-                if (
-                    miss_score_input is not None
-                    and new_freq is not None
-                    and storage._state.evict_strategy == EvictStrategy.KLfu
-                ):
-                    # An LFU score is a frequency: the admitter hands back each
-                    # key's running total in the frequencies it was given.
-                    miss_score_input[new_rows] = new_freq
-                admitted[new_rows] = admit_mask
-                with torch.cuda.nvtx.range("op:flagged_compact"):
-                    num_refused, _, (refused_pos,) = flagged_compact(
-                        ~admit_mask, [new_pos]
-                    )
-                if num_refused > 0:
-                    non_admitted_positions = refused_pos
-                    slot_indices[refused_pos] = -1  # a refused key has no slot
-
-        to_cache = in_storage | in_next | admitted
-        with torch.cuda.nvtx.range("op:flagged_compact"):
-            (
-                num_cache,
-                into_cache,
-                (cache_keys, cache_tids, cache_pos),
-            ) = flagged_compact(to_cache, [miss_keys, miss_tids, miss_pos])
-        if num_cache == 0:
-            return slot_indices, non_admitted_positions
-
-        # 6. Initialize the admitted-new rows, and put everything storage lacks
-        # into it -- with its score -- before the cache sees it.
-        with torch.cuda.nvtx.range("op:flagged_compact"):
-            num_adm, adm_rows, (adm_keys, adm_tids) = flagged_compact(
-                admitted, [miss_keys, miss_tids]
+                    num_st,
+                    into_storage,
+                    (st_keys, st_tids, st_score_input),
+                ) = flagged_compact(
+                    ~in_storage, [miss_keys, miss_tids, miss_score_input]
+                )
+            num_adm, adm_rows, adm_keys, adm_tids = (
+                num_st,
+                into_storage,
+                st_keys,
+                st_tids,
             )
+        else:
+            is_new = ~(in_storage | in_next)
+            admitted = is_new.clone()
+            if admitter is not None:
+                with torch.cuda.nvtx.range("op:flagged_compact"):
+                    (
+                        num_new,
+                        new_rows,
+                        (new_keys, new_tids, new_freq, new_pos),
+                    ) = flagged_compact(
+                        is_new, [miss_keys, miss_tids, miss_freq, miss_pos]
+                    )
+                if num_new > 0:
+                    admit_mask = admitter.admit(new_keys, new_tids, new_freq)
+                    if (
+                        miss_score_input is not None
+                        and new_freq is not None
+                        and storage._state.evict_strategy == EvictStrategy.KLfu
+                    ):
+                        # An LFU score is a frequency: the admitter hands back each
+                        # key's running total in the frequencies it was given.
+                        miss_score_input[new_rows] = new_freq
+                    admitted[new_rows] = admit_mask
+                    with torch.cuda.nvtx.range("op:flagged_compact"):
+                        num_refused, _, (refused_pos,) = flagged_compact(
+                            ~admit_mask, [new_pos]
+                        )
+                    if num_refused > 0:
+                        non_admitted_positions = refused_pos
+                        slot_indices[refused_pos] = -1  # a refused key has no slot
+
+            to_cache = in_storage | in_next | admitted
+            with torch.cuda.nvtx.range("op:flagged_compact"):
+                (
+                    num_cache,
+                    into_cache,
+                    (cache_keys, cache_tids, cache_pos),
+                ) = flagged_compact(to_cache, [miss_keys, miss_tids, miss_pos])
+            if num_cache == 0:
+                return slot_indices, non_admitted_positions
+
+            # 6. The admitted-new rows are initialized below, and everything
+            # storage lacks is put into it -- with its score -- before the cache
+            # sees it.
+            with torch.cuda.nvtx.range("op:flagged_compact"):
+                num_adm, adm_rows, (adm_keys, adm_tids) = flagged_compact(
+                    admitted, [miss_keys, miss_tids]
+                )
+            with torch.cuda.nvtx.range("op:flagged_compact"):
+                (
+                    num_st,
+                    into_storage,
+                    (st_keys, st_tids, st_score_input),
+                ) = flagged_compact(
+                    to_cache & ~in_storage,
+                    [miss_keys, miss_tids, miss_score_input],
+                )
+        # 6. Initialize the admitted-new rows
         if num_adm > 0:
             values[adm_rows] = _initialize_rows(
                 state,
@@ -671,10 +707,6 @@ def _prefetch_inclusive_cache_path(
                 padded_view,
                 emb_dtype,
             ).values
-        with torch.cuda.nvtx.range("op:flagged_compact"):
-            num_st, into_storage, (st_keys, st_tids, st_score_input) = flagged_compact(
-                to_cache & ~in_storage, [miss_keys, miss_tids, miss_score_input]
-            )
         if num_st > 0:
             with torch.cuda.nvtx.range("op:storage_insert"):
                 _insert_into_storage(
@@ -725,8 +757,13 @@ def _prefetch_inclusive_cache_path(
             # from storage itself into their cache slots, in one kernel with the
             # write-back of the evicted rows; the rest (new, or from a tier below)
             # were staged in ``values`` and go in from there.
-            miss_slot_of = torch.full((num_miss,), -1, dtype=torch.int64, device=device)
-            miss_slot_of[into_cache] = cache_slots
+            if into_cache is None:
+                miss_slot_of = cache_slots
+            else:
+                miss_slot_of = torch.full(
+                    (num_miss,), -1, dtype=torch.int64, device=device
+                )
+                miss_slot_of[into_cache] = cache_slots
             from_storage = in_storage & (miss_slot_of >= 0)
             _exchange_with_storage(
                 storage,
