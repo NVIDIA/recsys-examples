@@ -458,6 +458,44 @@ The stand-alone benchmark (`select_bench.cu`, not in the repository) reads 8 byt
 
 Reading: for a bucket of 1024 slots and a K of about 10, one filtering pass (the window) and a sort of about 48 is as cheap as the methods of the GPU top-K papers (AIR Top-K and GridSelect, RadiK, RTop-K) get here; those target one long vector (2^20 elements) or a different shape. The ranking is 0.2 to 0.4 ms of 9.5, and the room left inside the kernel is below 1% of the iteration. The next gain is outside the kernel (fusing it with the neighbouring ones) or in the value movement (section 4.1).
 
+### 3.12 Moving the rows between the cache and host storage (`751b5bba`, `84481bd5`)
+
+Value movement was the largest gap (+3.56 ms): a prefetch read the rows of its misses from host storage into a staging buffer, stored them into the cache, read the evicted rows, and wrote them back, one kernel after the other.
+
+**What the link can do (micro-benchmark, 162,536 rows of 512 B, one warp for each row).** A pinned copy reaches 55.8 GB/s one way and 101.4 GB/s with both directions at once (H100, PCIe Gen5 x16). A kernel copying rows is far below that when the rows are random in a large table, because every row needs the translation of its own page:
+
+| Rows | Write to host | Read from host |
+|---|---|---|
+| contiguous | 52.5 GB/s | 51.2 GB/s |
+| random in 1 GB, sorted by address | 52.7 | 52.3 |
+| random in 16 GB | 14.8 | 14.9 |
+| random in 16 GB, sorted | 19.2 | 20.0 |
+| random in 128 GB | 13.5 | 13.5 |
+
+Huge pages (`MADV_HUGEPAGE` before `cudaHostRegister`) changed nothing (not checked that they took effect). The existing `store_to_flat` ran at 27 GB/s and `load_from_flat` at 23 to 44 GB/s with full occupancy, 85% of the warp's time waiting on memory (ncu).
+
+**What was tried (SGD, `dyn_train_ms`, cache footprint 0.8)**
+
+| Version | ms |
+|---|---|
+| before | 9.99 |
+| host read on a side stream, alone | 10.01 |
+| same, grid of the copies limited to 16 blocks per SM | 9.27 |
+| one kernel for both directions, in no order | 9.54 |
+| ...ordered by address (two `argsort`s) | 8.86 |
+| ...ordered by 512 KiB region, one CUB sort, 16 blocks per SM | 8.35 |
+| ...66 blocks of 4 warps (about 264 warps), one row at a time | 7.74 |
+| ...four rows in flight per warp (`751b5bba`) | **7.44** (Adam 14.58 -> 10.66) |
+| ...without two host reads of counts (`84481bd5`) | **7.23** (Adam 10.39) |
+
+* A copy through host memory fills every SM and the kernels of other streams wait: the side-stream overlap only paid once the grid was capped.
+* One kernel without an order gave -0.5 ms; the order gave a further -1.2 ms. The number of warps in flight has a best value (about 264): 33 blocks of 4 warps 8.24, 66 blocks 7.42, 132 blocks 7.74, 264 blocks 8.00. The region size (128 KiB to 32 MiB), 2 or 8 rows in flight, and `ld.global.cg` for the loads were all within 0.1 ms of each other.
+* The key to the sort is the address of the row, not the row number: one list for both directions, reads before writes inside a region, high bits only (30 bits).
+* Reading the first 24 MiB of the misses on a side stream while the cache reserves slots, as the baseline does, is slower here (7.2 ms without, 7.3 to 7.6 ms with 4 to 24 MiB). A timeline shows why it cannot help: the exchange kernel goes from 4.17 to 4.09 ms though it reads a third fewer rows, so its time is that of the write-back (162K rows at 20 GB/s); the reads already run in its shadow.
+* Two host reads that stalled the prefetch behind the kernels were removed: the count of missing keys in the storage find, and whether every evicted key was in storage.
+
+**Where it stands (SGD, `nsys`, GPU ms per iteration, 6.93 in all against the baseline's 5.97; `dyn_train_ms` 7.23 against 5.89).** The exchange kernel is 4.17 ms, against the baseline's 3.5: the baseline reads a third of the rows on a side stream, which here changes nothing, so the difference is not the kernel. What is left of the gap is not in the exchange: the forward gather of each key's row into the output (0.33 ms; the baseline copies the cache hits in extra blocks of the exchange kernel, while the link is the limit), the three lookups (0.63 against 0.42), and the host being behind the GPU for about 0.3 ms per iteration (the syncs that read counts).
+
 ## 4. Where the training path stands
 
 `dyn_train_ms` of the benchmark (`TestCaching`, cfr 0.8), step by step:
