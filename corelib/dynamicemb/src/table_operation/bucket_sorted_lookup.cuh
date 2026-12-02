@@ -73,9 +73,9 @@ __global__ void __launch_bounds__(kThreads) warp_lookup(
 
   const int64_t begin = chunk_starts[warp];
   const uint64_t bucket_id = sorted[begin] >> index_bits;
-  const int64_t run_end = bucket_start[bucket_id] + bucket_keys[bucket_id];
+  const int64_t group_end = bucket_start[bucket_id] + bucket_keys[bucket_id];
   const int count =
-      static_cast<int>(begin + kLanes < run_end ? kLanes : run_end - begin);
+      static_cast<int>(begin + kLanes < group_end ? kLanes : group_end - begin);
   const bool mine = lane < count;
   const int64_t i = mine ? static_cast<int64_t>(
                                sorted[begin + lane] &

@@ -31,16 +31,16 @@ All rights reserved. # SPDX-License-Identifier: Apache-2.0
 //      past the last one.
 //   2. A radix sort of the words by their bucket bits (stable: the keys of a
 //      bucket stay in batch order) puts the keys of a bucket next to each other.
-//   3. The starts of the runs of equal bucket are selected: run r is
-//      sorted[run_starts[r] .. run_starts[r + 1]), and describe_runs gives each
-//      bucket its run.
-//   4. rank_run_victims: one block per run ranks the oldest evictable slots of
-//      the run's bucket, as many as the run has keys (at most the bucket's
-//      slots), into the run's own part of the lists: a bucket the batch has no
+//   3. The starts of the groups of equal bucket are selected: group r is
+//      sorted[group_starts[r] .. group_starts[r + 1]), and describe_groups gives each
+//      bucket its group.
+//   4. rank_group_victims: one block per group ranks the oldest evictable slots of
+//      the group's bucket, as many as the group has keys (at most the bucket's
+//      slots), into the group's own part of the lists: a bucket the batch has no
 //      key for is not read at all.
 //   5. The keys are cut into chunks of at most kLanes keys of one bucket (a
-//      chunk starts at a run start, or kLanes keys after the previous chunk
-//      start in the run), and warp_insert_and_evict gives a warp each. The warp
+//      chunk starts at a group start, or kLanes keys after the previous chunk
+//      start in the group), and warp_insert_and_evict gives a warp each. The warp
 //      reads the bucket's digests once, into its registers, and checks the
 //      digest of each of its keys against them with all its lanes at once. The
 //      rest of the placement (the lock, a victim taken from the list, the
@@ -100,8 +100,8 @@ __global__ void pack_keys_by_bucket(
   packed[i] = (bucket << index_bits) | static_cast<uint64_t>(i);
 }
 
-// Whether position e of the sorted words starts a run of equal bucket.
-struct StartsRun {
+// Whether position e of the sorted words starts a group of equal bucket.
+struct StartsGroup {
   const uint64_t *sorted;
   int index_bits;
   __device__ bool operator()(int64_t e) const {
@@ -110,39 +110,39 @@ struct StartsRun {
   }
 };
 
-// The run of every bucket that has one (and of the bucket past the last, the
+// The group of every bucket that has one (and of the bucket past the last, the
 // keys that have none): where it starts and how many keys it has. A bucket
-// without a run is never asked about.
-static __global__ void describe_runs(const uint64_t *__restrict__ sorted,
+// without a group is never asked about.
+static __global__ void describe_groups(const uint64_t *__restrict__ sorted,
                               int index_bits, int64_t batch,
-                              const int *__restrict__ run_starts,
-                              const int *__restrict__ num_runs,
+                              const int *__restrict__ group_starts,
+                              const int *__restrict__ num_groups,
                               int *__restrict__ bucket_start,
                               int *__restrict__ bucket_keys) {
-  const int run = blockIdx.x * blockDim.x + threadIdx.x;
-  if (run >= *num_runs)
+  const int group = blockIdx.x * blockDim.x + threadIdx.x;
+  if (group >= *num_groups)
     return;
-  const int64_t begin = run_starts[run];
-  const int64_t end = run + 1 < *num_runs ? run_starts[run + 1] : batch;
+  const int64_t begin = group_starts[group];
+  const int64_t end = group + 1 < *num_groups ? group_starts[group + 1] : batch;
   const uint64_t bucket = sorted[begin] >> index_bits;
   bucket_start[bucket] = static_cast<int>(begin);
   bucket_keys[bucket] = static_cast<int>(end - begin);
 }
 
-// One block per run: the victims of the run's bucket, one for each key of the
-// run (at most one for each slot of the bucket), at the run's place in the
+// One block per group: the victims of the group's bucket, one for each key of the
+// group (at most one for each slot of the bucket), at the group's place in the
 // lists.
 template <typename Table>
-__global__ void __launch_bounds__(kThreads) rank_run_victims(
+__global__ void __launch_bounds__(kThreads) rank_group_victims(
     Table table, const int32_t *__restrict__ pins,
     const uint64_t *__restrict__ sorted, int index_bits, int64_t batch,
-    const int *__restrict__ run_starts, const int *__restrict__ num_runs,
+    const int *__restrict__ group_starts, const int *__restrict__ num_groups,
     int *__restrict__ victim_slots, ScoreType *__restrict__ victim_scores) {
-  const int run = blockIdx.x;
-  if (run >= *num_runs)
+  const int group = blockIdx.x;
+  if (group >= *num_groups)
     return;
-  const int64_t begin = run_starts[run];
-  const int64_t end = run + 1 < *num_runs ? run_starts[run + 1] : batch;
+  const int64_t begin = group_starts[group];
+  const int64_t end = group + 1 < *num_groups ? group_starts[group + 1] : batch;
   const uint64_t bucket = sorted[begin] >> index_bits;
   if (bucket >= table.num_buckets_)
     return; // the keys without a bucket
@@ -158,11 +158,11 @@ __global__ void __launch_bounds__(kThreads) rank_run_victims(
 constexpr int kLanes = 32;
 
 // Whether position e of the sorted words starts a chunk: the first key of its
-// run, or kLanes keys after the start of the previous chunk of the run.
+// group, or kLanes keys after the start of the previous chunk of the group.
 struct StartsChunk {
   const uint64_t *sorted;
   int index_bits;
-  const int *bucket_start; // of the run of each bucket
+  const int *bucket_start; // of the group of each bucket
   __device__ bool operator()(int64_t e) const {
     const uint64_t bucket = sorted[e] >> index_bits;
     return (e - bucket_start[bucket]) % kLanes == 0;
@@ -270,10 +270,10 @@ __global__ void __launch_bounds__(kThreads) warp_insert_and_evict(
 
   const int64_t begin = chunk_starts[warp];
   const uint64_t bucket_id = sorted[begin] >> index_bits;
-  const int64_t run_end =
+  const int64_t group_end =
       evictor.bucket_start[bucket_id] + evictor.bucket_keys[bucket_id];
   const int count = static_cast<int>(
-      begin + kLanes < run_end ? kLanes : run_end - begin);
+      begin + kLanes < group_end ? kLanes : group_end - begin);
   const bool mine = lane < count;
   const int64_t i =
       mine ? static_cast<int64_t>(sorted[begin + lane] &
@@ -360,14 +360,14 @@ inline bool can_pack(int64_t num_keys, int64_t num_buckets, int &index_bits,
 // cutting into chunks) of the description above give.
 struct SortedBatch {
   int index_bits = 0;
-  int64_t max_runs = 0;   // an upper bound of the number of runs
+  int64_t max_groups = 0;   // an upper bound of the number of groups
   int64_t max_chunks = 0; // and of chunks
   at::Tensor sorted;      // [n] the words, by bucket
-  at::Tensor run_starts;  // [max_runs] where each run starts (num_runs of them)
-  at::Tensor num_runs;    // [1]
-  // For each bucket, and one more for the keys that have none: where its run
+  at::Tensor group_starts;  // [max_groups] where each group starts (num_groups of them)
+  at::Tensor num_groups;    // [1]
+  // For each bucket, and one more for the keys that have none: where its group
   // starts in `sorted`, and how many keys it has (garbage for a bucket without
-  // a run).
+  // a group).
   at::Tensor bucket_start, bucket_keys;
   at::Tensor chunk_starts; // [max_chunks]
   at::Tensor num_chunks;   // [1]
@@ -391,13 +391,13 @@ bool sort_batch_by_bucket(const Table &table,
     return false;
   const auto device = at::TensorOptions().device(at::kCUDA);
   const int64_t buckets = table.num_buckets_;
-  batch.max_runs = std::min<int64_t>(n, buckets + 1);
-  // A chunk starts a run or follows kLanes keys of a run.
-  batch.max_chunks = std::min<int64_t>(n, batch.max_runs + n / kLanes);
+  batch.max_groups = std::min<int64_t>(n, buckets + 1);
+  // A chunk starts a group or follows kLanes keys of a group.
+  batch.max_chunks = std::min<int64_t>(n, batch.max_groups + n / kLanes);
   auto packed = at::empty({n}, device.dtype(at::kLong));
   batch.sorted = at::empty({n}, device.dtype(at::kLong));
-  batch.run_starts = at::empty({batch.max_runs}, device.dtype(at::kInt));
-  batch.num_runs = at::empty({1}, device.dtype(at::kInt));
+  batch.group_starts = at::empty({batch.max_groups}, device.dtype(at::kInt));
+  batch.num_groups = at::empty({1}, device.dtype(at::kInt));
   batch.bucket_start = at::empty({buckets + 1}, device.dtype(at::kInt));
   batch.bucket_keys = at::empty({buckets + 1}, device.dtype(at::kInt));
   if (chunks) {
@@ -411,35 +411,35 @@ bool sort_batch_by_bucket(const Table &table,
   pack_keys_by_bucket<Table><<<(n + kBlock - 1) / kBlock, kBlock, 0, stream>>>(
       table, table_bucket_offsets, n, keys, table_ids, index_bits, packed_ptr);
 
-  const StartsRun starts_run{sorted_ptr, index_bits};
+  const StartsGroup starts_group{sorted_ptr, index_bits};
   const StartsChunk starts_chunk{sorted_ptr, index_bits,
                                  batch.bucket_start.data_ptr<int>()};
   const auto positions = thrust::make_counting_iterator<int64_t>(0);
-  size_t sort_bytes = 0, runs_bytes = 0, chunks_bytes = 0;
+  size_t sort_bytes = 0, groups_bytes = 0, chunks_bytes = 0;
   cub::DeviceRadixSort::SortKeys(nullptr, sort_bytes, packed_ptr, sorted_ptr, n,
                                  index_bits, index_bits + bucket_bits, stream);
-  cub::DeviceSelect::If(nullptr, runs_bytes, positions,
-                        batch.run_starts.data_ptr<int>(),
-                        batch.num_runs.data_ptr<int>(), n, starts_run, stream);
+  cub::DeviceSelect::If(nullptr, groups_bytes, positions,
+                        batch.group_starts.data_ptr<int>(),
+                        batch.num_groups.data_ptr<int>(), n, starts_group, stream);
   if (chunks)
     cub::DeviceSelect::If(nullptr, chunks_bytes, positions,
                           batch.chunk_starts.data_ptr<int>(),
                           batch.num_chunks.data_ptr<int>(), n, starts_chunk,
                           stream);
   auto temp = at::empty(
-      {static_cast<int64_t>(std::max({sort_bytes, runs_bytes, chunks_bytes}))},
+      {static_cast<int64_t>(std::max({sort_bytes, groups_bytes, chunks_bytes}))},
       device.dtype(at::kByte));
   size_t bytes = sort_bytes;
   cub::DeviceRadixSort::SortKeys(temp.data_ptr(), bytes, packed_ptr, sorted_ptr,
                                  n, index_bits, index_bits + bucket_bits,
                                  stream);
-  bytes = runs_bytes;
+  bytes = groups_bytes;
   cub::DeviceSelect::If(temp.data_ptr(), bytes, positions,
-                        batch.run_starts.data_ptr<int>(),
-                        batch.num_runs.data_ptr<int>(), n, starts_run, stream);
-  describe_runs<<<(batch.max_runs + kBlock - 1) / kBlock, kBlock, 0, stream>>>(
-      sorted_ptr, index_bits, n, batch.run_starts.data_ptr<int>(),
-      batch.num_runs.data_ptr<int>(), batch.bucket_start.data_ptr<int>(),
+                        batch.group_starts.data_ptr<int>(),
+                        batch.num_groups.data_ptr<int>(), n, starts_group, stream);
+  describe_groups<<<(batch.max_groups + kBlock - 1) / kBlock, kBlock, 0, stream>>>(
+      sorted_ptr, index_bits, n, batch.group_starts.data_ptr<int>(),
+      batch.num_groups.data_ptr<int>(), batch.bucket_start.data_ptr<int>(),
       batch.bucket_keys.data_ptr<int>());
   if (chunks) {
     bytes = chunks_bytes;

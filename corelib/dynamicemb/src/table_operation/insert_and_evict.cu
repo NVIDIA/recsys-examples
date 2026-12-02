@@ -172,10 +172,10 @@ void launch_table_insert_and_evict_kernel(
       auto victim_scores = at::empty({num_total}, device.dtype(at::kLong));
       auto *scores_ptr = reinterpret_cast<ScoreType *>(victim_scores.data_ptr());
       const uint64_t *sorted_ptr = batch.words();
-      bucket_sorted_evict::rank_run_victims<Table>
-          <<<batch.max_runs, bucket_sorted_evict::kThreads, 0, stream>>>(
+      bucket_sorted_evict::rank_group_victims<Table>
+          <<<batch.max_groups, bucket_sorted_evict::kThreads, 0, stream>>>(
               table, counter_ptr, sorted_ptr, batch.index_bits, num_total,
-              batch.run_starts.data_ptr<int>(), batch.num_runs.data_ptr<int>(),
+              batch.group_starts.data_ptr<int>(), batch.num_groups.data_ptr<int>(),
               victim_slots.data_ptr<int>(), scores_ptr);
       const ranked_victims::SortedRankedEvictor evictor{
           batch.bucket_start.data_ptr<int>(), batch.bucket_keys.data_ptr<int>(),

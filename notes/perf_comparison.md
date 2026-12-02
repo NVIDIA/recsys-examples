@@ -119,7 +119,7 @@ The ranking alone now matches the baseline. The insert kernel is the remaining g
 
 Sections 3.1 to 3.5 are the first version of this change, one thread for each key taken in bucket order (the switch value `sorted_thread`), committed as `aa6b5b60`. 3.6 is the current one (`92fe2462`), one warp for each chunk of up to 32 keys of a bucket (`sorted`), which is the one to read.
 
-Change: before ranking, pack each key as `(bucket << index_bits) | i` (the home bucket in the table of all tables already stands for the table id and the bucket), radix-sort the words by their bucket bits, and select the start of each run of equal bucket. The run length is the number of keys the batch has for a bucket, which is the most victims it can need. `rank_run_victims` then ranks only the buckets that have a run, one victim per key (at most 1024), and the insert kernel runs over the sorted words and takes the next victim from the bucket's list. There is no scan to fall back to: a victim that changed is skipped, and no victim left is `Busy`, as for a bucket whose slots are all pinned.
+Change: before ranking, pack each key as `(bucket << index_bits) | i` (the home bucket in the table of all tables already stands for the table id and the bucket), radix-sort the words by their bucket bits, and select the start of each run of equal bucket. The run length is the number of keys the batch has for a bucket, which is the most victims it can need. `rank_group_victims` then ranks only the buckets that have a run, one victim per key (at most 1024), and the insert kernel runs over the sorted words and takes the next victim from the bucket's list. There is no scan to fall back to: a victim that changed is skipped, and no victim left is `Busy`, as for a bucket whose slots are all pinned.
 
 Files: `bucket_sorted_evict.cuh` (new), `ranked_victims.cuh` (ranking up to 1024 victims, `SortedRankedEvictor`), `kernels.cuh` (`place_key`, `store_placed`, `store_evicted` extracted from `insert_and_evict_body`; the kernel can take its keys in a given order), `insert_and_evict.cu`. A temporary switch `DYNAMICEMB_CACHE_EVICT_IMPL` (`scan`, `ranked`, `sorted`) selects the implementation for comparison and is to be removed.
 
@@ -137,7 +137,7 @@ About 160k inserts into about 15.3k buckets, one steady-state iteration from the
 | 6 | select run starts: init | 1.0 | 1 |
 | 7 | select run starts: `DeviceSelect` | 4.9 | 39 |
 | 8 | `describe_runs` | 1.8 | 60 |
-| 9 | `rank_run_victims` | **426.5** | 15,296 |
+| 9 | `rank_group_victims` | **426.5** | 15,296 |
 | 10 | `table_insert_and_evict_kernel` | **1081.3** | 636 |
 | | Sum of the kernels | 1539.8 | |
 | | Pack start to insert end (with gaps) | 1582.9 | |
@@ -221,7 +221,7 @@ Change: the keys of a bucket are cut into chunks of at most 32 (a chunk starts a
 
 | Part | Committed | One warp per chunk |
 |---|---|---|
-| Ranking (`rank_bucket_victims` / `rank_run_victims`) | 0.358 | 0.363 |
+| Ranking (`rank_bucket_victims` / `rank_group_victims`) | 0.358 | 0.363 |
 | Insert kernel (`table_insert_and_evict_kernel` / `warp_insert_and_evict`) | 1.090 | **0.191** |
 | Sort and selects of the sorted batch | n/a | about 0.03 |
 | `store_to_flat_table_kernel_vec4` | 4.240 | 4.004 |
@@ -419,6 +419,45 @@ End to end (`TestCaching`, cfr 0.8, `dyn_train_ms`), no environment variable set
 
 Tests with the choice and no environment variable: `test_ranked_cache_victims` 8, `test_sorted_cache_lookup` 5, `test_cache_refused_insert` 3, `test_pin_counter_concurrency` 2, `test_lru_lfu` 36, `test_table_operation` 591 pass. The full `fwd_bwd` and `load_dump` groups were not run.
 
+### 3.11 Inside the kernels: ncu, the size of K, and four tries at a cheaper ranking (nothing kept)
+
+#### ncu of the three kernels (steady cache step, 262144 keys, 40% resident, cache full)
+
+`warp_lookup` and `warp_insert_and_evict` are bound by latency and instruction issue, not by bandwidth: the warps wait on long-scoreboard loads, they diverge, occupancy is 36 to 45%, and a key costs about 320 to 370 warp instructions. `rank_group_victims` (238 us in the first launch) has DRAM at 42.7%, issue slots 34%, 14.6 cycles per issued instruction, 59 registers, achieved occupancy 32% (theoretical 50%).
+
+Under ncu the second launch of `rank_group_victims` took 1.37 ms with the same instruction mix and a DRAM throughput of 7.4%. It showed up in every ncu run and in none of the runs without ncu (nsys, profiler, benchmark), so it is an effect of the replay, not of the kernel. A first guess, that the scores (`%globaltimer`, ns) of a long run span more than 2^32 and push the buckets to the full 64-bit sort, was tested and is wrong: the cache was filled in 8 phases with 0 and with 6 s between them (a span of about 40 s), and `rank_group_victims` took 0.403 and 0.450 ms per step (`warp_lookup` and `warp_insert_and_evict` did not move: 0.23 and 0.20).
+
+#### How many victims a bucket needs (K)
+
+The ranking asks for `min(keys of the bucket in the batch, 1024)` victims. In the benchmark (SGD, cfr 0.8; 1,973,002 bucket runs) K has a mean of 10.6, median 10, p99 19, maximum 31; in the synthetic step (114,681 runs) mean 9.7, maximum 25. 76% of the runs have K in 8 to 15, 99.9% are below 32, none reaches 32.
+
+#### Where `rank_group_victims` spends its time (source-level ncu, first launch)
+
+| Phase | Stall samples | Warp instructions |
+|---|---|---|
+| Prologue (`run_starts`, `sorted`) | 12.9% | 5.6% |
+| Read the key, pin and score of the 1024 slots | 27.8% | 21.1% |
+| Min and max of the scores (`BlockReduce`) | 26.7% | 31.2% |
+| Count the window (`BlockScan`) | 8.3% | 9.0% |
+| Gather the window, sort it, write the victims | 23.3% | 31.5% |
+
+#### The window selection (`rank_by_window`)
+
+The bucket's lowest score and highest score give a span; the window is the slots whose score is within the lowest 3/64 of it (`cutoff = width / 32 + width / 64`). If the window holds at least `wanted` slots, every slot older than the `wanted`-th of them is in it, so sorting only the window (one warp, 128 entries at most, `(score - lowest) << 10 | slot` so that ties come in slot order) gives the `wanted` oldest of the bucket. With scores spread evenly over the span, 3/64 of 1024 slots is about 48: more than K (about 10) and fewer than the 128 a warp sorts. The 3/64 is a rule of thumb, not derived; a bucket whose window holds fewer than `wanted` or more than 128 slots goes on to the narrow radix sort and then the full sort.
+
+#### Four tries (none kept)
+
+| Try | Result |
+|---|---|
+| Lazy reads in the window: read the digests (a byte a slot) and the scores, check the key and the pin of the ranked victims only (the exact read on a refusal); about 12 KB a bucket instead of 20 KB | 6 test files pass; `rank_group_victims` 0.433 and 0.483 ms against 0.403, `dyn_forward_ms` 9.329 against 9.315. Reverted. The reads became a dependent chain (digests, then scores, then keys and pins), and the kernel is latency bound, not bandwidth bound |
+| BlockSelect style: each warp sorts its 128 slots and keeps 32, one warp merges the eight lists (stand-alone micro-benchmark, 16384 buckets, K 8 to 15, scores spread evenly over 4 s) | 1.298 ms against 0.099 for the window. It sorts all 1024 slots (and then 256 again), where the window sorts about 48. A queue in registers (WarpSelect) filters little here: a warp sees 128 elements, and the first 32 are a quarter of them |
+| Radix select (histogram of 8 or 11 bits a pass from the highest bit that varies, then compaction of the K lowest and a sort of those K) | 0.184 ms (8 bits) and 0.235 ms (11 bits) against 0.099; 30 and 76 ranks of about 190,000 differed from a host sort on the evenly spread data (not looked into: it is not close to the window) |
+| The window with warp-wide steps (min/max by shuffles, the window gathered by ballots and one shared counter), then also without the merge sort (each entry counts the entries below it) | 0.105 and 0.109 ms against 0.099. The reading alone takes 0.045 ms, so the window adds 0.054 ms; its block-wide steps and its sort are not what makes it |
+
+The stand-alone benchmark (`select_bench.cu`, not in the repository) reads 8 bytes a slot, the kernel reads 20, and its data is synthetic; its numbers rank the methods, they are not the kernel's time. With the scores clustered with a long tail (90% within 1 s, 10% up to 4 s) the window gives up on 15556 of 16384 buckets and the radix select does not; that data is not what a cache in steady state holds (its oldest slots are spread, not clustered), and the window's time is then not comparable.
+
+Reading: for a bucket of 1024 slots and a K of about 10, one filtering pass (the window) and a sort of about 48 is as cheap as the methods of the GPU top-K papers (AIR Top-K and GridSelect, RadiK, RTop-K) get here; those target one long vector (2^20 elements) or a different shape. The ranking is 0.2 to 0.4 ms of 9.5, and the room left inside the kernel is below 1% of the iteration. The next gain is outside the kernel (fusing it with the neighbouring ones) or in the value movement (section 4.1).
+
 ## 4. Where the training path stands
 
 `dyn_train_ms` of the benchmark (`TestCaching`, cfr 0.8), step by step:
@@ -440,7 +479,7 @@ From the start: -4.60 ms (-31.5%) for SGD and -4.66 ms (-24.4%) for Adam. GPU ti
 |---|---|---|---|---|
 | Value movement | 7.36 | 7.15 | 3.59 | +3.56 |
 | Cache lookup (our three `table_lookup_kernel`s: `warp_lookup` 0.363 and two others 0.268) | 1.61 | 0.63 | 0.42 | +0.21 |
-| Victim selection and placement (`rank_run_victims` 0.363, `warp_insert_and_evict` 0.195 to 0.199) | 3.99 | 0.56 | 0.97 | -0.41 |
+| Victim selection and placement (`rank_group_victims` 0.363, `warp_insert_and_evict` 0.195 to 0.199) | 3.99 | 0.56 | 0.97 | -0.41 |
 | Everything else | 1.15 | about 1.2 | 0.99 | small |
 | Total | 14.11 | 9.52 | 5.97 | +3.55 |
 
@@ -454,14 +493,15 @@ What the baseline does besides (from `baseline_optimizations.md`, read from its 
 | One kernel for cache probe, table id, pin and backing probe (4, 17) | launches and passes over the keys | our two small `table_lookup_kernel`s (0.268) and `increment_counter` |
 | Counts stay on the GPU (`num_valid`, 1 to 3) | host syncs | wall time, not GPU time |
 | Pooling straight from the cache slot (9, 21, 22) | the write and read of `unique_embs` | the forward, untouched |
-| Window selection and short lists for the victims (8) | the ranking | `rank_run_victims` 0.363 |
+| Window selection and short lists for the victims (8) | the ranking | `rank_group_victims` 0.363 |
 
 ## 5. Next steps (not done)
 
 | Candidate | Where it stands |
 |---|---|
 | Value movement: one host-ordered exchange instead of separate storage load/store kernels | 7.15 ms (`store_to_flat` 4.02, `load_from_flat` 2.80 + 0.33) against the baseline's 3.59 ms, +3.56 |
-| The ranking (`rank_run_victims`, 0.36 ms) and the sorted lookup (`warp_lookup`, 0.36 ms): inside the kernels | not looked into (no ncu) |
+| The ranking (`rank_group_victims`, 0.36 ms): inside the kernel | looked into (3.11): lazy reads, BlockSelect, radix select and a warp-wide window were all no faster; dropped |
+| The sorted lookup (`warp_lookup`, 0.23 ms) and the insert (`warp_insert_and_evict`, 0.20 ms) | ncu done (3.11): latency and issue bound; the candidates (parallel candidate-key loads, reuse of the lookup's sort, fewer registers) are not tried |
 | Let the insert reuse the sort of the lookup | not done |
 | Compare with the empty digest in the warp for buckets with free slots | done, correct and not faster (3.10); dropped |
 | Remove the forcing switches (`DYNAMICEMB_CACHE_EVICT_IMPL`, `DYNAMICEMB_CACHE_LOOKUP_IMPL`) and the superseded `ranked` and `sorted_thread` routes | not done |
