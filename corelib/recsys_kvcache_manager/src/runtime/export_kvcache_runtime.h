@@ -37,7 +37,7 @@ struct KVCacheRuntimeOptions {
     int64_t host_lookup_filter_size = int64_t{1} << 19;
     std::chrono::microseconds onboard_timeout{30'000'000};
     std::chrono::microseconds drain_timeout{30'000'000};
-    // Wait for the FlexKV server to become ready at startup.
+    // Bounds FlexKV startup: registration and the wait for the server.
     std::chrono::milliseconds startup_timeout{30'000};
     // A request that holds users or pages another request needs, and has not
     // been in an operator for this long, is revoked (see revoke_request_locked).
