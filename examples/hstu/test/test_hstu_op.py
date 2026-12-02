@@ -712,6 +712,47 @@ def test_fused_hstu_op(
     assert_hstu_close(input.grad, ref_input.grad, fp32_ref_input.grad, fwd=False)
 
 
+@pytest.mark.parametrize("k,n", [(15, 16), (16, 15), (0, 16), (16, 0)])
+@pytest.mark.parametrize("projection", ["up", "down"])
+def test_fused_hstu_op_rejects_unsupported_fp8_projection_shape(k, n, projection):
+    weight = torch.empty((k, n), dtype=torch.bfloat16)
+    aligned_weight = torch.empty((16, 16), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match=rf"multiples of 16, got K={k}, N={n}"):
+        fused_hstu_op(
+            input=torch.empty((3, 16), dtype=torch.bfloat16),
+            seqlen_offsets=torch.tensor([0, 3], dtype=torch.int32),
+            max_seqlen=3,
+            scaling_seqlen=3,
+            linear_uvqk_weight=weight if projection == "up" else aligned_weight,
+            linear_uvqk_bias=torch.empty(16, dtype=torch.bfloat16),
+            linear_proj_weight=weight if projection == "down" else aligned_weight,
+            num_heads=1,
+            linear_dim_per_head=16,
+            attention_dim_per_head=16,
+            ln_eps=1e-5,
+            dropout_ratio=0.0,
+            training=True,
+            up_projection_precision="fp8" if projection == "up" else None,
+            down_projection_precision="fp8" if projection == "down" else None,
+        )
+
+
+@pytest.mark.parametrize("k,n", [(15, 16), (16, 15), (0, 16), (16, 0)])
+def test_rowwise_fp8_projection_rejects_unsupported_weight_shape(monkeypatch, k, n):
+    from ops.pt_ops import fp8_projection
+
+    def unexpected_quantization(*args):
+        pytest.fail("Unsupported projection shape reached FP8 quantization")
+
+    monkeypatch.setattr(
+        fp8_projection, "_quantize_fp8_per_row", unexpected_quantization
+    )
+    x = torch.empty((3, k), dtype=torch.bfloat16)
+    w = torch.empty((k, n), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match=rf"multiples of 16, got K={k}, N={n}"):
+        fp8_projection.rowwise_fp8_projection(x, w, None)
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
     reason="FP8 fused HSTU training requires Hopper",
