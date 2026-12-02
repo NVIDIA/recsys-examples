@@ -181,6 +181,8 @@ ExportKVCacheRuntime::ExportKVCacheRuntime() {
     const auto gpu_register_port = get_required_config_string(config, "gpu_register_port");
     flexkv_client_ = std::make_unique<FlexKVCppClient>(
         server_recv_port, /*dpClientId=*/0, /*tpSize=*/1, o.rpc_timeout_ms);
+    // startup_timeout_ms bounds registration and the wait for the server.
+    const auto ready_deadline = Clock::now() + o.startup_timeout;
     // A FlexKV server keeps a client's registration for its lifetime, so a
     // runtime that fails from here on cannot register with it again.
     try {
@@ -199,13 +201,12 @@ ExportKVCacheRuntime::ExportKVCacheRuntime() {
         cache_tables_ = cache_tensor_.unbind(0);
         flexkv_gpu_registrator_->register_to_server({cache_tensor_}, layout);
 
-        // Give each readiness RPC until the startup deadline: after a timeout
-        // its late reply would pair with the next request.
-        const auto ready_deadline = Clock::now() + o.startup_timeout;
+        // A readiness RPC waits at most until the deadline. Its timeout aborts
+        // startup, so its late reply cannot pair with a later request.
         const auto until_deadline = [&] {
             return static_cast<int>(std::max<int64_t>(
-                o.rpc_timeout_ms, std::chrono::duration_cast<std::chrono::milliseconds>(
-                                      ready_deadline - Clock::now()).count()));
+                1, std::chrono::duration_cast<std::chrono::milliseconds>(
+                       ready_deadline - Clock::now()).count()));
         };
         while (!flexkv_client_->is_ready(until_deadline())) {
             TORCH_CHECK(Clock::now() < ready_deadline, "FlexKV server not ready within ",
