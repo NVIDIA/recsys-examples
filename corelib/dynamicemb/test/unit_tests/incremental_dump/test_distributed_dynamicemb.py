@@ -635,27 +635,3 @@ def test_erase_untracked_is_the_groups_not_one_ranks(request, backend_session):
 
     with pytest.raises(ValueError, match="without retaining"):
         replay_increment(serve_model, deltas)
-
-
-def test_gather_rejects_mixed_value_row_layouts(backend_session):
-    from dynamicemb.batched_dynamicemb_tables import BatchedDynamicEmbeddingTablesV2
-
-    if dist.get_world_size() < 2:
-        pytest.skip("requires shards with different slot layouts")
-    options = DynamicEmbTableOptions(
-        dim=8,
-        index_type=torch.int64,
-        embedding_dtype=torch.float32,
-        device_id=torch.cuda.current_device(),
-        dist_type="roundrobin",
-        max_capacity=256,
-        init_capacity=256 if dist.get_rank() == 0 else 128,
-        local_hbm_for_values=1 << 20,
-        score_strategy=DynamicEmbScoreStrategy.TIMESTAMP,
-    )
-    model = BatchedDynamicEmbeddingTablesV2(table_options=[options], table_names=["t"])
-    with pytest.raises(ValueError, match="matching slot layouts"):
-        model.incremental_dump({"t": 0}, pg=dist.group.WORLD)
-    # Even an empty shard carries the local slot encoding in an ungathered dump.
-    slots = model.incremental_dump({"t": 0}).meta[0]["slot_index"]
-    assert slots.shape == ((0,) if dist.get_rank() == 0 else (0, 2))

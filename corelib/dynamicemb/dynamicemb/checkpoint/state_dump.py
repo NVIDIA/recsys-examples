@@ -179,8 +179,6 @@ def _dump_table(
 def _all_gather_dumped_columns(
     columns: List[Tensor],
     pg: dist.ProcessGroup,
-    *,
-    slot_layout: Tuple[int, ...] = (),
 ) -> List[Tensor]:
     """Gather a set of row-aligned dump columns from all ranks into CPU tensors.
 
@@ -196,18 +194,10 @@ def _all_gather_dumped_columns(
     device = columns[0].device
     world_size = dist.get_world_size(group=pg)
     n = columns[0].size(0)
-    # Slot encoding and tier count also control which erase metadata follows.
-    # Check them in the existing size gather before any collective can diverge.
-    header = torch.tensor([n, *slot_layout], dtype=torch.long, device=device)
-    headers = [torch.empty_like(header) for _ in range(world_size)]
-    dist.all_gather(headers, header, group=pg)
-    sizes = [h.tolist() for h in headers]
-    if any(h[1:] != sizes[0][1:] for h in sizes[1:]):
-        raise ValueError(
-            "incremental_dump requires matching slot layouts across the gather "
-            "group; use pg=None to dump each shard separately"
-        )
-    counts = [h[0] for h in sizes]
+    d_count = torch.tensor([n], dtype=torch.long, device=device)
+    gathered_counts = [torch.empty_like(d_count) for _ in range(world_size)]
+    dist.all_gather(gathered_counts, d_count, group=pg)
+    counts = [int(c.item()) for c in gathered_counts]
     max_n = max(counts)
 
     out: List[Tensor] = []

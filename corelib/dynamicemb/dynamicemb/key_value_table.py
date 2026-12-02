@@ -828,9 +828,7 @@ class DynamicEmbStorage:
             if opts_cat is not None:
                 columns.append(opts_cat)
             gathered = _all_gather_dumped_columns(
-                [c.to(device_for_gather) for c in columns],
-                pg,
-                slot_layout=(1, slots_cat.ndim),
+                [c.to(device_for_gather) for c in columns], pg
             )
             keys_cat, values_cat, slots_cat, scores_cat = gathered[:4]
             opts_cat = gathered[4] if opts_cat is not None else None
@@ -1496,9 +1494,7 @@ class HybridStorage:
             if opts_cat is not None:
                 columns.append(opts_cat)
             gathered = _all_gather_dumped_columns(
-                [c.to(device_for_gather) for c in columns],
-                pg,
-                slot_layout=(2, slots_cat.ndim),
+                [c.to(device_for_gather) for c in columns], pg
             )
             keys_cat, values_cat, slots_cat, scores_cat = gathered[:4]
             opts_cat = gathered[4] if opts_cat is not None else None
