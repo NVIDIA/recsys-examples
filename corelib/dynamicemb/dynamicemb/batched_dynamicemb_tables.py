@@ -1230,6 +1230,8 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         self._check_scores(scores, indices)
         if indices.dtype != self.index_type:
             indices = indices.to(self.index_type)
+        if offsets.dtype != torch.int64:
+            offsets = offsets.long()
 
         for table_name in self._table_names:
             if table_name not in self._scores.keys():
@@ -1341,7 +1343,10 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
 
         if not self._prefetch_states:
             self.prefetch(
-                indices, offsets, frequency_counters=frequency_counters, scores=scores
+                indices=indices,
+                offsets=offsets,
+                frequency_counters=frequency_counters,
+                scores=scores,
             )
         prefetch_state = self._prefetch_states.popleft()
         prefetch_state.record_stream(torch.cuda.current_stream())
@@ -1428,26 +1433,47 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         frequency_counters: Optional[Tensor] = None,
         scores: Optional[Tensor] = None,
     ) -> None:
+        """Prefetch keys into the cache/storage on the current CUDA stream.
+
+        Args:
+            indices: 1-D key tensor, normalized to ``self.index_type``.
+            offsets: 1-D jagged offsets tensor, normalized to ``torch.int64``.
+            forward_stream: Stream on which ``forward`` will consume the
+                prefetched state, or ``None`` for synchronous prefetch.
+            batch_size_per_feature_per_rank: Accepted for interface
+                compatibility with TorchRec's pooled lookup prefetch contract;
+                currently unused by DynamicEmb.
+            frequency_counters: Optional per-key occurrence counts for LFU or
+                frequency admission.
+            scores: Optional per-key int64 scores for ``PRECISE_CUSTOMIZED``
+                tables.
+        """
         self._check_scores(scores, indices)
         if not self.training:
             return
-        if self.prefetch_stream is None and forward_stream is not None:
-            self.prefetch_stream = torch.cuda.current_stream()
+        current_stream = torch.cuda.current_stream()
+        if forward_stream is not None:
+            if self.prefetch_stream is None:
+                self.prefetch_stream = current_stream
             assert (
-                self.prefetch_stream != forward_stream
+                current_stream != forward_stream
             ), "prefetch_stream and forward_stream should not be the same stream"
-
-            current_stream = torch.cuda.current_stream()
             indices.record_stream(current_stream)
             offsets.record_stream(current_stream)
+        if indices.dtype != self.index_type:
+            indices = indices.to(self.index_type)
+        if offsets.dtype != torch.int64:
+            offsets = offsets.long()
 
         if scores is not None:
             # The kernels below read the scores on this stream, possibly after the
             # caller has let go of them; a caller that made them on another stream
             # would otherwise see their memory reused underneath those kernels.
-            scores.record_stream(torch.cuda.current_stream())
+            scores.record_stream(current_stream)
 
         frequency_counters = self._counters_for_group(frequency_counters)
+        if frequency_counters is not None:
+            frequency_counters.record_stream(current_stream)
 
         table_scores = [self._scores[name] for name in self._table_names]
         fused_score = self._reduce_table_scores(table_scores)

@@ -289,8 +289,8 @@ class GroupedEmbeddingsLookup(_GroupedEmbeddingsLookup):
             emb = emb_op.emb_module
             if isinstance(emb, BatchedDynamicEmbeddingTablesV2):
                 emb.prefetch(
-                    features.values().to(emb.index_type),
-                    features.offsets().long(),
+                    indices=features.values(),
+                    offsets=features.offsets(),
                     forward_stream=forward_stream,
                     frequency_counters=features.weights_or_none(),
                     scores=get_scores(features) if emb.per_key_score else None,
@@ -594,6 +594,17 @@ def _pooled_config_needs_prefetch(config: GroupedEmbeddingConfig) -> bool:
 
 
 class GroupedPooledEmbeddingsLookup(_GroupedPooledEmbeddingsLookup):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._group_needs_prefetch: List[bool] = [
+            isinstance(
+                getattr(emb_op, "emb_module", None), BatchedDynamicEmbeddingTablesV2
+            )
+            or _pooled_config_needs_prefetch(emb_op.config)
+            for emb_op in self._emb_modules
+        ]
+        self._need_prefetch: bool = any(self._group_needs_prefetch)
+
     def _create_embedding_kernel(
         self,
         config: GroupedEmbeddingConfig,
@@ -637,26 +648,24 @@ class GroupedPooledEmbeddingsLookup(_GroupedPooledEmbeddingsLookup):
         """TorchRec's, plus DynamicEmb groups (``CUSTOMIZED_KERNEL``).
 
         TorchRec's pooled lookup filters groups to its own caching and virtual
-        table kernels and skips ``CUSTOMIZED_KERNEL``. Forward DynamicEmb groups
-        with their ``index_type`` and per-key scores, without reading the KJT
-        weights channel as frequency counters (owner-pooled bags carry pooling
-        weights or scores there, matching
+        table kernels and skips ``CUSTOMIZED_KERNEL``. Per-group prefetch
+        eligibility is precomputed at initialization so the hot path skips
+        non-prefetching lookups and groups without re-scanning configs.
+        DynamicEmb groups receive per-key scores when configured and do not
+        read the KJT weights channel as frequency counters (owner-pooled bags
+        carry pooling weights there, matching
         :meth:`BatchedDynamicEmbeddingBag.forward`).
         """
-        if not self._emb_modules:
-            return
-        if not any(
-            isinstance(
-                getattr(emb_op, "emb_module", None), BatchedDynamicEmbeddingTablesV2
-            )
-            or _pooled_config_needs_prefetch(emb_op.config)
-            for emb_op in self._emb_modules
-        ):
+        if not self._need_prefetch:
             return
         assert sparse_features is not None
-        for emb_op, features in zip(
-            self._emb_modules, self._group_features(sparse_features)
+        for emb_op, needs_prefetch, features in zip(
+            self._emb_modules,
+            self._group_needs_prefetch,
+            self._group_features(sparse_features),
         ):
+            if not needs_prefetch:
+                continue
             emb = getattr(emb_op, "emb_module", None)
             batch_size_per_feature_per_rank = (
                 features.stride_per_key_per_rank()
@@ -665,14 +674,12 @@ class GroupedPooledEmbeddingsLookup(_GroupedPooledEmbeddingsLookup):
             )
             if isinstance(emb, BatchedDynamicEmbeddingTablesV2):
                 emb.prefetch(
-                    features.values().to(emb.index_type),
-                    features.offsets().long(),
+                    indices=features.values(),
+                    offsets=features.offsets(),
                     forward_stream=forward_stream,
                     batch_size_per_feature_per_rank=batch_size_per_feature_per_rank,
                     scores=get_scores(features) if emb.per_key_score else None,
                 )
-                continue
-            if not _pooled_config_needs_prefetch(emb_op.config):
                 continue
             if (
                 isinstance(
@@ -729,10 +736,9 @@ class RequesterPooledEmbeddingsLookup(GroupedPooledEmbeddingsLookup):
         for emb_op, features in zip(
             self._emb_modules, self._group_features(sparse_features)
         ):
-            emb = emb_op.emb_module
-            emb.prefetch(
-                features.values().to(emb.index_type),
-                features.offsets().long(),
+            emb_op.emb_module.prefetch(
+                indices=features.values(),
+                offsets=features.offsets(),
                 forward_stream=forward_stream,
                 frequency_counters=features.weights_or_none(),
             )
@@ -741,11 +747,6 @@ class RequesterPooledEmbeddingsLookup(GroupedPooledEmbeddingsLookup):
         lookup_rows = self._lookup_by_features.get(features)
         if lookup_rows is None:
             return super().forward(features)
-        groups = (
-            [features]
-            if len(self._emb_modules) == 1
-            else features.split(self._feature_splits)
-        )
         lookups = [
             partial(
                 module.emb_module,
@@ -754,7 +755,7 @@ class RequesterPooledEmbeddingsLookup(GroupedPooledEmbeddingsLookup):
                 frequency_counters=group.weights_or_none(),
                 unpooled=True,
             )
-            for module, group in zip(self._emb_modules, groups)
+            for module, group in zip(self._emb_modules, self._group_features(features))
         ]
         return lookup_rows(features, lookups)
 
