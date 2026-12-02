@@ -511,7 +511,8 @@ class DynamicEmbStorage:
         return _pop_state_erased_keys(self._state, table_id)
 
     def pop_erased_slot_index(self, table_id: int) -> torch.Tensor:
-        """Return and clear the retained reclaimed slots, encoded like ``slot_index``."""
+        """Return + clear the ``[M]`` slots an explicit erase left reclaimed in
+        ``table_id``, or ``[M, 2]`` (slot, row) pairs if the table stores rows."""
         return _pop_state_erased_slot_index(self._state, table_id)
 
     # -- Storage interface --
@@ -928,8 +929,9 @@ class DynamicEmbStorage:
         Returns how many of them were actually present. *mode* decides whether
         the keys actually removed are recorded for :meth:`pop_erased_keys`.
 
-        An erase leaves a reclaimed slot. Retaining the erase (``RETAIN_KEY``)
-        lets a replica restore that slot, including its row if stored separately. Erasing without it is allowed, but
+        The table leaves each erased slot reclaimed, with its row if stored
+        separately, and only a retained erase (``RETAIN_KEY``) lets an incremental
+        dump tell a replica to recreate it. Erasing without it is allowed, but
         marks the table (:meth:`erase_untracked`): a delta dumped from it can no
         longer be replayed exactly, and ``replay_increment`` refuses one.
         ``from_replay`` is for a replica applying a delta's removals, which are

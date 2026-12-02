@@ -243,11 +243,31 @@ void table_place_reclaimed_rows(at::Tensor keys, at::Tensor digests,
 }
 
 
-// Recreate the slots left by retained erases, including slots whose erased
-// key never reached the replica. Empty slots become reclaimed; live keys are
-// erased and their bucket counts decremented. With independent rows, an
-// occupied or reclaimed slot must already own the row supplied by the source.
-// The input contains one entry per distinct slot.
+// Leaves the slots named by `slot_index` ([batch] slots or [batch, 2] (slot, row)
+// pairs) reclaimed and owning their rows: what an erase leaves behind,
+// recreated for a replica that never held the erased key. With [batch] slots
+// the row is implicit. Only independent rows need assigning or checking.
+// Per slot, by what it holds before:
+//  - Empty: the replica never held the erased key (it was added and erased
+//    within one window, so no earlier delta carried it), so its own erase had
+//    nothing to remove. The slot becomes reclaimed and takes the row.
+//  - Reclaimed: the replica held the key, and its erase, which ran just before,
+//    left the slot reclaimed with the row that key's replay gave it -- the
+//    source's. An erase only changes the key, never the row, so there is
+//    nothing to write, and a row that differs means the replica has diverged:
+//    asserted, not overwritten, so the divergence is not hidden.
+//  - A live key: the source evicted it with another key and erased that one
+//    before the next dump, so nothing in the delta overwrites it, though the
+//    slot is reclaimed there. The key is erased the way the erase kernel does --
+//    score words cleared, digest emptied, bucket_sizes decremented -- and the
+//    slot then must own the row, like the reclaimed case.
+// A slot that ends reclaimed -- the empty one and the live one -- is left as an
+// erase leaves it: ReclaimKey, and that key's digest.
+// Reclaimed slots are not counted in bucket_sizes. The slots of one call must be
+// distinct -- the erased slots are de-duplicated when they are popped, since a
+// slot erased, refilled and erased again is still one reclaimed slot with one
+// row. A locked slot, or a lost race for one, means something else is writing
+// to the table: asserted.
 template <typename Table>
 __global__ void restore_reclaimed_slots_kernel(
     Table table, int64_t const *__restrict__ table_bucket_offsets,

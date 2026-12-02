@@ -119,9 +119,14 @@ def _erase_state_by_score(
     ``counts`` is the device tensor of :meth:`LinearBucketTable.erase_by_score`,
     added to by every chunk.
 
-    A score-based erase leaves no retained keys or slots. Mark every affected
-    logical table so replay can reject an incomplete delta, including if a later
-    chunk fails. Reading the count waits for the worker stream once per table.
+    The keys it removes are not recorded (no ``RETAIN_KEY``), and each erased slot
+    is left reclaimed (with its row if stored separately), which only a recorded
+    erase lets an incremental dump report. So a table it removed any key from is marked,
+    as :func:`_erase_state_keys` marks one (``erase_untracked_tables``): a delta dumped
+    from it cannot be replayed exactly, and ``replay_increment`` refuses it. A table
+    from which it removed nothing is not marked -- the mark is sticky. To know, each
+    table is scanned into a count of its own, which the worker reads when the table is
+    done (a wait for its own stream only) before adding it to ``counts``.
     """
     for table_id in table_ids:
         if not 0 <= table_id < state.num_tables:
@@ -189,8 +194,10 @@ def _erase_state_keys(
     of keys already in hand, so there is nothing to configure up front and each
     caller can decide whether its removals are worth reporting.
 
-    Single-tier storage tracks reclaimed slots for exact replay. A hybrid tier
-    only retains keys, and removals applied by replay need no slot tracking.
+    Single-tier storage leaves each erased slot reclaimed, with any independent
+    row, which only a retained erase reports (see ``erase_untracked``).
+    ``track_slots`` is off for hybrid tiers and for a replica applying a delta's
+    removals, which are not its own.
     """
     n = keys.numel()
     if n == 0:
@@ -208,6 +215,8 @@ def _erase_state_keys(
         if track_slots:
             slot_index = indices[removed]
             if state.key_index_map.use_rows_:
+                # The slot stays reclaimed with its row; record both so a replica can
+                # recreate it, laid out the way a dumped slot_index is.
                 rows = state.key_index_map._rows_of(slot_index, tids[removed], False)
                 slot_index = torch.stack([slot_index, rows], dim=1)
         _append_erased(state, keys[removed], table_id, slot_index)

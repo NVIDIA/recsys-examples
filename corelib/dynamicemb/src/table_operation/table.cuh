@@ -242,7 +242,10 @@ void table_place_reclaimed_rows(at::Tensor keys, at::Tensor digests,
                                 int64_t bkt_begin, int64_t bkt_end,
                                 int64_t bucket_capacity);
 
-// Restore reclaimed slots from [n] slot indices or [n, 2] (slot, row) pairs.
+// Restore the reclaimed slots a dump names ([n] slots or [n, 2] pairs) and any
+// independent rows on a replica: an empty slot becomes reclaimed with the row, a
+// reclaimed one must already own it, and a live key still in the slot is erased
+// first (see table_rows.cu).
 void table_restore_reclaimed_slots(at::Tensor table_storage,
                                    at::Tensor table_bucket_offsets,
                                    int64_t bucket_capacity,
