@@ -511,7 +511,7 @@ def test_replay_rejects_swapped_score_order(current_device):
     assert dump_all(dst).keys[0].numel() == 0, "rejection must be total"
 
 
-def _two_table_model(current_device, capacities):
+def _two_table_model(current_device, capacities, init_capacities=(None, None)):
     """A module whose one storage holds two logical tables, sized separately.
 
     Rowwise Adagrad rather than SGD so the rows carry optimizer state: a table
@@ -525,12 +525,13 @@ def _two_table_model(current_device, capacities):
             device_id=current_device,
             dim=DIM,
             max_capacity=cap,
+            init_capacity=init,
             bucket_capacity=128,
             safe_check_mode=DynamicEmbCheckMode.IGNORE,
             local_hbm_for_values=1024**3,
             score_strategy=DynamicEmbScoreStrategy.TIMESTAMP,
         )
-        for cap in capacities
+        for cap, init in zip(capacities, init_capacities)
     ]
     return BatchedDynamicEmbeddingTablesV2(
         table_options=options,
@@ -543,6 +544,19 @@ def _two_table_model(current_device, capacities):
         learning_rate=0.1,
         initial_accumulator_value=0.0,
     )
+
+
+@pytest.mark.parametrize("second_init, stores_rows", [(None, False), (256, True)])
+def test_fused_storage_selects_row_layout(current_device, second_init, stores_rows):
+    model = _two_table_model(current_device, [512, 512], [512, second_init])
+    key_map = model._storage.key_index_map
+    assert key_map.use_rows_ == stores_rows
+    for tensor in (key_map.rows_, key_map.row_counters_, key_map.row_limits_):
+        assert (tensor is not None) == stores_rows
+    delta = model.incremental_dump({"t_0": 0, "t_1": 0})
+    for meta in delta.meta:
+        assert (meta["num_rows"] is not None) == stores_rows
+        assert meta["slot_index"].shape == ((0, 2) if stores_rows else (0,))
 
 
 def test_replay_rejects_a_multi_table_delta_without_writing_any(current_device):
@@ -903,15 +917,43 @@ def test_replay_rechecks_layout_after_cache_flush_expansion(current_device):
         dst.replay_increment(delta)
 
 
-def _one_bucket_models(current_device):
+def _one_bucket_models(current_device, init_capacity=16):
     """Source and replica with a single 16-slot bucket: once it is full, a new key
     can only take a slot an erase left reclaimed.
 
     Tests built on it touch keys with ``backward=True``: a forward pins its slots
     (reference counts) until the backward releases them, and a pinned slot is not
     taken by a later insert."""
-    kw = dict(max_capacity=16, init_capacity=16, bucket_capacity=16)
+    # Both initial capacities round to one bucket; 8 keeps independent rows.
+    kw = dict(max_capacity=16, init_capacity=init_capacity, bucket_capacity=16)
     return make_model(current_device, **kw), make_model(current_device, **kw)
+
+
+def test_replay_rejects_independent_rows_into_fixed_storage(current_device):
+    src, _ = _one_bucket_models(current_device, init_capacity=8)
+    dst, _ = _one_bucket_models(current_device)
+    touch(src, [1001], torch.device(f"cuda:{current_device}"), backward=True)
+    with pytest.raises(ValueError, match="stores_rows mismatch"):
+        dst.replay_increment(dump_all(src))
+    assert dump_all(dst).keys[0].numel() == 0
+
+
+@pytest.mark.parametrize("field", ["slot_index", "erased_slot_index"])
+def test_fixed_storage_rejects_malformed_slot_columns(current_device, field):
+    src, dst = _one_bucket_models(current_device)
+    device = torch.device(f"cuda:{current_device}")
+    touch(src, [1001, 1002], device, backward=True)
+    dst.replay_increment(dump_all(src))
+    _erase(src, [1001], device)
+    delta = dump_all(src)
+    meta = delta.meta[0]
+    if field == "slot_index":
+        meta[field] = meta[field].unsqueeze(1)
+    else:
+        meta[field] = [meta[field][0].unsqueeze(1)]
+    with pytest.raises(ValueError, match=f"invalid {field} shape"):
+        dst.replay_increment(delta)
+    assert set(dump_all(dst).keys[0].tolist()) == {1001, 1002}
 
 
 def _erase(model, keys, device):
@@ -927,7 +969,7 @@ def test_replay_add_erase_add_in_one_window(current_device):
     its row. The replica never held A, yet must end up with B at that slot and
     row, not with the slot reclaimed (the removals run before the upserts)."""
     device = torch.device(f"cuda:{current_device}")
-    src, dst = _one_bucket_models(current_device)
+    src, dst = _one_bucket_models(current_device, init_capacity=8)
     touch(src, list(range(2001, 2016)), device, backward=True)  # 15 of the 16 slots
     dst.replay_increment(dump_all(src))
 
@@ -960,7 +1002,7 @@ def test_replay_recreates_a_reclaimed_slot_for_a_key_it_never_held(current_devic
     for it, only the erase. The replica still has to leave that slot reclaimed
     with A's row, or its counter would count a row no slot owns."""
     device = torch.device(f"cuda:{current_device}")
-    src, dst = _one_bucket_models(current_device)
+    src, dst = _one_bucket_models(current_device, init_capacity=8)
     touch(src, list(range(2001, 2016)), device, backward=True)
     dst.replay_increment(dump_all(src))
 
@@ -996,7 +1038,7 @@ def test_an_unretained_erase_makes_the_delta_unreplayable(current_device):
     delta = dump_all(src)
     assert delta.meta[0]["erase_untracked"] is True
     (erased_slots,) = delta.meta[0]["erased_slot_index"]
-    assert erased_slots.shape == (0, 2)
+    assert erased_slots.shape == (0,)
 
     before = dump_all(dst).keys[0].numel()
     with pytest.raises(ValueError, match="erased keys without retaining"):
@@ -1050,15 +1092,17 @@ def test_an_erase_by_score_that_removes_nothing_leaves_the_delta_replayable(
     assert dst.replay_increment(delta)[TABLE_NAME].upserted == 15
 
 
+@pytest.mark.parametrize("init_capacity", [8, 16])
 def test_replay_removes_a_key_the_source_evicted_for_one_it_then_erased(
     current_device,
+    init_capacity,
 ):
     """B evicts A at the source and is erased before the next dump. The delta
     holds neither (no live key took the slot), only B's erase; the replica never
     held B, yet still holds A in the slot the source now has reclaimed. Replay has
     to remove A, or the replica keeps a key the source no longer has."""
     device = torch.device(f"cuda:{current_device}")
-    src, dst = _one_bucket_models(current_device)
+    src, dst = _one_bucket_models(current_device, init_capacity)
     touch(src, list(range(2001, 2017)), device, backward=True)  # all 16 slots
     dst.replay_increment(dump_all(src))
 
@@ -1072,12 +1116,17 @@ def test_replay_removes_a_key_the_source_evicted_for_one_it_then_erased(
 
     replayed = dump_all(dst)
     assert set(replayed.keys[0].tolist()) == set(delta.keys[0].tolist())
-    assert_rows_accounted_for(dst)
     # The replica's table ends up identical to the source's, not just the same
     # keys: A's slot is reclaimed with its row, and the bucket count dropped.
     src_kim, dst_kim = src._storage.key_index_map, dst._storage.key_index_map
     assert torch.equal(dst_kim.keys_, src_kim.keys_)
-    assert torch.equal(dst_kim.rows_, src_kim.rows_)
+    if src_kim.use_rows_:
+        assert_rows_accounted_for(dst)
+        assert torch.equal(dst_kim.rows_, src_kim.rows_)
+    else:
+        (slots,) = delta.meta[0]["erased_slot_index"]
+        assert slots.shape == (1,)
+        assert delta.meta[0]["num_rows"] is None
     assert torch.equal(dst_kim.bucket_sizes, src_kim.bucket_sizes)
 
 

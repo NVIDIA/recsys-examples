@@ -239,8 +239,7 @@ void bind_table_operation(py::module &m) {
 
   m.def("table_restore_reclaimed_slots",
         &dyn_emb::table_restore_reclaimed_slots,
-        "restore the reclaimed slots named by [n, 2] (slot, row), "
-        "owning their rows, on a replica; a live key still in a slot is erased",
+        "restore reclaimed slots from slot indices or (slot, row) pairs",
         py::arg("table_storage"), py::arg("table_bucket_offsets"),
         py::arg("bucket_capacity"), py::arg("bucket_sizes"), py::arg("rows"),
         py::arg("slot_index"), py::arg("table_id"), py::arg("num_scores"),

@@ -95,18 +95,13 @@ class DeltaDumpResult:
                 with ``keys[i]``; the storage slot each dumped key occupies, used
                 by ``replay_increment``. For tables that store a row per key it
                 is an ``[N, 2]`` int64 tensor: key slot, value row.
-            meta[i]["erased_slot_index"]: Optional[List[torch.Tensor]] -- for a table
-                that stores a row per key, the ``[M, 2]`` (slot, row) of every slot an explicit erase left reclaimed since the
-                last dump, one per slot. A reclaimed slot keeps its row, so a
-                replica recreates these, after the removals and before the
-                upserts, to end up with the same rows as the source (the upserts
-                then overwrite any slot another key took). One entry per source
-                rank of the dumping group, in rank order -- the slots belong to
-                that rank's own table, and the per-key columns are gathered across
-                ranks, so a receiver picks the entry of its own shard index (a
-                single entry when the dump was not gathered). Only complete if the
-                erases were retained (``erase_keys(..., mode=RETAIN_KEY)``); see
-                ``erase_untracked``.
+            meta[i]["erased_slot_index"]: Optional[List[torch.Tensor]] -- reclaimed
+                slots from retained erases since the last dump. Single-tier storage
+                encodes a slot or (slot, row) pair like ``slot_index``. Each source
+                rank contributes one tensor, even when empty. A receiver takes its
+                own rank's tensor, or the sole entry of a local dump. Hybrid
+                storage leaves this field unset. See ``erase_untracked`` for
+                erases that did not retain their slots.
             meta[i]["erase_untracked"]:  bool -- the table erased keys without
                 retaining them (``erase_keys`` without ``RETAIN_KEY``, or
                 ``erase_by_score_async``, which retains nothing; on any rank of

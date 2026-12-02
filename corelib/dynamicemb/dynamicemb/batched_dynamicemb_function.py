@@ -252,8 +252,8 @@ def refresh_slots_after_rehash(state: DynamicEmbTableState, batch) -> None:
     its no-grad forward), the keys are looked up again, read only (their ref counts
     kept them in the table), and ``batch.slot_indices`` and
     ``batch.key_map_generation`` are replaced. A key the prefetch did not admit stays
-    without a slot. Value rows do not move: a storage keeps each key's row through a
-    rehash, and a cache does not rehash.
+    without a slot. Growable storage keeps each key's row through a rehash.
+    Caches and fixed-capacity storage use stable slots directly.
     """
     if batch.key_map_generation == state.key_map_generation:
         return
@@ -734,11 +734,10 @@ def _prefetch_hbm_direct_path(
     Only admitted keys are inserted.  Non-admitted keys get slot_indices = -1
     and their positions are returned for lazy initialization at forward time.
 
-    Returns ``(slot_indices, non_admitted_positions, value_row_indices)``. The
-    two index spaces are kept apart because they only coincide by accident:
-    ``slot_indices`` addresses the hash table (and the ref counter beside it),
-    ``value_row_indices`` addresses the flat value buffer. A storage stores a
-    row per key, so they differ: rows are handed out densely while slots come
+    Returns ``(slot_indices, non_admitted_positions, value_row_indices)``.
+    ``slot_indices`` address the hash table and its ref counters, while
+    ``value_row_indices`` address the value buffer. In growable storage,
+    rows are handed out densely while slots come
     from the key's hash, and the key map of a table that never evicts is sized
     ``1 / load factor`` times the value buffer, so a slot can point past the end
     of it. A table whose row is its slot returns the slot tensor itself as the

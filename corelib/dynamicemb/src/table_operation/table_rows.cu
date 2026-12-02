@@ -243,30 +243,11 @@ void table_place_reclaimed_rows(at::Tensor keys, at::Tensor digests,
 }
 
 
-// Leaves the slots named by `slot_index` ([batch, 2] int64: slot, row -- the
-// form a dump carries) reclaimed and owning their rows: what an erase leaves behind,
-// recreated for a replica that never held the erased key. Per slot, by what it
-// holds before:
-//  - Empty: the replica never held the erased key (it was added and erased
-//    within one window, so no earlier delta carried it), so its own erase had
-//    nothing to remove. The slot becomes reclaimed and takes the row.
-//  - Reclaimed: the replica held the key, and its erase, which ran just before,
-//    left the slot reclaimed with the row that key's replay gave it -- the
-//    source's. An erase only changes the key, never the row, so there is
-//    nothing to write, and a row that differs means the replica has diverged:
-//    asserted, not overwritten, so the divergence is not hidden.
-//  - A live key: the source evicted it with another key and erased that one
-//    before the next dump, so nothing in the delta overwrites it, though the
-//    slot is reclaimed there. The key is erased the way the erase kernel does --
-//    score words cleared, digest emptied, bucket_sizes decremented -- and the
-//    slot then must own the row, like the reclaimed case.
-// A slot that ends reclaimed -- the empty one and the live one -- is left as an
-// erase leaves it: ReclaimKey, and that key's digest.
-// Reclaimed slots are not counted in bucket_sizes. The slots of one call must be
-// distinct -- the erased slots are de-duplicated when they are popped, since a
-// slot erased, refilled and erased again is still one reclaimed slot with one
-// row. A locked slot, or a lost race for one, means something else is writing
-// to the table: asserted.
+// Recreate the slots left by retained erases, including slots whose erased
+// key never reached the replica. Empty slots become reclaimed; live keys are
+// erased and their bucket counts decremented. With independent rows, an
+// occupied or reclaimed slot must already own the row supplied by the source.
+// The input contains one entry per distinct slot.
 template <typename Table>
 __global__ void restore_reclaimed_slots_kernel(
     Table table, int64_t const *__restrict__ table_bucket_offsets,
@@ -284,9 +265,9 @@ __global__ void restore_reclaimed_slots_kernel(
 
   for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        i < batch; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
-    int64_t slot = slot_index[2 * i];
-    int64_t row = slot_index[2 * i + 1];
-    CUDA_KERNEL_ASSERT(slot < table_cap);
+    int64_t slot = rows ? slot_index[2 * i] : slot_index[i];
+    int64_t row = rows ? slot_index[2 * i + 1] : slot;
+    CUDA_KERNEL_ASSERT(slot >= 0 && slot < table_cap);
 
     int64_t bucket_id = bkt_begin + slot / bc;
     Bucket bucket = table[bucket_id];
@@ -299,7 +280,7 @@ __global__ void restore_reclaimed_slots_kernel(
     CUDA_KERNEL_ASSERT(old_key != static_cast<KeyType>(Bucket::LockedKey));
 
     if (old_key == Bucket::reclaimed_key()) {
-      CUDA_KERNEL_ASSERT(rows[flat] == row);
+      CUDA_KERNEL_ASSERT(!rows || rows[flat] == row);
       continue;
     }
     // Empty or a live key: take the slot under the bucket's lock, one attempt,
@@ -308,12 +289,13 @@ __global__ void restore_reclaimed_slots_kernel(
     bool locked = bucket.try_lock(iter, expected_key);
     CUDA_KERNEL_ASSERT(locked);
     if (old_key == static_cast<KeyType>(Bucket::EmptyKey)) {
-      rows[flat] = row;
+      if (rows)
+        rows[flat] = row;
     } else {
       for (int64_t k = 0; k < ns; ++k)
         *bucket.scores(iter, k) = ScoreType();
       atomicSub(bucket_sizes + bucket_id, 1);
-      CUDA_KERNEL_ASSERT(rows[flat] == row);
+      CUDA_KERNEL_ASSERT(!rows || rows[flat] == row);
     }
     // Either way the slot ends holding ReclaimKey, so it carries that key's
     // digest, as an erase leaves it: an empty slot that became reclaimed still
@@ -326,13 +308,15 @@ __global__ void restore_reclaimed_slots_kernel(
 void table_restore_reclaimed_slots(at::Tensor table_storage,
                                    at::Tensor table_bucket_offsets,
                                    int64_t bucket_capacity,
-                                   at::Tensor bucket_sizes, at::Tensor rows,
+                                   at::Tensor bucket_sizes,
+                                   std::optional<at::Tensor> rows,
                                    at::Tensor slot_index, int64_t table_id,
                                    int64_t num_scores, torch::Dtype key_dtype) {
-  TORCH_CHECK(rows.is_cuda() && rows.scalar_type() == at::kLong);
+  TORCH_CHECK(!rows || (rows->is_cuda() && rows->scalar_type() == at::kLong));
   TORCH_CHECK(slot_index.is_cuda() && slot_index.scalar_type() == at::kLong);
-  TORCH_CHECK(slot_index.dim() == 2 && slot_index.size(1) == 2 &&
-              slot_index.is_contiguous());
+  TORCH_CHECK(slot_index.is_contiguous());
+  TORCH_CHECK(rows ? (slot_index.dim() == 2 && slot_index.size(1) == 2)
+                   : slot_index.dim() == 1);
   int64_t n = slot_index.size(0);
   if (n == 0)
     return;
@@ -356,7 +340,7 @@ void table_restore_reclaimed_slots(at::Tensor table_storage,
 
     restore_reclaimed_slots_kernel<Table><<<grid, BLOCK, 0, stream>>>(
         table, table_bucket_offsets.data_ptr<int64_t>(),
-        get_pointer<int>(bucket_sizes), rows.data_ptr<int64_t>(),
+        get_pointer<int>(bucket_sizes), rows ? rows->data_ptr<int64_t>() : nullptr,
         slot_index.data_ptr<int64_t>(), n, table_id);
   });
   DEMB_CUDA_KERNEL_LAUNCH_CHECK();

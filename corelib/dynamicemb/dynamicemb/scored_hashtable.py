@@ -949,8 +949,7 @@ class LinearBucketTable(ScoredHashTable):
         self.rows_[base + slots] = rows.to(torch.int64)
 
     def restore_reclaimed_slots(self, slot_index: torch.Tensor, table_id: int) -> None:
-        """Leave the slots a dump's ``[n, 2]`` (slot, row) int64 names reclaimed,
-        owning their rows.
+        """Restore a dump's reclaimed slots and any independent value rows.
 
         What an erase leaves behind, recreated for a replica that never held the
         erased key. A slot that is empty becomes reclaimed with the row; one that
@@ -960,7 +959,6 @@ class LinearBucketTable(ScoredHashTable):
         ``bucket_sizes`` fixed, and then owns the row like the others.
         Reclaimed slots are not counted in ``bucket_sizes``.
         """
-        assert self.use_rows_
         table_restore_reclaimed_slots(
             self.table_storage_,
             self.table_bucket_offsets_,
