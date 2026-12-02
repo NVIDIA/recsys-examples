@@ -33,12 +33,17 @@ def _find_keys(
     *,
     const_lookup: bool = False,
     return_slots: bool = False,
+    compact_missing: bool = True,
 ) -> Tuple:
     """Key-only find: lookup in hash table, return missing info + indices.
 
     The indices are value rows for a table that stores them, hash slots otherwise.
     With ``return_slots`` the hash slots follow as a ninth element: the reference
     counters are keyed by slot.
+
+    ``compact_missing=False`` skips the compaction of the missing keys, and with it
+    the read of their count: the first four elements are then empty (``None``) and
+    only ``founds`` and the indices are meaningful.
 
     ``score_input`` is the one tensor a table's score is made from, as
     :func:`score_source` chose it (see :func:`get_find_score_arg`).
@@ -86,6 +91,18 @@ def _find_keys(
     else:
         score_out, founds, indices = km.lookup(unique_keys, table_ids, score_arg)
 
+    if not compact_missing:
+        return (
+            None,
+            None,
+            None,
+            None,
+            None,
+            founds,
+            score_out,
+            indices,
+            *((slots,) * return_slots),
+        )
     missing = torch.logical_not(founds)
     (
         h_num_missing,
