@@ -888,9 +888,24 @@ __global__ void exchange_order_keys_kernel(
 constexpr int kRowsInFlight = 4;
 constexpr int kMaxStripes = 4;  // a row of up to 4 * 128 elements stays in registers
 
+// The output of a forward, for the keys whose row is in the cache already: the
+// blocks past the first ``main_blocks`` of the exchange kernel copy it while the
+// link is the limit of the others. Key i takes the embedding of the unique key
+// ``reverse[i]``, at cache slot ``slots[reverse[i]]`` (negative: not there yet).
+template <typename ValueT> struct SequenceGather {
+  int64_t const *slots;
+  int64_t const *tids;
+  int64_t const *reverse;
+  ValueT *out;
+  int64_t num_keys;
+  int64_t out_dim;
+  int64_t out_stride;
+};
+
 template <typename ValueT>
 __global__ void exchange_flat_rows_kernel(
-    int64_t total, uint64_t const *__restrict__ keys,
+    int main_blocks, SequenceGather<ValueT> seq, int64_t total,
+    uint64_t const *__restrict__ keys,
     int64_t const *__restrict__ read_rows,
     int64_t const *__restrict__ read_tids,
     int64_t const *__restrict__ read_dst_rows, FlatTablesParams storage,
@@ -901,6 +916,40 @@ __global__ void exchange_flat_rows_kernel(
   const int lane = threadIdx.x % kWarpSize;
   const int warp = threadIdx.x / kWarpSize;
   const int warps = blockDim.x / kWarpSize;
+
+  if (blockIdx.x >= main_blocks) {
+    const int extra = gridDim.x - main_blocks;
+    for (int64_t i = (int64_t)(blockIdx.x - main_blocks) * warps + warp;
+         i < seq.num_keys; i += (int64_t)extra * warps) {
+      int64_t u = seq.reverse[i];
+      int64_t slot = seq.slots[u];
+      if (slot < 0)
+        continue;
+      int64_t tid = seq.tids[u];
+      int64_t vdim = cache.value_dims[tid];
+      int64_t len = cache.emb_dims[tid];
+      if (len > seq.out_dim)
+        len = seq.out_dim;
+      ValueT const *src =
+          reinterpret_cast<ValueT const *>(cache.ptrs[tid]) + slot * vdim;
+      ValueT *dst = seq.out + i * seq.out_stride;
+      if (vec4) {
+        Vec4T<ValueT> v;
+        int64_t aligned = (len / 4) * 4;
+        for (int k = 0; 4 * (kWarpSize * k + lane) < aligned; ++k) {
+          int idx4 = 4 * (kWarpSize * k + lane);
+          v.load(src + idx4);
+          v.store(dst + idx4);
+        }
+        for (int64_t k = aligned + lane; k < len; k += kWarpSize)
+          dst[k] = src[k];
+      } else {
+        for (int64_t k = lane; k < len; k += kWarpSize)
+          dst[k] = src[k];
+      }
+    }
+    return;
+  }
 
   auto copy = [&](ValueT const *src, ValueT *dst, int64_t len) {
     if (vec4) {
@@ -920,7 +969,7 @@ __global__ void exchange_flat_rows_kernel(
   };
 
   for (int64_t base = (int64_t)blockIdx.x * warps * kRowsInFlight; base < total;
-       base += (int64_t)gridDim.x * warps * kRowsInFlight) {
+       base += (int64_t)main_blocks * warps * kRowsInFlight) {
     ValueT const *src[kRowsInFlight];
     ValueT *dst[kRowsInFlight];
     int64_t len[kRowsInFlight], edim[kRowsInFlight];  // edim < 0: one region
@@ -1011,11 +1060,15 @@ void exchange_flat_table_rows(const FlatTablesView &storage_view,
                               const FlatTablesView &cache_view,
                               at::Tensor read_rows, at::Tensor read_tids,
                               at::Tensor read_dst_rows, at::Tensor write_rows,
-                              at::Tensor write_tids, at::Tensor write_values) {
+                              at::Tensor write_tids, at::Tensor write_values,
+                              c10::optional<at::Tensor> seq_slots,
+                              c10::optional<at::Tensor> seq_tids,
+                              c10::optional<at::Tensor> seq_reverse,
+                              c10::optional<at::Tensor> seq_out) {
   int64_t n_read = read_rows.size(0);
   int64_t n_write = write_rows.size(0);
   int64_t total = n_read + n_write;
-  if (total == 0)
+  if (total == 0 && !seq_out.has_value())
     return;
   for (const at::Tensor *t : {&read_rows, &read_tids, &read_dst_rows,
                               &write_rows, &write_tids}) {
@@ -1037,7 +1090,8 @@ void exchange_flat_table_rows(const FlatTablesView &storage_view,
   auto *d_keys = reinterpret_cast<uint64_t *>(keys.data_ptr());
   auto *d_sorted = reinterpret_cast<uint64_t *>(sorted.data_ptr());
   DISPATCH_VALUE_DATATYPE_FUNCTION(val_type, ValueType, [&] {
-    int key_grid = static_cast<int>(std::min<int64_t>((total + 255) / 256, 1024));
+    int key_grid = static_cast<int>(
+        std::max<int64_t>(1, std::min<int64_t>((total + 255) / 256, 1024)));
     exchange_order_keys_kernel<ValueType><<<key_grid, 256, 0, stream>>>(
         n_read, get_pointer<int64_t>(read_rows),
         get_pointer<int64_t>(read_tids), n_write,
@@ -1058,10 +1112,27 @@ void exchange_flat_table_rows(const FlatTablesView &storage_view,
     // they touch no longer stay translated; fewer and the link is not kept busy
     // (measured on 132 SMs: 33 blocks 8.2 ms, 66 blocks 7.4, 132 blocks 7.7, 264
     // blocks 8.0).
-    int grid = static_cast<int>(std::min<int64_t>(
-        (total + 15) / 16, std::max(1, device_prop.num_sms / 2)));
-    exchange_flat_rows_kernel<ValueType><<<grid, 128, 0, stream>>>(
-        total, d_sorted, get_pointer<int64_t>(read_rows),
+    int grid = static_cast<int>(std::max<int64_t>(
+        1, std::min<int64_t>((total + 15) / 16,
+                             std::max(1, device_prop.num_sms / 2))));
+    SequenceGather<ValueType> seq{nullptr, nullptr, nullptr, nullptr, 0, 0, 0};
+    int blocks = grid;
+    if (seq_out.has_value()) {
+      TORCH_CHECK(seq_slots && seq_tids && seq_reverse,
+                  "a sequence output needs the slots, table ids and reverse "
+                  "indices");
+      TORCH_CHECK(seq_out->scalar_type() == write_values.scalar_type() &&
+                      seq_out->dim() == 2 && seq_out->stride(1) == 1,
+                  "the sequence output has the type of the rows, one per key");
+      seq = SequenceGather<ValueType>{
+          get_pointer<int64_t>(*seq_slots),   get_pointer<int64_t>(*seq_tids),
+          get_pointer<int64_t>(*seq_reverse), get_pointer<ValueType>(*seq_out),
+          seq_reverse->size(0),               seq_out->size(1),
+          seq_out->stride(0)};
+      blocks = grid + 2 * device_prop.num_sms;
+    }
+    exchange_flat_rows_kernel<ValueType><<<blocks, 128, 0, stream>>>(
+        grid, seq, total, d_sorted, get_pointer<int64_t>(read_rows),
         get_pointer<int64_t>(read_tids), get_pointer<int64_t>(read_dst_rows),
         storage_view.params(), cache_view.params(),
         get_pointer<int64_t>(write_rows), get_pointer<int64_t>(write_tids),
@@ -1298,7 +1369,9 @@ void bind_dyn_emb_op(py::module &m) {
         "back to storage rows (negative rows are skipped).",
         py::arg("storage_view"), py::arg("cache_view"), py::arg("read_rows"),
         py::arg("read_tids"), py::arg("read_dst_rows"), py::arg("write_rows"),
-        py::arg("write_tids"), py::arg("write_values"));
+        py::arg("write_tids"), py::arg("write_values"),
+        py::arg("seq_slots") = py::none(), py::arg("seq_tids") = py::none(),
+        py::arg("seq_reverse") = py::none(), py::arg("seq_out") = py::none());
 
   m.def("select_insert_failed_values", &select_insert_failed_values,
         "select_insert_failed_values", py::arg("indices"),

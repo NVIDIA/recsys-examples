@@ -199,6 +199,19 @@ def largest_score_per_unique_key(
 
 
 @dataclass
+class SequencePrefetch:
+    """A request to the prefetch: fill ``output`` (one row per key of the batch, the
+    forward's sequence output) for the keys whose row the cache already has, in the
+    kernel that moves the rows of the others. The prefetch sets ``pending_rows`` --
+    the value rows the forward still has to gather, negative for a row done -- when
+    it did so, and leaves it ``None`` when it did not (the forward gathers all)."""
+
+    output: torch.Tensor
+    reverse_indices: Optional[torch.Tensor] = None
+    pending_rows: Optional[torch.Tensor] = None
+
+
+@dataclass
 class PrefetchState:
     unique_keys: torch.Tensor
     reverse_indices: torch.Tensor
@@ -227,6 +240,10 @@ class PrefetchState:
     # prefetch may expand it before this batch's backward runs.
     key_map_generation: int = 0
     table_gate: Optional[Callable[[], ContextManager]] = None
+    # The sequence output a prefetch filled for the cache hits, with the rows left
+    # for the forward to gather (see SequencePrefetch).
+    sequence_output: Optional[torch.Tensor] = None
+    sequence_pending_rows: Optional[torch.Tensor] = None
 
     def record_stream(self, stream: torch.cuda.Stream) -> None:
         """Marks the per-batch tensors used on ``stream``: a prefetch pipeline
@@ -242,6 +259,8 @@ class PrefetchState:
             self.value_row_indices,
             self.non_admitted_positions,
             self.unique_scores,
+            self.sequence_output,
+            self.sequence_pending_rows,
         ):
             if tensor is not None:
                 tensor.record_stream(stream)
@@ -515,6 +534,7 @@ def _prefetch_inclusive_cache_path(
     admitter: Optional[MultiTableAdmitter],
     external_storage: Optional[Storage] = None,
     key_scores: Optional[torch.Tensor] = None,
+    sequence: Optional[SequencePrefetch] = None,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Cache prefetch with counter protection and overflow buffer (CachePolicy.INCLUSIVE).
 
@@ -753,6 +773,20 @@ def _prefetch_inclusive_cache_path(
                 evicted_slots, evicted_tids, copy_mode=CopyMode.VALUE
             )
         if fused:
+            sequence_args = None
+            if (
+                sequence is not None
+                and simple
+                and sequence.output.dtype == state.buffers.dtype
+            ):
+                # The keys the cache had are pinned, so their rows stay put while
+                # the exchange runs.
+                sequence_args = (
+                    torch.where(founds, cache_indices, -1),
+                    unique_table_ids,
+                    sequence.reverse_indices,
+                    sequence.output,
+                )
             # Everything below is indexed by miss number. The rows storage has go
             # from storage itself into their cache slots, in one kernel with the
             # write-back of the evicted rows; the rest (new, or from a tier below)
@@ -775,6 +809,7 @@ def _prefetch_inclusive_cache_path(
                 evicted_keys[:num_evicted],
                 evicted_tids[:num_evicted],
                 evicted_values[:num_evicted],
+                sequence=sequence_args,
             )
             staged = ~in_storage
             with torch.cuda.nvtx.range("op:store_to_flat"):
@@ -800,6 +835,8 @@ def _prefetch_inclusive_cache_path(
         # 9. Counter & slot mapping
         cache.increment_counter(cache_slots, cache_tids)
         slot_indices[cache_pos] = cache_slots
+        if fused and sequence_args is not None:
+            sequence.pending_rows = slot_indices.masked_fill(founds, -1)
         return slot_indices, non_admitted_positions
 
 
@@ -995,6 +1032,7 @@ def dynamicemb_prefetch(
     external_storage: Optional[Storage] = None,
     scores: Optional[torch.Tensor] = None,
     table_gate: Optional[Callable[[], ContextManager]] = None,
+    sequence_output: Optional[torch.Tensor] = None,
 ) -> PrefetchState:
     """Unified prefetch for all storage types (cache, HBM-direct, generic).
 
@@ -1062,6 +1100,11 @@ def dynamicemb_prefetch(
         non_admitted_positions = None
         value_row_indices = None
         key_map_generation = 0
+        sequence = (
+            SequencePrefetch(sequence_output, reverse_indices)
+            if sequence_output is not None
+            else None
+        )
 
         with table_section(table_gate):
             if hasattr(storage, "expand_if_need"):
@@ -1107,6 +1150,7 @@ def dynamicemb_prefetch(
                         admitter,
                         external_storage,
                         key_scores=unique_scores,
+                        sequence=sequence,
                     )
                 # The cache addresses its own value buffer by cache slot: a cache is
                 # never NO_EVICTION (it enables overflow, which NO_EVICTION rejects
@@ -1145,6 +1189,12 @@ def dynamicemb_prefetch(
             value_row_indices=value_row_indices,
             key_map_generation=key_map_generation,
             table_gate=table_gate,
+            sequence_output=(
+                sequence_output
+                if sequence is not None and sequence.pending_rows is not None
+                else None
+            ),
+            sequence_pending_rows=sequence.pending_rows if sequence else None,
         )
 
 
@@ -1553,8 +1603,13 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
                     if output_alloc is not None
                     else None
                 )
+                # The prefetch filled the rows of the keys the cache had; what is
+                # left is gathered below.
+                prefilled = direct and prefetch_state.sequence_output is not None
                 # None: no allocator, or it has no buffer for this batch.
-                if alloc is None:
+                if prefilled:
+                    output_embs = prefetch_state.sequence_output
+                elif alloc is None:
                     output_embs = torch.empty(
                         *layout.sequence_shape(),
                         dtype=output_dtype,
@@ -1565,7 +1620,9 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
                 if direct:
                     with torch.cuda.nvtx.range("op:load_from_flat"):
                         state.buffers.gather_emb_by_entry(
-                            prefetch_state.value_row_indices,
+                            prefetch_state.sequence_pending_rows
+                            if prefilled
+                            else prefetch_state.value_row_indices,
                             prefetch_state.unique_table_ids,
                             prefetch_state.reverse_indices,
                             output_embs,

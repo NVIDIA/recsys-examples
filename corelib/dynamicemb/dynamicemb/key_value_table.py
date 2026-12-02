@@ -1915,6 +1915,7 @@ def _exchange_with_storage(
     keys: torch.Tensor,
     table_ids: torch.Tensor,
     values: torch.Tensor,
+    sequence=None,
 ) -> None:
     """The traffic of a prefetch with storage, in one kernel: ``read_rows`` (storage
     rows, negative for an entry that has none to read) go to ``cache_slots`` of the
@@ -1949,6 +1950,7 @@ def _exchange_with_storage(
             write_rows,
             table_ids,
             values,
+            sequence,
         )
     if wants_gone and num_evicted > 0 and not bool(in_storage.all()):
         num_present = int(in_storage.sum())

@@ -31,7 +31,7 @@ The buffers themselves know nothing of optimizers.
 """
 
 from dataclasses import dataclass
-from typing import List, Optional, Sequence
+from typing import List, Optional, Sequence, Tuple
 
 import torch
 from dynamicemb.state.extendable_buffer import (
@@ -380,11 +380,18 @@ def exchange_rows(
     write_rows: torch.Tensor,
     write_tids: torch.Tensor,
     write_values: torch.Tensor,
+    sequence: Optional[Tuple[torch.Tensor, ...]] = None,
 ) -> None:
     """In one kernel: copy ``storage`` rows ``read_rows`` into ``cache`` rows
     ``cache_rows``, and write the padded rows ``write_values`` to ``storage`` rows
     ``write_rows``. A negative row skips its entry. Both directions of the link
-    to a host-resident storage run at once."""
+    to a host-resident storage run at once.
+
+    ``sequence`` is ``(slots, table_ids, reverse_indices, out)``: extra blocks of the
+    kernel copy, into row ``i`` of ``out``, the embedding at cache slot
+    ``slots[reverse_indices[i]]`` of table ``table_ids[reverse_indices[i]]``, for
+    every slot that is not negative -- the forward's output for the keys the cache
+    already had, while the link is the limit of the rest."""
     _exchange_rows(
         storage.flat_tables_view(),
         cache.flat_tables_view(),
@@ -394,4 +401,5 @@ def exchange_rows(
         storage._on_device_rows(write_rows),
         write_tids,
         write_values,
+        *(sequence or ()),
     )
