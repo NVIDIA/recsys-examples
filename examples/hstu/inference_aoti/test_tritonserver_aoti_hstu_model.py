@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,8 +29,20 @@ WORKFLOW_INPUT_TENSORS = {
 }
 InputCase = tuple[int, list[np.ndarray]]
 SUPPORTED_BATCH_SIZES = (2, 4, 8)
+# Same tolerance as the native C++ replay.
+LOGITS_TOLERANCE = 0.0625
 WARMUP_COUNT = 2
+# The first request waits while the KV-cache runtime connects to FlexKV.
+CLIENT_TIMEOUT_SECONDS = 300.0
 CACHE_MEASUREMENT_SET_COUNT = 3
+# Runs per measurement set: (profile phase, label). Run 3 of each set comes
+# after runs 1 and 2 of all sets: the other sets have pushed its users out of
+# the GPU cache, so their histories come back from the CPU tier.
+CACHE_RUNS = (
+    ("no_kvcache", "KV cache miss"),
+    ("with_kvcache", "GPU KV cache hit"),
+    ("cpu_kvcache", "CPU KV cache hit"),
+)
 
 
 @dataclass(frozen=True)
@@ -47,6 +60,44 @@ def _load_dumped_tensor(path: Path) -> np.ndarray:
     module = torch.jit.load(str(path), map_location="cpu")
     tensor = module.tensor.detach().cpu().contiguous()
     return tensor.numpy()
+
+
+def _reference_logits(
+    dump_dir: Path, batches: dict[int, int]
+) -> dict[int, np.ndarray] | None:
+    """Exported logits keyed like the request cases ({case key: dumped batch}),
+    or None when the dump lacks any of them."""
+    paths = {
+        key: dump_dir / f"batch_{index:06d}_compiled_logits.pt"
+        for key, index in batches.items()
+    }
+    if not all(path.exists() for path in paths.values()):
+        return None
+    return {key: _load_dumped_tensor(path) for key, path in paths.items()}
+
+
+class LogitsCheck:
+    """Compares responses with the exported logits."""
+
+    def __init__(self) -> None:
+        self.checked = 0
+        self.max_abs_diff = 0.0
+        self.failures: list[str] = []
+
+    def compare(
+        self, request_id: str, logits: np.ndarray, reference: np.ndarray
+    ) -> None:
+        if logits.shape != reference.shape:
+            diff, failed = float("inf"), True
+        else:
+            diff = float(
+                np.abs(logits.astype(np.float32) - reference.astype(np.float32)).max()
+            )
+            failed = not diff <= LOGITS_TOLERANCE
+        self.checked += 1
+        self.max_abs_diff = max(self.max_abs_diff, diff)
+        if failed:
+            self.failures.append(f"{request_id}: max_abs_diff={diff}")
 
 
 def _make_input(httpclient, name: str, array: np.ndarray):
@@ -355,10 +406,12 @@ def _run_input_cases(
     phase: str,
     run_index: int,
     cache_set_index: int,
-    user_id_offset: int,
+    user_id_offset: int | None,
     request_sequence: int,
     profile_records: list[dict[str, Any]],
     workflow: str = "kv-cache",
+    references: dict[int, np.ndarray] | None = None,
+    logits_check: LogitsCheck | None = None,
 ):
     result = None
     total_latency_ns = 0
@@ -378,10 +431,14 @@ def _run_input_cases(
                 request_id=request_id,
             )
         except Exception:
-            print(f"Request failed for batch_{batch_index:06d}")
+            print(f"Request failed for batch_{batch_index:06d}", file=sys.stderr)
             raise
         latency_ns = time.perf_counter_ns() - start_ns
         total_latency_ns += latency_ns
+        if logits_check is not None and references and batch_index in references:
+            logits_check.compare(
+                request_id, result.as_numpy("OUTPUT__0"), references[batch_index]
+            )
         profile_records.append(
             {
                 "request_sequence": request_sequence,
@@ -399,6 +456,20 @@ def _run_input_cases(
         )
         request_sequence += 1
     return result, request_sequence, total_latency_ns
+
+
+def _report_logits_check(check: LogitsCheck) -> bool:
+    # A failure goes to stderr, which stays visible when stdout is redirected.
+    stream = sys.stderr if check.failures else sys.stdout
+    print(
+        f"Checked {check.checked} responses against the exported logits: "
+        f"max_abs_diff={check.max_abs_diff:.6f}, "
+        f"{len(check.failures)} above {LOGITS_TOLERANCE}",
+        file=stream,
+    )
+    for failure in check.failures[:8]:
+        print(f"  {failure}", file=stream)
+    return not check.failures
 
 
 def _write_profile_records(path: Path, records: list[dict[str, Any]]) -> None:
@@ -434,7 +505,25 @@ def parse_args() -> argparse.Namespace:
         default=2,
         help="Logical HSTU batch size for measured Triton requests.",
     )
+    parser.add_argument(
+        "--skip_cpu_hit_runs",
+        action="store_true",
+        help=(
+            "Skip run 3 (CPU KV cache hit). Use it with a GPU-only export or a "
+            "CPU tier that cannot hold all measured sets."
+        ),
+    )
     parser.add_argument("--post_warmup_sleep_seconds", type=float, default=1.0)
+    parser.add_argument(
+        "--settle_seconds",
+        type=float,
+        default=5.0,
+        help=(
+            "Pause before each measured run, so publications to the CPU tier "
+            "from earlier runs finish. Run 3 relies on it: users whose "
+            "publication is still in flight are not evicted from the GPU cache."
+        ),
+    )
     parser.add_argument(
         "--print_triton_request_count_only",
         action="store_true",
@@ -506,14 +595,26 @@ def main() -> int:
     warmup_case, measured_input_cases = _prepare_request_plan(
         input_cases, args.batch_size
     )
+    # Rebatching keeps the dumped batches when the sizes match; only then do
+    # the exported logits apply to the responses.
+    references = None
+    if all(
+        _logical_batch_size(case) == args.batch_size for _, case in input_cases[:-1]
+    ):
+        references = _reference_logits(
+            args.dump_dir,
+            {position: index for position, (index, _) in enumerate(input_cases[:-1])},
+        )
+    logits_check = LogitsCheck()
     warmup_user_count, measured_user_count = _validate_cache_phase_user_ids(
         warmup_case, measured_input_cases
     )
     cache_measurement_sets = _build_cache_measurement_sets(
         warmup_case, measured_input_cases
     )
+    runs_per_set = len(CACHE_RUNS) - 1 if args.skip_cpu_hit_runs else len(CACHE_RUNS)
     triton_request_count = WARMUP_COUNT + (
-        2 * CACHE_MEASUREMENT_SET_COUNT * len(measured_input_cases)
+        runs_per_set * CACHE_MEASUREMENT_SET_COUNT * len(measured_input_cases)
     )
     if args.print_triton_request_count_only:
         print(triton_request_count)
@@ -522,8 +623,11 @@ def main() -> int:
     import tritonclient.http as httpclient
 
     outputs = [httpclient.InferRequestedOutput("OUTPUT__0")]
-
-    client = httpclient.InferenceServerClient(url=args.url)
+    client = httpclient.InferenceServerClient(
+        url=args.url,
+        connection_timeout=CLIENT_TIMEOUT_SECONDS,
+        network_timeout=CLIENT_TIMEOUT_SECONDS,
+    )
     profile_records = []
     request_sequence = 0
 
@@ -537,6 +641,10 @@ def main() -> int:
         f"Validated cache phases: {measured_user_count} unique measured user IDs "
         f"are disjoint from {warmup_user_count} warmup user IDs"
     )
+    if not args.skip_cpu_hit_runs and args.settle_seconds <= 0:
+        print(
+            "Warning: without --settle_seconds, part of run 3 may be served from the GPU cache"
+        )
     for warmup_index in range(1, WARMUP_COUNT + 1):
         _, request_sequence, _ = _run_input_cases(
             client,
@@ -561,6 +669,55 @@ def main() -> int:
         print(f"Slept {args.post_warmup_sleep_seconds:.3f} seconds after warmup")
 
     result = None
+    run_means: dict[tuple[int, int], float] = {}
+
+    def measure(cache_set_index, user_id_offset, cache_set_input_cases, run_index):
+        nonlocal result, request_sequence
+        phase, label = CACHE_RUNS[run_index - 1]
+        if args.settle_seconds > 0:
+            time.sleep(args.settle_seconds)
+        phase_start_ns = time.perf_counter_ns()
+        first_record = len(profile_records)
+        result, request_sequence, _ = _run_input_cases(
+            client,
+            httpclient,
+            model_name,
+            cache_set_input_cases,
+            outputs,
+            references=references,
+            logits_check=logits_check,
+            phase=phase,
+            run_index=run_index,
+            cache_set_index=cache_set_index,
+            user_id_offset=user_id_offset,
+            request_sequence=request_sequence,
+            profile_records=profile_records,
+        )
+        phase_e2e_ns = time.perf_counter_ns() - phase_start_ns
+        batch_count = len(cache_set_input_cases)
+        logical_request_count = batch_count * args.batch_size
+        e2e_seconds = phase_e2e_ns / 1_000_000_000
+        latency_ms_per_triton_call = phase_e2e_ns / batch_count / 1_000_000
+        latency_ms_per_logical_request = (
+            phase_e2e_ns / logical_request_count / 1_000_000
+        )
+        call_latencies = [
+            record["client_latency_ns"] for record in profile_records[first_record:]
+        ]
+        mean_call_ms = sum(call_latencies) / len(call_latencies) / 1_000_000
+        print(
+            f"Set {cache_set_index} Run {run_index} "
+            f"({label}, batch_size={args.batch_size}): "
+            f"{e2e_seconds:.6f} seconds E2E; "
+            f"{latency_ms_per_triton_call:.3f} ms/Triton call "
+            f"over {batch_count} calls; "
+            f"{latency_ms_per_logical_request:.3f} ms/logical request "
+            f"over {batch_count} batches x {args.batch_size} "
+            f"= {logical_request_count} logical requests; "
+            f"{mean_call_ms:.3f} ms mean call latency"
+        )
+        return mean_call_ms
+
     for (
         cache_set_index,
         user_id_offset,
@@ -570,48 +727,36 @@ def main() -> int:
             f"Cache measurement set {cache_set_index}/"
             f"{CACHE_MEASUREMENT_SET_COUNT}: user_id_offset={user_id_offset}"
         )
-        for run_index, (phase, label) in enumerate(
-            (
-                ("no_kvcache", "KV cache miss"),
-                ("with_kvcache", "GPU KV cache hit"),
-            ),
-            start=1,
-        ):
-            phase_start_ns = time.perf_counter_ns()
-            result, request_sequence, _ = _run_input_cases(
-                client,
-                httpclient,
-                model_name,
-                cache_set_input_cases,
-                outputs,
-                phase=phase,
-                run_index=run_index,
-                cache_set_index=cache_set_index,
-                user_id_offset=user_id_offset,
-                request_sequence=request_sequence,
-                profile_records=profile_records,
+        for run_index in (1, 2):
+            run_means[cache_set_index, run_index] = measure(
+                cache_set_index, user_id_offset, cache_set_input_cases, run_index
             )
-            phase_e2e_ns = time.perf_counter_ns() - phase_start_ns
-            batch_count = len(cache_set_input_cases)
-            logical_request_count = batch_count * args.batch_size
-            e2e_seconds = phase_e2e_ns / 1_000_000_000
-            latency_ms_per_triton_call = phase_e2e_ns / batch_count / 1_000_000
-            latency_ms_per_logical_request = (
-                phase_e2e_ns / logical_request_count / 1_000_000
-            )
-            print(
-                f"Set {cache_set_index} Run {run_index} "
-                f"({label}, batch_size={args.batch_size}): "
-                f"{e2e_seconds:.6f} seconds E2E; "
-                f"{latency_ms_per_triton_call:.3f} ms/Triton call "
-                f"over {batch_count} calls; "
-                f"{latency_ms_per_logical_request:.3f} ms/logical request "
-                f"over {batch_count} batches x {args.batch_size} "
-                f"= {logical_request_count} logical requests"
-            )
+    if not args.skip_cpu_hit_runs:
+        print(
+            "CPU KV cache hit runs: each set again, after the other sets have "
+            "pushed its users out of the GPU cache"
+        )
+        for (
+            cache_set_index,
+            user_id_offset,
+            cache_set_input_cases,
+        ) in cache_measurement_sets:
+            run_3 = measure(cache_set_index, user_id_offset, cache_set_input_cases, 3)
+            if run_3 >= run_means[cache_set_index, 1]:
+                print(
+                    f"Warning: set {cache_set_index} run 3 is not faster than its run 1: "
+                    "the CPU tier may be disabled (see the Triton log) or too small"
+                )
 
     if result is None:
         raise RuntimeError("No Triton requests were sent")
+    if references is None:
+        print(
+            "Logits not checked: --batch_size differs from the dumped batch size, "
+            "or the dump has no reference logits"
+        )
+    elif not _report_logits_check(logits_check):
+        return 1
 
     if args.profile_jsonl is not None:
         _write_profile_records(args.profile_jsonl, profile_records)

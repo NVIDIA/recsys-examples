@@ -23,6 +23,7 @@ asked for frequencies would have them misread as scores.
 """
 
 import inspect
+
 import dynamicemb.batched_dynamicemb_tables as tables_module
 import pytest
 import torch

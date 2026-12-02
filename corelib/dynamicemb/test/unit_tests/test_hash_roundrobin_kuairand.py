@@ -560,8 +560,12 @@ def bucketize_one_key_per_sample(
             [DIST_TYPE_CODES[dist_type]], dtype=torch.int32, device=keys.device
         ),
         # hash_bucket's parameters: this helper is for the other rules.
-        global_capacity_per_feature=torch.zeros(1, dtype=torch.int64, device=keys.device),
-        shard_capacity_per_feature=torch.zeros(1, dtype=torch.int64, device=keys.device),
+        global_capacity_per_feature=torch.zeros(
+            1, dtype=torch.int64, device=keys.device
+        ),
+        shard_capacity_per_feature=torch.zeros(
+            1, dtype=torch.int64, device=keys.device
+        ),
         block_sizes=torch.tensor(
             [HASH_SIZE // my_size], dtype=keys.dtype, device=keys.device
         ),

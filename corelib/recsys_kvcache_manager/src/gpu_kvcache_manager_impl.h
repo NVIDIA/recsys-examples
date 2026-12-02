@@ -61,6 +61,9 @@ public:
     int64_t getUIdToEvict(std::unordered_set<int64_t> extra_freezed_uids);
     void evict(int64_t uid);
     void evict_offloaded(int64_t uid);
+    // Called once the CPU tier is disabled: eviction then takes whole users
+    // instead of stripping published prefixes.
+    void forget_offloaded();
     void evict_all();
     bool retain(int64_t uid);
 
@@ -92,6 +95,29 @@ public:
         const std::vector<int>& offloaded
     );
 
+    // CPU-side helpers for the native export runtime.
+    // Pages allocate() would need beyond the free pages and the pages of users
+    // outside the batch that are neither pinned nor held by another request
+    // (`ignore_held` counts held users too). Without `ignore_held`, zero means
+    // allocate() cannot fail with cache_capacity_busy.
+    int64_t allocation_deficit(const int64_t* user_ids, const int64_t* total_lengths,
+                               const int* host_cached_lengths, int batch_size,
+                               bool ignore_held = false) const;
+    // Removes a user without freeing its pages; the caller frees them later
+    // (for example once an abandoned transfer has stopped writing them).
+    std::vector<int> detach(int64_t uid);
+    void release_pages(const std::vector<int>& pages);
+    // Shrinks a user resident from token 0 to `length` tokens and frees the
+    // trailing pages. Any other residency is evicted.
+    void truncate(int64_t uid, int length);
+    // Like truncate(), but returns the removed pages to the caller instead of
+    // freeing them (they may still be written by work the caller tracks).
+    std::vector<int> detach_tail(int64_t uid, int length);
+    // Publication pins. A pinned user cannot be evicted. unpin() records a
+    // successful publication of `published_length` tokens (negative: failed).
+    void pin(int64_t uid);
+    void unpin(int64_t uid, int published_length);
+
 public:
     int num_layers;
     int num_kv_heads;
@@ -119,14 +145,14 @@ public:
     std::unordered_map<int64_t, int> _uid_to_offloaded_length;
 
 public:
-    // allocation related
-    cudaStream_t alloc_stream;
-    cudaEvent_t alloc_complete_event;
-    void* metadata_host_buffer;   // preallocated pinned host buffer
-
-public:
     std::unordered_map<int64_t, int> _uid_offload_lock;
+    // Users held by a running request: skipped by LRU eviction.
     std::unordered_set<int64_t> _uid_inference_lock;
+    // When set, each user whose pages leave the cache (except via evict_all())
+    // is appended to freed_users, which the native runtime drains to order
+    // page reuse across CUDA streams.
+    bool track_freed_users = false;
+    std::vector<int64_t> freed_users;
 
 public:
     uint16_t *cache_table;

@@ -293,7 +293,6 @@ class Storage(abc.ABC, Generic[OptionsT, OptimizerT]):
                 that :meth:`load` can hand it back.
             timestamp: the device timestamp the dump is taken at.
         """
-        pass
 
     @abc.abstractmethod
     def load(

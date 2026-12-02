@@ -13,6 +13,7 @@ It supports lookup, offloading to lower-tier storage, onboarding to GPU memory f
 - [Installation](#installation)
 - [Basic APIs](#basic-apis)
 - [FlexKV Backend Options](#flexkv-backend-options)
+- [Native KV-Cache Runtime](#native-kv-cache-runtime)
 - [Important Notes](#important-notes)
 - [Examples](#example)
 - [Future Plans](#future-plans)
@@ -120,13 +121,34 @@ enable_3rd_remote: false
 
 Before using SSD cache, update `ssd_cache_dir` to a writable local SSD path and set `ssd_cache_gb` > 0.
 
+## Native KV-Cache Runtime
+
+`kvcache_manager_ops.so`, used by AOTI export, native C++ replay and Triton,
+runs one process-wide runtime configured by the YAML at
+`KVCACHE_MANAGER_CONFIG_FILE`. Requests from different threads, such as Triton
+model instances, run concurrently; a request commits at `offload_launch` or
+`request_finish` and is rolled back if it fails earlier. After a FlexKV
+failure, `host_kvstorage_fail_policy` keeps serving from the GPU cache
+(`fail_open`) or fails requests that need the CPU tier (`fail_close`). Optional
+YAML keys and their defaults are read in the `ExportKVCacheRuntime` constructor
+(`src/runtime/export_kvcache_runtime.cpp`); the runtime design is in
+[doc/EXPORT_KVCACHE_DESIGN.md](doc/EXPORT_KVCACHE_DESIGN.md).
+
+`KVCACHE_TEST_REQUIRE=1` fails the tests instead of skipping them without CUDA
+or FlexKV:
+
+```bash
+KVCACHE_MANAGER_OPS_LIB=corelib/recsys_kvcache_manager/build/kvcache_manager_ops.so \
+  pytest corelib/recsys_kvcache_manager/test/test_kvcache_runtime.py
+```
+
 ## Important Notes
 
 There are some **limitations** in the current implementation. These are expected to be resolved for broader use cases and better performance.
 
 1. API `allocate_kvcache` is host blocking, and cannot overlap with other operations.
 
-2. Only **one** GPU KV-cache manager is allowed per device, and only one inference instance is allowed for each GPU KV-cache manager.
+2. Only **one** GPU KV-cache manager is allowed per device. The Python `KVCacheManager` serves one inference instance; the native runtime above serves concurrent instances of one process.
 
 3. The `native` host backend is limited to at most **one** GPU KV-cache manager and one inference instance. Use it with `user_id`-based routing and inference instance isolation.
 
@@ -187,5 +209,5 @@ There are some **limitations** in the current implementation. These are expected
 
 ## Future Plans
 
-1. Support concurrent KV-cache operations across inference instances.
+1. Support concurrent inference instances in the Python `KVCacheManager`.
 2. Broaden Torch Export and AOTInductor coverage for recommender-model KV-cache inference paths in the Torch C++ runtime.

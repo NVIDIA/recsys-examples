@@ -21,6 +21,11 @@
 #include "gpu_kvcache_manager_impl.h"
 #include <nvtx3/nvtx3.hpp>
 
+#include <ATen/core/CachingHostAllocator.h>
+
+#include <algorithm>
+#include <cstring>
+#include <limits>
 #include <utility>
 
 #define cudaCheck(ans) { cudaSuccesAssert((ans), __FILE__, __LINE__); }
@@ -70,23 +75,11 @@ GPUKVCacheManagerImpl::GPUKVCacheManagerImpl(
     size_t padded_pages_per_seq = (max_sequence_length + num_tokens_per_page - 1) / num_tokens_per_page;
     this->max_offload_pages = max_batch_size * padded_pages_per_seq;
 
-    const c10::cuda::OptionalCUDAGuard device_guard(this->device);
-
     for (int page_id = 0; page_id < num_primary_cache_pages; page_id++)
         _empty_pages.push(page_id);
-
-    cudaCheck(cudaStreamCreateWithFlags(&alloc_stream, cudaStreamNonBlocking));
-    cudaCheck(cudaEventCreateWithFlags(&alloc_complete_event,
-                                       cudaEventDisableTiming));
-    cudaCheck(cudaMallocHost((void**)&this->metadata_host_buffer, 
-        (5 * max_batch_size + 4) * sizeof(int) /* for new_history_nnz and new_history_offsets */));
-}    
-
-GPUKVCacheManagerImpl::~GPUKVCacheManagerImpl() {
-    cudaCheck(cudaFreeHost(this->metadata_host_buffer));
-    cudaCheck(cudaEventDestroy(alloc_complete_event));
-    cudaCheck(cudaStreamDestroy(alloc_stream));
 }
+
+GPUKVCacheManagerImpl::~GPUKVCacheManagerImpl() = default;
 
 std::vector<at::Tensor> GPUKVCacheManagerImpl::lookup(at::Tensor uids) {
     int batch_size = uids.size(0);
@@ -110,19 +103,20 @@ std::vector<at::Tensor> GPUKVCacheManagerImpl::lookup(at::Tensor uids) {
 
 
 int64_t GPUKVCacheManagerImpl::getUIdToEvict(std::unordered_set<int64_t> extra_freezed_uids) {
-    int num_offloading_uids = _uid_offload_lock.size();
     for (auto it = std::begin(_lru_list); it != std::end(_lru_list); ++it) {
         if (_uid_offload_lock.find((int64_t)*it) != _uid_offload_lock.end())
+            continue;
+        if (_uid_inference_lock.count(*it))
             continue;
         if (extra_freezed_uids.find((int64_t)*it) != extra_freezed_uids.end())
             continue;
         return *it;
     }
-    if (num_offloading_uids == 0) assert(false);
-    return _lru_list.front();
+    TORCH_CHECK(false, "cache_capacity_busy: all slots are pinned or protected; retry after transfer completion");
 };
 
 void GPUKVCacheManagerImpl::evict(int64_t uid) {
+    TORCH_CHECK(!_uid_offload_lock.count(uid), "cannot evict a slot while D2H is in flight");
     auto const tableIt = _lru_lookup_table.find(uid);
     if (_lru_lookup_table.end() != tableIt) {
         _lru_list.erase(tableIt->second);
@@ -131,6 +125,7 @@ void GPUKVCacheManagerImpl::evict(int64_t uid) {
         for (auto page_id : _uid_to_page_id[uid]) {
             _empty_pages.push(page_id);
         }
+        if (track_freed_users) freed_users.push_back(uid);
 
         total_offloaded_pages -= std::max(0, 
             (_uid_to_offloaded_length[uid] - _uid_to_paged_cache_startpos[uid]) / this->num_tokens_per_page);
@@ -148,10 +143,10 @@ void GPUKVCacheManagerImpl::evict_offloaded(int64_t uid)
         (_uid_to_offloaded_length[uid] - _uid_to_paged_cache_startpos[uid]) / this->num_tokens_per_page);
     if (num_offloaded_pages == 0) return;
 
-    int num_pages = _uid_to_page_id[uid].size();
     for (int i = 0; i < num_offloaded_pages; i++) {
         _empty_pages.push(_uid_to_page_id[uid][i]);
     }
+    if (track_freed_users) freed_users.push_back(uid);
     _uid_to_page_id[uid].erase(
         _uid_to_page_id[uid].begin(), 
         _uid_to_page_id[uid].begin() + num_offloaded_pages);
@@ -162,6 +157,12 @@ void GPUKVCacheManagerImpl::evict_offloaded(int64_t uid)
     // CAVEAT: If _uid_to_page_id[uid].size() == 0 after evict_offloaded, a manual explicit 
     //         eviction of uid is required from the caller. No eviction here for flexible
     //         support for iteration on _lru_list with deletion.
+};
+
+void GPUKVCacheManagerImpl::forget_offloaded()
+{
+    for (auto& entry : _uid_to_offloaded_length) entry.second = 0;
+    total_offloaded_pages = 0;
 };
 
 void GPUKVCacheManagerImpl::evict_all()
@@ -244,7 +245,8 @@ std::vector<int> &GPUKVCacheManagerImpl::alloc_single_sequence(
                 break;
             }
             if (this->_uid_offload_lock.find((int64_t)*it) !=
-                _uid_offload_lock.end()) {
+                    _uid_offload_lock.end() ||
+                _uid_inference_lock.count(*it)) {
                 ++it;
                 continue;
             }
@@ -304,6 +306,9 @@ void GPUKVCacheManagerImpl::allocate(
     const c10::cuda::OptionalCUDAGuard device_guard(this->device);
 
     int batch_size = user_ids.size(0);
+    TORCH_CHECK(batch_size <= this->max_batch_size,
+                "KV-cache allocate batch ", batch_size, " exceeds max_batch_size ",
+                this->max_batch_size);
     int64_t *user_ids_ptr = user_ids.data_ptr<int64_t>();
     int *host_cached_lengths_ptr = host_cached_lengths.data_ptr<int>();
 
@@ -313,7 +318,9 @@ void GPUKVCacheManagerImpl::allocate(
                                        this->num_tokens_per_page));
 
     const auto *total_hist_lens_ptr = total_hist_lens.data_ptr<int64_t>();
-    int *host_bufptr = static_cast<int *>(this->metadata_host_buffer);
+    const size_t metadata_ints = static_cast<size_t>(5 * batch_size + 4);
+    std::vector<int> metadata(metadata_ints);
+    int *host_bufptr = metadata.data();
 
     int *page_indptr = host_bufptr;
     int *last_page_len = host_bufptr + batch_size + 1;
@@ -403,17 +410,27 @@ void GPUKVCacheManagerImpl::allocate(
         build_page_table();
     }
 
-    {
-        nvtx3::scoped_range range{"hstu.aoti.kvcache.allocate.page_ids_h2d"};
-        cudaCheck(cudaMemcpyAsync(page_ids_gpu_buffer.data_ptr(),
-                                  page_indices.data(),
-                                  page_indptr[batch_size] * sizeof(int),
-                                  cudaMemcpyHostToDevice, this->alloc_stream));
-    }
-
+    // Upload on the caller's stream, so the copies follow earlier users of the
+    // recycled device buffers. The pinned staging block, from PyTorch's caching
+    // host allocator, is reused only after the copies complete (record_event).
+    const auto upload_stream =
+        c10::cuda::getCurrentCUDAStream(this->device.index());
+    const size_t num_pages = static_cast<size_t>(page_indptr[batch_size]);
     // [appending/put metadata; for cudagraph only]
     const int new_tokens = new_history_offsets[batch_size];
     *new_history_nnz_host = new_tokens;
+    auto *host_allocator = at::getHostAllocator(at::kCUDA);
+    at::DataPtr staging = host_allocator->allocate((metadata_ints + num_pages) * sizeof(int));
+    int *staged_metadata = static_cast<int *>(staging.get());
+    int *staged_pages = staged_metadata + metadata_ints;
+    std::memcpy(staged_metadata, metadata.data(), metadata_ints * sizeof(int));
+    std::copy(page_indices.begin(), page_indices.end(), staged_pages);
+    {
+        nvtx3::scoped_range range{"hstu.aoti.kvcache.allocate.page_ids_h2d"};
+        cudaCheck(cudaMemcpyAsync(page_ids_gpu_buffer.data_ptr(), staged_pages,
+                                  num_pages * sizeof(int),
+                                  cudaMemcpyHostToDevice, upload_stream.stream()));
+    }
 
     {
         nvtx3::scoped_range range{
@@ -421,13 +438,13 @@ void GPUKVCacheManagerImpl::allocate(
         {
             nvtx3::scoped_range h2d_range{
                 "hstu.aoti.kvcache.allocate.metadata_h2d"};
-            const size_t host_buffer_h2d_size =
-                (batch_size * 5 + 4) * sizeof(int);
             cudaCheck(cudaMemcpyAsync(
-                metadata_gpu_buffer.data_ptr(), this->metadata_host_buffer,
-                host_buffer_h2d_size, cudaMemcpyHostToDevice,
-                this->alloc_stream));
+                metadata_gpu_buffer.data_ptr(), staged_metadata,
+                metadata_ints * sizeof(int), cudaMemcpyHostToDevice,
+                upload_stream.stream()));
         }
+        host_allocator->record_event(staging.get(), staging.get_context(),
+                                     upload_stream.unwrap());
 
         // [appending/put metadata]
         int *gpu_bufptr = metadata_gpu_buffer.data_ptr<int>();
@@ -443,28 +460,12 @@ void GPUKVCacheManagerImpl::allocate(
                 batch_size,
                 new_history_offsets_dev,   // new_history_offsets
                 total_history_lengths_dev, // total_history_lengths
-                batch_indices_dev, position_dev, this->alloc_stream);
+                batch_indices_dev, position_dev, upload_stream.stream());
         } else {
             nvtx3::scoped_range no_positions_range{
                 "hstu.aoti.kvcache.allocate."
                 "append_positions_skipped_no_new_history"};
         }
-    }
-
-    {
-        nvtx3::scoped_range range{
-            "hstu.aoti.kvcache.allocate.stream_dependency"};
-        // Preserve cross-stream ordering without blocking the model-execution
-        // CPU thread. The exported Triton model deliberately has one instance,
-        // matching this manager's single pinned metadata staging buffer. A
-        // concurrent multi-instance configuration needs one staging buffer
-        // and completion event per in-flight allocation.
-        cudaCheck(
-            cudaEventRecord(this->alloc_complete_event, this->alloc_stream));
-        const auto current_stream =
-            c10::cuda::getCurrentCUDAStream(this->device.index());
-        cudaCheck(cudaStreamWaitEvent(current_stream.stream(),
-                                      this->alloc_complete_event, 0));
     }
 }
 
@@ -535,6 +536,7 @@ void GPUKVCacheManagerImpl::revoke_onboard_pages(
         for (int jdx = revoke_page_start; jdx < revoke_page_end; jdx++) {
             _empty_pages.push(_uid_to_page_id[uid][jdx]);
         }
+        if (track_freed_users && num_revoke_pages > 0) freed_users.push_back(uid);
         _uid_to_paged_cache_startpos[uid] += num_revoke_pages * this->num_tokens_per_page;
         _uid_to_paged_cache_length[uid] -= num_revoke_pages * this->num_tokens_per_page;
         _uid_to_page_id[uid].erase(
@@ -640,6 +642,132 @@ void GPUKVCacheManagerImpl::release_offload_pages(
     // TODO(junyiq): in future acq and rls pages by per-page lock.
     // When offloaded == true, offload_start_indices + offload_lengths can be used as already offloaded pages.
     // When offloaded == false, offload_lengths can be empty.
+}
+
+
+int64_t GPUKVCacheManagerImpl::allocation_deficit(const int64_t* user_ids,
+                                                  const int64_t* total_lengths,
+                                                  const int* host_cached_lengths,
+                                                  int batch_size,
+                                                  bool ignore_held) const {
+    // Mirrors allocate(): stale batch caches are evicted first, then each
+    // distinct user needs every page of its new history it does not hold.
+    const int page = this->num_tokens_per_page;
+    std::unordered_set<int64_t> batch(user_ids, user_ids + batch_size);
+    std::unordered_set<int64_t> seen;
+    int64_t required = 0;
+    int64_t available = static_cast<int64_t>(_empty_pages.size());
+    for (int i = 0; i < batch_size; ++i) {
+        const int64_t uid = user_ids[i];
+        if (!seen.insert(uid).second) continue;
+        int start = 0, length = 0, held = 0;
+        const auto found = _uid_to_paged_cache_startpos.find(uid);
+        if (found != _uid_to_paged_cache_startpos.end()) {
+            start = found->second;
+            length = _uid_to_paged_cache_length.at(uid);
+            held = static_cast<int>(_uid_to_page_id.at(uid).size());
+        }
+        if (length > 0 && host_cached_lengths[i] < start) {
+            if (_uid_offload_lock.count(uid)) return std::numeric_limits<int32_t>::max();
+            available += held;
+            start = length = 0;
+        }
+        const int total = static_cast<int>(total_lengths[i]);
+        if (length > 0 && start == 0 && length == total) continue;
+        const int total_pages = (total + page - 1) / page;
+        const int current_pages = (length + page - 1) / page;
+        required += std::max(0, total_pages - current_pages);
+    }
+    if (required <= available) return 0;
+    for (const auto& entry : _uid_to_page_id) {
+        if (batch.count(entry.first) || _uid_offload_lock.count(entry.first)) continue;
+        if (!ignore_held && _uid_inference_lock.count(entry.first)) continue;
+        available += static_cast<int64_t>(entry.second.size());
+        if (required <= available) return 0;
+    }
+    return required - available;
+}
+
+std::vector<int> GPUKVCacheManagerImpl::detach(int64_t uid) {
+    std::vector<int> pages;
+    const auto table_it = _lru_lookup_table.find(uid);
+    if (table_it == _lru_lookup_table.end()) return pages;
+    TORCH_CHECK(!_uid_offload_lock.count(uid), "cannot detach a slot while D2H is in flight");
+    _lru_list.erase(table_it->second);
+    _lru_lookup_table.erase(table_it);
+    pages = std::move(_uid_to_page_id[uid]);
+    if (track_freed_users) freed_users.push_back(uid);
+    total_offloaded_pages -= std::max(0,
+        (_uid_to_offloaded_length[uid] - _uid_to_paged_cache_startpos[uid]) / this->num_tokens_per_page);
+    _uid_to_page_id.erase(uid);
+    _uid_to_paged_cache_startpos.erase(uid);
+    _uid_to_paged_cache_length.erase(uid);
+    _uid_to_offloaded_length.erase(uid);
+    return pages;
+}
+
+void GPUKVCacheManagerImpl::release_pages(const std::vector<int>& pages) {
+    for (const int page : pages) _empty_pages.push(page);
+}
+
+void GPUKVCacheManagerImpl::truncate(int64_t uid, int length) {
+    const auto pages_it = _uid_to_page_id.find(uid);
+    if (pages_it == _uid_to_page_id.end()) return;
+    if (length <= 0 || _uid_to_paged_cache_startpos.at(uid) != 0) {
+        evict(uid);
+        return;
+    }
+    const int page = this->num_tokens_per_page;
+    auto& pages = pages_it->second;
+    const size_t keep = static_cast<size_t>((length + page - 1) / page);
+    for (size_t i = keep; i < pages.size(); ++i) _empty_pages.push(pages[i]);
+    if (pages.size() > keep) {
+        pages.resize(keep);
+        if (track_freed_users) freed_users.push_back(uid);
+    }
+    int& cached = _uid_to_paged_cache_length.at(uid);
+    cached = std::min(cached, length);
+    auto offloaded = _uid_to_offloaded_length.find(uid);
+    if (offloaded != _uid_to_offloaded_length.end() && offloaded->second > cached) {
+        total_offloaded_pages -= std::max(0, offloaded->second / page) - cached / page;
+        offloaded->second = cached;
+    }
+}
+
+std::vector<int> GPUKVCacheManagerImpl::detach_tail(int64_t uid, int length) {
+    const auto pages_it = _uid_to_page_id.find(uid);
+    if (pages_it == _uid_to_page_id.end()) return {};
+    if (length <= 0 || _uid_to_paged_cache_startpos.at(uid) != 0) return detach(uid);
+    const int page = this->num_tokens_per_page;
+    auto& pages = pages_it->second;
+    const size_t keep = static_cast<size_t>((length + page - 1) / page);
+    if (pages.size() <= keep) return {};
+    std::vector<int> removed(pages.begin() + keep, pages.end());
+    pages.resize(keep);
+    if (track_freed_users) freed_users.push_back(uid);
+    int& cached = _uid_to_paged_cache_length.at(uid);
+    cached = std::min(cached, length);
+    auto offloaded = _uid_to_offloaded_length.find(uid);
+    if (offloaded != _uid_to_offloaded_length.end() && offloaded->second > cached) {
+        total_offloaded_pages -= std::max(0, offloaded->second / page) - cached / page;
+        offloaded->second = cached;
+    }
+    return removed;
+}
+
+void GPUKVCacheManagerImpl::pin(int64_t uid) { _uid_offload_lock[uid] += 1; }
+
+void GPUKVCacheManagerImpl::unpin(int64_t uid, int published_length) {
+    const auto lock = _uid_offload_lock.find(uid);
+    if (lock == _uid_offload_lock.end()) return;
+    if (--lock->second <= 0) _uid_offload_lock.erase(lock);
+    if (published_length < 0 || !_uid_to_page_id.count(uid)) return;
+    int& offloaded = _uid_to_offloaded_length[uid];
+    if (published_length <= offloaded) return;
+    const int start = _uid_to_paged_cache_startpos[uid];
+    total_offloaded_pages -= std::max(0, (offloaded - start) / this->num_tokens_per_page);
+    offloaded = published_length;
+    total_offloaded_pages += std::max(0, (offloaded - start) / this->num_tokens_per_page);
 }
 
 } // namespace kvcache
