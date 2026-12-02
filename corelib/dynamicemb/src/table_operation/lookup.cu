@@ -15,6 +15,7 @@ All rights reserved. # SPDX-License-Identifier: Apache-2.0
 # limitations under the License.
 ******************************************************************************/
 
+#include "bucket_sorted_lookup.cuh"
 #include "kernels.cuh"
 #include "table.cuh"
 
@@ -25,7 +26,8 @@ void table_lookup_single_score(
     int64_t bucket_capacity, at::Tensor keys, at::Tensor table_ids,
     std::optional<at::Tensor> score_input, ScorePolicyType policy_type,
     at::Tensor score_output, at::Tensor founds, at::Tensor indices,
-    int64_t num_scores, int64_t const *global_caps_ptr) {
+    int64_t num_scores, int64_t const *global_caps_ptr,
+    bool sorted_lookup) {
 
   auto key_type = get_data_type(keys);
 
@@ -70,6 +72,12 @@ void table_lookup_single_score(
                        global_caps_ptr);
 
     DISPATCH_SCORE_POLICY(policy_type, PolicyTypeV, [&] {
+      Table no_overflow;
+      if (bucket_sorted_lookup::launch_sorted_lookup<Table, PolicyTypeV, false>(
+              table, table_bucket_offsets_ptr, keys_ptr, table_ids_ptr,
+              num_total, founds_ptr, indices_ptr, score_input_ptr,
+              score_output_ptr, no_overflow, nullptr, sorted_lookup, stream))
+        return;
       table_lookup_kernel<Table, 1, PolicyTypeV, false>
           <<<(num_total + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0,
              stream>>>(table, table_bucket_offsets_ptr, num_total, keys_ptr,
@@ -87,7 +95,8 @@ static void table_lookup_with_overflow_single_score(
     at::Tensor score_output, at::Tensor founds, at::Tensor indices,
     at::Tensor ovf_storage, int64_t ovf_bucket_capacity,
     at::Tensor ovf_output_offsets, int64_t num_scores,
-    int64_t const *global_caps_ptr) {
+    int64_t const *global_caps_ptr,
+    bool sorted_lookup) {
 
   auto key_type = get_data_type(keys);
 
@@ -140,6 +149,12 @@ static void table_lookup_with_overflow_single_score(
                            ovf_num_buckets, ovf_bucket_capacity, num_scores);
 
     DISPATCH_SCORE_POLICY(policy_type, PolicyTypeV, [&] {
+      if (bucket_sorted_lookup::launch_sorted_lookup<Table, PolicyTypeV, true>(
+              table, table_bucket_offsets_ptr, keys_ptr, table_ids_ptr,
+              num_total, founds_ptr, indices_ptr, score_input_ptr,
+              score_output_ptr, ovf_table, ovf_output_offsets_ptr, sorted_lookup,
+              stream))
+        return;
       table_lookup_kernel<Table, 1, PolicyTypeV, true>
           <<<(num_total + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0,
              stream>>>(table, table_bucket_offsets_ptr, num_total, keys_ptr,
@@ -156,7 +171,8 @@ table_lookup(at::Tensor table_storage, at::Tensor table_bucket_offsets,
              std::optional<at::Tensor> score_input, ScorePolicyType policy_type,
              std::optional<at::Tensor> ovf_storage, int64_t ovf_bucket_capacity,
              std::optional<at::Tensor> ovf_output_offsets, int64_t num_scores,
-             std::optional<at::Tensor> table_global_capacities) {
+             std::optional<at::Tensor> table_global_capacities,
+             bool sorted_lookup) {
 
   int64_t num_total = keys.size(0);
   if (num_total == 0) {
@@ -183,12 +199,12 @@ table_lookup(at::Tensor table_storage, at::Tensor table_bucket_offsets,
         table_storage, table_bucket_offsets, bucket_capacity, keys, table_ids,
         score_input, policy_type, score_output, founds, indices,
         ovf_storage.value(), ovf_bucket_capacity, ovf_output_offsets.value(),
-        num_scores, global_caps_ptr);
+        num_scores, global_caps_ptr, sorted_lookup);
   } else {
     table_lookup_single_score(table_storage, table_bucket_offsets,
                               bucket_capacity, keys, table_ids, score_input,
                               policy_type, score_output, founds, indices,
-                              num_scores, global_caps_ptr);
+                              num_scores, global_caps_ptr, sorted_lookup);
   }
 
   return std::make_tuple(score_output, founds, indices);

@@ -144,7 +144,7 @@ struct MergeScoreRange {
   }
 };
 
-__device__ bool rank_by_window(const Scores &scores, const Slots &slots,
+__device__ inline bool rank_by_window(const Scores &scores, const Slots &slots,
                                const VictimList &list, int wanted) {
   constexpr int kLanes = 32;  // the warp that sorts the window
   constexpr int kPerLane = 4; // window entries per lane
@@ -231,7 +231,7 @@ struct MergeScoreBits {
   }
 };
 
-__device__ bool rank_by_varying_bits(const Scores &scores, Slots &slots,
+__device__ inline bool rank_by_varying_bits(const Scores &scores, Slots &slots,
                                      const VictimList &list, int wanted) {
   using Merge = cub::BlockReduce<ScoreBits, kThreads>;
   using NarrowSort =
@@ -285,7 +285,7 @@ __device__ bool rank_by_varying_bits(const Scores &scores, Slots &slots,
 }
 
 // 3. The general case: sort all the 64-bit scores of the bucket.
-__device__ void rank_by_full_sort(Scores &scores, Slots &slots,
+__device__ inline void rank_by_full_sort(Scores &scores, Slots &slots,
                                   const VictimList &list, int wanted) {
   using FullSort =
       cub::BlockRadixSort<ScoreType, kThreads, kSlotsPerThread, int>;

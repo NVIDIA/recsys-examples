@@ -15,6 +15,7 @@
 
 import abc
 import enum
+import functools
 import os
 import warnings
 from typing import Any, Dict, Iterator, List, Optional, Tuple
@@ -274,6 +275,18 @@ def uint64_to_int64(x):
     return x if x < (1 << 63) else x - (1 << 64)
 
 
+def _changes_occupancy(method):
+    """The method adds or removes keys: what the table knows of how full it is
+    (``LinearBucketTable._occupied``) is no longer known."""
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        self._occupied = None
+        return method(self, *args, **kwargs)
+
+    return wrapper
+
+
 class LinearBucketTable(ScoredHashTable):
     def __init__(
         self,
@@ -480,6 +493,11 @@ class LinearBucketTable(ScoredHashTable):
         self.bucket_sizes = torch.zeros(
             self.num_buckets_, dtype=torch.int32, device=self.device
         )
+        # How many slots hold a key, as far as the host knows (None: not known),
+        # and whether it was read from the device while the table was that full.
+        # See ``wants_sorted_lookup``.
+        self._occupied: Optional[int] = None
+        self._full_checked = False
 
         # Value rows: one int64 per slot, -1 until a key first occupies it.
         self.use_rows_ = use_rows
@@ -746,6 +764,7 @@ class LinearBucketTable(ScoredHashTable):
             return score_out, founds, self._rows_of(indices, table_ids, False), indices
         return score_out, founds, self._rows_of(indices, table_ids, False)
 
+    @_changes_occupancy
     def insert(
         self,
         keys: torch.Tensor,
@@ -824,6 +843,7 @@ class LinearBucketTable(ScoredHashTable):
         rows = self._rows_of(indices, table_ids, True)
         return (rows, indices) if return_slots else rows
 
+    @_changes_occupancy
     def insert_and_evict(
         self,
         keys: torch.Tensor,
@@ -894,6 +914,7 @@ class LinearBucketTable(ScoredHashTable):
             table_ids,
         )
 
+    @_changes_occupancy
     def insert_carrying_rows(
         self,
         keys: torch.Tensor,
@@ -948,6 +969,7 @@ class LinearBucketTable(ScoredHashTable):
         )
         self.rows_[base + slots] = rows.to(torch.int64)
 
+    @_changes_occupancy
     def restore_reclaimed_slots(self, slot_index: torch.Tensor, table_id: int) -> None:
         """Leave the slots a dump's ``[n, 2]`` (slot, row) int64 names reclaimed,
         owning their rows.
@@ -1097,6 +1119,32 @@ class LinearBucketTable(ScoredHashTable):
             ),
         )
 
+    # A lookup that sorts the batch by bucket and gives a warp the keys of a
+    # bucket (src/table_operation/bucket_sorted_lookup.cuh) beats the one that
+    # probes each key from its hash only when the buckets are nearly full: a
+    # probe then runs through the bucket, where it stops at the first free slot
+    # of a bucket that has some.
+    SORTED_LOOKUP_LOAD_FACTOR = 0.95
+
+    def wants_sorted_lookup(self) -> bool:
+        """Whether the table is full enough for the sorted lookup.
+
+        The host follows the occupancy: ``insert_and_evict_with_counter_and_overflow``
+        (the cache's insert) adds the keys it was given less the ones it evicted,
+        and anything else that changes the keys forgets it. A table that is not
+        known, or that the host takes to be full but has not looked at since it
+        got there, is read from the device (one sync); after that, the lookups
+        cost none.
+        """
+        slots = self.num_buckets_ * self.bucket_capacity_
+        threshold = self.SORTED_LOOKUP_LOAD_FACTOR * slots
+        if self._occupied is None or (
+            self._occupied >= threshold and not self._full_checked
+        ):
+            self._occupied = int(self.bucket_sizes.sum().item())
+            self._full_checked = self._occupied >= threshold
+        return self._occupied >= threshold
+
     def lookup_with_overflow(
         self,
         keys: torch.Tensor,
@@ -1124,6 +1172,7 @@ class LinearBucketTable(ScoredHashTable):
             ovf_output_offsets=self.overflow_output_offsets_,
             num_scores=num_scores,
             table_global_capacities=self.table_global_capacities_,
+            sorted_lookup=self.wants_sorted_lookup(),
         )
         return score_out, founds, indices
 
@@ -1150,11 +1199,13 @@ class LinearBucketTable(ScoredHashTable):
         ), "insert_and_evict_with_counter_and_overflow requires enable_overflow=True"
         score_value, policy = self._parse_score(score)
         num_scores = self.num_scores_
+        occupied = self._occupied
 
         if os.environ.get("DEMB_DETERMINISM_MODE") is not None:
             assert (
                 num_scores == 1
             ), "DEMB_DETERMINISM_MODE does not support auxiliary score columns yet."
+            self._occupied = None
             return self._deterministic_insert_and_evict_with_overflow(
                 keys, table_ids, score_value, policy, report_refused=report_refused
             )
@@ -1195,6 +1246,13 @@ class LinearBucketTable(ScoredHashTable):
         )
 
         h_num_evicted = num_evicted.cpu().item()
+        if occupied is not None:
+            # Each key took a free slot or evicted a key (a key that was refused
+            # is counted among the evicted ones). Keys that were in the table
+            # already, or went to the overflow area, make this too much; the
+            # table is read when it comes to look full.
+            slots = self.num_buckets_ * self.bucket_capacity_
+            self._occupied = min(slots, occupied + keys.numel() - h_num_evicted)
         result = (
             indices,
             h_num_evicted,
@@ -1210,6 +1268,7 @@ class LinearBucketTable(ScoredHashTable):
         )
         return (*result, h_refused)
 
+    @_changes_occupancy
     def erase(
         self,
         keys: torch.Tensor,
@@ -1249,6 +1308,7 @@ class LinearBucketTable(ScoredHashTable):
         )
         return indices
 
+    @_changes_occupancy
     def erase_by_score(
         self,
         table_id: int,
@@ -1334,6 +1394,7 @@ class LinearBucketTable(ScoredHashTable):
             counts,
         )
 
+    @_changes_occupancy
     def load(
         self,
         key_file: str,
@@ -1797,6 +1858,7 @@ class LinearBucketTable(ScoredHashTable):
             return out_keys, out_scores, out_indices, out_slots
         return out_keys, out_scores, out_indices
 
+    @_changes_occupancy
     def reset(self) -> None:
         """
         Reset the table.
@@ -1819,6 +1881,7 @@ class LinearBucketTable(ScoredHashTable):
             self._init_table(ovf_keys, ovf_scores, ovf_digests)
             self.overflow_bucket_sizes.zero_()
 
+    @_changes_occupancy
     def copy_table_from(self, other: "LinearBucketTable", table_id: int) -> None:
         """Copy one logical table's data from another table. Both must have the same
         capacity for that table_id (e.g. when this table did not expand)."""
@@ -1933,6 +1996,7 @@ class LinearBucketTable(ScoredHashTable):
             self.key_type_,
         )
 
+    @_changes_occupancy
     def scatter_keys_at_slots(
         self,
         keys: torch.Tensor,

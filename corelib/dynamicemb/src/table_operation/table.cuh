@@ -95,7 +95,10 @@ table_lookup(at::Tensor table_storage, at::Tensor table_bucket_offsets,
              int64_t ovf_bucket_capacity = 0,
              std::optional<at::Tensor> ovf_output_offsets = std::nullopt,
              int64_t num_scores = 1,
-             std::optional<at::Tensor> table_global_capacities = std::nullopt);
+             std::optional<at::Tensor> table_global_capacities = std::nullopt,
+             // Look the batch up sorted by bucket (a table that is nearly full;
+             // see bucket_sorted_lookup.cuh).
+             bool sorted_lookup = false);
 
 at::Tensor table_insert(at::Tensor table_storage,
                         at::Tensor table_bucket_offsets,
