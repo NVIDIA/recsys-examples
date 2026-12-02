@@ -495,7 +495,7 @@ class LinearBucketTable(ScoredHashTable):
         )
         # How many slots hold a key, as far as the host knows (None: not known),
         # and whether it was read from the device while the table was that full.
-        # See ``wants_sorted_lookup``.
+        # See ``nearly_full``.
         self._occupied: Optional[int] = None
         self._full_checked = False
 
@@ -1119,15 +1119,17 @@ class LinearBucketTable(ScoredHashTable):
             ),
         )
 
-    # A lookup that sorts the batch by bucket and gives a warp the keys of a
-    # bucket (src/table_operation/bucket_sorted_lookup.cuh) beats the one that
-    # probes each key from its hash only when the buckets are nearly full: a
-    # probe then runs through the bucket, where it stops at the first free slot
-    # of a bucket that has some.
-    SORTED_LOOKUP_LOAD_FACTOR = 0.95
+    # A lookup or an insert that sorts the batch by bucket and gives a warp the
+    # keys of a bucket (src/table_operation/bucket_sorted_lookup.cuh,
+    # bucket_sorted_evict.cuh) beats the one that probes each key from its hash
+    # only when the buckets are nearly full: a probe then runs through the
+    # bucket, and nearly every insert evicts. A bucket that has free slots is
+    # probed up to the first of them, and the sort and the ranking of the victims
+    # cost more than they save.
+    SORTED_LOAD_FACTOR = 0.95
 
-    def wants_sorted_lookup(self) -> bool:
-        """Whether the table is full enough for the sorted lookup.
+    def nearly_full(self) -> bool:
+        """Whether the table is full enough for the sorted lookup and insert.
 
         The host follows the occupancy: ``insert_and_evict_with_counter_and_overflow``
         (the cache's insert) adds the keys it was given less the ones it evicted,
@@ -1137,7 +1139,7 @@ class LinearBucketTable(ScoredHashTable):
         cost none.
         """
         slots = self.num_buckets_ * self.bucket_capacity_
-        threshold = self.SORTED_LOOKUP_LOAD_FACTOR * slots
+        threshold = self.SORTED_LOAD_FACTOR * slots
         if self._occupied is None or (
             self._occupied >= threshold and not self._full_checked
         ):
@@ -1172,7 +1174,7 @@ class LinearBucketTable(ScoredHashTable):
             ovf_output_offsets=self.overflow_output_offsets_,
             num_scores=num_scores,
             table_global_capacities=self.table_global_capacities_,
-            sorted_lookup=self.wants_sorted_lookup(),
+            sorted_lookup=self.nearly_full(),
         )
         return score_out, founds, indices
 
@@ -1199,6 +1201,7 @@ class LinearBucketTable(ScoredHashTable):
         ), "insert_and_evict_with_counter_and_overflow requires enable_overflow=True"
         score_value, policy = self._parse_score(score)
         num_scores = self.num_scores_
+        sorted_insert = self.nearly_full()
         occupied = self._occupied
 
         if os.environ.get("DEMB_DETERMINISM_MODE") is not None:
@@ -1243,6 +1246,7 @@ class LinearBucketTable(ScoredHashTable):
             score_fn_key=self.score_fn_key_,
             refused=refused,
             table_global_capacities=self.table_global_capacities_,
+            sorted_insert=sorted_insert,
         )
 
         h_num_evicted = num_evicted.cpu().item()

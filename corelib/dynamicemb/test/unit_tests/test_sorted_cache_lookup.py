@@ -97,7 +97,7 @@ def test_sorted_lookup_answers_as_the_plain_one(buckets, fill, monkeypatch):
     # Left to the table, the lookup answers the same whichever kernel it takes:
     # the sorted one for the cache that has evicted, the plain one for the half
     # full cache.
-    assert cache._state.key_index_map.wants_sorted_lookup() == (fill >= 1.0)
+    assert cache._state.key_index_map.nearly_full() == (fill >= 1.0)
     auto_found, auto_slots = lookup(cache, keys, "", monkeypatch)
     assert torch.equal(plain_found, auto_found)
     assert torch.equal(plain_slots, auto_slots)
@@ -115,17 +115,17 @@ def test_the_table_follows_how_full_it_is(monkeypatch):
         keys = torch.arange(first, first + count, dtype=torch.int64, device=device)
         cache.insert_and_evict(keys, torch.zeros_like(keys))
 
-    assert not table.wants_sorted_lookup()  # read from the device: empty
+    assert not table.nearly_full()  # read from the device: empty
     insert(1, slots // 2)
     assert table._occupied == slots // 2  # followed, not read
-    assert not table.wants_sorted_lookup()
+    assert not table.nearly_full()
     insert(10**6, 2 * slots)  # it fills up and evicts
     assert table._occupied == slots
-    assert table.wants_sorted_lookup()  # read once, as it came to look full
+    assert table.nearly_full()  # read once, as it came to look full
     assert table._full_checked
     keys = torch.arange(10**6, 10**6 + 64, dtype=torch.int64, device=device)
     table.erase(keys, torch.zeros_like(keys))
     assert table._occupied is None  # an erase makes it unknown again
     table.reset()
     assert table._occupied is None
-    assert not table.wants_sorted_lookup()
+    assert not table.nearly_full()

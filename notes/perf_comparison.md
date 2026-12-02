@@ -1,0 +1,468 @@
+# Training-path performance: ours vs baseline
+
+"Baseline" is the reference implementation we port ideas from (not cherry-picked). "Ours" is the `refactor-training-path` branch.
+
+Setup for all numbers: `T10_totalB1048570_D128_sgd_caching_cap=26843545_cfr=0.8`, EOS H100, SGD, 100 profiled iterations (nsys), per-iteration = total / 100. All values are GPU kernel time per iteration in ms unless stated.
+
+Raw data: `out2/kern_{ours,bw,step1}_sgd_cuda_gpu_kern_sum.csv` and `out2/nvtx_*` under the EOS run root.
+
+## 1. Ours vs baseline (before any optimization step)
+
+### 1.1 By stage
+
+| Stage | Ours | Baseline | Gap (ours - baseline) |
+|---|---|---|---|
+| Value movement (storage <-> cache rows) | 7.36 | 3.59 | +3.77 |
+| Cache lookup | 1.61 | 0.42 | +1.19 |
+| Victim selection + placement | 3.99 | 0.97 | +3.02 |
+| Storage index insert (`table_insert_kernel`) | 0.09 | 0.00 | +0.09 |
+| Backward (reduce, optimizer update, fill, pack/unpack) | 0.69 | 0.70 | -0.01 |
+| Other (dedup, radix sort, select, counters, unlock, ...) | 0.37 | 0.30 | +0.07 |
+| **Total GPU time** | **14.11** | **5.97** | **+8.14** |
+
+### 1.2 Kernel mapping
+
+| Stage | Ours | Baseline |
+|---|---|---|
+| Value movement | `store_to_flat_table_kernel_vec4<2>` + `load_from_flat_table_kernel_vec4<2>` + `load_from_flat_table_kernel_vec4<1>` | `exchange_ordered_rows<32,true>` + `install_rows_tiled<32>` + `stage_cache_misses_kernel` |
+| Cache lookup | 3 `table_lookup_kernel` instantiations | `lookup_cache_and_backing_rows` + `table_lookup_kernel` |
+| Victim selection + placement | `table_insert_and_evict_kernel` | `rank_cache_victims` + `place_cache_with_reads` |
+
+### 1.3 Per-kernel detail
+
+| Kernel | Ours | Baseline |
+|---|---|---|
+| `store_to_flat_table_kernel_vec4<2>` | 4.25 | n/a |
+| `load_from_flat_table_kernel_vec4<2>` | 2.78 | n/a |
+| `load_from_flat_table_kernel_vec4<1>` | 0.33 | n/a |
+| `exchange_ordered_rows<32,true>` | n/a | 3.51 |
+| `install_rows_tiled<32>` | n/a | 0.07 |
+| `table_lookup_kernel` (cache lookup, largest) | 1.35 | 0.05 (all instances) |
+| `table_lookup_kernel` (other two) | 0.27 | n/a |
+| `lookup_cache_and_backing_rows` | n/a | 0.37 |
+| `table_insert_and_evict_kernel` | 3.99 | n/a |
+| `rank_cache_victims` | n/a | 0.39 |
+| `place_cache_with_reads` | n/a | 0.58 |
+| `table_insert_kernel` | 0.09 | n/a |
+| `multi_to_one_reduce_kernel1_vec4` | 0.27 | 0.27 |
+| `update4_with_index_flat_table_kernel` (SGD) | 0.23 | 0.23 |
+| `FillFunctor` (at::native) | 0.16 | 0.16 |
+| `finish_cache_sequence` | n/a | 0.09 |
+| `segmented_unique_core` | 0.03 | 0.03 |
+
+### 1.4 Takeaways
+
+- Total gap is 8.14 ms. Value movement (+3.77) and victim selection + placement (+3.02) are the two largest items, about 83% of it.
+- Cache lookup is third (+1.19): we run 3 separate lookups, baseline fuses them.
+- Backward and dedup cost the same on both sides.
+
+## 2. Step 1: per-bucket ranked victim selection
+
+Change: in cache insert-and-evict, rank each bucket's evictable slots once (`rank_bucket_victims`, one block per bucket, keeps the 32 oldest) and let the k-th inserting key that finds a bucket full take the k-th oldest victim (`RankedBucketEvictor`). Falls back to the plain scan when the list is used up or the victim changed. Enabled when the bucket has 1024 slots, one score word, a pin counter, at least 4096 inserts and at least 4 inserts per bucket on average.
+
+Files: `src/table_operation/ranked_victims.cuh` (new), `kernels.cuh`, `insert_and_evict.cu`, `test/unit_tests/test_ranked_cache_victims.py` (new), `test/unit_test.sh`.
+
+### 2.1 End-to-end benchmark (`dyn_train_ms`, Caching, cfr 0.8)
+
+| Optimizer | Before | After | Change |
+|---|---|---|---|
+| SGD | 14.60 | 12.68 | -1.92 ms (~13%) |
+| Adam | 19.09 | 17.18 | -1.91 ms (~10%) |
+
+`TestGpu` was unchanged.
+
+### 2.2 GPU kernel time per iteration (SGD)
+
+| Item | Before | After | Baseline |
+|---|---|---|---|
+| `table_insert_and_evict_kernel` | 3.99 | 1.15 | n/a |
+| `rank_bucket_victims` (ours) / `rank_cache_victims` (baseline) | n/a | 0.95 | 0.39 |
+| `place_cache_with_reads` | n/a | n/a | 0.58 |
+| **Victim selection + placement** | **3.99** | **2.09** | **0.97** |
+| Total GPU time per iteration | 14.11 | 12.22 | 5.97 |
+
+### 2.3 Stage table after step 1
+
+| Stage | Ours (step 1) | Baseline | Gap |
+|---|---|---|---|
+| Value movement | 7.37 | 3.59 | +3.78 |
+| Cache lookup | 1.61 | 0.42 | +1.20 |
+| Victim selection + placement | 2.09 | 0.97 | +1.12 |
+| Storage index insert | 0.09 | 0.00 | +0.09 |
+| Backward | 0.69 | 0.70 | -0.01 |
+| Other | 0.37 | 0.30 | +0.07 |
+| **Total GPU time** | **12.22** | **5.97** | **+6.25** |
+
+### 2.4 Verification
+
+Passed on EOS: new `test_ranked_cache_victims` (2), `test_cache_refused_insert` (3), `test_pin_counter_concurrency` (2), `test_lru_lfu` (36), `test_table_operation` (591). The full `fwd_bwd` and `load_dump` groups were not run.
+
+### 2.5 Notes
+
+- The first version copied the baseline's enable threshold (at least 16 inserts per bucket), which never triggers in this benchmark; it is now 4, unmeasured, a conservative starting point.
+- Earlier messages quoted `table_insert_and_evict_kernel` as 3.83 -> 1.13 ms; this document also counts the 2-4 instances of another template variant (3.99 -> 1.15 ms).
+
+### 2.6 Cheaper ranking (the committed version)
+
+The version above sorted all 1024 scores of every bucket as 64-bit keys. The committed version (`ad5cae8d`) ranks each bucket in three ways, cheapest first: a window of the lowest scores sorted by one warp; the run of bits in which the bucket's scores differ, sorted as a 32-bit key; the full 64-bit sort. It is the baseline's ranking, re-written for readability.
+
+| Ranking | `rank_bucket_victims` (ms/iter) | Total GPU (ms/iter) | `dyn_train_ms` SGD | `dyn_train_ms` Adam |
+|---|---|---|---|---|
+| Full 64-bit sort (2.2 above) | 0.95 | 12.22 | 12.68 | 17.18 |
+| + window of the lowest scores | 0.71 | 11.97 | 12.03 | 16.48 |
+| + varying-bits sort (committed) | 0.36 | 11.61 | 11.93 | 16.43 |
+| Baseline | 0.39 | 5.97 | n/a | n/a |
+
+The ranking alone now matches the baseline. The insert kernel is the remaining gap in victim selection: 1.09 ms against the baseline's `place_cache_with_reads` at 0.58 ms. All tests listed in 2.4 pass with this version. The window alone gives a smaller gain than the baseline's second level, so the bit narrowing is where most of the ranking cost went.
+
+## 3. Sorting the batch by bucket (3.1-3.5 in `aa6b5b60`, 3.6 in `92fe2462`, lookup 3.9 in `d7150cb3`)
+
+Sections 3.1 to 3.5 are the first version of this change, one thread for each key taken in bucket order (the switch value `sorted_thread`), committed as `aa6b5b60`. 3.6 is the current one (`92fe2462`), one warp for each chunk of up to 32 keys of a bucket (`sorted`), which is the one to read.
+
+Change: before ranking, pack each key as `(bucket << index_bits) | i` (the home bucket in the table of all tables already stands for the table id and the bucket), radix-sort the words by their bucket bits, and select the start of each run of equal bucket. The run length is the number of keys the batch has for a bucket, which is the most victims it can need. `rank_run_victims` then ranks only the buckets that have a run, one victim per key (at most 1024), and the insert kernel runs over the sorted words and takes the next victim from the bucket's list. There is no scan to fall back to: a victim that changed is skipped, and no victim left is `Busy`, as for a bucket whose slots are all pinned.
+
+Files: `bucket_sorted_evict.cuh` (new), `ranked_victims.cuh` (ranking up to 1024 victims, `SortedRankedEvictor`), `kernels.cuh` (`place_key`, `store_placed`, `store_evicted` extracted from `insert_and_evict_body`; the kernel can take its keys in a given order), `insert_and_evict.cu`. A temporary switch `DYNAMICEMB_CACHE_EVICT_IMPL` (`scan`, `ranked`, `sorted`) selects the implementation for comparison and is to be removed.
+
+### 3.1 Break down of one eviction (benchmark configuration)
+
+About 160k inserts into about 15.3k buckets, one steady-state iteration from the nsys trace.
+
+| Step | Kernel | Time (us) | Grid |
+|---|---|---|---|
+| 1 | `pack_keys_by_bucket` | 3.3 | 636 |
+| 2 | radix sort: histogram | 2.7 | 1188 |
+| 3 | radix sort: prefix sum | 1.4 | 2 |
+| 4 | radix sort: onesweep, pass 1 | 8.9 | 29 |
+| 5 | radix sort: onesweep, pass 2 | 8.0 | 29 |
+| 6 | select run starts: init | 1.0 | 1 |
+| 7 | select run starts: `DeviceSelect` | 4.9 | 39 |
+| 8 | `describe_runs` | 1.8 | 60 |
+| 9 | `rank_run_victims` | **426.5** | 15,296 |
+| 10 | `table_insert_and_evict_kernel` | **1081.3** | 636 |
+| | Sum of the kernels | 1539.8 | |
+| | Pack start to insert end (with gaps) | 1582.9 | |
+
+Steps 1 to 8 (packing, sorting, selecting the runs) take about 32 us, 2% of the total.
+
+### 3.2 Against the committed version (SGD, ms/iter, average of 100 iterations)
+
+| Part | Committed (ranked) | Sorted |
+|---|---|---|
+| Ranking kernel | 0.358 | 0.363 |
+| Insert kernel | 1.090 | 1.042 |
+| New kernels for the sort | n/a | under 0.04 |
+| Total GPU time | 11.61 | 11.57 |
+| `dyn_train_ms` SGD / Adam | 11.93 / 16.43 | 11.98 / 16.43 |
+
+All tests of 2.4 pass with `sorted` and with `ranked` selected (new test 4, `test_cache_refused_insert` 3, `test_pin_counter_concurrency` 2, `test_lru_lfu` 36, `test_table_operation` 591), measured before the rebase onto `origin/main`.
+
+### 3.3 Reading
+
+- In this benchmark Sorted is level with the committed version. Nearly every bucket has keys (about 10 per bucket), so there is no bucket to skip, and ranking about 10 victims instead of 32 does not make the ranking cheaper: its cost is reading the 1024 slots and the sort, not the number kept. Taking the keys in bucket order saves 0.05 ms in the insert kernel.
+- The cost of sorting is negligible, so Sorted does not lose here either. The gain is where the committed version cannot help: a larger cache or a smaller batch (few keys per bucket), where the committed version does not apply (it needs at least 4 inserts per bucket), and a batch with many keys per bucket, where its list of 32 victims runs out and the keys scan. See 3.4.
+- Not known: what takes the time inside the ranking and the insert kernel (no ncu data). An earlier attempt at one block per bucket doing both ranking and insertion (about 6.3 ms) was much slower, because a block has about 10 keys for 256 threads and each key scans its bucket on its own; it was dropped.
+
+### 3.4 Cache size and batch size (micro-benchmark)
+
+GPU time of one `insert_and_evict` call (the sum of its kernels, from the profiler) for n new keys into a full cache of B buckets, so that every key evicts one. Median of 20 calls; DIM 8, one table. "Scan" is the original kernel, "Ranked" the committed version, "Sorted" the staged one. Ranked applies from 4 inserts per bucket and 4096 inserts; below that it is the scan. The committed tree and the staged tree's `ranked` mode agree within noise (for example 0.664 and 0.665 ms at B = 4096, n = 16384), so the refactor costs nothing.
+
+| B (buckets) | n (keys) | Inserts per bucket | Scan (ms) | Ranked (ms) | Sorted (ms) | Sorted against Ranked |
+|---|---|---|---|---|---|---|
+| 4096 | 1024 | 0.25 | 0.742 | 0.750 (scan) | **0.538** | -28% |
+| 4096 | 4096 | 1 | 0.927 | 0.920 (scan) | **0.647** | -30% |
+| 4096 | 16384 | 4 | 1.330 | 0.665 | 0.683 | +3% |
+| 4096 | 65536 | 16 | 2.400 | 0.674 | 0.636 | -6% |
+| 4096 | 262144 | 64 | 6.979 | 4.293 | **1.359** | **-68%** |
+| 16384 | 1024 | 0.06 | 0.768 | 0.766 (scan) | **0.545** | -29% |
+| 16384 | 4096 | 0.25 | 0.849 | 0.847 (scan) | **0.643** | -24% |
+| 16384 | 16384 | 1 | 1.045 | 1.054 (scan) | **0.753** | -29% |
+| 16384 | 65536 | 4 | 1.584 | 0.889 | 0.922 | +4% |
+| 16384 | 262144 | 16 | 4.531 | 1.588 | 1.529 | -4% |
+| 65536 | 1024 | 0.02 | 0.756 | 0.750 (scan) | **0.558** | -26% |
+| 65536 | 4096 | 0.06 | 0.830 | 0.819 (scan) | **0.667** | -19% |
+| 65536 | 16384 | 0.25 | 0.937 | 0.938 (scan) | **0.815** | -13% |
+| 65536 | 65536 | 1 | 1.542 | 1.553 (scan) | **1.185** | -24% |
+| 65536 | 262144 | 4 | 4.966 | 2.153 | 2.194 | +2% |
+
+Reading:
+
+- Where Ranked does not apply (under 4 inserts per bucket) it is the scan, and Sorted is 13% to 30% faster. This is the case of a larger cache or a smaller batch.
+- Where each bucket has many keys (64 per bucket at B = 4096), the 32 victims of Ranked run out and the other keys fall back to the scan; Sorted ranks one victim per key and is 3.2 times faster (1.36 against 4.29 ms).
+- From 4 to 16 inserts per bucket, the range of the benchmark of 3.2, the two are level (within 6%), as in 3.2.
+- Sorted is not slower than Ranked outside noise anywhere in the table, so it could replace it; Ranked and the switch would then go.
+- Every call has a floor of about 0.5 ms of GPU time with these three implementations (n = 1024 takes 0.54 to 0.77 ms whatever the cache size). It is not a fixed cost of the call: the one-warp version of 3.6 takes 0.06 ms for the same call, so the floor is the serial chain of one thread probing its bucket and taking its victim. An earlier version of this document said the floor was not the eviction kernels; that was wrong.
+- Limits: every key is a miss and evicts; B up to 65536 (262144 buckets, whose table is twice as large, was not run); DIM 8; one table; the sum of kernel times, not the wall time (the wall time, also recorded, is about 0.08 ms longer throughout).
+
+### 3.5 Where the insert kernel spends its time (ncu)
+
+`table_insert_and_evict_kernel` in the sorted path, benchmark shape (160k keys, 16384 buckets), 1.22 ms under ncu.
+
+| Part | Share of warp stall samples | Share of warp instructions |
+|---|---|---|
+| Digest probe (`probe` and its compare helpers, `types.cuh`) | 84.9% | 91.9% |
+| Lock, pin check, writes (`kernels.cuh`) | 4.1% | 3.0% |
+| Taking a victim (`ranked_victims.cuh`) | 3.7% | 0.9% |
+
+Memory is idle (DRAM 3%, L2 6%, L1 5% of peak); the kernel is bound by instructions: 88,000 warp instructions per warp, with 4.2 of 32 threads active on average (each thread probes its own key, with its own loop and branches), 35% achieved occupancy (60 registers per thread), 1.18 waves. The hottest lines are the digest compare (`__vcmpeq4`, 21.6% of the stalls and 19.9% of the instructions) and the match index (`__ffs`, 15.8% and 13.7%) of the probe. The report is `evict.ncu-rep` (source lines included).
+
+### 3.6 One warp for each chunk of keys (current, `92fe2462`)
+
+Change: the keys of a bucket are cut into chunks of at most 32 (a chunk starts at a run start or 32 keys after the previous chunk start in the run; one `DeviceSelect` marks them) and a warp takes a chunk. When the bucket is full (`bucket_sizes == 1024`, so a key that is not found has no free slot and goes to eviction) the warp reads the 1024 digests of the bucket into its registers, two `uint4` for each lane, and for each of its keys compares the digest with its own 32 and reads the keys of the slots that agree; a key found is locked in its slot (Assign), the others go to eviction. For a bucket with free slots each lane probes with `insert_probe` as before. The lock, the victim, the overflow and the outputs are still `place_key`, one lane for each key; the eviction records are compacted with one atomic for the warp. Chunks of one bucket run in different warps, so a bucket with many keys does not make one warp loop. Files: `bucket_sorted_evict.cuh` (`find_keys_in_full_bucket`, `warp_insert_and_evict`, `StartsChunk`), `kernels.cuh` (`place_key` takes a probe outcome), `insert_and_evict.cu`.
+
+#### End to end (`TestCaching`, cfr 0.8, `dyn_train_ms`)
+
+| | SGD | Adam |
+|---|---|---|
+| Committed (ranked) | 12.00 | 16.45 |
+| One warp for each chunk (`92fe2462`) | **10.93** | **15.36** |
+| Change | -1.07 ms (-8.9%) | -1.09 ms (-6.6%) |
+
+#### GPU time per iteration (nsys, SGD, ms)
+
+| Part | Committed | One warp per chunk |
+|---|---|---|
+| Ranking (`rank_bucket_victims` / `rank_run_victims`) | 0.358 | 0.363 |
+| Insert kernel (`table_insert_and_evict_kernel` / `warp_insert_and_evict`) | 1.090 | **0.191** |
+| Sort and selects of the sorted batch | n/a | about 0.03 |
+| `store_to_flat_table_kernel_vec4` | 4.240 | 4.004 |
+| Total GPU time | 11.61 | 10.49 |
+
+The insert kernel is 0.19 ms, and victim selection plus placement is 0.55 ms in all, against the baseline's 0.39 + 0.58 = 0.97 ms (whose placement also reads rows, so the two are not the same work). The ranking is now the larger half. `store_to_flat_table_kernel_vec4` is 0.24 ms shorter as well; I do not know why (a guess is that the eviction records come out in bucket order, but the first version, which also takes the keys in bucket order, did not show it).
+
+#### Cache size and batch size (micro-benchmark, GPU ms of one `insert_and_evict`)
+
+Same set-up as 3.4. "Thread" is the first version (3.1 to 3.5), "Warp" the current one.
+
+| B (buckets) | n (keys) | Inserts per bucket | Scan | Ranked | Thread | **Warp** | Warp against Ranked |
+|---|---|---|---|---|---|---|---|
+| 4096 | 1024 | 0.25 | 0.748 | 0.746 | 0.541 | **0.066** | 11x |
+| 4096 | 4096 | 1 | 0.927 | 0.931 | 0.641 | **0.144** | 6.5x |
+| 4096 | 16384 | 4 | 1.317 | 0.678 | 0.683 | **0.204** | 3.3x |
+| 4096 | 65536 | 16 | 2.393 | 0.673 | 0.645 | **0.195** | 3.5x |
+| 4096 | 262144 | 64 | 6.983 | 4.275 | 1.362 | **0.427** | 10x |
+| 16384 | 1024 | 0.06 | 0.766 | 0.768 | 0.543 | **0.057** | 13x |
+| 16384 | 4096 | 0.25 | 0.849 | 0.845 | 0.635 | **0.119** | 7.1x |
+| 16384 | 16384 | 1 | 1.044 | 1.045 | 0.783 | **0.329** | 3.2x |
+| 16384 | 65536 | 4 | 1.587 | 1.019 | 1.047 | **0.531** | 1.9x |
+| 16384 | 262144 | 16 | 4.528 | 1.640 | 1.534 | **0.565** | 2.9x |
+| 65536 | 1024 | 0.016 | 0.758 | 0.757 | 0.556 | **0.058** | 13x |
+| 65536 | 4096 | 0.06 | 0.826 | 0.826 | 0.668 | **0.130** | 6.4x |
+| 65536 | 16384 | 0.25 | 0.925 | 0.941 | 0.816 | **0.298** | 3.2x |
+| 65536 | 65536 | 1 | 1.543 | 1.548 | 1.185 | **0.752** | 2.1x |
+| 65536 | 262144 | 4 | 4.951 | 2.155 | 2.189 | **1.299** | 1.7x |
+
+The microbenchmark gives 0.5 to 0.6 ms for about 10 inserts per bucket at 16384 buckets where the nsys profile of the benchmark gives 0.19 ms for the insert kernel; the two workloads differ (the benchmark's cache is not full of keys that all miss) and I have not looked into the difference.
+
+#### Tests
+
+New test: a full cache gets a batch of resident and new keys (every key of the batch ends up in the cache once, every key that left was reported evicted, the cache stays full): 6 cases pass under `sorted`, `sorted_thread`, `scan` and `ranked`. With `sorted` selected: `test_cache_refused_insert` 3, `test_pin_counter_concurrency` 2, `test_lru_lfu` 36, `test_table_operation` 591 pass. The full `fwd_bwd` and `load_dump` groups were not run.
+
+#### Limits
+
+- The digest shortcut is for full buckets only. A bucket with free slots takes the old per-lane probe. Comparing with the empty digest in the warp (so that the keys take free slots without contention) is not done.
+- The micro-benchmark caches are all full and every key is new: neither a cache that is not full nor a batch with keys already in the cache was timed (the second is tested for correctness, not for time).
+- B up to 65536; DIM 8; one table; sum of kernel times.
+- The switch `DYNAMICEMB_CACHE_EVICT_IMPL` is temporary. Ranked is not faster than the warp version anywhere in the table, so it, `sorted_thread` and the switch can go.
+
+### 3.7 A cache that is not full (micro-benchmark by fill)
+
+GPU time of one `insert_and_evict` of n new keys into a cache of B buckets that holds `fill` of its slots (a fresh cache for each measurement; average of 5 calls; the last batch is checked to be in the cache). "Warp" is the `sorted` of 3.6 (the warp probes full buckets only).
+
+| B | fill | n | Inserts per bucket | Scan | Ranked | Thread | Warp |
+|---|---|---|---|---|---|---|---|
+| 16384 | 0.5 | 4096 | 0.25 | **0.020** | 0.020 | 0.105 | 0.107 |
+| 16384 | 0.5 | 16384 | 1 | **0.022** | 0.022 | 0.192 | 0.205 |
+| 16384 | 0.5 | 65536 | 4 | **0.035** | 0.248 | 0.268 | 0.291 |
+| 16384 | 0.9 | 4096 | 0.25 | 0.165 | 0.167 | 0.190 | **0.149** |
+| 16384 | 0.9 | 16384 | 1 | 0.273 | 0.274 | 0.310 | 0.273 |
+| 16384 | 0.9 | 65536 | 4 | 0.522 | **0.366** | 0.498 | 0.497 |
+| 65536 | 0.5 | 4096 | 0.06 | **0.020** | 0.021 | 0.116 | 0.119 |
+| 65536 | 0.5 | 16384 | 0.25 | **0.022** | 0.022 | 0.246 | 0.263 |
+| 65536 | 0.5 | 65536 | 1 | **0.036** | 0.036 | 0.582 | 0.639 |
+| 65536 | 0.9 | 4096 | 0.06 | 0.161 | 0.161 | 0.199 | **0.157** |
+| 65536 | 0.9 | 16384 | 0.25 | **0.215** | 0.216 | 0.358 | 0.321 |
+| 65536 | 0.9 | 65536 | 1 | 0.347 | **0.339** | 0.742 | 0.774 |
+
+Reading:
+
+- With the cache half full nothing evicts, and the scan (the original kernel) is the fastest by far: a probe stops at the first free slot. The sorted versions are 5 to 18 times slower there (0.1 to 0.6 ms against 0.02 to 0.04 ms): they sort the batch and rank the victims of every bucket that has a key, and no key needs a victim. The committed ranked version has the same cost once it applies (B = 16384, n = 65536: 0.248 against 0.035 ms for the scan).
+- At 90% fill the four are close; Warp is 10% faster at 4096 keys and 1.5 to 2.2 times slower for 65536 keys in 65536 buckets.
+- So the gain of 3.4 and 3.6 holds for a cache that is full (the steady state of a cache that is smaller than its key set), and is a loss while it fills or when the cache is larger than the working set. The cost is the ranking of buckets that have room for their keys.
+
+Cooperative probing for buckets with free slots (`sorted_empty`: the warp compares the digests with the empty digest and gives the keys free slots) was tried and is wrong in this form: it gives a key the r-th free slot in slot order, not the first free slot of the key's own probe sequence (from `hash % capacity`, 16-slot aligned), and a lookup stops at the first free slot it meets, so keys became unreachable. Its new test (a half-full cache takes a batch without evicting) fails, one `test_table_operation` case fails, and the micro-benchmark finds none of its last batch. Its times in that run are not valid and are left out of the table. The code is removed from the tree (before `d7150cb3`); a copy is kept outside the repository.
+
+Why the layout cannot be loosened: every reader of the cache (`probe`, `insert_probe`, the plain lookup, erase, `overflow_find`, the score update, dump) stops at the first `EmptyKey` of the probe sequence. A key put in any other free slot is unreachable for them, and `insert_probe` would insert it a second time. Letting the warp take any free slot of the bucket needs all of them to scan the whole bucket, which loses the early stop that makes the plain paths cheap in a cache that is not full. The fix that keeps the layout: each key takes the first free slot of its own probe sequence (from `hash % capacity`, 16-slot aligned), by a 64-bit mask of the candidates and `__ffsll`, with the slots taken by earlier lanes cleared, and a compare-and-swap on the empty key, falling back to `insert_probe`. The fix was implemented and measured (3.10): correct, and not faster.
+
+### 3.8 `cache.lookup` before the change (micro-benchmark)
+
+GPU time of `cache.lookup` of n keys, a fraction `hit` of them in the cache, against a cache of B buckets holding `fill` of its slots (fill 2.0: the cache is full and has evicted). The cache is not changed by the calls, so one cache serves all the rows of a fill. The hits found are checked.
+
+| B | fill | n | hit | GPU ms | ns per key |
+|---|---|---|---|---|---|
+| 16384 | 0.5 | 262144 | 0 | 0.029 | 0.11 |
+| 16384 | 0.5 | 262144 | 1.0 | 0.032 | 0.12 |
+| 16384 | 0.9 | 262144 | 0 | 0.166 | 0.63 |
+| 16384 | 0.9 | 262144 | 0.4 | 0.153 | 0.59 |
+| 16384 | 0.9 | 262144 | 1.0 | 0.064 | 0.24 |
+| 16384 | 2.0 (full) | 262144 | 0 | 1.176 | 4.49 |
+| 16384 | 2.0 (full) | 262144 | 0.4 | 1.092 | 4.16 |
+| 16384 | 2.0 (full) | 262144 | 1.0 | 0.831 | 3.17 |
+| 16384 | 2.0 (full) | 65536 | 0 | 0.538 | 8.21 |
+| 16384 | 2.0 (full) | 65536 | 1.0 | 0.397 | 6.06 |
+| 65536 | 0.5 | 262144 | 0.4 | 0.038 | 0.15 |
+| 65536 | 0.9 | 262144 | 0.4 | 0.161 | 0.61 |
+| 65536 | 2.0 (full) | 262144 | 0 | 1.243 | 4.74 |
+| 65536 | 2.0 (full) | 262144 | 0.4 | 1.132 | 4.32 |
+| 65536 | 2.0 (full) | 262144 | 1.0 | 0.836 | 3.19 |
+
+(the rows with n = 65536 and the other hit rates are in the same range; the file is `out/cmp5/lookup.csv` of the run.)
+
+Reading:
+
+- The lookup is slow only when the buckets are full: about 4 ns per key against 0.1 ns with the cache half full (35 times), and 0.6 ns at 90%. A probe stops at the first free slot, and in a full bucket there is none, so a key that is not there scans the 64 digest vectors of its bucket.
+- A hit is not cheap in a full bucket: 3.2 ns per key against 4.5 for a miss. A key sits in the slot of the victim it replaced, which has nothing to do with its hash, so the probe from `hash % capacity` goes through about half the bucket before it meets it.
+- The benchmark's `cache.lookup` is 1.34 ms for about 434k keys (3.1 ns per key), in line with the full-cache rows.
+- A lookup in a cache that is not full costs 0.03 ms for 262k keys. A step that sorts the batch first would cost more than that, so it must not be used for a cache that is not full (as in 3.7).
+- In the benchmark the `cache.lookup` is 13% of the GPU time; the same 434k keys looked up in the storage take 0.195 ms.
+
+### 3.9 Lookup sorted by bucket, one warp for each chunk of keys
+
+Change: `cache.lookup` takes the same route as the insert of 3.6. The batch is packed as (bucket << index_bits) | i, sorted by its bucket bits, cut into chunks of up to 32 keys of a bucket, and a warp reads the 1024 digests of the bucket once and finds each of its keys with a vector compare in registers (`find_keys_in_bucket`, the function of the insert). What is done to a key once its slot is known is `lookup_one`, the code of the plain kernel taken out into a function: the score update under the slot's lock, the overflow area, the three outputs. The sort steps are shared with the insert (`sort_batch_by_bucket`). Files: `bucket_sorted_lookup.cuh` (new), `kernels.cuh` (`lookup_one`), `bucket_sorted_evict.cuh` (`sort_batch_by_bucket`), `lookup.cu`, `table.cu`/`table.cuh` and `scored_hashtable.py` (`wants_sorted_lookup`, the host's occupancy).
+
+Which route: the plain kernel stops a probe at the first free slot, so a lookup in a cache that is not full is cheap, and the sort costs more than it saves. The host decides: `LinearBucketTable.wants_sorted_lookup()` is true from a load factor of 0.95, and the flag goes to `table_lookup` as `sorted_lookup`. The host follows the occupancy: the cache's insert adds the keys it was given less the ones it evicted, every other method that changes keys forgets it, and a table that is not known, or that the host takes to be full for the first time, is read from the device once (the sum of `bucket_sizes`, one sync); the lookups after that cost nothing. The measurements below were taken with an earlier version that summed and read back `bucket_sizes` before every lookup (`auto`, about 0.03 ms of wall time; `DYNAMICEMB_CACHE_LOOKUP_FULL` set the fill). The environment variable `DYNAMICEMB_CACHE_LOOKUP_IMPL=scalar|sorted` still forces a kernel, for tests and measurements.
+
+#### Micro-benchmark (GPU ms of `cache.lookup`, B = 16384)
+
+| fill | n | hit | Plain | Sorted | Sorted against plain |
+|---|---|---|---|---|---|
+| 0.5 | 262144 | 0 | **0.029** | 0.229 | 8 times slower |
+| 0.8 | 262144 | 0.4 | **0.059** | 0.268 | 4.5 times slower |
+| 0.9 | 262144 | 0.4 | **0.149** | 0.273 | 1.8 times slower |
+| 0.95 | 262144 | 0 | 0.524 | **0.260** | 2.0 times faster |
+| 0.95 | 262144 | 0.4 | 0.409 | **0.273** | 1.5 times faster |
+| 0.95 | 262144 | 1.0 | **0.103** | 0.295 | 2.9 times slower |
+| full | 262144 | 0 | 1.165 | **0.257** | 4.5 times faster |
+| full | 262144 | 0.4 | 1.087 | **0.280** | 3.9 times faster |
+| full | 262144 | 1.0 | 0.812 | **0.302** | 2.7 times faster |
+| full | 65536 | 0 | 0.568 | **0.117** | 4.9 times faster |
+| full | 65536 | 0.4 | 0.511 | **0.128** | 4.0 times faster |
+| full | 65536 | 1.0 | 0.418 | **0.138** | 3.0 times faster |
+
+B = 65536 gives the same picture. The sorted lookup costs about the same whatever the fill and the hits (about 1 ns a key: 0.26 to 0.30 ms for 262144 keys, 0.12 to 0.14 ms for 65536), the plain one grows with the fill (0.1 ns a key half full, 4.5 ns full) and falls with the hits. They meet at a fill of about 0.93 to 0.95 for a hit rate of 0.4; with all keys hits the plain one stays cheaper up to a full cache. Every row checks the hits found and that the three routes give the same slots. The earlier `auto` cost about 0.03 ms of wall time more than the route it takes (the sum and its read back): 0.055 against 0.025 ms for the plain lookup of 65536 keys in a cache half full.
+
+#### End to end (`TestCaching`, cfr 0.8, `dyn_train_ms`; insert of 3.6 in all)
+
+| Lookup | SGD | Adam |
+|---|---|---|
+| Plain | 10.90 | 15.34 |
+| Sorted | **10.00** | **14.43** |
+| `auto`, from a fill of 0.95 | 10.00 | 14.40 |
+| Change of the sorted one | -0.90 ms (-8.3%) | -0.91 ms (-5.9%) |
+
+The benchmark's cache is full (the `auto` run took the sorted route), so `auto` costs nothing visible there.
+
+#### GPU time per iteration (nsys, SGD, ms)
+
+| Part | Plain lookup | Sorted lookup |
+|---|---|---|
+| `cache.lookup` (`table_lookup_kernel` with overflow / `warp_lookup`) | 1.34 | 0.363 |
+| Radix sort, selects, pack, `describe_runs` for the lookup | n/a | about 0.05 |
+| Other `table_lookup_kernel` (the storage) | 0.27 | 0.27 |
+| Total GPU time | 10.44 | 9.52 |
+
+#### Tests
+
+New test `test_sorted_cache_lookup.py` (the sorted lookup answers key by key as the plain one over a cache half full and a full one, with keys in the cache, keys not in it and the empty key; left to the table too): 4 pass. With the sorted lookup forced: `test_ranked_cache_victims` 8, `test_cache_refused_insert` 3, `test_pin_counter_concurrency` 2, `test_lru_lfu` 36, `test_table_operation` 591 pass. The full `fwd_bwd` and `load_dump` groups were not run.
+
+#### Limits
+
+- The sorted lookup costs about 1 ns a key whatever it finds; how that splits between the sort, the selects and the warp kernel is not measured.
+- The overflow lookup of a key that was not found is still one thread a key (`overflow_find`).
+- The insert does not reuse the sort of the lookup: both sort the batch (the misses of the lookup keep the order of the sort, so it could).
+- Done after these measurements (`d7150cb3`): the host follows the occupancy (see above) and `auto` is gone. The end-to-end numbers of the final version were not measured again; `test_sorted_cache_lookup.py` has 5 tests, and `test_ranked_cache_victims` 8, `test_cache_refused_insert` 3, `test_pin_counter_concurrency` 2, `test_lru_lfu` 36, `test_table_operation` 591 pass with it.
+- The estimate is too high when a key was in the cache already or went to the overflow area; it only picks the slower kernel, never a wrong answer.
+
+### 3.10 Free slots taken by the warp, and the choice of the insert by the load factor
+
+**Free slots in the warp (`sorted_empty`, correct version).** Each key of a warp that is not in a bucket with room takes the first free slot of its own probe sequence (the 16-slot group its hash starts at, group after group, wrapping, slot after slot): the free slots are the ones with the digest of the empty key, the keys of the warp are served one after the other, each taking the first candidate the keys before it have not, and the slot is claimed with a compare-and-swap on the empty key (the loser goes to `insert_probe`). The test `test_keys_the_warps_place_in_free_slots_are_found_by_the_plain_probe` (cache 70% full, the batch brings it to 85%) checked that the plain lookup finds every key, each in a slot of its own, and that the plain insert of the same keys adds none. All tests passed with it forced (`test_ranked_cache_victims` 10, `test_sorted_cache_lookup` 5, `test_cache_refused_insert` 3, `test_pin_counter_concurrency` 2, `test_lru_lfu` 36, `test_table_operation` 591) and every micro-benchmark row found its last batch.
+
+Result (GPU ms of `insert_and_evict`, n new keys; `scan` is the plain insert):
+
+| buckets | fill | n | scan | sorted | sorted_empty |
+|---|---|---|---|---|---|
+| 16384 | 0.1 | 4096 | 0.017 | 0.105 | 0.123 |
+| 16384 | 0.5 | 16384 | 0.022 | 0.204 | 0.247 |
+| 16384 | 0.5 | 65536 | 0.035 | 0.293 | 0.373 |
+| 16384 | 0.9 | 65536 | 0.546 | 0.496 | 0.529 |
+| 65536 | 0.5 | 65536 | 0.036 | 0.643 | 0.723 |
+| 65536 | 0.9 | 65536 | 0.338 | 0.777 | 0.808 |
+
+It is slower than `sorted` (10 to 25% in a cache that is not full, equal at a fill of 0.9) and 5 to 18 times slower than `scan` in a cache that is not full. The probe is not what costs there: with room, `insert_probe` stops after a few slots. The cost is the sort of the batch and the ranking of the victims, which a bucket with room does not need (inferred from the numbers, not profiled). The code was removed.
+
+**The choice by the load factor.** The insert takes the route the lookup takes (3.9): `table_insert_and_evict` has an optional `sorted_insert`, which `LinearBucketTable.insert_and_evict_with_counter_and_overflow` sets from `nearly_full()` (the load factor from 0.95, followed by the host as in 3.9). True: the batch sorted by bucket, the victims ranked, a warp for each chunk of keys. False: `scan`. Not said (other callers): the ranked path as before. `DYNAMICEMB_CACHE_EVICT_IMPL` and `DYNAMICEMB_CACHE_LOOKUP_IMPL` still force a route, to be removed.
+
+Micro-benchmark with the choice (`default`), GPU ms:
+
+| buckets | fill | n | default | scan | sorted |
+|---|---|---|---|---|---|
+| 16384 | 0.5 | 65536 | 0.035 | 0.035 | 0.293 |
+| 16384 | 0.9 | 65536 | 0.555 | 0.572 | 0.500 |
+| 16384 | 1.0 | 4096 | 0.200 | 0.689 | 0.200 |
+| 16384 | 1.0 | 65536 | 0.740 | 1.338 | 0.756 |
+| 65536 | 0.5 | 65536 | 0.036 | 0.036 | 0.646 |
+| 65536 | 1.0 | 4096 | 0.191 | 0.670 | 0.192 |
+| 65536 | 1.0 | 65536 | 0.966 | 1.020 | 0.966 |
+
+In a cache that is not full it is as fast as `scan`; in a full one as fast as `sorted` (1.1 to 3.5 times faster than `scan`). All 24 rows found their last batch.
+
+End to end (`TestCaching`, cfr 0.8, `dyn_train_ms`), no environment variable set: SGD 9.99, Adam 14.45 (before: 10.00 and 14.43 with both routes forced). On one node, SGD, two runs each: choice 10.01/10.00, only the insert forced 9.98/10.01, only the lookup forced 9.96/9.94, both forced 9.95/9.98. A measurement of the "default" that came out 1.1 ms slower (11.11, 15.5) was wrong: the benchmark script exported `DYNAMICEMB_CACHE_EVICT_IMPL=default`, which the code reads as an unknown value and routes to the old ranked path. The host's occupancy was checked in the benchmark: it reads 1.0 once the cache is full, and no method clears it.
+
+Tests with the choice and no environment variable: `test_ranked_cache_victims` 8, `test_sorted_cache_lookup` 5, `test_cache_refused_insert` 3, `test_pin_counter_concurrency` 2, `test_lru_lfu` 36, `test_table_operation` 591 pass. The full `fwd_bwd` and `load_dump` groups were not run.
+
+## 4. Where the training path stands
+
+`dyn_train_ms` of the benchmark (`TestCaching`, cfr 0.8), step by step:
+
+| Step | SGD | Adam |
+|---|---|---|
+| Start (the branch before this work) | 14.60 | 19.09 |
+| Victim ranking, once for each bucket (`ad5cae8d`) | 11.93 | 16.43 |
+| Insert sorted by bucket, thread for each key (`aa6b5b60`) | about 12.0 | about 16.4 |
+| Insert: one warp for each chunk of keys (`92fe2462`) | 10.93 | 15.36 |
+| Lookup sorted by bucket, one warp for each chunk (`d7150cb3`) | **10.00** | **14.43** |
+| Insert chosen by the load factor (3.10, not committed) | 9.99 | 14.45 |
+
+From the start: -4.60 ms (-31.5%) for SGD and -4.66 ms (-24.4%) for Adam. GPU time per iteration (SGD) is 9.52 ms against the baseline's 5.97 ms.
+
+### 4.1 Against the baseline, by stage (SGD, GPU ms per iteration)
+
+| Stage | Start | Now | Baseline | Now - baseline |
+|---|---|---|---|---|
+| Value movement | 7.36 | 7.15 | 3.59 | +3.56 |
+| Cache lookup (our three `table_lookup_kernel`s: `warp_lookup` 0.363 and two others 0.268) | 1.61 | 0.63 | 0.42 | +0.21 |
+| Victim selection and placement (`rank_run_victims` 0.363, `warp_insert_and_evict` 0.195 to 0.199) | 3.99 | 0.56 | 0.97 | -0.41 |
+| Everything else | 1.15 | about 1.2 | 0.99 | small |
+| Total | 14.11 | 9.52 | 5.97 | +3.55 |
+
+Victim selection is now cheaper than the baseline's. The lookup is not: 0.63 against 0.42. The two are not the same work, though. The baseline's `lookup_cache_and_backing_rows` is one kernel that probes the cache, derives the table ids, pins, and probes the backing table; our 0.363 ms is the cache probe alone, and the pin (`increment_counter`) and the storage find are other kernels. How the baseline's 0.37 ms splits between the cache probe and the backing probe has not been measured, so whether our `cache.lookup` is faster than its cache probe is not known.
+
+What the baseline does besides (from `baseline_optimizations.md`, read from its diff, not measured) and what we have not done:
+
+| Baseline item | What it saves | Where it would land here |
+|---|---|---|
+| Two-phase prefetch, backing row address in the key probe, tiled row copy, host-ordered exchange (5, 6, 10, 12) | the row is moved once (backing to staging to cache) instead of through `load_from_flat` and `store_to_flat` | value movement, the +3.56 ms |
+| One kernel for cache probe, table id, pin and backing probe (4, 17) | launches and passes over the keys | our two small `table_lookup_kernel`s (0.268) and `increment_counter` |
+| Counts stay on the GPU (`num_valid`, 1 to 3) | host syncs | wall time, not GPU time |
+| Pooling straight from the cache slot (9, 21, 22) | the write and read of `unique_embs` | the forward, untouched |
+| Window selection and short lists for the victims (8) | the ranking | `rank_run_victims` 0.363 |
+
+## 5. Next steps (not done)
+
+| Candidate | Where it stands |
+|---|---|
+| Value movement: one host-ordered exchange instead of separate storage load/store kernels | 7.15 ms (`store_to_flat` 4.02, `load_from_flat` 2.80 + 0.33) against the baseline's 3.59 ms, +3.56 |
+| The ranking (`rank_run_victims`, 0.36 ms) and the sorted lookup (`warp_lookup`, 0.36 ms): inside the kernels | not looked into (no ncu) |
+| Let the insert reuse the sort of the lookup | not done |
+| Compare with the empty digest in the warp for buckets with free slots | done, correct and not faster (3.10); dropped |
+| Remove the forcing switches (`DYNAMICEMB_CACHE_EVICT_IMPL`, `DYNAMICEMB_CACHE_LOOKUP_IMPL`) and the superseded `ranked` and `sorted_thread` routes | not done |
+| Take the choice between the plain and the sorted lookup from the host's load factor instead of reading the bucket sizes back | done (`d7150cb3`); end-to-end time not measured |
