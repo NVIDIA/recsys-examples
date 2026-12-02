@@ -84,7 +84,10 @@ void launch_table_insert_and_evict_kernel(
     Table ovf_table = Table(), int *ovf_bucket_sizes_ptr = nullptr,
     int32_t *ovf_counter_ptr = nullptr,
     int64_t *ovf_output_offsets_ptr = nullptr, int64_t score_fn_key = 0,
-    int64_t *refused_ptr = nullptr) {
+    int64_t *refused_ptr = nullptr,
+    // How the caller wants the victims taken (see below): 1 sorted by bucket, 0
+    // as every key scans its bucket, -1 not said.
+    int sorted_insert = -1) {
   constexpr int BLOCK_SIZE = 256;
 
   if constexpr (PolicyTypeV == ScorePolicyType::LruLfu) {
@@ -132,10 +135,20 @@ void launch_table_insert_and_evict_kernel(
         InsertKernelTraits<BLOCK_SIZE, 1, 1, CompactTileSize, 8, PolicyTypeV,
                            OutputScoreV, EnableOverflowV, ReportRefusedV>;
     const int grid = (num_total + BLOCK_SIZE - 1) / BLOCK_SIZE;
-    // EXPERIMENT: DYNAMICEMB_CACHE_EVICT_IMPL = scan | ranked (default) |
-    // sorted picks the implementation to compare, to be removed.
+    // The caller knows how full the cache is. A cache that is nearly full
+    // evicts for most keys, and the batch sorted by bucket with its victims
+    // ranked and a warp for each chunk of keys (bucket_sorted_evict.cuh) takes
+    // them in the least time; a cache with room is best left to the plain probe,
+    // which stops at the first free slot, and the sort and the ranking would
+    // cost more than they save. Not said (-1): the ranked path when the batch
+    // is big against the cache, else the plain one.
+    // DYNAMICEMB_CACHE_EVICT_IMPL = scan | ranked | sorted_thread | sorted
+    // overrides all of it, for comparisons: to be removed.
     const char *impl_env = std::getenv("DYNAMICEMB_CACHE_EVICT_IMPL");
-    const std::string impl = impl_env ? impl_env : "ranked";
+    const std::string impl =
+        (impl_env && *impl_env) ? impl_env
+                 : (sorted_insert == 1 ? "sorted"
+                                       : (sorted_insert == 0 ? "scan" : "ranked"));
     const bool big_batch = ranked_victims::use_ranked_victims(
         num_total, table.num_buckets_, table.bucket_capacity_,
         table.num_scores_, counter_ptr != nullptr);
@@ -365,7 +378,8 @@ static void table_insert_and_evict_with_counter_and_overflow_single_score(
     at::Tensor ovf_storage, int64_t ovf_bucket_capacity,
     at::Tensor ovf_bucket_sizes, at::Tensor ovf_counter,
     at::Tensor ovf_output_offsets, int64_t num_scores, int64_t score_fn_key,
-    std::optional<at::Tensor> refused, int64_t const *global_caps_ptr) {
+    std::optional<at::Tensor> refused, int64_t const *global_caps_ptr,
+    int sorted_insert) {
 
   auto key_type = get_data_type(keys);
   // The flag sits in pinned host memory, which unified addressing maps at its
@@ -453,7 +467,7 @@ static void table_insert_and_evict_with_counter_and_overflow_single_score(
                 evict_counter_, evicted_keys_, evicted_scores_ptr,
                 evicted_indices_, evicted_table_ids_ptr, counter_ptr, stream,
                 ovf_table, ovf_bucket_sizes_, ovf_counter_ptr,
-                ovf_output_offsets_ptr, score_fn_key, refused_ptr);
+                ovf_output_offsets_ptr, score_fn_key, refused_ptr, sorted_insert);
           } else {
             launch_table_insert_and_evict_kernel<Table, PolicyTypeV, false, 32,
                                                  true, ReportRefusedV>(
@@ -463,7 +477,7 @@ static void table_insert_and_evict_with_counter_and_overflow_single_score(
                 evicted_keys_, evicted_scores_ptr, evicted_indices_,
                 evicted_table_ids_ptr, counter_ptr, stream, ovf_table,
                 ovf_bucket_sizes_, ovf_counter_ptr, ovf_output_offsets_ptr,
-                score_fn_key, refused_ptr);
+                score_fn_key, refused_ptr, sorted_insert);
           }
         } else {
           if (output_score) {
@@ -475,7 +489,7 @@ static void table_insert_and_evict_with_counter_and_overflow_single_score(
                 evict_counter_, evicted_keys_, evicted_scores_ptr,
                 evicted_indices_, evicted_table_ids_ptr, counter_ptr, stream,
                 ovf_table, ovf_bucket_sizes_, ovf_counter_ptr,
-                ovf_output_offsets_ptr, score_fn_key, refused_ptr);
+                ovf_output_offsets_ptr, score_fn_key, refused_ptr, sorted_insert);
           } else {
             launch_table_insert_and_evict_kernel<Table, PolicyTypeV, false, 1,
                                                  true, ReportRefusedV>(
@@ -485,7 +499,7 @@ static void table_insert_and_evict_with_counter_and_overflow_single_score(
                 evicted_keys_, evicted_scores_ptr, evicted_indices_,
                 evicted_table_ids_ptr, counter_ptr, stream, ovf_table,
                 ovf_bucket_sizes_, ovf_counter_ptr, ovf_output_offsets_ptr,
-                score_fn_key, refused_ptr);
+                score_fn_key, refused_ptr, sorted_insert);
           }
         }
       });
@@ -517,7 +531,8 @@ table_insert_and_evict(at::Tensor table_storage,
                        std::optional<at::Tensor> ovf_output_offsets,
                        int64_t num_scores, int64_t score_fn_key,
                        std::optional<at::Tensor> refused,
-                       std::optional<at::Tensor> table_global_capacities) {
+                       std::optional<at::Tensor> table_global_capacities,
+                       std::optional<bool> sorted_insert) {
 
   bool use_overflow = ovf_storage.has_value() && ovf_storage.value().defined();
   TORCH_CHECK(!refused.has_value() || use_overflow,
@@ -573,7 +588,8 @@ table_insert_and_evict(at::Tensor table_storage,
         evicted_scores, evicted_table_ids, counter.value(), ovf_storage.value(),
         ovf_bucket_capacity, ovf_bucket_sizes.value(), ovf_counter.value(),
         ovf_output_offsets.value(), num_scores, score_fn_key, refused,
-        global_caps_ptr);
+        global_caps_ptr,
+        sorted_insert.has_value() ? (*sorted_insert ? 1 : 0) : -1);
   } else {
     table_insert_and_evict_single_score(
         table_storage, table_bucket_offsets, bucket_capacity, bucket_sizes,
