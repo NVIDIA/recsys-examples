@@ -82,6 +82,128 @@ struct EvalAndCount {
   }
 };
 
+template <typename Bucket, typename KeyType>
+__forceinline__ __device__ bool
+overflow_find(Bucket &ovf_bucket, KeyType key, int64_t output_offset,
+              typename Bucket::Iterator start_iter,
+              typename Bucket::Iterator *iter_out);
+
+// The slot a lookup is told a key is in (or not in) by a probe done elsewhere
+// (a warp probing for all its keys at once): the lookup does not probe again.
+constexpr int kNotProbed = -2; // probe here
+constexpr int kAbsent = -1;    // probed: not in the bucket
+                               // >= 0: probed: in this slot of the bucket
+
+// Looks up the key i: in its bucket, then in the table's overflow area; for a
+// policy that keeps scores, a key found has its score updated under the slot's
+// lock (and is reported not found if the lock is not obtained). Writes the key's
+// entries of the three outputs.
+template <typename Table, int ProbingGroupSize, ScorePolicyType PolicyType,
+          bool EnableOverflow>
+__device__ __forceinline__ void lookup_one(
+    int64_t i, Table &table, int64_t const *__restrict__ table_bucket_offsets,
+    typename Table::KeyType const *__restrict__ input_keys,
+    int64_t const *__restrict__ table_ids, bool *__restrict__ founds,
+    IndexType *__restrict__ indices, ScoreType *__restrict__ score_input,
+    int64_t *__restrict__ score_output, Table &ovf_table,
+    int64_t const *__restrict__ ovf_output_offsets,
+    int probed_slot = kNotProbed) {
+
+  using KeyType = typename Table::KeyType;
+  using Bucket = typename Table::BucketType;
+  using Iter = typename Bucket::Iterator;
+
+  KeyType key = input_keys[i];
+  ScoreType score = ScorePolicy<PolicyType>::get(score_input, i);
+
+  int64_t hashcode = 0;
+  int64_t bucket_id = 0;
+  int64_t bkt_begin = 0;
+  int64_t table_cap = 0;
+  int64_t t_id = 0;
+  if (Bucket::is_valid(key)) {
+    hashcode = Table::hash(key);
+    t_id = table_ids[i];
+    table.home_bucket(table_bucket_offsets, t_id, hashcode, &bucket_id,
+                      &bkt_begin, &table_cap);
+  }
+  if (table_cap == 0) {
+    score_output[i] = static_cast<int64_t>(score);
+    founds[i] = false;
+    indices[i] = -1;
+    return;
+  }
+  Bucket bucket = table[bucket_id];
+  Iter iter = Iter(hashcode % table.bucket_capacity());
+  bool found;
+  if (probed_slot == kNotProbed) {
+    int64_t step = 0;
+    auto probe_res = bucket.probe<ProbingGroupSize>(key, iter, step);
+    found = probe_res == Bucket::ProbeResult::Existed;
+  } else {
+    found = probed_slot >= 0;
+    if (found)
+      iter = probed_slot;
+  }
+  IndexType index = -1;
+  if (found) {
+    if constexpr (PolicyType == ScorePolicyType::Const) {
+      // Return the reduction score (frequency for LruLfu; word 0 otherwise),
+      // not word 0 which for LruLfu is the timestamp.
+      score = *bucket.reduction_score(iter);
+    } else {
+      KeyType expected_key = key;
+      if (bucket.try_lock(iter, expected_key)) {
+        // For LruLfu, update() writes both words (timestamp + frequency) and
+        // returns the frequency.
+        score = ScorePolicy<PolicyType>::update(bucket.scores(iter), score);
+        bucket.unlock(iter, key);
+      } else {
+        found = false;
+        score = ScoreType();
+      }
+    }
+
+    if (found) {
+      index = (bucket_id - bkt_begin) * bucket.capacity() + iter;
+    }
+  }
+
+  if constexpr (EnableOverflow) {
+    if (!found && Bucket::is_valid(key)) {
+      Bucket ovf_bucket = ovf_table[t_id];
+      Iter ovf_iter = Iter(hashcode % ovf_bucket.capacity());
+      Iter ovf_out_iter;
+      bool ovf_found = overflow_find(ovf_bucket, key, ovf_output_offsets[t_id],
+                                     ovf_iter, &ovf_out_iter);
+      if (ovf_found) {
+        found = true;
+        index = ovf_out_iter;
+        Iter local = ovf_out_iter - ovf_output_offsets[t_id];
+        if constexpr (PolicyType == ScorePolicyType::Const) {
+          // Reduction score (frequency for LruLfu), not word 0 (timestamp).
+          score = *ovf_bucket.reduction_score(local);
+        } else {
+          // Maintain the overflow entry's score on access (stamp timestamp /
+          // accumulate frequency), mirroring the main-table found path; for
+          // LruLfu update() writes both words. Lock the slot for a consistent
+          // write; skip if the entry moved out concurrently.
+          KeyType expected_key = key;
+          if (ovf_bucket.try_lock(local, expected_key)) {
+            score = ScorePolicy<PolicyType>::update(ovf_bucket.scores(local),
+                                                    score);
+            ovf_bucket.unlock(local, key);
+          }
+        }
+      }
+    }
+  }
+
+  score_output[i] = static_cast<int64_t>(score);
+  founds[i] = found;
+  indices[i] = index;
+}
+
 template <typename Table, int ProbingGroupSize, ScorePolicyType PolicyType,
           bool EnableOverflow = false>
 __global__ void table_lookup_kernel(
@@ -91,97 +213,12 @@ __global__ void table_lookup_kernel(
     IndexType *__restrict__ indices, ScoreType *__restrict__ score_input,
     int64_t *__restrict__ score_output, Table ovf_table,
     int64_t const *__restrict__ ovf_output_offsets) {
-
-  using KeyType = typename Table::KeyType;
-  using Bucket = typename Table::BucketType;
-  using Iter = typename Bucket::Iterator;
-
   auto tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
 
   for (int64_t i = tid; i < batch; i += gridDim.x * blockDim.x) {
-
-    KeyType key = input_keys[i];
-    ScoreType score = ScorePolicy<PolicyType>::get(score_input, i);
-
-    int64_t hashcode = 0;
-    int64_t bucket_id = 0;
-    int64_t bkt_begin = 0;
-    int64_t table_cap = 0;
-    int64_t t_id = 0;
-    if (Bucket::is_valid(key)) {
-      hashcode = Table::hash(key);
-      t_id = table_ids[i];
-      table.home_bucket(table_bucket_offsets, t_id, hashcode, &bucket_id,
-                        &bkt_begin, &table_cap);
-    }
-    if (table_cap == 0) {
-      score_output[i] = static_cast<int64_t>(score);
-      founds[i] = false;
-      indices[i] = -1;
-      continue;
-    }
-    Bucket bucket = table[bucket_id];
-    Iter iter = Iter(hashcode % table.bucket_capacity());
-    int64_t step = 0;
-    auto probe_res = bucket.probe<ProbingGroupSize>(key, iter, step);
-    bool found = probe_res == Bucket::ProbeResult::Existed;
-    IndexType index = -1;
-    if (found) {
-      if constexpr (PolicyType == ScorePolicyType::Const) {
-        // Return the reduction score (frequency for LruLfu; word 0 otherwise),
-        // not word 0 which for LruLfu is the timestamp.
-        score = *bucket.reduction_score(iter);
-      } else {
-        KeyType expected_key = key;
-        if (bucket.try_lock(iter, expected_key)) {
-          // For LruLfu, update() writes both words (timestamp + frequency) and
-          // returns the frequency.
-          score = ScorePolicy<PolicyType>::update(bucket.scores(iter), score);
-          bucket.unlock(iter, key);
-        } else {
-          found = false;
-          score = ScoreType();
-        }
-      }
-
-      if (found) {
-        index = (bucket_id - bkt_begin) * bucket.capacity() + iter;
-      }
-    }
-
-    if constexpr (EnableOverflow) {
-      if (!found && Bucket::is_valid(key)) {
-        Bucket ovf_bucket = ovf_table[t_id];
-        Iter ovf_iter = Iter(hashcode % ovf_bucket.capacity());
-        Iter ovf_out_iter;
-        bool ovf_found = overflow_find(
-            ovf_bucket, key, ovf_output_offsets[t_id], ovf_iter, &ovf_out_iter);
-        if (ovf_found) {
-          found = true;
-          index = ovf_out_iter;
-          Iter local = ovf_out_iter - ovf_output_offsets[t_id];
-          if constexpr (PolicyType == ScorePolicyType::Const) {
-            // Reduction score (frequency for LruLfu), not word 0 (timestamp).
-            score = *ovf_bucket.reduction_score(local);
-          } else {
-            // Maintain the overflow entry's score on access (stamp timestamp /
-            // accumulate frequency), mirroring the main-table found path; for
-            // LruLfu update() writes both words. Lock the slot for a consistent
-            // write; skip if the entry moved out concurrently.
-            KeyType expected_key = key;
-            if (ovf_bucket.try_lock(local, expected_key)) {
-              score = ScorePolicy<PolicyType>::update(ovf_bucket.scores(local),
-                                                      score);
-              ovf_bucket.unlock(local, key);
-            }
-          }
-        }
-      }
-    }
-
-    score_output[i] = static_cast<int64_t>(score);
-    founds[i] = found;
-    indices[i] = index;
+    lookup_one<Table, ProbingGroupSize, PolicyType, EnableOverflow>(
+        i, table, table_bucket_offsets, input_keys, table_ids, founds, indices,
+        score_input, score_output, ovf_table, ovf_output_offsets);
   }
 }
 

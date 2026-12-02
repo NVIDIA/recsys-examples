@@ -163,3 +163,36 @@ def test_batch_of_resident_and_new_keys_into_full_cache(buckets):
     left = known[~held_after & torch.cat([held_before, torch.zeros_like(new, dtype=torch.bool)])]
     assert bool(torch.isin(left, evicted_keys).all())
     assert left.numel() <= num_evicted
+
+
+@pytest.mark.parametrize("buckets", [8, 128])
+def test_batch_of_resident_and_new_keys_into_half_full_cache(buckets):
+    """A cache with room takes the whole batch without evicting anything.
+
+    The buckets hold about 512 keys of 1024 and the batch brings about 256 more to
+    each, so no bucket fills up: every key of the batch is in the cache once, no key
+    that was in it is gone, and nothing is reported evicted.
+    """
+    cache = make_cache(buckets)
+    device = torch.device("cuda")
+    old = torch.arange(1, 1 + buckets * BUCKET // 2, dtype=torch.int64, device=device)
+    for chunk in old.split(FILL_CHUNKS[0]):
+        cache.insert_and_evict(chunk, torch.zeros_like(chunk))
+    held_before, _ = residents(cache, old)
+    assert bool(held_before.all())  # no bucket is full yet
+
+    generator = torch.Generator(device=device).manual_seed(1)
+    resident = old[torch.randperm(old.numel(), device=device, generator=generator)[: old.numel() // 4]]
+    new = torch.arange(10**7, 10**7 + buckets * BUCKET // 4, dtype=torch.int64, device=device)
+    batch = torch.cat([resident, new])
+    batch = batch[torch.randperm(batch.numel(), device=device, generator=generator)]
+
+    _, num_evicted, _, _, _, _ = cache.insert_and_evict(batch, torch.zeros_like(batch))
+    torch.cuda.synchronize()
+    assert int(num_evicted) == 0
+
+    known = torch.cat([old, new])
+    held_after, _ = residents(cache, known)
+    assert bool(held_after.all())
+    _, _, slots = cache.lookup(known, torch.zeros_like(known))
+    assert slots.unique().numel() == known.numel()

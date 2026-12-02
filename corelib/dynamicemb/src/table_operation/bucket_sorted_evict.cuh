@@ -66,7 +66,9 @@ All rights reserved. # SPDX-License-Identifier: Apache-2.0
 #include "kernels.cuh"
 #include "ranked_victims.cuh"
 
+#include <ATen/ATen.h>
 #include <cub/cub.cuh>
+#include <thrust/iterator/counting_iterator.h>
 
 namespace dyn_emb {
 
@@ -111,7 +113,7 @@ struct StartsRun {
 // The run of every bucket that has one (and of the bucket past the last, the
 // keys that have none): where it starts and how many keys it has. A bucket
 // without a run is never asked about.
-__global__ void describe_runs(const uint64_t *__restrict__ sorted,
+static __global__ void describe_runs(const uint64_t *__restrict__ sorted,
                               int index_bits, int64_t batch,
                               const int *__restrict__ run_starts,
                               const int *__restrict__ num_runs,
@@ -167,30 +169,40 @@ struct StartsChunk {
   }
 };
 
-// For the keys of a full bucket, one in each lane (`count` lanes have one, the
-// first ones), the slot each is in, or -1 when it is not in the bucket; the
-// result is in the lane of the key. Called by all the lanes of a warp.
-//
-// A full bucket has no free slot and no reclaimed one, so a key is in the
-// bucket iff a slot has its digest and its key. The warp reads the bucket's 1024
-// digests, 16 for each of the two loads of a lane, and for each key compares
-// the digest with its own 32 and reads the keys of the slots that agree (a
-// digest is a byte: about 4 slots agree by chance in a bucket).
+// The digests of a bucket of 1024 slots in the registers of a warp: lane l holds
+// those of the slots l * 16 .. +15 and 512 + l * 16 .. +15, four to a word as the
+// bucket stores them. Called by all the lanes of a warp.
+struct BucketDigests {
+  uint32_t words[8];
+};
+
 template <typename Bucket>
-__device__ int find_keys_in_full_bucket(const Bucket &bucket,
-                                        typename Bucket::KeyType key,
-                                        int64_t hash, int count) {
+__device__ BucketDigests load_digests(const Bucket &bucket) {
+  const int lane = threadIdx.x & (kLanes - 1);
+  typename Bucket::Iterator first_slot = 0;
+  const auto *vectors = reinterpret_cast<const typename Bucket::DigestBuffer *>(
+      bucket.digests(first_slot));
+  const auto low = vectors[lane];
+  const auto high = vectors[lane + kLanes];
+  return {{low.x, low.y, low.z, low.w, high.x, high.y, high.z, high.w}};
+}
+
+// For the keys of a bucket, one in each lane (`count` lanes have one, the first
+// ones), the slot each is in, or -1 when it is not in the bucket; the result is
+// in the lane of the key. Called by all the lanes of a warp.
+//
+// A key is in the bucket iff a slot has its digest and its key. The warp
+// compares the digest of each key with its own 32 and reads the keys of the
+// slots that agree (a digest is a byte: about 4 slots agree by chance in a
+// bucket of 1024).
+template <typename Bucket>
+__device__ int find_keys_in_bucket(const Bucket &bucket,
+                                   const BucketDigests &digests,
+                                   typename Bucket::KeyType key, int64_t hash,
+                                   int count) {
   using AtomicKey = typename Bucket::AtomicKey;
   const unsigned all_lanes = 0xffffffffu;
   const int lane = threadIdx.x & (kLanes - 1);
-  typename Bucket::Iterator first_slot = 0;
-  const auto *vectors =
-      reinterpret_cast<const typename Bucket::DigestBuffer *>(
-          bucket.digests(first_slot));
-  const auto low = vectors[lane];             // slots lane * 16 .. + 15
-  const auto high = vectors[lane + kLanes];   // slots 512 + lane * 16 .. + 15
-  const uint32_t words[8] = {low.x,  low.y,  low.z,  low.w,
-                             high.x, high.y, high.z, high.w};
 
   int mine = -1;
   for (int j = 0; j < count; ++j) {
@@ -201,7 +213,7 @@ __device__ int find_keys_in_full_bucket(const Bucket &bucket,
     int found = -1;
 #pragma unroll
     for (int w = 0; w < 8; ++w) {
-      int agree = Bucket::VectorComparator::compare(words[w], target);
+      int agree = Bucket::VectorComparator::compare(digests.words[w], target);
       int byte;
       while (found < 0 &&
              (byte = Bucket::VectorComparator::equal_index(agree)) >= 0) {
@@ -220,7 +232,9 @@ __device__ int find_keys_in_full_bucket(const Bucket &bucket,
   return mine;
 }
 
-// One warp for each chunk of at most kLanes keys of one bucket.
+// One warp for each chunk of at most kLanes keys of one bucket. Only a full
+// bucket is probed by the warp; a bucket with free slots is left to
+// insert_probe in each lane.
 template <typename Table, typename KernelTraits>
 __global__ void __launch_bounds__(kThreads) warp_insert_and_evict(
     Table table, int64_t const *__restrict__ table_bucket_offsets,
@@ -289,7 +303,8 @@ __global__ void __launch_bounds__(kThreads) warp_insert_and_evict(
   }
   if (full) {
     Bucket bucket = table[bucket_id];
-    const int slot = find_keys_in_full_bucket(bucket, key, hash, count);
+    const BucketDigests digests = load_digests(bucket);
+    const int slot = find_keys_in_bucket(bucket, digests, key, hash, count);
     // As insert_probe: a key in the bucket is locked in its slot (Assign); a
     // key that is not goes to eviction (Init).
     probed.result = InsertResult::Init;
@@ -339,6 +354,101 @@ inline bool can_pack(int64_t num_keys, int64_t num_buckets, int &index_bits,
   while ((int64_t{1} << bucket_bits) <= num_buckets) // num_buckets is a value
     ++bucket_bits;
   return index_bits + bucket_bits <= 64;
+}
+
+// A batch sorted by bucket: what the steps 1 to 3 (and, with `chunks`, the
+// cutting into chunks) of the description above give.
+struct SortedBatch {
+  int index_bits = 0;
+  int64_t max_runs = 0;   // an upper bound of the number of runs
+  int64_t max_chunks = 0; // and of chunks
+  at::Tensor sorted;      // [n] the words, by bucket
+  at::Tensor run_starts;  // [max_runs] where each run starts (num_runs of them)
+  at::Tensor num_runs;    // [1]
+  // For each bucket, and one more for the keys that have none: where its run
+  // starts in `sorted`, and how many keys it has (garbage for a bucket without
+  // a run).
+  at::Tensor bucket_start, bucket_keys;
+  at::Tensor chunk_starts; // [max_chunks]
+  at::Tensor num_chunks;   // [1]
+
+  const uint64_t *words() const {
+    return reinterpret_cast<const uint64_t *>(sorted.data_ptr());
+  }
+};
+
+// Sorts the n keys of a batch by their bucket in `table`. False if the keys
+// cannot be packed with their bucket into a word (nothing was launched).
+template <typename Table>
+bool sort_batch_by_bucket(const Table &table,
+                          const int64_t *table_bucket_offsets,
+                          const typename Table::KeyType *keys,
+                          const int64_t *table_ids, int64_t n, bool chunks,
+                          cudaStream_t stream, SortedBatch &batch) {
+  constexpr int kBlock = 256;
+  int bucket_bits = 0;
+  if (n <= 0 || !can_pack(n, table.num_buckets_, batch.index_bits, bucket_bits))
+    return false;
+  const auto device = at::TensorOptions().device(at::kCUDA);
+  const int64_t buckets = table.num_buckets_;
+  batch.max_runs = std::min<int64_t>(n, buckets + 1);
+  // A chunk starts a run or follows kLanes keys of a run.
+  batch.max_chunks = std::min<int64_t>(n, batch.max_runs + n / kLanes);
+  auto packed = at::empty({n}, device.dtype(at::kLong));
+  batch.sorted = at::empty({n}, device.dtype(at::kLong));
+  batch.run_starts = at::empty({batch.max_runs}, device.dtype(at::kInt));
+  batch.num_runs = at::empty({1}, device.dtype(at::kInt));
+  batch.bucket_start = at::empty({buckets + 1}, device.dtype(at::kInt));
+  batch.bucket_keys = at::empty({buckets + 1}, device.dtype(at::kInt));
+  if (chunks) {
+    batch.chunk_starts = at::empty({batch.max_chunks}, device.dtype(at::kInt));
+    batch.num_chunks = at::empty({1}, device.dtype(at::kInt));
+  }
+  auto *packed_ptr = reinterpret_cast<uint64_t *>(packed.data_ptr());
+  auto *sorted_ptr = reinterpret_cast<uint64_t *>(batch.sorted.data_ptr());
+  const int index_bits = batch.index_bits;
+
+  pack_keys_by_bucket<Table><<<(n + kBlock - 1) / kBlock, kBlock, 0, stream>>>(
+      table, table_bucket_offsets, n, keys, table_ids, index_bits, packed_ptr);
+
+  const StartsRun starts_run{sorted_ptr, index_bits};
+  const StartsChunk starts_chunk{sorted_ptr, index_bits,
+                                 batch.bucket_start.data_ptr<int>()};
+  const auto positions = thrust::make_counting_iterator<int64_t>(0);
+  size_t sort_bytes = 0, runs_bytes = 0, chunks_bytes = 0;
+  cub::DeviceRadixSort::SortKeys(nullptr, sort_bytes, packed_ptr, sorted_ptr, n,
+                                 index_bits, index_bits + bucket_bits, stream);
+  cub::DeviceSelect::If(nullptr, runs_bytes, positions,
+                        batch.run_starts.data_ptr<int>(),
+                        batch.num_runs.data_ptr<int>(), n, starts_run, stream);
+  if (chunks)
+    cub::DeviceSelect::If(nullptr, chunks_bytes, positions,
+                          batch.chunk_starts.data_ptr<int>(),
+                          batch.num_chunks.data_ptr<int>(), n, starts_chunk,
+                          stream);
+  auto temp = at::empty(
+      {static_cast<int64_t>(std::max({sort_bytes, runs_bytes, chunks_bytes}))},
+      device.dtype(at::kByte));
+  size_t bytes = sort_bytes;
+  cub::DeviceRadixSort::SortKeys(temp.data_ptr(), bytes, packed_ptr, sorted_ptr,
+                                 n, index_bits, index_bits + bucket_bits,
+                                 stream);
+  bytes = runs_bytes;
+  cub::DeviceSelect::If(temp.data_ptr(), bytes, positions,
+                        batch.run_starts.data_ptr<int>(),
+                        batch.num_runs.data_ptr<int>(), n, starts_run, stream);
+  describe_runs<<<(batch.max_runs + kBlock - 1) / kBlock, kBlock, 0, stream>>>(
+      sorted_ptr, index_bits, n, batch.run_starts.data_ptr<int>(),
+      batch.num_runs.data_ptr<int>(), batch.bucket_start.data_ptr<int>(),
+      batch.bucket_keys.data_ptr<int>());
+  if (chunks) {
+    bytes = chunks_bytes;
+    cub::DeviceSelect::If(temp.data_ptr(), bytes, positions,
+                          batch.chunk_starts.data_ptr<int>(),
+                          batch.num_chunks.data_ptr<int>(), n, starts_chunk,
+                          stream);
+  }
+  return true;
 }
 
 } // namespace bucket_sorted_evict
