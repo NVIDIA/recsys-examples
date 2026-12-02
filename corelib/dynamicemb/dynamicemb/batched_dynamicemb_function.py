@@ -567,6 +567,7 @@ def _prefetch_inclusive_cache_path(
                 unique_keys,
                 unique_table_ids,
                 score_input=score_input,
+                compact_missing=False,
             )
 
         # 3. The misses, with everything later steps need about them
@@ -720,33 +721,29 @@ def _prefetch_inclusive_cache_path(
                 evicted_slots, evicted_tids, copy_mode=CopyMode.VALUE
             )
         if fused:
-            # Rows storage has go to the cache from storage itself, the evicted
-            # rows go back in the same kernel; the rest (new, or from a tier below)
-            # were staged in ``values``.
-            in_storage_c = in_storage[into_cache]
-            read_rows = torch.where(in_storage_c, miss_slots[into_cache], -1)
+            # Everything below is indexed by miss number. The rows storage has go
+            # from storage itself into their cache slots, in one kernel with the
+            # write-back of the evicted rows; the rest (new, or from a tier below)
+            # were staged in ``values`` and go in from there.
+            miss_slot_of = torch.full((num_miss,), -1, dtype=torch.int64, device=device)
+            miss_slot_of[into_cache] = cache_slots
+            from_storage = in_storage & (miss_slot_of >= 0)
             _exchange_with_storage(
                 storage,
                 external_storage,
                 state.buffers,
-                read_rows,
-                cache_slots,
-                cache_tids,
+                torch.where(from_storage, miss_slots, -1),
+                miss_slot_of,
+                miss_tids,
                 evicted_keys[:num_evicted],
                 evicted_tids[:num_evicted],
                 evicted_values[:num_evicted],
             )
-            if num_st > 0:
-                with torch.cuda.nvtx.range("op:flagged_compact"):
-                    _, _, (staged_slots, staged_tids) = flagged_compact(
-                        ~in_storage_c, [cache_slots, cache_tids]
-                    )
-                with torch.cuda.nvtx.range("op:store_to_flat"):
-                    state.buffers.store_from_padded(
-                        staged_slots,
-                        staged_tids,
-                        _select(values, into_storage, num_st == values.size(0)),
-                    )
+            staged = ~in_storage
+            with torch.cuda.nvtx.range("op:store_to_flat"):
+                state.buffers.store_from_padded(
+                    torch.where(staged, miss_slot_of, -1), miss_tids, values
+                )
         else:
             if num_evicted > 0:
                 _write_back_evicted(

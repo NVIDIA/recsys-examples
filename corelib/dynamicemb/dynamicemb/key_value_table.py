@@ -1924,8 +1924,16 @@ def _exchange_with_storage(
     :func:`_write_back_evicted`."""
     st = storage._state
     num_evicted = keys.numel()
+    # Only a tier below, or a storage that keeps its evicted keys, takes a key
+    # storage no longer has; without either, nothing needs to know whether there
+    # is one (and the read of that would stall the host behind the kernel).
+    wants_gone = (
+        next_tier is not None or EvictedItemMode.RETAIN_KEY in st.evicted_item_mode
+    )
     if num_evicted > 0:
-        found = _find_keys(st, keys, table_ids, const_lookup=True)
+        found = _find_keys(
+            st, keys, table_ids, const_lookup=True, compact_missing=False
+        )
         in_storage, rows = found[5], found[7]
         write_rows = torch.where(in_storage, rows, -1)
     else:
@@ -1942,7 +1950,7 @@ def _exchange_with_storage(
             table_ids,
             values,
         )
-    if num_evicted > 0 and not bool(in_storage.all()):
+    if wants_gone and num_evicted > 0 and not bool(in_storage.all()):
         num_present = int(in_storage.sum())
         _spill_gone(st, next_tier, keys, table_ids, values, in_storage, num_present)
 
