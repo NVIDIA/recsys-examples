@@ -432,11 +432,14 @@ def _make_batches(
     next_cold = 1000 + rank * 100_000
     for step in range(num_batches):
         values, lengths, weights = [], [], []
-        for f_idx, _ in enumerate(keys_order):
+        for f_idx, key in enumerate(keys_order):
             for b in range(4):
                 hot = 1 + ((b + step + f_idx) % 12)
-                bag = [hot, hot] + list(range(next_cold, next_cold + cold_keys_per_bag))
+                cold = range(next_cold, next_cold + cold_keys_per_bag)
                 next_cold += cold_keys_per_bag
+                if key == "f_static":
+                    cold = [k % case.num_embeddings for k in cold]
+                bag = [hot, hot, *cold]
                 values.extend(bag)
                 lengths.append(len(bag))
                 if case.is_weighted:
