@@ -13,17 +13,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Runs an existing test again on the hierarchical output dist, with its
-configuration unchanged (docs/hier_output_dist.md, section 18).
+existing assertions (docs/hier_output_dist.md, section 18).
 
 ``DYNAMICEMB_TEST_OUTPUT_DIST`` unset, empty or ``torchrec`` changes nothing:
 :func:`options` gives no field, and the other functions do nothing. With
-``hierarchical``, the tables of a sharded EmbeddingCollection whose row-wise
-sharding the dist serves (:func:`serves`) get ``output_dist="hierarchical"``,
+``hierarchical``, the tables of a sequence or deduplicated pooled collection
+whose row-wise sharding the dist serves (:func:`serves`) get ``output_dist="hierarchical"``,
 and the tables of any other collection ``"auto"``, which must take TorchRec's
 dists (section 6). Both get ``output_dist_capacity``:
 ``DYNAMICEMB_TEST_OUTPUT_DIST_CAPACITY``, else ``1 << 17``.
 
-A test gives the DynamicEmb tables of each sharded EmbeddingCollection the
+A test gives the DynamicEmb tables of each sharded collection the
 fields of :func:`options`, calls :func:`track` on the model, and
 :func:`check_path` after the model's first training forward. At its end it
 calls :func:`release`; a pytest file calls it at the teardown of each test,
@@ -46,7 +46,10 @@ from dynamicemb.dynamicemb_config import (
     takes_score_per_key,
 )
 from dynamicemb.shard import quiesce
-from dynamicemb.shard.rw_sharding import RwSequenceDynamicEmbeddingSharding
+from dynamicemb.shard.rw_sharding import (
+    RwPooledDynamicEmbeddingSharding,
+    RwSequenceDynamicEmbeddingSharding,
+)
 from torchrec.distributed.embedding_types import EmbeddingComputeKernel
 from torchrec.sparse.jagged_tensor import KeyedJaggedTensor
 
@@ -57,8 +60,7 @@ if OUTPUT_DIST not in (TORCHREC_OUTPUT_DIST, HIERARCHICAL_OUTPUT_DIST):
         f"DYNAMICEMB_TEST_OUTPUT_DIST is {OUTPUT_DIST!r}: set it to "
         f"{HIERARCHICAL_OUTPUT_DIST!r}, or to {TORCHREC_OUTPUT_DIST!r} (as unset)"
     )
-# Twice the most keys a call of these tests has: 8 ranks, a local batch of
-# 2048 and 4 tables of one key a sample (test_twin_module.py).
+# Window capacity per rank for the distributed unit tests.
 OUTPUT_DIST_CAPACITY = int(
     os.environ.get("DYNAMICEMB_TEST_OUTPUT_DIST_CAPACITY") or 1 << 17
 )
@@ -121,9 +123,14 @@ def check_path(
     asked = options["output_dist"] == HIERARCHICAL_OUTPUT_DIST
     num_checked = 0
     for module in model.modules():
-        shardings = getattr(module, "_sharding_type_to_sharding", None) or {}
-        for sharding in shardings.values():
-            if not isinstance(sharding, RwSequenceDynamicEmbeddingSharding):
+        shardings = getattr(module, "_embedding_shardings", None)
+        if shardings is None:
+            shardings = getattr(module, "_sharding_type_to_sharding", {}).values()
+        for sharding in shardings:
+            if not isinstance(
+                sharding,
+                (RwSequenceDynamicEmbeddingSharding, RwPooledDynamicEmbeddingSharding),
+            ):
                 continue
             names = sorted(table.name for table in sharding.embedding_tables())
             if tables is not None and not set(names) <= set(tables):

@@ -194,8 +194,7 @@ def release_hier_ops():
 # of them -- with a bag of at most one key the reduction being tested never runs.
 # The key dtype is that of the keys the DynamicEmb model reads. The TorchRec
 # model always reads them as int64, so an int32 run is checked against the int64
-# one. Index dedup belongs to EmbeddingCollection, so int32 keys run on the
-# sequence collection.
+# one.
 @pytest.mark.parametrize(
     "is_pooled, pooling_mode, max_bag_size, key_dtype",
     [
@@ -343,14 +342,14 @@ def run_twin_module(
     # still occur; this only sets the upper end.
     multi_hot_sizes = [max_bag_size] * table_num
 
-    # Pooled collections ignore output_dist (hier_switch.py). The output is
-    # fp32, ConstructTwinModule's default.
+    # With dedup disabled a bag sharder always communicates owner-pooled rows.
     output_dist_options = (
         {}
-        if is_pooled
+        if is_pooled and not use_index_dedup
         else hier_switch.options(
             world_size=world_size,
             row_bytes=4 * dim,
+            dist_types=[dist_type],
         )
     )
     construct = ConstructTwinModule(

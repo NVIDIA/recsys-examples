@@ -55,7 +55,10 @@ import torch
 import torch.distributed as dist
 from torch.distributed.constants import default_pg_nccl_timeout
 from torchrec.distributed import comm_ops
-from torchrec.distributed.embedding_sharding import BaseEmbeddingDist
+from torchrec.distributed.embedding_sharding import (
+    BaseEmbeddingDist,
+    EmbeddingShardingContext,
+)
 from torchrec.distributed.sharding.rw_sequence_sharding import RwSequenceEmbeddingDist
 from torchrec.distributed.sharding.sequence_sharding import SequenceShardingContext
 from torchrec.distributed.types import Awaitable
@@ -499,6 +502,94 @@ class DynamicEmbSequenceShardingContext(SequenceShardingContext):
             self.hier_result.record_stream(stream)
 
 
+class RequesterPoolingContext:
+    """Per-call bag layout and transport for requester-pooled lookup and output."""
+
+    def __init__(self, features, reverse, weights, lookup_by_features):
+        super().__init__(batch_size_per_feature_pre_a2a=features.stride_per_key())
+        self.offsets = features.offsets().contiguous()
+        self.reverse = reverse
+        self.weights = weights.contiguous() if weights is not None else None
+        self._lookup_by_features = lookup_by_features
+
+    def prepare_lookup(self, features):
+        # TorchRec passes only the owner's KJT to the lookup module. Associate
+        # that KJT with the transport chosen by this call's input distributor.
+        self._lookup_by_features[features] = self.lookup_rows
+
+    def record_bag_stream(self, stream):
+        self.offsets.record_stream(stream)
+        self.reverse.record_stream(stream)
+        if self.weights is not None:
+            self.weights.record_stream(stream)
+
+    def record_stream(self, stream):
+        super().record_stream(stream)
+        self.record_bag_stream(stream)
+
+
+class PooledHierShardingContext(RequesterPoolingContext, EmbeddingShardingContext):
+    """Requester bags whose unique rows travel through the hierarchical operator."""
+
+    def __init__(self, features, reverse, weights, lookup_by_features, hier):
+        super().__init__(features, reverse, weights, lookup_by_features)
+        self.lookup_rows = hier.lookup
+        self.hier_result = None
+
+    def record_stream(self, stream):
+        super().record_stream(stream)
+        if self.hier_result is not None:
+            self.hier_result.record_stream(stream)
+
+    def distribute_output(self, output_dist, local_embs):
+        result = _OutputFunction.apply(
+            local_embs, self.hier_result, output_dist._hier.op, self
+        )
+        self.hier_result = None
+        return _OutputAwaitable(result)
+
+
+class PooledSequenceShardingContext(RequesterPoolingContext, SequenceShardingContext):
+    """The requester's bags and the TorchRec sequence all-to-all metadata."""
+
+    def __init__(self, features, reverse, weights, lookup_by_features):
+        super().__init__(features, reverse, weights, lookup_by_features)
+        self.batch = features.stride()
+        self.num_features = len(features.keys())
+
+    def prepare_lookup(self, features):
+        super().prepare_lookup(features)
+        self.lengths_after_input_dist = features.lengths().view(-1, features.stride())
+
+    @staticmethod
+    def lookup_rows(features, lookups):
+        outputs = [lookup().reshape(-1) for lookup in lookups]
+        return outputs[0] if len(outputs) == 1 else torch.cat(outputs)
+
+    def distribute_output(self, output_dist, local_embs):
+        request = output_dist._sequence(local_embs.view(-1, output_dist._dim), self)
+        request.callbacks.append(self.pool)
+        return request
+
+    def pool(self, rows):
+        self.record_stream(torch.cuda.current_stream())
+        # embedding_bag gathers the unique rows through reverse and sums them
+        # directly. Its backward sums all occurrences of each unique row.
+        pooled = torch.nn.functional.embedding_bag(
+            self.reverse,
+            rows.float(),
+            offsets=self.offsets.long(),
+            per_sample_weights=self.weights,
+            mode="sum",
+            include_last_offset=True,
+        ).to(rows.dtype)
+        return (
+            pooled.view(self.num_features, self.batch, rows.size(1))
+            .transpose(0, 1)
+            .reshape(self.batch, self.num_features * rows.size(1))
+        )
+
+
 class HierDist:
     """The hierarchical dist of one row-wise sequence sharding: its operator,
     built at the first ``input_dist()`` (:meth:`setup`), and what its calls
@@ -573,9 +664,7 @@ class HierDist:
         # The owner's KJT of each call on this path, as its second wait
         # returned it: the rows its lookup writes, and the row of each key
         # there (owns(), lookup()).
-        self._rows: "weakref.WeakKeyDictionary[KeyedJaggedTensor, Tuple[torch.Tensor, Optional[torch.Tensor]]]" = (
-            weakref.WeakKeyDictionary()
-        )
+        self._rows: "weakref.WeakKeyDictionary[KeyedJaggedTensor, Tuple[torch.Tensor, Optional[torch.Tensor]]]" = weakref.WeakKeyDictionary()
         # While a lookup runs (lookup()): the call's rows and row map, and how
         # many of them the lookup groups took so far (lookup_buffer()).
         self._lookup_rows: Optional[torch.Tensor] = None
@@ -666,7 +755,8 @@ class HierDist:
         refusal = (
             "the sharding's tables clip gradients, and it would add up a GPU's "
             "gradients of a key before the clip, where TorchRec's dists clip "
-            "each occurrence's: give the sharder use_index_dedup=True"
+            "each occurrence's"
+            ": give the sharder use_index_dedup=True"
             if self._clipping and not index_dedup
             else hier_output_dist_invalid(rank=self._rank, **arguments)
         )
@@ -947,23 +1037,38 @@ class _OutputFunction(torch.autograd.Function):
     backward (``retain_graph``) and frees them after the last one."""
 
     @staticmethod
-    def forward(ctx, lookup_out: torch.Tensor, call: HierCall, op) -> torch.Tensor:
+    def forward(
+        ctx, lookup_out: torch.Tensor, call: HierCall, op, bags
+    ) -> torch.Tensor:
         # The out kernels may run on a stream of their own (TorchRec's fused
         # pipeline), on which nobody else records the plans' use; the
         # backward runs on this stream too.
-        call.record_stream(torch.cuda.current_stream())
-        out = op.output_dist_fwd(call.fwd_plan, lookup_out)
-        ctx.save_for_backward(*call.bwd_plan)
+        stream = torch.cuda.current_stream()
+        call.record_stream(stream)
+        if bags is None:
+            out = op.output_dist_fwd(call.fwd_plan, lookup_out)
+            offsets = weights = None
+        else:
+            bags.record_bag_stream(stream)
+            offsets, weights = bags.offsets, bags.weights
+            out = op.output_dist_fwd_pooled(
+                call.fwd_plan, lookup_out, offsets, bags.reverse, weights
+            )
+        ctx.save_for_backward(offsets, weights, *call.bwd_plan)
         ctx.counts, ctx.op = call.counts, op
+        ctx.lookup_shape = lookup_out.shape
         return out
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
+        offsets, weights, *plan = ctx.saved_tensors
         # Read at backward time, as TorchRec does: users flip it at runtime.
-        lookup_grad = ctx.op.output_dist_bwd(
-            list(ctx.saved_tensors), ctx.counts, grad_out, comm_ops.GRADIENT_DIVISION
-        )
-        return lookup_grad, None, None
+        args = (plan, ctx.counts, grad_out, comm_ops.GRADIENT_DIVISION)
+        if offsets is None:
+            lookup_grad = ctx.op.output_dist_bwd(*args)
+        else:
+            lookup_grad = ctx.op.output_dist_bwd_pooled(*args, offsets, weights)
+        return lookup_grad.view(ctx.lookup_shape), None, None, None
 
 
 class RwSequenceHierEmbeddingDist(
@@ -999,7 +1104,23 @@ class RwSequenceHierEmbeddingDist(
         # The output dist takes the plans: the forward's go once its kernel is
         # queued, the backward's once the last backward is done.
         sharding_ctx.hier_result = None
-        return _OutputAwaitable(_OutputFunction.apply(local_embs, call, self._hier.op))
+        return _OutputAwaitable(
+            _OutputFunction.apply(local_embs, call, self._hier.op, None)
+        )
+
+
+class RwRequesterPooledEmbeddingDist(BaseEmbeddingDist):
+    def __init__(self, hier, torchrec_dist, sequence, dim):
+        super().__init__()
+        self._hier = hier
+        self._torchrec = torchrec_dist
+        self._sequence = sequence
+        self._dim = dim
+
+    def forward(self, local_embs, sharding_ctx):
+        if isinstance(sharding_ctx, RequesterPoolingContext):
+            return sharding_ctx.distribute_output(self, local_embs)
+        return self._torchrec(local_embs, sharding_ctx)
 
 
 def quiesce(model: torch.nn.Module) -> None:
@@ -1014,7 +1135,11 @@ def quiesce(model: torch.nn.Module) -> None:
     for module in model.modules():
         for output_dist in getattr(module, "_output_dists", None) or []:
             if (
-                isinstance(output_dist, RwSequenceHierEmbeddingDist)
+                isinstance(
+                    output_dist,
+                    (RwSequenceHierEmbeddingDist, RwRequesterPooledEmbeddingDist),
+                )
+                and output_dist._hier is not None
                 and output_dist._hier.op is not None
             ):
                 output_dist._hier.op.quiesce()

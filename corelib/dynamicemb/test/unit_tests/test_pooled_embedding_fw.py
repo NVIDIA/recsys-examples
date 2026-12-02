@@ -19,6 +19,7 @@ import random
 import sys
 from typing import List
 
+import hier_switch
 import torch
 import torch.distributed as dist
 import torchrec
@@ -75,7 +76,7 @@ def get_comm_precission(precision_str):
         raise ValueError("unknown comm precision type")
 
 
-def get_planner(args, device, eb_configs):
+def get_planner(args, device, eb_configs, output_dist_options):
     dict_const = {}
     for i in range(args.num_embedding_table):
         if (
@@ -106,6 +107,7 @@ def get_planner(args, device, eb_configs):
                         mode=DynamicEmbInitializerMode.DEBUG
                     ),
                     safe_check_mode=DynamicEmbCheckMode.WARNING,
+                    **output_dist_options,
                 ),
             )
         dict_const[table_idx_to_name(i)] = const
@@ -225,7 +227,21 @@ def run(args):
         else:
             raise ValueError("unknown optimizer type")
 
-    planner = get_planner(args, device, eb_configs)
+    row_wise_tables = [
+        i
+        for i in range(args.num_embedding_table)
+        if i not in (args.data_parallel_embeddings or [])
+    ]
+    output_dist_options = (
+        hier_switch.options(
+            world_size=world_size,
+            row_bytes=4 * args.embedding_dim,  # FP32 lookup output below
+            all_dynamicemb=all(i < args.dynamicemb_num for i in row_wise_tables),
+        )
+        if row_wise_tables
+        else {}
+    )
+    planner = get_planner(args, device, eb_configs, output_dist_options)
 
     qcomm_forward_precision = get_comm_precission(args.fwd_a2a_precision)
     qcomm_backward_precision = get_comm_precission(args.fwd_a2a_precision)
@@ -247,7 +263,9 @@ def run(args):
         fused_params.update(optimizer_kwargs)
 
     sharder = DynamicEmbeddingBagCollectionSharder(
-        qcomm_codecs_registry=qcomm_codecs_registry, fused_params=fused_params
+        qcomm_codecs_registry=qcomm_codecs_registry,
+        fused_params=fused_params,
+        use_index_dedup=bool(output_dist_options),
     )
 
     plan = planner.collective_plan(ebc, [sharder], dist.GroupMember.WORLD)
@@ -291,6 +309,7 @@ def run(args):
             for table_name, plan in plans.items():
                 print(table_name, "\n", plan, "\n")
 
+    hier_switch.track(model, output_dist_options)
     debugger = Debugger()
 
     for i in range(args.num_iterations):
@@ -302,6 +321,8 @@ def run(args):
         )
         with torch.no_grad():
             ret = model(sparse_feature)  # => this is awaitable
+        if i == 0:
+            hier_switch.check_path(model, output_dist_options)
         kt = ret.values()
         if args.replicate:
             assert kt.abs().sum() > 0, "replica lookup returned only zeros"
@@ -327,6 +348,7 @@ def run(args):
     dict_ = model.state_dict()
     model.load_state_dict(dict_)
     dist.barrier()
+    hier_switch.release()
     dist.destroy_process_group()
 
 

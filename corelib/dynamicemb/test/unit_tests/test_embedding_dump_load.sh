@@ -10,6 +10,16 @@ INCLUDE_OPTIM=("True" "False")
 SCORE_STRATEGY=("timestamp" "lfu" "step")
 INCLUDE_COUNTER=("True" "False")
 
+# Admit the randomly generated keys on their first visit so the pooled
+# checkpoint contains trained weights and row-wise Adagrad state.
+for mode in dump load; do
+  torchrun --nnodes 1 --nproc_per_node 2 ./test/unit_tests/test_embedding_dump_load.py \
+    --pooled --mode "${mode}" --optimizer-type rowwise_adagrad --score-strategy lfu \
+    --optim True --counter False --save-path debug_weight_pooled \
+    --num-embedding-collections 1 --num-embeddings 262144,262144 \
+    --multi-hot-sizes 3,5 --embedding-dim 16 --batch-size 64
+done
+
 for num_gpus in ${NUM_GPUS[@]}; do
   for optimizer_type in ${OPTIMIZER_TYPE[@]}; do  
     for include_optim in ${INCLUDE_OPTIM[@]}; do
