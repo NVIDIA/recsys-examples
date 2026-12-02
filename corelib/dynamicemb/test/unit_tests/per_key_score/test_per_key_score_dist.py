@@ -42,9 +42,9 @@ Run with ``torchrun --nproc_per_node 2``. Three parts:
    are not in the tables' order, a dump and a load, evaluation without scores,
    a negative score under WARNING and ERROR, and HybridStorage refused.
 
-3. ``check_pooled_scores`` -- the same through ``EmbeddingBagCollection``, whose
-   lookup is not prefetched, so the scores reach the tables through ``forward``
-   alone.
+3. ``check_pooled_scores`` -- the same through ``EmbeddingBagCollection``, both
+   through ``forward`` and through ``ShardedDynamicEmbeddingBagCollection.prefetch``
+   on a dedicated prefetch stream.
 """
 
 import os
@@ -620,6 +620,68 @@ def _train_pooled(model, batch_seed: int, device: torch.device) -> None:
     torch.cuda.synchronize()
 
 
+def _train_pooled_prefetched(
+    model,
+    batch_seed: int,
+    device: torch.device,
+    prefetch_stream: torch.cuda.Stream,
+) -> torch.Tensor:
+    values, lengths, scores = _batch(dist.get_rank(), batch_seed, FEATURE_NAMES)
+    features = ScoredKeyedJaggedTensor(
+        keys=FEATURE_NAMES,
+        values=values.to(device),
+        lengths=lengths.to(device),
+        scores=scores.to(device),
+    )
+    sharded_ebc = model.module
+    default_stream = torch.cuda.current_stream(device)
+    demb_modules = get_dynamic_emb_module(model)
+    records = []
+    originals = []
+    for mod in demb_modules:
+        orig = mod.prefetch
+
+        def _make_spy(orig_fn):
+            def _spy(*args, **kwargs):
+                records.append(
+                    (
+                        kwargs.get("forward_stream"),
+                        kwargs.get("frequency_counters"),
+                        kwargs.get("scores"),
+                    )
+                )
+                return orig_fn(*args, **kwargs)
+
+            return _spy
+
+        originals.append((mod, orig))
+        mod.prefetch = _make_spy(orig)
+    try:
+        ctx = sharded_ebc.create_context()
+        dist_input = sharded_ebc.input_dist(ctx, features).wait().wait()
+        with torch.cuda.stream(prefetch_stream):
+            prefetch_stream.wait_stream(default_stream)
+            sharded_ebc.prefetch(
+                dist_input=dist_input,
+                forward_stream=default_stream,
+                ctx=ctx,
+            )
+        default_stream.wait_stream(prefetch_stream)
+        out = sharded_ebc.compute_and_output_dist(ctx, dist_input).wait().values()
+        out.sum().backward()
+        torch.cuda.synchronize()
+    finally:
+        for mod, orig in originals:
+            mod.prefetch = orig
+
+    assert len(records) == len(demb_modules)
+    for fwd_stream, freq_counters, key_scores in records:
+        assert fwd_stream is default_stream
+        assert freq_counters is None
+        assert key_scores is not None
+    return out.detach()
+
+
 def check_pooled_scores() -> None:
     device = torch.device(f"cuda:{torch.cuda.current_device()}")
     world_size = dist.get_world_size()
@@ -659,6 +721,15 @@ def check_pooled_scores() -> None:
         model(plain)
     model.train()
     assert _table_scores(model, TABLE_NAMES) == expected
+
+    # Prefetch on a dedicated stream must forward per-key scores to EBC tables.
+    prefetched = _build_ebc(device, output_dist_options)
+    prefetch_stream = torch.cuda.Stream(device=device)
+    expected_pf = [{} for _ in TABLE_NAMES]
+    for seed in (1, 2):
+        _train_pooled_prefetched(prefetched, seed, device, prefetch_stream)
+        expected_pf = _expected_after(seed, FEATURE_NAMES, expected_pf, world_size)
+        assert _table_scores(prefetched, TABLE_NAMES) == expected_pf
 
 
 if __name__ == "__main__":
