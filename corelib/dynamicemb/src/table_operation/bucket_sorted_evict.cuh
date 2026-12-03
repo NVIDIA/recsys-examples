@@ -47,8 +47,9 @@ All rights reserved. # SPDX-License-Identifier: Apache-2.0
 //      overflow, the outputs) is done by place_key, one lane for each key.
 //
 // A key that needs a victim is one of the keys of its bucket, so the list has an
-// entry for it, and there is no scan to fall back to (see SortedRankedEvictor
-// for what a victim that changed, or none, means).
+// entry for it, unless the bucket had fewer evictable slots when it was ranked
+// than it has keys: then, or when the victim of its entry changed, the key scans
+// the bucket (see SortedRankedEvictor).
 //
 // Why a warp: a thread that probes for its key alone reads the bucket's 64
 // digest vectors one after the other, and the threads of a warp, with keys of
