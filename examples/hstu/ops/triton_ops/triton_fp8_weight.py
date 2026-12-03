@@ -71,9 +71,15 @@ def _quantize_fp8_weight(
 def triton_quantize_fp8_weight(
     weight: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize nonempty BF16 CUDA [K, N] to contiguous E4M3 [N, K] and [N, 1] scales."""
-    if weight.dim() != 2 or weight.dtype != torch.bfloat16 or not weight.is_cuda:
-        raise ValueError("FP8 weight quantization requires a BF16 CUDA matrix")
+    """Quantize 16-bit floating-point CUDA weights [K, N] to contiguous E4M3 [N, K]."""
+    if (
+        weight.dim() != 2
+        or weight.dtype not in (torch.bfloat16, torch.float16)
+        or not weight.is_cuda
+    ):
+        raise ValueError(
+            "FP8 weight quantization requires a 16-bit floating-point CUDA matrix"
+        )
     k, n = weight.shape
     quantized = weight.new_empty((n, k), dtype=_FP8_DTYPE)
     scale = weight.new_empty((n, 1), dtype=torch.float32)

@@ -144,10 +144,10 @@ class InferenceHSTUConfig:
         ):
             raise ValueError("HSTU FP8 projections require CUDA compute capability 9.x")
         if (fp8_projections or self.attention_quant_mode != -1) and (
-            self.backbone != "hstu" or not self.bf16 or self.export_mode
+            self.backbone != "hstu" or not (self.bf16 or self.fp16) or self.export_mode
         ):
             raise ValueError(
-                "HSTU FP8 requires the BF16 HSTU backbone in PyTorch inference"
+                "HSTU FP8 requires a 16-bit HSTU backbone in PyTorch inference"
             )
         if self.transformer_fp8_linear and self.backbone != "transformer":
             raise ValueError("transformer_fp8_linear requires the transformer backbone")

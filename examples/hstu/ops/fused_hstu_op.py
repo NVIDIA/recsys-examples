@@ -1157,8 +1157,11 @@ def fused_hstu_op(
                         "FP8 projection requires K and N to be positive multiples of 16, "
                         f"got K={k}, N={n}"
                     )
-        if input.dtype != torch.bfloat16 or input.device.type != "cuda":
-            raise ValueError("Quantized HSTU requires CUDA and BF16 base dtype")
+        if (
+            input.dtype not in (torch.bfloat16, torch.float16)
+            or input.device.type != "cuda"
+        ):
+            raise ValueError("Quantized HSTU requires CUDA and a 16-bit base dtype")
         if torch.cuda.get_device_capability(input.device)[0] != 9:
             raise ValueError("FP8 HSTU requires Hopper")
     if attention_quant_mode != -1 and (
