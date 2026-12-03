@@ -102,6 +102,12 @@ def create_hstu_config(
             mixed_precision_args.down_projection_precision,
         )
     )
+    if dtype == torch.float16 and (
+        attention_quant_mode != -1
+        or up_projection_precision == "fp8"
+        or down_projection_precision == "fp8"
+    ):
+        raise ValueError("The HSTU training scripts require BF16 when FP8 is enabled")
     return get_hstu_config(
         hidden_size=network_args.hidden_size,
         kv_channels=network_args.kv_channels,
