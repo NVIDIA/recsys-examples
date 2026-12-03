@@ -240,9 +240,7 @@ class PagedHSTUInferLayer(torch.nn.Module):
                 self._linear_proj.weight.T,
                 residual,
             )
-        elif residual is None:
-            output_data = self._linear_proj(input_data)
-        elif not self._export_mode and num_tokens >= 2048:  # fusion impl
+        elif residual is not None and not self._export_mode and num_tokens >= 2048:
             output_data, _ = self.addmm_silu_impl(
                 x=input_data,
                 w=self._linear_proj_weight,  # transposed
@@ -251,7 +249,8 @@ class PagedHSTUInferLayer(torch.nn.Module):
             )
         else:  # non fusion impl
             output_data = self._linear_proj(input_data)
-            torch.add(output_data, residual, out=output_data)
+            if residual is not None:
+                torch.add(output_data, residual, out=output_data)
 
             # output_data = torch.addmm(residual, input_data, self._linear_proj_weight)
 
