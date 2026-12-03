@@ -82,6 +82,128 @@ struct EvalAndCount {
   }
 };
 
+template <typename Bucket, typename KeyType>
+__forceinline__ __device__ bool
+overflow_find(Bucket &ovf_bucket, KeyType key, int64_t output_offset,
+              typename Bucket::Iterator start_iter,
+              typename Bucket::Iterator *iter_out);
+
+// The slot a lookup is told a key is in (or not in) by a probe done elsewhere
+// (a warp probing for all its keys at once): the lookup does not probe again.
+constexpr int kNotProbed = -2; // probe here
+constexpr int kAbsent = -1;    // probed: not in the bucket
+                               // >= 0: probed: in this slot of the bucket
+
+// Looks up the key i: in its bucket, then in the table's overflow area; for a
+// policy that keeps scores, a key found has its score updated under the slot's
+// lock (and is reported not found if the lock is not obtained). Writes the key's
+// entries of the three outputs.
+template <typename Table, int ProbingGroupSize, ScorePolicyType PolicyType,
+          bool EnableOverflow>
+__device__ __forceinline__ void lookup_one(
+    int64_t i, Table &table, int64_t const *__restrict__ table_bucket_offsets,
+    typename Table::KeyType const *__restrict__ input_keys,
+    int64_t const *__restrict__ table_ids, bool *__restrict__ founds,
+    IndexType *__restrict__ indices, ScoreType *__restrict__ score_input,
+    int64_t *__restrict__ score_output, Table &ovf_table,
+    int64_t const *__restrict__ ovf_output_offsets,
+    int probed_slot = kNotProbed) {
+
+  using KeyType = typename Table::KeyType;
+  using Bucket = typename Table::BucketType;
+  using Iter = typename Bucket::Iterator;
+
+  KeyType key = input_keys[i];
+  ScoreType score = ScorePolicy<PolicyType>::get(score_input, i);
+
+  int64_t hashcode = 0;
+  int64_t bucket_id = 0;
+  int64_t bkt_begin = 0;
+  int64_t table_cap = 0;
+  int64_t t_id = 0;
+  if (Bucket::is_valid(key)) {
+    hashcode = Table::hash(key);
+    t_id = table_ids[i];
+    table.home_bucket(table_bucket_offsets, t_id, hashcode, &bucket_id,
+                      &bkt_begin, &table_cap);
+  }
+  if (table_cap == 0) {
+    score_output[i] = static_cast<int64_t>(score);
+    founds[i] = false;
+    indices[i] = -1;
+    return;
+  }
+  Bucket bucket = table[bucket_id];
+  Iter iter = Iter(hashcode % table.bucket_capacity());
+  bool found;
+  if (probed_slot == kNotProbed) {
+    int64_t step = 0;
+    auto probe_res = bucket.probe<ProbingGroupSize>(key, iter, step);
+    found = probe_res == Bucket::ProbeResult::Existed;
+  } else {
+    found = probed_slot >= 0;
+    if (found)
+      iter = probed_slot;
+  }
+  IndexType index = -1;
+  if (found) {
+    if constexpr (PolicyType == ScorePolicyType::Const) {
+      // Return the reduction score (frequency for LruLfu; word 0 otherwise),
+      // not word 0 which for LruLfu is the timestamp.
+      score = *bucket.reduction_score(iter);
+    } else {
+      KeyType expected_key = key;
+      if (bucket.try_lock(iter, expected_key)) {
+        // For LruLfu, update() writes both words (timestamp + frequency) and
+        // returns the frequency.
+        score = ScorePolicy<PolicyType>::update(bucket.scores(iter), score);
+        bucket.unlock(iter, key);
+      } else {
+        found = false;
+        score = ScoreType();
+      }
+    }
+
+    if (found) {
+      index = (bucket_id - bkt_begin) * bucket.capacity() + iter;
+    }
+  }
+
+  if constexpr (EnableOverflow) {
+    if (!found && Bucket::is_valid(key)) {
+      Bucket ovf_bucket = ovf_table[t_id];
+      Iter ovf_iter = Iter(hashcode % ovf_bucket.capacity());
+      Iter ovf_out_iter;
+      bool ovf_found = overflow_find(ovf_bucket, key, ovf_output_offsets[t_id],
+                                     ovf_iter, &ovf_out_iter);
+      if (ovf_found) {
+        found = true;
+        index = ovf_out_iter;
+        Iter local = ovf_out_iter - ovf_output_offsets[t_id];
+        if constexpr (PolicyType == ScorePolicyType::Const) {
+          // Reduction score (frequency for LruLfu), not word 0 (timestamp).
+          score = *ovf_bucket.reduction_score(local);
+        } else {
+          // Maintain the overflow entry's score on access (stamp timestamp /
+          // accumulate frequency), mirroring the main-table found path; for
+          // LruLfu update() writes both words. Lock the slot for a consistent
+          // write; skip if the entry moved out concurrently.
+          KeyType expected_key = key;
+          if (ovf_bucket.try_lock(local, expected_key)) {
+            score = ScorePolicy<PolicyType>::update(ovf_bucket.scores(local),
+                                                    score);
+            ovf_bucket.unlock(local, key);
+          }
+        }
+      }
+    }
+  }
+
+  score_output[i] = static_cast<int64_t>(score);
+  founds[i] = found;
+  indices[i] = index;
+}
+
 template <typename Table, int ProbingGroupSize, ScorePolicyType PolicyType,
           bool EnableOverflow = false>
 __global__ void table_lookup_kernel(
@@ -91,97 +213,12 @@ __global__ void table_lookup_kernel(
     IndexType *__restrict__ indices, ScoreType *__restrict__ score_input,
     int64_t *__restrict__ score_output, Table ovf_table,
     int64_t const *__restrict__ ovf_output_offsets) {
-
-  using KeyType = typename Table::KeyType;
-  using Bucket = typename Table::BucketType;
-  using Iter = typename Bucket::Iterator;
-
   auto tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
 
   for (int64_t i = tid; i < batch; i += gridDim.x * blockDim.x) {
-
-    KeyType key = input_keys[i];
-    ScoreType score = ScorePolicy<PolicyType>::get(score_input, i);
-
-    int64_t hashcode = 0;
-    int64_t bucket_id = 0;
-    int64_t bkt_begin = 0;
-    int64_t table_cap = 0;
-    int64_t t_id = 0;
-    if (Bucket::is_valid(key)) {
-      hashcode = Table::hash(key);
-      t_id = table_ids[i];
-      table.home_bucket(table_bucket_offsets, t_id, hashcode, &bucket_id,
-                        &bkt_begin, &table_cap);
-    }
-    if (table_cap == 0) {
-      score_output[i] = static_cast<int64_t>(score);
-      founds[i] = false;
-      indices[i] = -1;
-      continue;
-    }
-    Bucket bucket = table[bucket_id];
-    Iter iter = Iter(hashcode % table.bucket_capacity());
-    int64_t step = 0;
-    auto probe_res = bucket.probe<ProbingGroupSize>(key, iter, step);
-    bool found = probe_res == Bucket::ProbeResult::Existed;
-    IndexType index = -1;
-    if (found) {
-      if constexpr (PolicyType == ScorePolicyType::Const) {
-        // Return the reduction score (frequency for LruLfu; word 0 otherwise),
-        // not word 0 which for LruLfu is the timestamp.
-        score = *bucket.reduction_score(iter);
-      } else {
-        KeyType expected_key = key;
-        if (bucket.try_lock(iter, expected_key)) {
-          // For LruLfu, update() writes both words (timestamp + frequency) and
-          // returns the frequency.
-          score = ScorePolicy<PolicyType>::update(bucket.scores(iter), score);
-          bucket.unlock(iter, key);
-        } else {
-          found = false;
-          score = ScoreType();
-        }
-      }
-
-      if (found) {
-        index = (bucket_id - bkt_begin) * bucket.capacity() + iter;
-      }
-    }
-
-    if constexpr (EnableOverflow) {
-      if (!found && Bucket::is_valid(key)) {
-        Bucket ovf_bucket = ovf_table[t_id];
-        Iter ovf_iter = Iter(hashcode % ovf_bucket.capacity());
-        Iter ovf_out_iter;
-        bool ovf_found = overflow_find(
-            ovf_bucket, key, ovf_output_offsets[t_id], ovf_iter, &ovf_out_iter);
-        if (ovf_found) {
-          found = true;
-          index = ovf_out_iter;
-          Iter local = ovf_out_iter - ovf_output_offsets[t_id];
-          if constexpr (PolicyType == ScorePolicyType::Const) {
-            // Reduction score (frequency for LruLfu), not word 0 (timestamp).
-            score = *ovf_bucket.reduction_score(local);
-          } else {
-            // Maintain the overflow entry's score on access (stamp timestamp /
-            // accumulate frequency), mirroring the main-table found path; for
-            // LruLfu update() writes both words. Lock the slot for a consistent
-            // write; skip if the entry moved out concurrently.
-            KeyType expected_key = key;
-            if (ovf_bucket.try_lock(local, expected_key)) {
-              score = ScorePolicy<PolicyType>::update(ovf_bucket.scores(local),
-                                                      score);
-              ovf_bucket.unlock(local, key);
-            }
-          }
-        }
-      }
-    }
-
-    score_output[i] = static_cast<int64_t>(score);
-    founds[i] = found;
-    indices[i] = index;
+    lookup_one<Table, ProbingGroupSize, PolicyType, EnableOverflow>(
+        i, table, table_bucket_offsets, input_keys, table_ids, founds, indices,
+        score_input, score_output, ovf_table, ovf_output_offsets);
   }
 }
 
@@ -276,10 +313,10 @@ insert(Bucket &bucket, KeyType key, ScoreType score,
        InsertResult result_in, typename Bucket::Iterator *iter_out,
        InsertResult *result_out, KeyType *evict_key_out,
        ScoreType *evict_score_out, int32_t *__restrict__ counter,
-       int64_t counter_offset, uint64_t cur_ts = 0) {
+       int64_t counter_offset, uint64_t cur_ts = 0,
+       Evictor evictor = Evictor{}) {
   auto iter = iter_in;
   auto result = result_in;
-  Evictor evictor;
   while (result == InsertResult::Init) {
     KeyType evict_key;
     ScoreType evict_score = Policy::score_for_compare(score);
@@ -512,6 +549,226 @@ __global__ void table_insert_collect_kernel(
       counter, /*cur_ts=*/0, evicted_keys, evicted_table_ids, evicted_counter);
 }
 
+// What placing one key left behind: its outputs and, when it pushed a key out
+// or found no place, the record of that key.
+template <typename Table> struct PlacedKey {
+  using KeyType = typename Table::KeyType;
+  InsertResult result; // after the overflow fallback, if the call has one
+  IndexType index;     // table-local slot (the overflow index for an overflow
+                       // slot), -1 if the key was not placed
+  ScoreType score;     // the key's score after the policy's update
+  KeyType *key_slot;   // the key's slot, locked until table_unlock_kernel
+  bool evicted;        // result is Evict or Busy: the next three are recorded
+  KeyType evict_key;
+  ScoreType evict_score;
+  IndexType evict_index; // the victim's slot, or -(i + 1) for Busy
+};
+
+// What a probe of the key's bucket found, when it was done by other means than
+// insert_probe (a warp probing for all its keys at once): what insert_probe
+// would have returned, and the slot it stopped at.
+template <typename Bucket> struct ProbeOutcome {
+  InsertResult result;
+  typename Bucket::Iterator iter;
+};
+
+// Places the key i: finds it, or a free slot, or evicts a victim in its bucket
+// (chosen by `evictor`), or falls back to the table's overflow area. This is
+// the part of insert_and_evict_body that does not depend on how the keys are
+// distributed over the threads of the launch. `probed`, if given, is the result
+// of the probe of the key's bucket, which is then not done again.
+template <typename Table, typename KernelTraits, typename Evictor>
+__device__ __forceinline__ PlacedKey<Table> place_key(
+    int64_t i, Table &table, int64_t const *__restrict__ table_bucket_offsets,
+    int *__restrict__ bucket_sizes,
+    typename Table::KeyType const *__restrict__ input_keys,
+    int64_t const *__restrict__ table_ids, ScoreType *__restrict__ score_input,
+    int32_t *__restrict__ counter, Table &ovf_table,
+    int *__restrict__ ovf_bucket_sizes, int32_t *__restrict__ ovf_counter,
+    int64_t const *__restrict__ ovf_output_offsets, uint64_t cur_ts,
+    ScoreType *sm_scores, const Evictor &evictor,
+    const ProbeOutcome<typename Table::BucketType> *probed = nullptr) {
+
+  using KeyType = typename Table::KeyType;
+  using Bucket = typename Table::BucketType;
+  using Iter = typename Bucket::Iterator;
+
+  static constexpr int BufferDim = KernelTraits::NumScorePerThread;
+  static constexpr int ProbingGroupSize = KernelTraits::ProbingGroupSize;
+  static constexpr int ReductionGroupSize = KernelTraits::ReductionGroupSize;
+  static constexpr ScorePolicyType PolicyType = KernelTraits::PolicyType;
+  static constexpr bool UseOverflow = KernelTraits::EnableOverflow;
+
+  using Policy = ScorePolicy<PolicyType>;
+
+  KeyType key = input_keys[i];
+  ScoreType score = Policy::get(score_input, i);
+
+  int64_t hashcode = 0;
+  int64_t bucket_id = 0;
+  int64_t bkt_begin = 0;
+  int64_t table_cap = 0;
+  int64_t t_id = 0;
+  if (Bucket::is_valid(key)) {
+    hashcode = Table::hash(key);
+    t_id = table_ids[i];
+    table.home_bucket(table_bucket_offsets, t_id, hashcode, &bucket_id,
+                      &bkt_begin, &table_cap);
+  }
+  InsertResult result = InsertResult::Illegal;
+  Bucket bucket = table[bucket_id];
+  Iter iter = Iter();
+  KeyType evict_key = KeyType();
+  ScoreType evict_score = ScoreType();
+
+  if (table_cap > 0) {
+    iter = Iter(hashcode % table.bucket_capacity());
+    if (probed) {
+      result = probed->result;
+      iter = probed->iter;
+    } else {
+      insert_probe<ProbingGroupSize>(bucket, key, bucket_sizes, bucket_id, iter,
+                                     &iter, &result);
+    }
+
+    {
+      // Match update_counter_with_layout_kernel's global main-table index.
+      int64_t counter_offset = bucket_id * bucket.capacity();
+      insert<ReductionGroupSize, BufferDim, Policy, Evictor>(
+          bucket, key, score, bucket_sizes, bucket_id, iter, sm_scores, result,
+          &iter, &result, &evict_key, &evict_score, counter, counter_offset,
+          cur_ts, evictor);
+    }
+  }
+
+  IndexType index = -1;
+  KeyType *table_key_slot = nullptr;
+  if (isInsertSuccess(result)) {
+    // For LruLfu, update() writes both words (timestamp + frequency).
+    score = Policy::update(bucket.scores(iter), score);
+    index = (bucket_id - bkt_begin) * bucket.capacity() + iter;
+    table_key_slot = bucket.keys(iter);
+  }
+
+  // Overflow fallback for Busy results
+  KeyType final_evict_key = evict_key;
+  IndexType final_evict_index = -static_cast<IndexType>(i + 1);
+  InsertResult final_result = result;
+
+  if constexpr (UseOverflow) {
+    if (result == InsertResult::Busy && Bucket::is_valid(key)) {
+      Bucket ovf_bucket = ovf_table[t_id];
+      int64_t ovf_bucket_capacity = ovf_bucket.capacity();
+      Iter ovf_iter = Iter(hashcode % ovf_bucket_capacity);
+      InsertResult ovf_result = InsertResult::Init;
+      KeyType ovf_evict_key = KeyType();
+      int32_t *ovf_counter_table = ovf_counter + t_id * ovf_bucket_capacity;
+      overflow_insert_and_evict(ovf_bucket, key, ovf_bucket_sizes, t_id,
+                                ovf_counter_table, ovf_output_offsets[t_id],
+                                ovf_iter, &ovf_iter, &ovf_result,
+                                &ovf_evict_key);
+
+      if (isInsertSuccess(ovf_result)) {
+        index = ovf_iter;
+        final_result = ovf_result;
+        table_key_slot = nullptr;
+        Iter local = ovf_iter - ovf_output_offsets[t_id];
+        if (ovf_result == InsertResult::Insert ||
+            ovf_result == InsertResult::Evict) {
+          // Newly occupied overflow slot (locked until table_unlock_kernel):
+          // clear the whole score block so LruLfu frequency restarts at 0,
+          // then write the score words via the policy.
+          for (int64_t s = 0; s < ovf_bucket.num_scores(); ++s)
+            *ovf_bucket.scores(local, s) = ScoreType();
+          score = Policy::update(ovf_bucket.scores(local), score);
+          table_key_slot = ovf_bucket.keys(local);
+          if (ovf_result == InsertResult::Evict) {
+            final_evict_key = ovf_evict_key;
+            final_evict_index = ovf_iter;
+          }
+        } else if (ovf_result == InsertResult::Assign) {
+          // Existing overflow key re-inserted: update its score under lock
+          // (accumulate for LruLfu). It is not locked by the find, so guard.
+          KeyType expected_key = key;
+          if (ovf_bucket.try_lock(local, expected_key)) {
+            score = Policy::update(ovf_bucket.scores(local), score);
+            ovf_bucket.unlock(local, key);
+          }
+        }
+      }
+    }
+
+    if (result == InsertResult::Evict) {
+      final_evict_index = (bucket_id - bkt_begin) * bucket.capacity() + iter;
+    }
+  }
+
+  PlacedKey<Table> placed;
+  placed.result = UseOverflow ? final_result : result;
+  placed.index = index;
+  placed.score = score;
+  placed.key_slot = table_key_slot;
+  placed.evicted = placed.result == InsertResult::Evict ||
+                   placed.result == InsertResult::Busy;
+  placed.evict_key = UseOverflow ? final_evict_key : evict_key;
+  placed.evict_score = evict_score;
+  if constexpr (UseOverflow) {
+    placed.evict_index = final_evict_index;
+  } else {
+    placed.evict_index =
+        (result == InsertResult::Evict)
+            ? (bucket_id - bkt_begin) * bucket.capacity() + iter
+            : -static_cast<IndexType>(i + 1);
+  }
+  return placed;
+}
+
+// Writes what placing the key i left in the per-key outputs.
+template <typename Table, typename KernelTraits>
+__device__ __forceinline__ void store_placed(
+    int64_t i, const PlacedKey<Table> &placed,
+    InsertResult *__restrict__ insert_results, IndexType *__restrict__ indices,
+    int64_t *__restrict__ score_output,
+    typename Table::KeyType **__restrict__ table_key_slots, int64_t *refused) {
+  if constexpr (KernelTraits::ReportRefused) {
+    // Busy: neither the key's bucket nor (with overflow) its table's overflow
+    // area had a slot to give it. It goes out among the evicted ones with a
+    // negative index. A plain store: every refusing thread writes the same 1,
+    // and the flag may sit in pinned host memory, where an atomic would not be
+    // one on every platform.
+    if (placed.result == InsertResult::Busy) {
+      *refused = 1;
+    }
+  }
+  if constexpr (KernelTraits::OutputScore) {
+    // Null-safe so the LruLfu evict cubin can fix OutputScore=true and decide
+    // at runtime (score_output may be null). For AoT, OutputScore=true always
+    // pairs with a non-null score_output, so the check is free there.
+    if (score_output != nullptr)
+      score_output[i] = static_cast<int64_t>(placed.score);
+  }
+  table_key_slots[i] = placed.key_slot;
+  indices[i] = placed.index;
+  if (insert_results) {
+    insert_results[i] = placed.result;
+  }
+}
+
+// Writes the record of the key pushed out by placing a key, at `out_id` of the
+// compacted eviction outputs.
+template <typename Table>
+__device__ __forceinline__ void store_evicted(
+    int64_t out_id, const PlacedKey<Table> &placed, int64_t table_id,
+    typename Table::KeyType *__restrict__ evicted_keys,
+    int64_t *__restrict__ evicted_scores,
+    IndexType *__restrict__ evicted_indices,
+    int64_t *__restrict__ evicted_table_ids) {
+  evicted_keys[out_id] = placed.evict_key;
+  evicted_scores[out_id] = static_cast<int64_t>(placed.evict_score);
+  evicted_indices[out_id] = placed.evict_index;
+  evicted_table_ids[out_id] = table_id;
+}
+
 template <typename Table, typename KernelTraits, typename Evictor>
 __device__ __forceinline__ void insert_and_evict_body(
     Table table, int64_t const *__restrict__ table_bucket_offsets,
@@ -529,146 +786,34 @@ __device__ __forceinline__ void insert_and_evict_body(
     Table ovf_table, int *__restrict__ ovf_bucket_sizes,
     int32_t *__restrict__ ovf_counter,
     int64_t const *__restrict__ ovf_output_offsets, uint64_t cur_ts,
-    int64_t *refused = nullptr) {
-
-  using KeyType = typename Table::KeyType;
-  using Bucket = typename Table::BucketType;
-  using Iter = typename Bucket::Iterator;
+    int64_t *refused = nullptr, Evictor evictor = Evictor{},
+    const uint64_t *__restrict__ order = nullptr, int index_bits = 0) {
 
   static constexpr int BlockSize = KernelTraits::ThreadBlockDim;
   static constexpr int BufferDim = KernelTraits::NumScorePerThread;
-
-  static constexpr int ProbingGroupSize = KernelTraits::ProbingGroupSize;
-  static constexpr int ReductionGroupSize = KernelTraits::ReductionGroupSize;
-  static constexpr ScorePolicyType PolicyType = KernelTraits::PolicyType;
-  static constexpr bool OutputScore = KernelTraits::OutputScore;
-  static constexpr bool UseOverflow = KernelTraits::EnableOverflow;
-
-  using Policy = ScorePolicy<PolicyType>;
 
   auto tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
 
   __shared__ ScoreType sm_scores[BlockSize * BufferDim];
 
-  for (int64_t i = tid; i < batch; i += gridDim.x * blockDim.x) {
-
-    KeyType key = input_keys[i];
-    ScoreType score = Policy::get(score_input, i);
-
-    int64_t hashcode = 0;
-    int64_t bucket_id = 0;
-    int64_t bkt_begin = 0;
-    int64_t table_cap = 0;
-    int64_t t_id = 0;
-    if (Bucket::is_valid(key)) {
-      hashcode = Table::hash(key);
-      t_id = table_ids[i];
-      table.home_bucket(table_bucket_offsets, t_id, hashcode, &bucket_id,
-                        &bkt_begin, &table_cap);
-    }
-    InsertResult result = InsertResult::Illegal;
-    Bucket bucket = table[bucket_id];
-    Iter iter = Iter();
-    KeyType evict_key = KeyType();
-    ScoreType evict_score = ScoreType();
-
-    if (table_cap > 0) {
-      iter = Iter(hashcode % table.bucket_capacity());
-      insert_probe<ProbingGroupSize>(bucket, key, bucket_sizes, bucket_id, iter,
-                                     &iter, &result);
-
-      {
-        // Match update_counter_with_layout_kernel's global main-table index.
-        int64_t counter_offset = bucket_id * bucket.capacity();
-        insert<ReductionGroupSize, BufferDim, Policy, Evictor>(
-            bucket, key, score, bucket_sizes, bucket_id, iter, sm_scores,
-            result, &iter, &result, &evict_key, &evict_score, counter,
-            counter_offset, cur_ts);
-      }
-    }
-
-    IndexType index = -1;
-    KeyType *table_key_slot = nullptr;
-    if (isInsertSuccess(result)) {
-      // For LruLfu, update() writes both words (timestamp + frequency).
-      score = Policy::update(bucket.scores(iter), score);
-      index = (bucket_id - bkt_begin) * bucket.capacity() + iter;
-      table_key_slot = bucket.keys(iter);
-    }
-
-    // Overflow fallback for Busy results
-    KeyType final_evict_key = evict_key;
-    ScoreType final_evict_score = evict_score;
-    IndexType final_evict_index = -static_cast<IndexType>(i + 1);
-    InsertResult final_result = result;
-
-    if constexpr (UseOverflow) {
-      if (result == InsertResult::Busy && Bucket::is_valid(key)) {
-        Bucket ovf_bucket = ovf_table[t_id];
-        int64_t ovf_bucket_capacity = ovf_bucket.capacity();
-        Iter ovf_iter = Iter(hashcode % ovf_bucket_capacity);
-        InsertResult ovf_result = InsertResult::Init;
-        KeyType ovf_evict_key = KeyType();
-        int32_t *ovf_counter_table = ovf_counter + t_id * ovf_bucket_capacity;
-        overflow_insert_and_evict(ovf_bucket, key, ovf_bucket_sizes, t_id,
-                                  ovf_counter_table, ovf_output_offsets[t_id],
-                                  ovf_iter, &ovf_iter, &ovf_result,
-                                  &ovf_evict_key);
-
-        if (isInsertSuccess(ovf_result)) {
-          index = ovf_iter;
-          final_result = ovf_result;
-          table_key_slot = nullptr;
-          Iter local = ovf_iter - ovf_output_offsets[t_id];
-          if (ovf_result == InsertResult::Insert ||
-              ovf_result == InsertResult::Evict) {
-            // Newly occupied overflow slot (locked until table_unlock_kernel):
-            // clear the whole score block so LruLfu frequency restarts at 0,
-            // then write the score words via the policy.
-            for (int64_t s = 0; s < ovf_bucket.num_scores(); ++s)
-              *ovf_bucket.scores(local, s) = ScoreType();
-            score = Policy::update(ovf_bucket.scores(local), score);
-            table_key_slot = ovf_bucket.keys(local);
-            if (ovf_result == InsertResult::Evict) {
-              final_evict_key = ovf_evict_key;
-              final_evict_index = ovf_iter;
-            }
-          } else if (ovf_result == InsertResult::Assign) {
-            // Existing overflow key re-inserted: update its score under lock
-            // (accumulate for LruLfu). It is not locked by the find, so guard.
-            KeyType expected_key = key;
-            if (ovf_bucket.try_lock(local, expected_key)) {
-              score = Policy::update(ovf_bucket.scores(local), score);
-              ovf_bucket.unlock(local, key);
-            }
-          }
-        }
-      }
-
-      if (result == InsertResult::Evict) {
-        final_evict_index = (bucket_id - bkt_begin) * bucket.capacity() + iter;
-      }
-    }
+  for (int64_t position = tid; position < batch;
+       position += gridDim.x * blockDim.x) {
+    // The keys are taken in the batch order, or in `order` when there is one: a
+    // word per position whose low index_bits bits are the key's index.
+    const int64_t i =
+        order ? static_cast<int64_t>(order[position] &
+                                     ((uint64_t{1} << index_bits) - 1))
+              : position;
+    const PlacedKey<Table> placed = place_key<Table, KernelTraits, Evictor>(
+        i, table, table_bucket_offsets, bucket_sizes, input_keys, table_ids,
+        score_input, counter, ovf_table, ovf_bucket_sizes, ovf_counter,
+        ovf_output_offsets, cur_ts, sm_scores, evictor);
 
     // Eviction compaction -- all threads participate in ballot
     {
       auto g = cg::tiled_partition<KernelTraits::CompactTileSize>(
           cg::this_thread_block());
-
-      InsertResult cmp_result = UseOverflow ? final_result : result;
-      bool evicted = (cmp_result == InsertResult::Evict ||
-                      cmp_result == InsertResult::Busy);
-      if constexpr (KernelTraits::ReportRefused) {
-        // Busy: neither the key's bucket nor (with overflow) its table's
-        // overflow area had a slot to give it. It goes out among the evicted
-        // ones with a negative index. A plain store: every refusing thread
-        // writes the same 1, and the flag may sit in pinned host memory, where
-        // an atomic would not be one on every platform.
-        if (cmp_result == InsertResult::Busy) {
-          *refused = 1;
-        }
-      }
-      uint32_t vote = g.ballot(evicted);
+      uint32_t vote = g.ballot(placed.evicted);
       int group_cnt = __popc(vote);
       CounterType group_offset = 0;
       if (g.thread_rank() == 0) {
@@ -678,36 +823,15 @@ __device__ __forceinline__ void insert_and_evict_body(
       group_offset = g.shfl(group_offset, 0);
       int previous_cnt = group_cnt - __popc(vote >> g.thread_rank());
       int64_t out_id = group_offset + previous_cnt;
-      if (evicted) {
-        if constexpr (UseOverflow) {
-          evicted_keys[out_id] = final_evict_key;
-          evicted_scores[out_id] = static_cast<int64_t>(final_evict_score);
-          evicted_indices[out_id] = final_evict_index;
-        } else {
-          evicted_keys[out_id] = evict_key;
-          evicted_scores[out_id] = static_cast<int64_t>(evict_score);
-          IndexType evict_idx =
-              (result == InsertResult::Evict)
-                  ? (bucket_id - bkt_begin) * bucket.capacity() + iter
-                  : -static_cast<IndexType>(i + 1);
-          evicted_indices[out_id] = evict_idx;
-        }
-        evicted_table_ids[out_id] = table_ids[i];
+      if (placed.evicted) {
+        store_evicted<Table>(out_id, placed, table_ids[i], evicted_keys,
+                             evicted_scores, evicted_indices,
+                             evicted_table_ids);
       }
     }
 
-    if constexpr (OutputScore) {
-      // Null-safe so the LruLfu evict cubin can fix OutputScore=true and decide
-      // at runtime (score_output may be null). For AoT, OutputScore=true always
-      // pairs with a non-null score_output, so the check is free there.
-      if (score_output != nullptr)
-        score_output[i] = static_cast<int64_t>(score);
-    }
-    table_key_slots[i] = table_key_slot;
-    indices[i] = index;
-    if (insert_results) {
-      insert_results[i] = UseOverflow ? final_result : result;
-    }
+    store_placed<Table, KernelTraits>(i, placed, insert_results, indices,
+                                      score_output, table_key_slots, refused);
   }
 }
 
@@ -715,7 +839,8 @@ __device__ __forceinline__ void insert_and_evict_body(
 // (DefaultEvictor). Unchanged ABI for all existing instantiations. The LruLfu
 // evict cubin provides its own __global__ that calls insert_and_evict_body with
 // RankedEvictor<Comparator> (see evict_lrulfu.cu).
-template <typename Table, typename KernelTraits>
+template <typename Table, typename KernelTraits,
+          typename Evictor = DefaultEvictor>
 __global__ void table_insert_and_evict_kernel(
     Table table, int64_t const *__restrict__ table_bucket_offsets,
     int *__restrict__ bucket_sizes, int64_t batch,
@@ -731,13 +856,15 @@ __global__ void table_insert_and_evict_kernel(
     int64_t *__restrict__ evicted_table_ids, int32_t *__restrict__ counter,
     Table ovf_table, int *__restrict__ ovf_bucket_sizes,
     int32_t *__restrict__ ovf_counter,
-    int64_t const *__restrict__ ovf_output_offsets, int64_t *refused) {
-  insert_and_evict_body<Table, KernelTraits, DefaultEvictor>(
+    int64_t const *__restrict__ ovf_output_offsets, int64_t *refused,
+    Evictor evictor = Evictor{}, const uint64_t *__restrict__ order = nullptr,
+    int index_bits = 0) {
+  insert_and_evict_body<Table, KernelTraits, Evictor>(
       table, table_bucket_offsets, bucket_sizes, batch, input_keys, table_ids,
       insert_results, indices, score_input, score_output, table_key_slots,
       evicted_counter, evicted_keys, evicted_scores, evicted_indices,
       evicted_table_ids, counter, ovf_table, ovf_bucket_sizes, ovf_counter,
-      ovf_output_offsets, /*cur_ts=*/0, refused);
+      ovf_output_offsets, /*cur_ts=*/0, refused, evictor, order, index_bits);
 }
 
 template <typename Table>

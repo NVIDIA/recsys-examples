@@ -1340,8 +1340,26 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             )
 
         if not self._prefetch_states:
+            # A forward that prefetches for itself has the output of a sequence
+            # lookup filled, for the keys the cache already has, by the prefetch.
+            sequence_output = None
+            if (
+                not layout.is_pooling
+                and self.output_alloc is None
+                and isinstance(self._cache, DynamicEmbCache)
+                and self.output_dtype == self._cache._state.buffers.dtype
+            ):
+                sequence_output = torch.empty(
+                    *layout.sequence_shape(),
+                    dtype=self.output_dtype,
+                    device=indices.device,
+                )
             self.prefetch(
-                indices, offsets, frequency_counters=frequency_counters, scores=scores
+                indices,
+                offsets,
+                frequency_counters=frequency_counters,
+                scores=scores,
+                sequence_output=sequence_output,
             )
         prefetch_state = self._prefetch_states.popleft()
         prefetch_state.record_stream(torch.cuda.current_stream())
@@ -1427,6 +1445,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         batch_size_per_feature_per_rank: Optional[List[List[int]]] = None,
         frequency_counters: Optional[Tensor] = None,
         scores: Optional[Tensor] = None,
+        sequence_output: Optional[Tensor] = None,
     ) -> None:
         self._check_scores(scores, indices)
         if not self.training:
@@ -1474,6 +1493,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                 external_storage=self._external_storage,
                 scores=scores,
                 table_gate=self._table_gate,
+                sequence_output=sequence_output,
             )
         )
         self._update_score()

@@ -16,8 +16,13 @@ All rights reserved. # SPDX-License-Identifier: Apache-2.0
 ******************************************************************************/
 
 #include "jit/jit_link.h"
+#include "bucket_sorted_evict.cuh"
 #include "kernels.cuh"
+#include "ranked_victims.cuh"
 #include "table.cuh"
+#include <cstdlib>
+#include <string>
+#include <thrust/iterator/counting_iterator.h>
 #include <type_traits>
 
 namespace dyn_emb {
@@ -79,7 +84,10 @@ void launch_table_insert_and_evict_kernel(
     Table ovf_table = Table(), int *ovf_bucket_sizes_ptr = nullptr,
     int32_t *ovf_counter_ptr = nullptr,
     int64_t *ovf_output_offsets_ptr = nullptr, int64_t score_fn_key = 0,
-    int64_t *refused_ptr = nullptr) {
+    int64_t *refused_ptr = nullptr,
+    // How the caller wants the victims taken (see below): 1 sorted by bucket, 0
+    // as every key scans its bucket, -1 not said.
+    int sorted_insert = -1) {
   constexpr int BLOCK_SIZE = 256;
 
   if constexpr (PolicyTypeV == ScorePolicyType::LruLfu) {
@@ -126,15 +134,118 @@ void launch_table_insert_and_evict_kernel(
     using KernelTraits =
         InsertKernelTraits<BLOCK_SIZE, 1, 1, CompactTileSize, 8, PolicyTypeV,
                            OutputScoreV, EnableOverflowV, ReportRefusedV>;
-    table_insert_and_evict_kernel<Table, KernelTraits>
-        <<<(num_total + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
-            table, table_bucket_offsets_ptr, bucket_sizes_ptr, num_total,
-            keys_ptr, table_ids_ptr, insert_results_ptr, indices_ptr,
-            score_input_ptr, score_output_ptr, table_key_slots_ptr,
-            evict_counter_ptr, evicted_keys_ptr, evicted_scores_ptr,
-            evicted_indices_ptr, evicted_table_ids_ptr, counter_ptr, ovf_table,
-            ovf_bucket_sizes_ptr, ovf_counter_ptr, ovf_output_offsets_ptr,
-            refused_ptr);
+    const int grid = (num_total + BLOCK_SIZE - 1) / BLOCK_SIZE;
+    // The caller knows how full the cache is. A cache that is nearly full
+    // evicts for most keys, and the batch sorted by bucket with its victims
+    // ranked and a warp for each chunk of keys (bucket_sorted_evict.cuh) takes
+    // them in the least time; a cache with room is best left to the plain probe,
+    // which stops at the first free slot, and the sort and the ranking would
+    // cost more than they save. Not said (-1): the ranked path when the batch
+    // is big against the cache, else the plain one.
+    // DYNAMICEMB_CACHE_EVICT_IMPL = scan | ranked | sorted_thread | sorted
+    // overrides all of it, for comparisons: to be removed.
+    const char *impl_env = std::getenv("DYNAMICEMB_CACHE_EVICT_IMPL");
+    const std::string impl =
+        (impl_env && *impl_env) ? impl_env
+                 : (sorted_insert == 1 ? "sorted"
+                                       : (sorted_insert == 0 ? "scan" : "ranked"));
+    const bool big_batch = ranked_victims::use_ranked_victims(
+        num_total, table.num_buckets_, table.bucket_capacity_,
+        table.num_scores_, counter_ptr != nullptr);
+    const bool sorted_impl = impl == "sorted" || impl == "sorted_thread";
+    bucket_sorted_evict::SortedBatch batch;
+    if (sorted_impl && num_total > 0 &&
+        ranked_victims::can_rank_victims(table.bucket_capacity_,
+                                         table.num_scores_,
+                                         counter_ptr != nullptr) &&
+        bucket_sorted_evict::sort_batch_by_bucket(
+            table, table_bucket_offsets_ptr, keys_ptr, table_ids_ptr,
+            num_total, /*chunks=*/impl != "sorted_thread", stream, batch)) {
+      // The batch is sorted by bucket: rank each bucket's victims for as many
+      // keys as it has, and let the inserts take them. "sorted" gives a warp
+      // each chunk of up to 32 keys of a bucket, "sorted_thread" a thread each
+      // key.
+      const auto device = at::TensorOptions().device(at::kCUDA);
+      const int64_t buckets = table.num_buckets_;
+      auto tickets = at::zeros({buckets}, device.dtype(at::kLong));
+      auto victim_slots = at::empty({num_total}, device.dtype(at::kInt));
+      auto victim_scores = at::empty({num_total}, device.dtype(at::kLong));
+      auto *scores_ptr = reinterpret_cast<ScoreType *>(victim_scores.data_ptr());
+      const uint64_t *sorted_ptr = batch.words();
+      bucket_sorted_evict::rank_group_victims<Table>
+          <<<batch.max_groups, bucket_sorted_evict::kThreads, 0, stream>>>(
+              table, counter_ptr, sorted_ptr, batch.index_bits, num_total,
+              batch.group_starts.data_ptr<int>(), batch.num_groups.data_ptr<int>(),
+              victim_slots.data_ptr<int>(), scores_ptr);
+      const ranked_victims::SortedRankedEvictor evictor{
+          batch.bucket_start.data_ptr<int>(), batch.bucket_keys.data_ptr<int>(),
+          reinterpret_cast<unsigned long long *>(tickets.data_ptr()),
+          victim_slots.data_ptr<int>(), scores_ptr};
+      if (impl != "sorted_thread") {
+        const int64_t warps_per_block = BLOCK_SIZE / 32;
+        bucket_sorted_evict::warp_insert_and_evict<Table, KernelTraits>
+            <<<(batch.max_chunks + warps_per_block - 1) / warps_per_block,
+               BLOCK_SIZE, 0, stream>>>(
+                table, table_bucket_offsets_ptr, bucket_sizes_ptr, keys_ptr,
+                table_ids_ptr, insert_results_ptr, indices_ptr,
+                score_input_ptr, score_output_ptr, table_key_slots_ptr,
+                evict_counter_ptr, evicted_keys_ptr, evicted_scores_ptr,
+                evicted_indices_ptr, evicted_table_ids_ptr, counter_ptr,
+                ovf_table, ovf_bucket_sizes_ptr, ovf_counter_ptr,
+                ovf_output_offsets_ptr, refused_ptr, evictor, sorted_ptr,
+                batch.index_bits, batch.chunk_starts.data_ptr<int>(),
+                batch.num_chunks.data_ptr<int>());
+      } else {
+        table_insert_and_evict_kernel<Table, KernelTraits,
+                                      ranked_victims::SortedRankedEvictor>
+            <<<grid, BLOCK_SIZE, 0, stream>>>(
+                table, table_bucket_offsets_ptr, bucket_sizes_ptr, num_total,
+                keys_ptr, table_ids_ptr, insert_results_ptr, indices_ptr,
+                score_input_ptr, score_output_ptr, table_key_slots_ptr,
+                evict_counter_ptr, evicted_keys_ptr, evicted_scores_ptr,
+                evicted_indices_ptr, evicted_table_ids_ptr, counter_ptr,
+                ovf_table, ovf_bucket_sizes_ptr, ovf_counter_ptr,
+                ovf_output_offsets_ptr, refused_ptr, evictor, sorted_ptr,
+                batch.index_bits);
+      }
+    } else if (big_batch && impl != "scan") {
+      // A batch that gives each bucket several inserts: rank every bucket's
+      // victims once, and let the inserts take them in order.
+      const auto device = at::TensorOptions().device(at::kCUDA);
+      const int64_t buckets = table.num_buckets_;
+      const int64_t listed = buckets * ranked_victims::kRankedPerBucket;
+      auto tickets = at::empty({buckets}, device.dtype(at::kLong));
+      auto slots = at::empty({listed}, device.dtype(at::kInt));
+      auto scores = at::empty({listed}, device.dtype(at::kLong));
+      const ranked_victims::Ranking ranking{
+          reinterpret_cast<unsigned long long *>(tickets.data_ptr()),
+          slots.data_ptr<int>(),
+          reinterpret_cast<ScoreType *>(scores.data_ptr())};
+      ranked_victims::rank_bucket_victims<Table>
+          <<<buckets, ranked_victims::kThreads, 0, stream>>>(
+              table, counter_ptr, ranking);
+      table_insert_and_evict_kernel<Table, KernelTraits,
+                                    ranked_victims::RankedBucketEvictor>
+          <<<grid, BLOCK_SIZE, 0, stream>>>(
+              table, table_bucket_offsets_ptr, bucket_sizes_ptr, num_total,
+              keys_ptr, table_ids_ptr, insert_results_ptr, indices_ptr,
+              score_input_ptr, score_output_ptr, table_key_slots_ptr,
+              evict_counter_ptr, evicted_keys_ptr, evicted_scores_ptr,
+              evicted_indices_ptr, evicted_table_ids_ptr, counter_ptr,
+              ovf_table, ovf_bucket_sizes_ptr, ovf_counter_ptr,
+              ovf_output_offsets_ptr, refused_ptr,
+              ranked_victims::RankedBucketEvictor{ranking});
+    } else {
+      table_insert_and_evict_kernel<Table, KernelTraits>
+          <<<grid, BLOCK_SIZE, 0, stream>>>(
+              table, table_bucket_offsets_ptr, bucket_sizes_ptr, num_total,
+              keys_ptr, table_ids_ptr, insert_results_ptr, indices_ptr,
+              score_input_ptr, score_output_ptr, table_key_slots_ptr,
+              evict_counter_ptr, evicted_keys_ptr, evicted_scores_ptr,
+              evicted_indices_ptr, evicted_table_ids_ptr, counter_ptr,
+              ovf_table, ovf_bucket_sizes_ptr, ovf_counter_ptr,
+              ovf_output_offsets_ptr, refused_ptr);
+    }
   }
 
   table_unlock_kernel<Table>
@@ -267,7 +378,8 @@ static void table_insert_and_evict_with_counter_and_overflow_single_score(
     at::Tensor ovf_storage, int64_t ovf_bucket_capacity,
     at::Tensor ovf_bucket_sizes, at::Tensor ovf_counter,
     at::Tensor ovf_output_offsets, int64_t num_scores, int64_t score_fn_key,
-    std::optional<at::Tensor> refused, int64_t const *global_caps_ptr) {
+    std::optional<at::Tensor> refused, int64_t const *global_caps_ptr,
+    int sorted_insert) {
 
   auto key_type = get_data_type(keys);
   // The flag sits in pinned host memory, which unified addressing maps at its
@@ -355,7 +467,7 @@ static void table_insert_and_evict_with_counter_and_overflow_single_score(
                 evict_counter_, evicted_keys_, evicted_scores_ptr,
                 evicted_indices_, evicted_table_ids_ptr, counter_ptr, stream,
                 ovf_table, ovf_bucket_sizes_, ovf_counter_ptr,
-                ovf_output_offsets_ptr, score_fn_key, refused_ptr);
+                ovf_output_offsets_ptr, score_fn_key, refused_ptr, sorted_insert);
           } else {
             launch_table_insert_and_evict_kernel<Table, PolicyTypeV, false, 32,
                                                  true, ReportRefusedV>(
@@ -365,7 +477,7 @@ static void table_insert_and_evict_with_counter_and_overflow_single_score(
                 evicted_keys_, evicted_scores_ptr, evicted_indices_,
                 evicted_table_ids_ptr, counter_ptr, stream, ovf_table,
                 ovf_bucket_sizes_, ovf_counter_ptr, ovf_output_offsets_ptr,
-                score_fn_key, refused_ptr);
+                score_fn_key, refused_ptr, sorted_insert);
           }
         } else {
           if (output_score) {
@@ -377,7 +489,7 @@ static void table_insert_and_evict_with_counter_and_overflow_single_score(
                 evict_counter_, evicted_keys_, evicted_scores_ptr,
                 evicted_indices_, evicted_table_ids_ptr, counter_ptr, stream,
                 ovf_table, ovf_bucket_sizes_, ovf_counter_ptr,
-                ovf_output_offsets_ptr, score_fn_key, refused_ptr);
+                ovf_output_offsets_ptr, score_fn_key, refused_ptr, sorted_insert);
           } else {
             launch_table_insert_and_evict_kernel<Table, PolicyTypeV, false, 1,
                                                  true, ReportRefusedV>(
@@ -387,7 +499,7 @@ static void table_insert_and_evict_with_counter_and_overflow_single_score(
                 evicted_keys_, evicted_scores_ptr, evicted_indices_,
                 evicted_table_ids_ptr, counter_ptr, stream, ovf_table,
                 ovf_bucket_sizes_, ovf_counter_ptr, ovf_output_offsets_ptr,
-                score_fn_key, refused_ptr);
+                score_fn_key, refused_ptr, sorted_insert);
           }
         }
       });
@@ -419,7 +531,8 @@ table_insert_and_evict(at::Tensor table_storage,
                        std::optional<at::Tensor> ovf_output_offsets,
                        int64_t num_scores, int64_t score_fn_key,
                        std::optional<at::Tensor> refused,
-                       std::optional<at::Tensor> table_global_capacities) {
+                       std::optional<at::Tensor> table_global_capacities,
+                       std::optional<bool> sorted_insert) {
 
   bool use_overflow = ovf_storage.has_value() && ovf_storage.value().defined();
   TORCH_CHECK(!refused.has_value() || use_overflow,
@@ -475,7 +588,8 @@ table_insert_and_evict(at::Tensor table_storage,
         evicted_scores, evicted_table_ids, counter.value(), ovf_storage.value(),
         ovf_bucket_capacity, ovf_bucket_sizes.value(), ovf_counter.value(),
         ovf_output_offsets.value(), num_scores, score_fn_key, refused,
-        global_caps_ptr);
+        global_caps_ptr,
+        sorted_insert.has_value() ? (*sorted_insert ? 1 : 0) : -1);
   } else {
     table_insert_and_evict_single_score(
         table_storage, table_bucket_offsets, bucket_capacity, bucket_sizes,

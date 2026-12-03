@@ -13,7 +13,12 @@ from typing import Sequence
 
 import pytest
 import torch
-from dynamicemb.state.mixed_dim_buffers import MixedDimBuffers, PaddedBuffer
+from dynamicemb.state.mixed_dim_buffers import (
+    MixedDimBuffers,
+    PaddedBuffer,
+    can_exchange_rows,
+    exchange_rows,
+)
 from dynamicemb.types import CopyMode
 from dynamicemb_extensions import PaddedBufferView
 
@@ -323,3 +328,82 @@ def test_padded_buffer_finds_the_parts_of_a_row():
 def test_padded_buffer_rejects_values_of_the_wrong_width():
     with pytest.raises(ValueError):
         PaddedBuffer(torch.zeros(3, 10, device="cuda"), _padded_view([4, 8], 12))
+
+
+@pytest.mark.parametrize(
+    "emb_dims, value_dims",
+    [
+        ((4, 8), (12, 8)),  # rows that fit the registers of a warp
+        ((4, 520), (12, 520)),  # a row too wide for them: copied one by one
+        ((3, 8), (5, 8)),  # not a multiple of 4: copied element by element
+    ],
+)
+def test_exchange_rows_reads_into_the_cache_and_writes_back_in_one_kernel(
+    emb_dims, value_dims
+):
+    storage = make("host", (200, 300), emb_dims, value_dims)
+    cache = make("fixed", (60, 70), emb_dims, value_dims)
+    assert can_exchange_rows(storage, cache)
+    assert not can_exchange_rows(
+        storage, make("fixed", (60, 70), (4, 8), (8 + value_dims[0], 8))
+    )
+    for t in range(2):
+        storage.store(
+            t,
+            idx(range(storage.num_rows(t))),
+            torch.randn(storage.num_rows(t), value_dims[t], device="cuda"),
+        )
+    before = [
+        storage.load(t, idx(range(storage.num_rows(t)))).clone() for t in range(2)
+    ]
+
+    # 20 rows to read (some skipped with -1) from the first 100 rows of storage, into
+    # distinct slots of the cache, and 20 rows to write back to the rows from 100 on
+    # (some skipped), so no row is both read and written.
+    gen = torch.Generator().manual_seed(0)
+    read_tids = (torch.rand(20, generator=gen) < 0.5).long().cuda()
+    read_rows = torch.randperm(100, generator=gen)[:20].cuda()
+    read_rows[::7] = -1
+    cache_slots = torch.randperm(60, generator=gen)[:20].cuda()
+    write_tids = (torch.rand(20, generator=gen) < 0.5).long().cuda()
+    write_rows = (100 + torch.randperm(100, generator=gen)[:20]).cuda()
+    write_rows[3::5] = -1
+    padded = torch.randn(20, storage.max_value_dim, device="cuda")
+    exchange_rows(
+        storage,
+        cache,
+        read_rows,
+        read_tids,
+        cache_slots,
+        write_rows,
+        write_tids,
+        padded,
+    )
+    torch.cuda.synchronize()
+
+    expect_storage = [b.clone() for b in before]
+    for i in range(20):
+        t = int(write_tids[i])
+        r = int(write_rows[i])
+        if r < 0:
+            continue
+        e = emb_dims[t]
+        row = padded[i]
+        expect_storage[t][r] = torch.cat(
+            [
+                row[:e],
+                row[storage.max_emb_dim : storage.max_emb_dim + value_dims[t] - e],
+            ]
+        )
+    for t in range(2):
+        torch.testing.assert_close(
+            storage.load(t, idx(range(storage.num_rows(t)))), expect_storage[t]
+        )
+    for i in range(20):
+        t = int(read_tids[i])
+        r = int(read_rows[i])
+        if r < 0:
+            continue
+        torch.testing.assert_close(
+            cache.load(t, idx([int(cache_slots[i])]))[0], before[t][r]
+        )
