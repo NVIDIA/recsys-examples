@@ -5,7 +5,13 @@
 
 An insert whose batch is large against the cache ranks the victims of each bucket
 once (src/table_operation/ranked_victims.cuh) instead of letting every key scan
-the bucket for its own. It has to evict what the scan would: the k keys that find
+the bucket for its own. There are three implementations of it, and every test
+here runs on each of them (DYNAMICEMB_CACHE_EVICT_IMPL): ``ranked`` ranks the
+buckets of the cache itself, ``sorted`` sorts the batch by bucket, ranks the
+victims for as many keys as a bucket has, and gives a warp to each chunk of keys,
+and ``sorted_thread`` the same with a thread for each key. Left to the table, the
+choice follows how full the cache is, so a test that does not name one runs
+whichever that picks. It has to evict what the scan would: the k keys that find
 a bucket full take the k oldest keys the bucket held when the insert started
 (ties go either way, and the scores of keys inserted by one launch tie), and no
 key may be refused. Which victims a bucket has to give are checked against the
@@ -36,6 +42,13 @@ BUCKET = 1024  # slots of a cache bucket
 # reach more than one way.
 FILL_CHUNKS = [256, 16]
 BATCH = 4096  # keys of the insert under test: where the ranked path starts
+
+
+@pytest.fixture(params=["ranked", "sorted", "sorted_thread"], autouse=True)
+def evict_impl(request, monkeypatch):
+    """Every test runs on each implementation of the ranked eviction."""
+    monkeypatch.setenv("DYNAMICEMB_CACHE_EVICT_IMPL", request.param)
+    return request.param
 
 
 def make_cache(buckets):
@@ -140,12 +153,18 @@ def test_batch_of_resident_and_new_keys_into_full_cache(buckets):
 
     generator = torch.Generator(device=device).manual_seed(0)
     resident = old[held_before]
-    resident = resident[torch.randperm(resident.numel(), device=device, generator=generator)[:BATCH // 2]]
+    resident = resident[
+        torch.randperm(resident.numel(), device=device, generator=generator)[
+            : BATCH // 2
+        ]
+    ]
     new = torch.arange(10**7, 10**7 + BATCH // 2, dtype=torch.int64, device=device)
     batch = torch.cat([resident, new])
     batch = batch[torch.randperm(batch.numel(), device=device, generator=generator)]
 
-    _, num_evicted, evicted_keys, _, _, _ = cache.insert_and_evict(batch, torch.zeros_like(batch))
+    _, num_evicted, evicted_keys, _, _, _ = cache.insert_and_evict(
+        batch, torch.zeros_like(batch)
+    )
     num_evicted = int(num_evicted)
     evicted_keys = evicted_keys[:num_evicted]
     torch.cuda.synchronize()
@@ -160,7 +179,9 @@ def test_batch_of_resident_and_new_keys_into_full_cache(buckets):
     known = torch.cat([old, new])
     held_after, _ = residents(cache, known)
     assert int(held_after.sum()) == buckets * BUCKET
-    left = known[~held_after & torch.cat([held_before, torch.zeros_like(new, dtype=torch.bool)])]
+    left = known[
+        ~held_after & torch.cat([held_before, torch.zeros_like(new, dtype=torch.bool)])
+    ]
     assert bool(torch.isin(left, evicted_keys).all())
     assert left.numel() <= num_evicted
 
@@ -182,8 +203,14 @@ def test_batch_of_resident_and_new_keys_into_half_full_cache(buckets):
     assert bool(held_before.all())  # no bucket is full yet
 
     generator = torch.Generator(device=device).manual_seed(1)
-    resident = old[torch.randperm(old.numel(), device=device, generator=generator)[: old.numel() // 4]]
-    new = torch.arange(10**7, 10**7 + buckets * BUCKET // 4, dtype=torch.int64, device=device)
+    resident = old[
+        torch.randperm(old.numel(), device=device, generator=generator)[
+            : old.numel() // 4
+        ]
+    ]
+    new = torch.arange(
+        10**7, 10**7 + buckets * BUCKET // 4, dtype=torch.int64, device=device
+    )
     batch = torch.cat([resident, new])
     batch = batch[torch.randperm(batch.numel(), device=device, generator=generator)]
 
