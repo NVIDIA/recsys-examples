@@ -32,7 +32,7 @@ from commons.ops.triton_ops.common import (
     triton_autotune,
 )
 
-from .triton_layer_norm import _check_rowwise_fp8_outputs, _store_rowwise_fp8
+from .triton_layer_norm import _store_rowwise_fp8
 
 
 @triton.jit
@@ -385,7 +385,10 @@ def triton_layer_norm_mul_dropout_fwd(
 ) -> Tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, int, int, int
 ]:  # y, mean, rstd, BLOCK_D, num_warps, seed
-    """Normalize, gate and drop out rows, optionally writing row-wise FP8."""
+    """Normalize, gate and drop out rows, optionally writing row-wise FP8.
+
+    Pass both buffers from `allocate_fp8_activation(x)` to enable FP8 output.
+    """
     assert x.dim() == 2
     x = switch_to_contiguous_if_needed(x)
     N, D = x.shape
@@ -394,10 +397,8 @@ def triton_layer_norm_mul_dropout_fwd(
     assert weight.numel() == D
     assert bias.numel() == D
     U_IS_3D = u.dim() == 3
-    if fp8_output is not None or fp8_scale is not None:
-        if concat_ux:
-            raise ValueError("Row-wise FP8 output requires concat_ux=False")
-        _check_rowwise_fp8_outputs(x, fp8_output, fp8_scale)
+    if concat_ux and (fp8_output is not None or fp8_scale is not None):
+        raise ValueError("Row-wise FP8 output requires concat_ux=False")
     if concat_ux:
         y = torch.empty((N, 3 * D), dtype=x.dtype, device=x.device)
     else:
