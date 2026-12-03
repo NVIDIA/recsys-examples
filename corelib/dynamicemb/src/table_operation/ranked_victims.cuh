@@ -429,11 +429,13 @@ struct BlockRankedEvictor {
 
 // For the ranking of a batch sorted by bucket (bucket_sorted_evict.cuh): the
 // list of a bucket has one entry per key the batch has for it (at most the
-// bucket's slots), so it cannot run out of victims the keys need; there is no
-// scan to fall back to. A key takes the next victim that is still what was
-// ranked (the ranking is a snapshot, and a victim that changed is skipped); no
-// victim left means the bucket has nothing to evict for it (every slot pinned,
-// say): Busy, the same as for the scan.
+// bucket's slots). A key takes the next victim that is still what was ranked (the
+// ranking is a snapshot, and a victim that changed is skipped). When the list has
+// none left for it -- it ranked fewer evictable slots than the bucket has keys,
+// and a pin that a backward on another stream released since may have freed a
+// slot it does not list -- the key scans the bucket, as for the other evictors.
+// Only a bucket that has nothing to evict for it, now, is Busy (every slot
+// pinned, say), the same as for the scan.
 struct SortedRankedEvictor {
   const int *bucket_start;    // [buckets]: where the bucket's list starts
   const int *bucket_keys;     // [buckets]: how many keys the batch has for it
@@ -444,9 +446,9 @@ struct SortedRankedEvictor {
   template <int ReductionGroupSize, int BufferDim, typename Bucket>
   __forceinline__ __device__ bool
   operator()(Bucket &bucket, typename Bucket::Iterator &iter,
-             typename Bucket::KeyType &key, ScoreType &score, ScoreType *,
-             const int32_t *__restrict__, int64_t counter_offset,
-             uint64_t) const {
+             typename Bucket::KeyType &key, ScoreType &score,
+             ScoreType *scratch, const int32_t *__restrict__ pins,
+             int64_t counter_offset, uint64_t cur_ts) const {
     const int64_t bucket_id = counter_offset / kBucketSlots;
     const int keys = bucket_keys[bucket_id];
     const int listed = keys < kBucketSlots ? keys : kBucketSlots;
@@ -455,10 +457,12 @@ struct SortedRankedEvictor {
     for (;;) {
       const auto rank = ::atomicAdd(tickets + bucket_id, 1ULL);
       if (rank >= listed || list.scores[rank] == kNoVictim)
-        return false;
+        break;
       if (take_listed_victim(bucket, list, listed, rank, iter, key, score))
         return true;
     }
+    return DefaultEvictor{}.template operator()<ReductionGroupSize, BufferDim>(
+        bucket, iter, key, score, scratch, pins, counter_offset, cur_ts);
   }
 };
 
