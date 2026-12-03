@@ -14,9 +14,9 @@
 # limitations under the License.
 
 from collections import OrderedDict
-from typing import Literal, Optional, Union
+from typing import Literal, Optional
 
-import hstu
+import hstu  # noqa: F401 – registers torch.ops.fbgemm.*
 import hstu.hstu_ops_gpu  # noqa: F401 – registers fake impls for torch.export
 import nvtx
 import torch
@@ -62,7 +62,7 @@ def _import_sm100_hstu_ops():
 
 
 def _blackwell_num_contexts_or_none(
-    num_contexts: Optional[Union[int, torch.Tensor]],
+    num_contexts: Optional[int | torch.Tensor],
 ) -> None:
     if num_contexts is None:
         return None
@@ -113,7 +113,7 @@ class FusedHSTULayerFunction(torch.autograd.Function):
         # attn related
         attn_backend: KernelBackend = KernelBackend.CUTLASS,
         num_targets: Optional[torch.Tensor] = None,
-        num_contextuals: Union[int, Optional[torch.Tensor]] = None,
+        num_contextuals: int | Optional[torch.Tensor] = None,
         target_group_size: int = 1,
         alpha: float = 1.0,
         causal: bool = True,
@@ -255,9 +255,9 @@ class FusedHSTULayerFunction(torch.autograd.Function):
                 )
             saved_tensor_map.update(
                 {
-                    "linear_uvqk_input": None
-                    if recompute_input_layernorm
-                    else normed_input,
+                    "linear_uvqk_input": normed_input
+                    if not recompute_input_layernorm
+                    else None,
                     "linear_uvqk_weight": linear_weight,
                     "silu_input": linear_uvqk,
                 }
@@ -1112,7 +1112,7 @@ def fused_hstu_op(
     # attn related
     attn_backend: KernelBackend = KernelBackend.CUTLASS,
     num_targets: Optional[torch.Tensor] = None,
-    num_contextuals: Union[int, Optional[torch.Tensor]] = None,
+    num_contextuals: int | Optional[torch.Tensor] = None,
     target_group_size: int = 1,
     alpha: float = 1.0,
     causal: bool = True,
