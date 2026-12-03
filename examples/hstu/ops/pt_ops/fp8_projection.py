@@ -41,7 +41,7 @@ def rowwise_fp8_projection(
             f"got K={k}, N={n}"
         )
     if x.size(0) == 0:
-        return x.new_empty((0, w.size(1)))
+        return x.new_empty((0, n))
 
     if quantized_input is None:
         quantized_input = _quantize_fp8_per_row(x)
@@ -49,15 +49,25 @@ def rowwise_fp8_projection(
     w_fp8, w_scale = triton_quantize_fp8_weight(w)
     bias = y.contiguous() if y is not None and y.ndim == 1 else None
     residual = y if y is not None and y.ndim == 2 else None
-    rowwise = F.ScalingType.RowWise
-    gemm_args = (x_fp8, w_fp8.t(), x_scale, rowwise, w_scale.t(), rowwise)
+    # [M, K] @ [K, N] -> [M, N], with M packed tokens, K input features,
+    # and N output features.
+    gemm_args = (
+        x_fp8,
+        w_fp8.t(),
+        x_scale,
+        F.ScalingType.RowWise,
+        w_scale.t(),
+        F.ScalingType.RowWise,
+    )
     if residual is not None:
+        # Use F.scaled_addmm directly once the minimum supported PyTorch
+        # version provides it.
         scaled_addmm = getattr(F, "scaled_addmm", None)
         if (
             scaled_addmm is not None
-            and residual.shape == (x.size(0), w.size(1))
+            and residual.shape == (x.size(0), n)
             and residual.dtype == x.dtype
-            and residual.stride() == (w.size(1), 1)
+            and residual.stride() == (n, 1)
             and residual.data_ptr() % 16 == 0
             and not residual.is_neg()
         ):
