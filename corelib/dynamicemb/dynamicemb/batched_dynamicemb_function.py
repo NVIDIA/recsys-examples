@@ -727,16 +727,26 @@ def _prefetch_inclusive_cache_path(
                 padded_view,
                 emb_dtype,
             ).values
-        if num_st > 0:
-            with torch.cuda.nvtx.range("op:storage_insert"):
-                _insert_into_storage(
-                    storage,
-                    external_storage,
-                    st_keys,
-                    st_tids,
-                    _select(values, into_storage, num_st == values.size(0)),
-                    st_score_input,
-                )
+
+        def insert_new_into_storage() -> None:
+            if num_st > 0:
+                with torch.cuda.nvtx.range("op:storage_insert"):
+                    _insert_into_storage(
+                        storage,
+                        external_storage,
+                        st_keys,
+                        st_tids,
+                        _select(values, into_storage, num_st == values.size(0)),
+                        st_score_input,
+                    )
+
+        # The staged route has read its rows from storage already, so the new keys
+        # go in now. The fused exchange reads them later, from the rows found
+        # above, and storage may evict a key to make room for a new one and give
+        # the new key its row: its keys go in after the exchange (or before the
+        # error, below).
+        if not fused:
+            insert_new_into_storage()
 
         # 7. Bring the keys into the cache, ranked by timestamp only. The insert
         # also flags the keys it could not place, in pinned host memory that the
@@ -754,6 +764,8 @@ def _prefetch_inclusive_cache_path(
                 cache_keys, cache_tids, None, report_refused=True
             )
         if num_refused > 0:
+            if fused:
+                insert_new_into_storage()  # storage keeps them, as when staged
             # Every key of a batch must be in the cache when its forward reads
             # it. A refused key (its bucket and its table's overflow area held
             # only keys the insert may not evict: pinned by batches in flight, or
@@ -811,6 +823,7 @@ def _prefetch_inclusive_cache_path(
                 evicted_values[:num_evicted],
                 sequence=sequence_args,
             )
+            insert_new_into_storage()
             staged = ~in_storage
             with torch.cuda.nvtx.range("op:store_to_flat"):
                 state.buffers.store_from_padded(
