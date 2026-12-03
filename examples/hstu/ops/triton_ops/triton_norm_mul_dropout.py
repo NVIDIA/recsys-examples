@@ -15,12 +15,12 @@
 #!/usr/bin/env python3
 
 
-from typing import List, Optional, Tuple
+from typing import Optional
 
 import torch
 
 # torch 26.04 circular-import workaround for wrap_triton — do not remove
-import torch._inductor.dependencies  # noqa: F401
+import torch._inductor.dependencies
 
 # @manual=//triton:triton
 import triton
@@ -199,7 +199,7 @@ def _ln_mul_dropout_bwd_dx_du(
     DW = DW + pid * D + cols
     DB = DB + pid * D + cols
 
-    for idx in range(0, rows_per_tile):
+    for idx in range(rows_per_tile):
         # Load data to SRAM
         x = tl.load(X + cols, mask=mask, other=0).to(tl.float32)
         if CONCAT_UX:
@@ -327,7 +327,7 @@ def _ln_mul_dropout_bwd_dx_du(
         row += tile_num
 
 
-def _get_bwd_dwdb_configs() -> List[triton.Config]:
+def _get_bwd_dwdb_configs() -> list[triton.Config]:
     configs = []
     for BLOCK_N in [32, 64, 128, 256]:
         for num_warps in [8, 16] + ([] if torch.ops.hip else [32]):
@@ -387,7 +387,7 @@ def triton_layer_norm_mul_dropout_fwd(
     *,
     fp8_output: Optional[torch.Tensor] = None,
     fp8_scale: Optional[torch.Tensor] = None,
-) -> Tuple[
+) -> tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, int, int, int
 ]:  # y, mean, rstd, BLOCK_D, num_warps, seed
     """Normalize, gate and drop out rows, optionally writing row-wise FP8.
@@ -473,7 +473,7 @@ def triton_layer_norm_mul_dropout_bwd(
     compute_y: bool = False,
     wait_event: Optional[torch.cuda.Event] = None,
     du: Optional[torch.Tensor] = None,
-) -> Tuple[
+) -> tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]
 ]:  # type: ignore
     y = None
@@ -597,7 +597,7 @@ class LayerNormMulDropoutFunction(torch.autograd.Function):
     # pyre-ignore[14]
     def backward(
         ctx, dy: torch.Tensor
-    ) -> Tuple[
+    ) -> tuple[
         torch.Tensor,
         torch.Tensor,
         torch.Tensor,
@@ -883,7 +883,7 @@ def triton_group_norm_mul_dropout_fwd(
     num_heads: int = 1,
     linear_dim: int = -1,
     seed: Optional[int] = None,
-) -> Tuple[
+) -> tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, int, int, int, int
 ]:  # y, mean, rstd, BLOCK_D, BLOCK_H, num_warps, seed
     assert x.dim() == 2
@@ -962,7 +962,7 @@ def triton_group_norm_mul_dropout_bwd(
     num_heads: int = 1,
     linear_dim: int = -1,
     compute_y: bool = False,
-) -> Tuple[
+) -> tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]
 ]:  # type: ignore
     y = None
@@ -992,7 +992,7 @@ def triton_group_norm_mul_dropout_bwd(
         GROUP_N = 96 * 8
     else:
         GROUP_N = 64 * 8
-    GROUP_N = N if GROUP_N > N else GROUP_N
+    GROUP_N = min(GROUP_N, N)
     _dweight = torch.zeros((GROUP_N, num_heads), dtype=torch.float32, device=x.device)
     _dbias = torch.zeros((GROUP_N, num_heads), dtype=torch.float32, device=x.device)
     dweight = torch.empty((num_heads,), dtype=weight.dtype, device=x.device)
@@ -1126,7 +1126,7 @@ class GroupNormMulDropoutFunction(torch.autograd.Function):
     # pyre-ignore[14]
     def backward(
         ctx, dy: torch.Tensor
-    ) -> Tuple[
+    ) -> tuple[
         torch.Tensor,
         torch.Tensor,
         torch.Tensor,
