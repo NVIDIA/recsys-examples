@@ -32,7 +32,7 @@ from commons.ops.triton_ops.common import (
     triton_autotune,
 )
 
-from .triton_layer_norm import _store_rowwise_fp8
+from .triton_layer_norm import _FP8_MAX, _store_rowwise_fp8
 
 
 @triton.jit
@@ -60,15 +60,13 @@ def _ln_mul_dropout_fwd(
     FP8_OUTPUT=None,
     FP8_SCALE=None,
     WRITE_FP8: tl.constexpr = False,
+    FP8_MAX: tl.constexpr = None,
 ):
     row = tl.program_id(0)
-    Y += row.to(tl.int64) * stride_y
-    if WRITE_FP8:
-        FP8_OUTPUT += row.to(tl.int64) * D
-        FP8_SCALE += row
-    cols = tl.arange(0, BLOCK_D)
     X += row.to(tl.int64) * stride_x
     U += row.to(tl.int64) * stride_u0  # next rows
+    Y += row.to(tl.int64) * stride_y
+    cols = tl.arange(0, BLOCK_D)
     # Compute mean
     mean = 0.0
     x = tl.load(X + cols, mask=cols < D, other=0.0).to(tl.float32)
@@ -135,7 +133,14 @@ def _ln_mul_dropout_fwd(
         y = y.to(Y.dtype.element_ty)
         tl.store(Y + cols, y, mask=mask)
         if WRITE_FP8:
-            _store_rowwise_fp8(y, FP8_OUTPUT, FP8_SCALE, cols, mask)
+            _store_rowwise_fp8(
+                y,
+                FP8_OUTPUT + row.to(tl.int64) * D,
+                FP8_SCALE + row,
+                cols,
+                mask,
+                FP8_MAX,
+            )
 
 
 @triton.jit
@@ -444,6 +449,7 @@ def triton_layer_norm_mul_dropout_fwd(
         FP8_OUTPUT=fp8_output,
         FP8_SCALE=fp8_scale,
         WRITE_FP8=fp8_output is not None,
+        FP8_MAX=_FP8_MAX,
         num_warps=num_warps,
     )
     return y, mean, rstd, BLOCK_D, num_warps, seed  # pyre-ignore [7]
