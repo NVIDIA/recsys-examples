@@ -52,29 +52,6 @@ def _store_rowwise_fp8(values, fp8_output, fp8_scale, cols, mask):
     tl.store(fp8_scale, scale)
 
 
-def _check_rowwise_fp8_outputs(
-    x: torch.Tensor,
-    fp8_output: Optional[torch.Tensor],
-    fp8_scale: Optional[torch.Tensor],
-) -> None:
-    if (
-        fp8_output is None
-        or fp8_output.shape != x.shape
-        or fp8_output.dtype != torch.float8_e4m3fn
-        or fp8_output.device != x.device
-        or not fp8_output.is_contiguous()
-    ):
-        raise ValueError("fp8_output must be contiguous E4M3 with shape [rows, D]")
-    if (
-        fp8_scale is None
-        or fp8_scale.shape != (x.size(0), 1)
-        or fp8_scale.dtype != torch.float32
-        or fp8_scale.device != x.device
-        or not fp8_scale.is_contiguous()
-    ):
-        raise ValueError("fp8_scale must be contiguous FP32 with shape [rows, 1]")
-
-
 @triton.jit
 def _layer_norm_fwd(
     X,
@@ -387,7 +364,10 @@ def triton_weighted_layer_norm_fwd(
     fp8_output: Optional[torch.Tensor] = None,
     fp8_scale: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
-    """Normalize rows and optionally write E4M3 values with one scale per row."""
+    """Normalize rows and optionally write E4M3 values with one scale per row.
+
+    Pass both buffers from `allocate_fp8_activation(x)` to enable FP8 output.
+    """
     assert x.dim() == 2, f"x.dim() == {x.dim()}, expected 2"
     x = switch_to_contiguous_if_needed(x)
     N, D = x.shape
@@ -399,8 +379,6 @@ def triton_weighted_layer_norm_fwd(
         assert weight.numel() == D
         assert bias.numel() == D
 
-    if fp8_output is not None or fp8_scale is not None:
-        _check_rowwise_fp8_outputs(x, fp8_output, fp8_scale)
     y = torch.empty_like(x)
     compute_mean_and_rstd = mean is None or rstd is None
     if mean is None:
