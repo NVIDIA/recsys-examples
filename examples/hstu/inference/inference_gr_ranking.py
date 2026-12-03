@@ -135,8 +135,8 @@ def get_inference_hstu_model(
     mixed_precision_args = MixedPrecisionArgs()
     if network_args.dtype_str == "bfloat16":
         inference_dtype = torch.bfloat16
-    elif network_args.dtype_str == "float16" and network_args.backbone == "hstu":
-        inference_dtype = torch.float16
+    # elif network_args.dtype_str == "float16":
+    #     inference_dtype = torch.float16
     else:
         raise ValueError(
             f"Inference data type {network_args.dtype_str} is not supported"
@@ -194,7 +194,7 @@ def get_inference_hstu_model(
         "host_capacity_per_layer": host_capacity_per_layer,
         "max_batch_size": max_batch_size,
         "max_seq_len": kvcache_max_seq_len,
-        "dtype": inference_dtype,
+        "dtype": torch.bfloat16,
         "device": torch.cuda.current_device(),
         "host_kvstorage_backend": "flexkv",
         "offload_timeout_ms": 100.0,
