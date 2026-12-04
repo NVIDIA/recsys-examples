@@ -2033,8 +2033,9 @@ Please see `DynamicEmbDump`, `DynamicEmbLoad`, `incremental_dump` in [APIs Doc](
 
 ## Deterministic mode
 
-When handling cache eviction and final table eviction, dynamicemb encounters randomness in the eviction of keys with the same score. To eliminate this uncertainty, dynamicemb provides a deterministic mode. Enabling this mode ensures that, under the same training script, the evicted keys will be determined.
-This mode is enabled by setting the environment variable `DEMB_DETERMINISM_MODE`.
+Deterministic mode makes eviction of keys with the same score reproducible in both the cache and the final table. Set the environment variable `DEMB_DETERMINISM_MODE` before constructing the modules to enable this mode.
+
+For reproducible embedding initialization, call `torch.manual_seed(seed)` before constructing the modules. Each random initializer draws a seed from PyTorch's CPU RNG at construction and initializes rows in `(table_id, key)` order. In distributed runs, initialize the process group before constructing the modules so the initializer can mix the rank into its seed. Use the same GPU model, rank layout, and module construction order, and initialize the same keys in each call.
 
 ## Environment Variables
 
@@ -2043,7 +2044,7 @@ The following environment variables control runtime behavior of dynamicemb:
 | Variable | Default | Effect |
 |----------|---------|--------|
 | `DYNAMICEMB_CSTM_SCORE_CHECK` | `1` | When set to `0`, suppresses warnings in `set_score` when a new score is less than the previous one (CUSTOMIZED eviction mode). |
-| `DEMB_DETERMINISM_MODE` | unset | When set, enables deterministic eviction of keys with equal scores during cache eviction and final table eviction. |
+| `DEMB_DETERMINISM_MODE` | unset | Enables deterministic eviction of keys with equal scores and reproducible embedding initialization. See [Deterministic mode](#deterministic-mode). |
 | `DYNAMICEMB_DEBUG` | unset | When set to any non-empty value, enables extra runtime validation in `segmented_unique_cuda`. Copies `segmented_range` to CPU and verifies: (1) `segmented_range[0] == 0`, (2) `segmented_range[num_tables] == num_keys`, (3) monotonically non-decreasing. Raises an error with a descriptive message on violation. Intended for development and testing only; incurs one device-to-host copy per call. |
 | `DYNAMICEMB_HIER_PROXY_MB` | `512` | Hierarchical dist (`output_dist="hierarchical"`): cap, in MiB, of the rows a GPU passes between its node and the other nodes (in both directions); a call whose rows do not fit moves them in laps of its ring. |
 | `DYNAMICEMB_HIER_TIMEOUT_S` | the process group's timeout | Hierarchical dist: how long a kernel waits for a peer before it prints what it waited for and traps. |
