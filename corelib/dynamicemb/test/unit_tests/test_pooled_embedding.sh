@@ -5,6 +5,12 @@ set -e
 export PYHKV_DEBUG=1
 export PYHKV_DEBUG_ITER=10
 
+# Every rank builds and serves the same DynamicEmb table in its own sharding group.
+CUDA_VISIBLE_DEVICES=0,1 torchrun \
+  --nnodes 1 --nproc_per_node 2 ./test/unit_tests/test_pooled_embedding_fw.py \
+  --replicate --num_iterations 1 --num_embeddings_per_feature 1000000 \
+  --dynamicemb_num 1 --multi_hot_sizes 1 --embedding_dim 16 --optimizer_type sgd
+
 CUDA_VISIBLE_DEVICES=0,1 torchrun \
   --nnodes 1 \
   --nproc_per_node 2 \

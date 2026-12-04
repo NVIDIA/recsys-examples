@@ -49,6 +49,7 @@ from torchrec.distributed.fbgemm_qcomm_codec import (
 from torchrec.distributed.model_parallel import (
     DefaultDataParallelWrapper,
     DistributedModelParallel,
+    DMPCollection,
 )
 from torchrec.distributed.planner import ParameterConstraints, Topology
 from torchrec.distributed.types import BoundsCheckMode, ShardingType
@@ -112,8 +113,8 @@ def get_planner(args, device, eb_configs, output_dist_options):
         dict_const[table_idx_to_name(i)] = const
 
     topology = Topology(
-        local_world_size=get_local_size(),
-        world_size=dist.get_world_size(),
+        local_world_size=1 if args.replicate else get_local_size(),
+        world_size=1 if args.replicate else dist.get_world_size(),
         compute_device=device.type,
         hbm_cap=args.hbm_cap,
         # One node's host memory, not one rank's: Topology replicates
@@ -275,17 +276,32 @@ def run(args):
             optimizer_kwargs,
         )
 
-    data_parallel_wrapper = DefaultDataParallelWrapper(
-        allreduce_comm_precision=args.allreduce_precision
-    )
-    model = DistributedModelParallel(
-        module=ebc,
-        device=device,
-        # pyre-ignore
-        sharders=[sharder],
-        plan=plan,
-        data_parallel_wrapper=data_parallel_wrapper,
-    )
+    if args.replicate:
+        # Each rank holds a whole table. Rank 1's placement is global rank 1,
+        # even though its rank in its sharding group is 0.
+        assert world_size >= 2, "replica placement requires at least two ranks"
+        model = DMPCollection(
+            module=ebc,
+            device=device,
+            sharders=[sharder],
+            plan=plan,
+            world_size=world_size,
+            sharding_group_size=1,
+            node_group_size=1,
+            global_pg=dist.group.WORLD,
+            use_inter_host_allreduce=True,
+        )
+        random.seed(0)  # Look up identical bags on each replica.
+    else:
+        model = DistributedModelParallel(
+            module=ebc,
+            device=device,
+            sharders=[sharder],
+            plan=plan,
+            data_parallel_wrapper=DefaultDataParallelWrapper(
+                allreduce_comm_precision=args.allreduce_precision
+            ),
+        )
 
     if local_rank == 0 and args.print_sharding_plan:
         for collectionkey, plans in model._plan.plan.items():
@@ -308,6 +324,12 @@ def run(args):
         if i == 0:
             hier_switch.check_path(model, output_dist_options)
         kt = ret.values()
+        if args.replicate:
+            assert kt.abs().sum() > 0, "replica lookup returned only zeros"
+            replicas = [torch.empty_like(kt) for _ in range(world_size)]
+            dist.all_gather(replicas, kt)
+            for replica in replicas[1:]:
+                torch.testing.assert_close(replica, replicas[0])
         feature_num = len(ret.keys())
         dims = [args.embedding_dim for _ in range(feature_num)]
 
@@ -334,6 +356,11 @@ def run(args):
 def main(argv: List[str]) -> None:
     parser = argparse.ArgumentParser(
         description="TorchRec EmbeddingBagCollection example with DynamicEmb"
+    )
+    parser.add_argument(
+        "--replicate",
+        action="store_true",
+        help="Run DMPCollection with one rank per sharding group and compare replicas",
     )
     parser.add_argument(
         "--epochs",
