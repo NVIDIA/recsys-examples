@@ -146,6 +146,17 @@ Show the path contract without launching Triton:
 bash ./inference/launch_and_test_triton_python_backend.sh --help
 ```
 
+## FP8 HSTU inference on Hopper
+
+Row-wise FP8 projections support paged BF16 HSTU inference on Hopper (cc90),
+including CUDA graphs with BF16 attention. See the
+[projection Gin settings](../training/README.md#start-training).
+
+For eager FP8 attention, set `MixedPrecisionArgs.attention_quant_mode` and pass
+`--disable_kvcache`.
+
+**TODO** Support FP8 KV-cache. [Issue #457](https://github.com/NVIDIA/recsys-examples/issues/457)
+
 ## Consistency Check for Inference
 
 Currently, we use the evaluation metrics results (e.g. AUC) to check the consistency between training and inference.

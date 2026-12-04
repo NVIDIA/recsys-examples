@@ -15,7 +15,7 @@
 import warnings
 from dataclasses import dataclass
 from enum import Enum, unique
-from typing import Optional
+from typing import Literal, Optional
 
 import torch
 
@@ -105,6 +105,9 @@ class HSTUConfig(TransformerConfig):
       async_wgrad_event (torch.cuda.Event): Event for async wgrad. Defaults to None.
       recompute_input_layernorm (bool): Flag to enable recompute input layernorm. Defaults to False.
       recompute_input_silu (bool): Flag to enable recompute input silu. Defaults to False.
+      attention_quant_mode (int): Native FBGEMM mode for forward attention, or -1 for unquantized forward.
+      up_projection_precision (str, optional): Use "fp8" for the UVQK projection or None for the model dtype.
+      down_projection_precision (str, optional): Use "fp8" for the output projection or None for the model dtype.
     """
 
     hstu_preprocessing_config: Optional[HSTUPreprocessingConfig] = None
@@ -133,9 +136,34 @@ class HSTUConfig(TransformerConfig):
     fuse_norm_mul_dropout: bool = True
     scaling_seqlen: int = -1
     disable_contextual_mask: bool = False
+    attention_quant_mode: int = -1
+    up_projection_precision: Literal["fp8"] | None = None
+    down_projection_precision: Literal["fp8"] | None = None
 
     def __post_init__(self):
         super().__post_init__()
+        # FBGEMM checks the ID only after the input was converted to FP8.
+        if not (
+            type(self.attention_quant_mode) is int
+            and self.attention_quant_mode in range(-1, 6)
+        ):
+            raise ValueError(
+                "[FBGEMM]: Hopper attention quantization mode must be an integer from -1 to 5"
+            )
+        projections = (self.up_projection_precision, self.down_projection_precision)
+        for precision in projections:
+            if precision not in (None, "fp8"):
+                raise ValueError(
+                    f"Unsupported HSTU projection precision: {precision!r}"
+                )
+        if ("fp8" in projections or self.attention_quant_mode != -1) and (
+            self.hstu_layer_type != HSTULayerType.FUSED or not (self.bf16 or self.fp16)
+        ):
+            raise ValueError("HSTU FP8 requires a fused layer with a 16-bit base dtype")
+        if "fp8" in projections and (
+            not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9
+        ):
+            raise ValueError("FP8 HSTU projections require Hopper")
 
 
 def get_hstu_config(
@@ -164,6 +192,9 @@ def get_hstu_config(
     fuse_norm_mul_dropout: bool = True,
     scaling_seqlen: int = -1,
     disable_contextual_mask: bool = False,
+    attention_quant_mode: int = -1,
+    up_projection_precision: Literal["fp8"] | None = None,
+    down_projection_precision: Literal["fp8"] | None = None,
 ) -> HSTUConfig:
     """
     Create the HSTU configuration.
@@ -241,4 +272,7 @@ def get_hstu_config(
         fuse_norm_mul_dropout=fuse_norm_mul_dropout,
         scaling_seqlen=scaling_seqlen,
         disable_contextual_mask=disable_contextual_mask,
+        attention_quant_mode=attention_quant_mode,
+        up_projection_precision=up_projection_precision,
+        down_projection_precision=down_projection_precision,
     )

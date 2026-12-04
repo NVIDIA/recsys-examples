@@ -15,7 +15,7 @@
 import os
 from dataclasses import dataclass
 from enum import Enum, unique
-from typing import List, Optional
+from typing import List, Literal, Optional
 
 import torch
 
@@ -82,6 +82,9 @@ class InferenceHSTUConfig:
         contextual_max_seqlen (int): The (maximum) length of contextual features.
         embedding_backend (EmbeddingBackend, optional): Embedding backend to use.
         backbone (str): Dense inference backbone, either hstu or transformer.
+        up_projection_precision (str, optional): Use "fp8" for the HSTU UVQK projection or None for the model dtype.
+        down_projection_precision (str, optional): Use "fp8" for the HSTU output projection or None for the model dtype.
+        attention_quant_mode (int): Native Hopper FBGEMM mode for uncached HSTU attention, or -1.
         transformer_ffn_dim (int, optional): Transformer feed-forward width; defaults to four times hidden_size.
         transformer_fp8_linear (bool): Run the Transformer projections as FP8 DeepGEMM GEMMs; needs bf16 and cannot be exported.
         transformer_attention (str): Transformer attention, sdpa (padded reference) or fa4 (FlashAttention 4; needs bf16 or fp16 and cannot be exported).
@@ -112,12 +115,40 @@ class InferenceHSTUConfig:
     transformer_ffn_dim: Optional[int] = None
     transformer_fp8_linear: bool = False
     transformer_attention: str = "sdpa"
+    up_projection_precision: Literal["fp8"] | None = None
+    down_projection_precision: Literal["fp8"] | None = None
+    attention_quant_mode: int = -1
 
     def __post_init__(self):
         assert self.is_causal
         assert self.target_group_size == 1
         if self.backbone not in ("hstu", "transformer"):
             raise ValueError(f"Unknown inference backbone: {self.backbone}")
+        # FBGEMM checks the ID only after the input was converted to FP8.
+        if not (
+            type(self.attention_quant_mode) is int
+            and self.attention_quant_mode in range(-1, 6)
+        ):
+            raise ValueError(
+                "[FBGEMM]: Hopper attention quantization mode must be an integer from -1 to 5"
+            )
+        projections = (self.up_projection_precision, self.down_projection_precision)
+        for precision in projections:
+            if precision not in (None, "fp8"):
+                raise ValueError(
+                    f"Unsupported HSTU projection precision: {precision!r}"
+                )
+        fp8_projections = any(projections)
+        if fp8_projections and (
+            not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9
+        ):
+            raise ValueError("HSTU FP8 projections require CUDA compute capability 9.x")
+        if (fp8_projections or self.attention_quant_mode != -1) and (
+            self.backbone != "hstu" or not (self.bf16 or self.fp16) or self.export_mode
+        ):
+            raise ValueError(
+                "HSTU FP8 requires a 16-bit HSTU backbone in PyTorch inference"
+            )
         if self.transformer_fp8_linear and self.backbone != "transformer":
             raise ValueError("transformer_fp8_linear requires the transformer backbone")
         if self.transformer_fp8_linear and not self.bf16:
@@ -172,6 +203,9 @@ def get_inference_hstu_config(
     hstu_preprocessing_config: Optional[HSTUPreprocessingConfig] = None,
     transformer_fp8_linear: bool = False,
     transformer_attention: str = "sdpa",
+    up_projection_precision: Literal["fp8"] | None = None,
+    down_projection_precision: Literal["fp8"] | None = None,
+    attention_quant_mode: int = -1,
 ) -> InferenceHSTUConfig:
     """
     Create the HSTU configuration.
@@ -232,4 +266,7 @@ def get_inference_hstu_config(
         hstu_preprocessing_config=hstu_preprocessing_config,
         transformer_fp8_linear=transformer_fp8_linear,
         transformer_attention=transformer_attention,
+        up_projection_precision=up_projection_precision,
+        down_projection_precision=down_projection_precision,
+        attention_quant_mode=attention_quant_mode,
     )
