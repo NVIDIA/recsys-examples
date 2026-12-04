@@ -365,8 +365,7 @@ class _ReplayJob:
     # How many value rows the source had handed out (its row counter), for a
     # table that stores a row per key; ``None`` for one whose row is its slot.
     num_rows: Optional[int] = None
-    # The ``[M, 2]`` (slot, row) of each slot an erase left reclaimed since the last
-    # dump, for such a table.
+    # Reclaimed slots since the last dump, with rows for row-indirected tables.
     erased_slot_index: Optional[Tensor] = None
 
 
@@ -2245,16 +2244,17 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             # receiver. So these go out by source rank, and a receiver picks its
             # own entry (see ``_for_this_rank``).
             local_num_rows = self._num_rows_of(storage, table_id)
-            if local_num_rows is None:
-                num_rows, erased_slot_index = None, None
-                erase_untracked = False
-            else:
+            num_rows = None
+            if local_num_rows is not None:
                 num_rows = [
                     int(t.item())
                     for t in _all_gather_by_rank(
                         torch.tensor([local_num_rows], dtype=torch.int64), pg
                     )
                 ]
+            erased_slot_index = None
+            erase_untracked = False
+            if isinstance(storage, DynamicEmbStorage):
                 erased_slot_index = _all_gather_by_rank(
                     storage.pop_erased_slot_index(table_id), pg
                 )
@@ -2265,7 +2265,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                     bool(t.item())
                     for t in _all_gather_by_rank(
                         torch.tensor(
-                            [self._erase_untracked_of(storage, table_id)],
+                            [storage.erase_untracked(table_id)],
                             dtype=torch.int64,
                         ),
                         pg,
@@ -2534,9 +2534,8 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                     f"replay_increment: the source of table '{table_name}' erased "
                     "keys without retaining them (erase_keys without "
                     "EvictedItemMode.RETAIN_KEY, or erase_by_score_async, which "
-                    "retains nothing). Each erase left a reclaimed slot "
-                    "that keeps its row, and nothing reports it, so this delta "
-                    "cannot reproduce the source's rows. Retain the erases from "
+                    "retains nothing). This delta cannot reproduce the source's "
+                    "reclaimed slots. Retain the erases from "
                     "the start and rebuild the replica from deltas."
                 )
 
@@ -2596,6 +2595,20 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         """
         option = self._dynamicemb_options[job.table_id]
         n = job.keys.numel()
+
+        # Validate the source encoding before applying deletions or slot writes.
+        slot_tail = (2,) if job.num_rows is not None else ()
+        for name, indices in (
+            ("slot_index", job.slot_index),
+            ("erased_slot_index", job.erased_slot_index),
+        ):
+            if indices is not None and (
+                indices.ndim == 0 or tuple(indices.shape[1:]) != slot_tail
+            ):
+                raise ValueError(
+                    f"replay_increment: invalid {name} shape {tuple(indices.shape)} "
+                    f"for the source row layout of table '{job.name}'"
+                )
 
         rows = {"values": job.values.size(0), "slot_index": job.slot_index.size(0)}
         if job.optimizer_states is not None:
@@ -2810,17 +2823,6 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         if pg is not None:
             out = _all_gather_evicted_keys(out, pg)
         return out.cpu()
-
-    @staticmethod
-    def _erase_untracked_of(
-        storage: Union[DynamicEmbStorage, HybridStorage], table_id: int
-    ) -> bool:
-        """Whether ``table_id`` erased keys without retaining them -- tracked per
-        logical table, so one table's untracked erase does not taint another's
-        delta. ``HybridStorage`` does not store rows, so never."""
-        if isinstance(storage, DynamicEmbStorage):
-            return storage.erase_untracked(table_id)
-        return False
 
     @staticmethod
     def _num_rows_of(

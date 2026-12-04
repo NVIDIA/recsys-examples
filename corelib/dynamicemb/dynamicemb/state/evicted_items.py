@@ -52,8 +52,8 @@ def _append_erased(
 
     Unlike :func:`_append_evicted` there is no count to read back: the caller has
     already masked the keys down to the ones the erase actually removed, so this
-    costs no extra device sync. ``slot_index`` is the ``[M, 2]`` (slot, row) each
-    erased key left behind, for a table that stores rows.
+    costs no extra device sync. ``slot_index`` holds the ``[M]`` reclaimed slots,
+    or ``[M, 2]`` (slot, row) pairs for a table that stores rows.
     """
     if keys.numel() == 0:
         return
@@ -123,7 +123,7 @@ def _pop_state_erased_keys(state: DynamicEmbTableState, table_id: int) -> torch.
 def _pop_state_erased_slot_index(
     state: DynamicEmbTableState, table_id: int
 ) -> torch.Tensor:
-    """Pop (return + clear) the (slot, row) pair each explicit erase left behind,
+    """Pop (return + clear) the slot or (slot, row) pair each explicit erase left behind,
     one per slot: a slot erased, refilled and erased again is one reclaimed slot
     with one row, however many keys passed through it."""
     out, state.erased_slot_chunks, state.erased_slot_tid_chunks = _pop_chunked_keys(
@@ -133,4 +133,4 @@ def _pop_state_erased_slot_index(
         state,
         dtype=torch.int64,
     )
-    return out.reshape(-1, 2)
+    return out.reshape(-1, 2) if state.key_index_map.use_rows_ else out

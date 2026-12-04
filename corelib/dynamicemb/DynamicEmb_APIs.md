@@ -950,6 +950,9 @@ Fields declared first (through `device_id`) are **planner/runtime-heavy**: `Dyna
             A ``dist_type="hash_bucket"`` table grows the same way; its keys stay on their rank, since the bucket map
             it hashes into (``global_capacity``) does not change with its size.
             Rehash will be done implicitly.
+            If all tables in a fused storage group start at their configured maximum
+            and permit eviction, the hash slot directly indexes the value buffer.
+            This saves one 8-byte row index per allocated storage slot.
             Note: This is the setting for a single table at each rank.
         max_load_factor : float
             The maximum load factor before rehashing occurs. Default is 0.5.
@@ -1322,15 +1325,16 @@ The meaning of the threshold depends on the table's `score_strategy`:
                   ``incremental_dump`` threshold.
                 - ``"slot_index": torch.Tensor`` -- int64 host tensor aligned with
                   ``keys``; the storage slot each dumped key occupies (for
-                  ``replay_increment``). A storage keeps a value row per key,
-                  apart from the slot, so it is an ``[N, 2]`` int64 tensor: the key
-                  slot and the value row.
-                - ``"num_rows": List[int]`` -- how many value rows each source
+                  ``replay_increment``). When storage keeps a value row per key,
+                  apart from the slot, it is an ``[N, 2]`` int64 tensor: the key
+                  slot and the value row. Direct indexing uses ``[N]`` slots.
+                - ``"num_rows": Optional[List[int]]`` -- how many value rows each source
                   rank had handed out, in rank order; the receiver picks the entry
                   of its own shard. A delta names only the rows that changed, so
-                  replay takes the row counter from here.
-                - ``"erased_slot_index": List[torch.Tensor]`` -- per source rank,
-                  the ``[M, 2]`` int64 (slot, row) of every slot a retained erase left
+                  replay takes the row counter from here. Direct indexing leaves it unset.
+                - ``"erased_slot_index": Optional[List[torch.Tensor]]`` -- per source rank
+                  in single-tier storage, the ``[M]`` slots or ``[M, 2]`` (slot, row)
+                  pairs for the slots a retained erase left
                   reclaimed since the last dump (an erased slot keeps its row), so a
                   replica can recreate them. Only complete if the erases were
                   retained (`RETAIN_KEY`); see ``erase_untracked``.
@@ -1367,7 +1371,9 @@ The same rule is enforced per key inside the kernel — a slot that does not lan
 
 > **Precondition:** writing a key at its source slot **overwrites whatever occupies that slot** in the target. That is what makes a replica converge — if the source evicted key `B` to make room for `A`, a same-capacity replica must do the same. It also means a replayed table must be built *only* by loading/replaying from its source: a table that also takes independent writes can lose a key whose slot a delta key claims.
 
-*Rows and erases.* A storage keeps a value row per key, apart from the key's slot, and an erased key leaves its slot reclaimed, still owning its row. For a replica to keep the same rows, an erase that should be replayed has to be **retained**: `erase_keys(..., mode=EvictedItemMode.RETAIN_KEY)`. A table that erased keys **without** `RETAIN_KEY` (on any rank of the dumping group) -- by `erase_keys`, or by [`erase_by_score_async`](#erase_by_score_async), which retains nothing -- is marked, `meta["erase_untracked"]` is set, and `replay_increment` raises `ValueError` for its deltas; the mark is sticky, so rebuild the replica from a full checkpoint after such an erase. Within a delta the order is: erase by key, recreate the reclaimed slots (`meta["erased_slot_index"]`), then upsert.
+*Rows and erases.* A growable storage group keeps a value row per key, apart from the key's slot, and an erased key leaves its slot reclaimed, still owning its row. For a replica to keep the same rows, an erase that should be replayed has to be **retained**: `erase_keys(..., mode=EvictedItemMode.RETAIN_KEY)`. A table that erased keys **without** `RETAIN_KEY` (on any rank of the dumping group) -- by `erase_keys`, or by [`erase_by_score_async`](#erase_by_score_async), which retains nothing -- is marked, `meta["erase_untracked"]` is set, and `replay_increment` raises `ValueError` for its deltas; the mark is sticky, so rebuild the replica from a full checkpoint after such an erase. Within a delta the order is: erase by key, recreate the reclaimed slots (`meta["erased_slot_index"]`), then upsert.
+
+Exact replay requires matching row layouts. When upgrading a fixed-capacity group from a version that stored independent rows, start a new delta chain from matching layouts.
 
 *The source growing ends the delta chain.* A target's capacity does not change on its own. Once the source table expands (rehash), its capacity no longer matches the target's, and every delta dumped from then on is rejected (`capacity` mismatch). Rebuild the target from a full checkpoint of the grown source and replay what comes after it.
 
