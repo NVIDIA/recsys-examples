@@ -175,12 +175,16 @@ class DynamicEmbCache:
         unique_keys: torch.Tensor,
         table_ids: torch.Tensor,
         score_input: Optional[torch.Tensor] = None,
+        *,
+        update_score: Optional[bool] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Lookup with overflow fallback. Returns (score_out, founds, indices).
 
         ``score_input`` is what the cache's score is made from (see
         :func:`score_source`); only a cache that owns scores (the NINE path) takes
         one. The cache of the inclusive path ranks by timestamp and takes none.
+        ``update_score`` overrides ``self.training`` for hit-score updates when
+        not ``None`` (used by standalone read-only eval backfill).
         """
         state = self._state
         score_arg = get_find_score_arg(
@@ -188,6 +192,7 @@ class DynamicEmbCache:
             unique_keys.size(0),
             unique_keys.device,
             score_input,
+            update_score=update_score,
         )
         result = state.key_index_map.lookup_with_overflow(
             unique_keys, table_ids, score_arg
@@ -196,6 +201,8 @@ class DynamicEmbCache:
             self._cache_metrics[0] = unique_keys.size(0)
             founds = result[1]
             self._cache_metrics[1] = founds.sum().item()
+            self._cache_metrics[2] = 0
+            self._cache_metrics[3] = 0
         return result
 
     def insert_and_evict(
@@ -213,8 +220,9 @@ class DynamicEmbCache:
             keys, table_ids, score_arg, report_refused=report_refused
         )
         if self._record_cache_metrics:
-            self._cache_metrics[2] = keys.numel()
-            self._cache_metrics[3] = result[1]  # num_evicted
+            num_refused = result[6] if report_refused else 0
+            self._cache_metrics[2] = keys.numel() - num_refused
+            self._cache_metrics[3] = result[1] - num_refused  # actual evicted
         return result
 
     def reset(self) -> None:
@@ -2001,17 +2009,37 @@ def _eval_lookup_cached(
     keys: torch.Tensor,
     table_ids: torch.Tensor,
     initializer: Callable,
+    *,
+    fill_cache: bool = False,
+    score_input: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    _, founds, cache_indices = cache.lookup(keys, table_ids)
+    cache_score_input: Optional[torch.Tensor] = None
+    if fill_cache and isinstance(cache, DynamicEmbCache):
+        if cache.evict_strategy() == EvictStrategy.KLfu:
+            cache_score_input = score_input
+        _, founds, cache_indices = cache.lookup(
+            keys,
+            table_ids,
+            score_input=cache_score_input,
+            update_score=True,
+        )
+    else:
+        _, founds, cache_indices = cache.lookup(keys, table_ids)
 
     embs = cache._state.buffers.load_to_padded(
         cache_indices, table_ids, copy_mode=CopyMode.EMBEDDING
     )
 
     missing_mask = ~founds
-    h_num_miss, miss_compact_idx, (missing_keys, missing_table_ids) = flagged_compact(
-        missing_mask, [keys, table_ids]
-    )
+    (
+        h_num_miss,
+        miss_compact_idx,
+        (
+            missing_keys,
+            missing_table_ids,
+            missing_score_input,
+        ),
+    ) = flagged_compact(missing_mask, [keys, table_ids, cache_score_input])
 
     if h_num_miss == 0:
         return embs
@@ -2022,7 +2050,7 @@ def _eval_lookup_cached(
         missing_indices_in_storage,
         _,
         _,
-        _,
+        storage_founds,
         _,
         storage_embs,
     ) = storage.find(
@@ -2031,6 +2059,59 @@ def _eval_lookup_cached(
         copy_mode=CopyMode.EMBEDDING,
     )
     storage_embs = padded_values(storage_embs)
+
+    if fill_cache:
+        num_found_in_storage = h_num_miss - int(h_num_missing_in_storage)
+        if num_found_in_storage > 0:
+            if h_num_missing_in_storage == 0:
+                fill_keys = missing_keys
+                fill_table_ids = missing_table_ids
+                fill_scores = missing_score_input
+                fill_embs = storage_embs
+            else:
+                (
+                    num_fill,
+                    found_compact_idx,
+                    (fill_keys, fill_table_ids, fill_scores),
+                ) = flagged_compact(
+                    storage_founds,
+                    [missing_keys, missing_table_ids, missing_score_input],
+                )
+                if num_fill == 0:
+                    fill_keys = None
+                else:
+                    fill_embs = storage_embs[found_compact_idx]
+
+            if fill_keys is not None and fill_keys.numel() > 0:
+                if (
+                    fill_scores is None
+                    and isinstance(cache, DynamicEmbCache)
+                    and cache.evict_strategy() == EvictStrategy.KLfu
+                ):
+                    fill_scores = torch.ones(
+                        fill_keys.numel(),
+                        dtype=torch.uint64,
+                        device=fill_keys.device,
+                    )
+                elif fill_scores is not None and fill_scores.dtype != torch.uint64:
+                    fill_scores = fill_scores.to(torch.uint64)
+
+                # Backfill clean rows into GPU cache and drop any evicted victims
+                # without writing back to storage. Refused keys (oversized batch)
+                # get slot -1, which store_from_padded skips while storage_embs
+                # still supplies their output rows below.
+                cache_slots = cache.insert_and_evict(
+                    fill_keys,
+                    fill_table_ids,
+                    fill_scores,
+                    report_refused=True,
+                )[0]
+                cache._state.buffers.store_from_padded(
+                    cache_slots,
+                    fill_table_ids,
+                    fill_embs,
+                    copy_mode=CopyMode.EMBEDDING,
+                )
 
     if h_num_missing_in_storage > 0:
         initializer(
@@ -2048,13 +2129,24 @@ def eval_lookup(
     table_ids: torch.Tensor,
     initializer: Callable,
     cache: Optional[Cache] = None,
+    *,
+    fill_cache: bool = False,
+    score_input: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Eval-only lookup (no insertion, no admission, no backward).
+    """Eval-only lookup (no storage insertion, no admission, no backward).
 
     When *cache* is ``None``, looks up directly from *storage*.
     When *cache* is provided, looks up from cache first, then falls back to
     *storage* for cache misses.  Only embedding columns are copied
     (``CopyMode.EMBEDDING``); optimizer states are never touched.
+
+    When *fill_cache* is ``True`` (standalone read-only eval tables), rows
+    found in *storage* are dynamically backfilled into *cache* with clean
+    eviction (victims are discarded and never written back to *storage*), and
+    cache hits refresh cache-internal replacement scores. Callers must pass
+    deduplicated ``(table_id, key)`` pairs when *fill_cache* is ``True``.
+    Keys absent from *storage* are initialized into the returned tensor only
+    and are never cached.
 
     Returns the embedding tensor of shape ``[len(keys), emb_dim]``.
     """
@@ -2076,4 +2168,6 @@ def eval_lookup(
         keys,
         table_ids,
         initializer,
+        fill_cache=fill_cache,
+        score_input=score_input,
     )

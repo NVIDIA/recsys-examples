@@ -674,10 +674,16 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             )
         )
 
+    @property
+    def _is_readonly(self) -> bool:
+        """Whether every table in this fused group was built for read-only eval."""
+        return all(not option.training for option in self._dynamicemb_options)
+
     def _create_cache_storage(self) -> None:
         self._cache: Optional[Cache] = None
         self._external_storage: Optional[Storage] = None
         self._caching = any(option.caching for option in self._dynamicemb_options)
+        readonly = self._is_readonly
 
         for option in self._dynamicemb_options:
             if option.training:
@@ -723,9 +729,13 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                     )
 
                 PS = self._dynamicemb_options[0].external_storage
-                if PS and any(
-                    has_no_eviction(option.score_strategy)
-                    for option in self._dynamicemb_options
+                if (
+                    PS
+                    and not readonly
+                    and any(
+                        has_no_eviction(option.score_strategy)
+                        for option in self._dynamicemb_options
+                    )
                 ):
                     # The cache rejects NO_EVICTION (it enables overflow, see
                     # create_table_state), and a NO_EVICTION storage never
@@ -742,9 +752,13 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                 cache_policy = (
                     CachePolicy.NINE if PS and local_ddr <= 0 else CachePolicy.INCLUSIVE
                 )
-                if cache_policy == CachePolicy.NINE and any(
-                    isinstance(option.score_strategy, tuple)
-                    for option in self._dynamicemb_options
+                if (
+                    cache_policy == CachePolicy.NINE
+                    and not readonly
+                    and any(
+                        isinstance(option.score_strategy, tuple)
+                        for option in self._dynamicemb_options
+                    )
                 ):
                     # The cache owns the scores here and the PS is handed one
                     # word per key; a compound strategy keeps two (LruLfu), which
@@ -783,8 +797,23 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                     for cache_option in cache_options:
                         cache_option.score_strategy = DynamicEmbScoreStrategy.TIMESTAMP
                         cache_option.evict_strategy = DynamicEmbEvictStrategy.LRU
-                # Under NINE the cache keeps the table's own strategy: it owns
-                # the scores, and the PS only stores what it is given.
+                        cache_option.score_function = None
+                elif readonly:
+                    # A standalone read-only NINE cache never writes scores back
+                    # to the PS. Keep LFU when requested so hot keys accumulate
+                    # hits; use hardware-clock LRU for STEP, CUSTOMIZED,
+                    # NO_EVICTION, and compound strategies (eval has no step
+                    # counter or per-key score input, and cache overflow needs a
+                    # single-word evicting policy).
+                    for cache_option in cache_options:
+                        if cache_option.score_strategy != DynamicEmbScoreStrategy.LFU:
+                            cache_option.score_strategy = (
+                                DynamicEmbScoreStrategy.TIMESTAMP
+                            )
+                            cache_option.evict_strategy = DynamicEmbEvictStrategy.LRU
+                            cache_option.score_function = None
+                # Under training NINE the cache keeps the table's own strategy:
+                # it owns the scores, and the PS only stores what it is given.
 
                 self._cache = DynamicEmbCache(cache_options, self._optimizer)
 
@@ -1159,7 +1188,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         return splits
 
     def flush(self) -> None:
-        if self._caching and self._cache is not None:
+        if self._caching and self._cache is not None and not self._is_readonly:
             flush_cache(
                 self._cache,
                 self._storage,
@@ -1337,6 +1366,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                 frequency_counters,
                 pooling_weights,
                 self.output_alloc,
+                fill_cache=self._is_readonly and self._cache is not None,
             )
 
         if any([not o.training for o in self._dynamicemb_options]):
@@ -1970,6 +2000,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             else None
         )
         missing_table_names = []
+        cache_reset = False
         for table_id, table_name in enumerate(self._table_names):
             if table_name not in set(table_names):
                 continue
@@ -1996,6 +2027,13 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             if len(emb_key_files) == 0:
                 missing_table_names.append(table_name)
                 continue
+
+            if self._is_readonly and not cache_reset:
+                # Read-only cache only holds clean copies from the previous
+                # checkpoint; drop them so reloaded weights are never shadowed
+                # by stale GPU cache entries.
+                self.reset_cache_states()
+                cache_reset = True
 
             num_key_files = len(emb_key_files)
             self._shard_barrier(pg)
@@ -2187,7 +2225,11 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                 f"incremental_dump requires DynamicEmbStorage or HybridStorage, "
                 f"got {type(storage).__name__}"
             )
-        if self._cache is not None and isinstance(storage, DynamicEmbStorage):
+        if (
+            self._cache is not None
+            and isinstance(storage, DynamicEmbStorage)
+            and not self._is_readonly
+        ):
             flush_cache(self._cache, storage, self._external_storage)
         res = DeltaDumpResult()
         # One reference timestamp for the whole call: the age baseline for the
@@ -2451,7 +2493,11 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         # promises. Planning touches nothing; applying validates nothing.
         plan = self._plan_replay(delta, content, storage)
 
-        if self._cache is not None and isinstance(storage, DynamicEmbStorage):
+        if (
+            self._cache is not None
+            and isinstance(storage, DynamicEmbStorage)
+            and not self._is_readonly
+        ):
             # After planning, so a rejected delta leaves the model exactly as it
             # was. Pushing dirty cache entries down first makes the storage copy
             # this replay is about to overwrite the authoritative one.
