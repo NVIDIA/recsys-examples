@@ -483,3 +483,75 @@ def test_empty_batch_lookup_returns_expected_zero_or_empty_shape(dtype, mode, ba
         assert actual.shape == (batch_size, 16)
         if batch_size > 0:
             torch.testing.assert_close(actual, torch.zeros_like(actual), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "storage_dtype,dim,stride,pooling_mode,weighted",
+    [
+        (torch.bfloat16, 16, 24, DynamicEmbPoolingMode.SUM, False),
+        (torch.bfloat16, 16, 24, DynamicEmbPoolingMode.SUM, True),
+        (torch.bfloat16, 16, 24, DynamicEmbPoolingMode.MEAN, False),
+        (torch.float16, 7, 12, DynamicEmbPoolingMode.SUM, False),
+        (torch.float16, 7, 12, DynamicEmbPoolingMode.MEAN, False),
+    ],
+)
+def test_pooled_fallback_gathers_requested_rows_before_fp32_promotion(
+    storage_dtype, dim, stride, pooling_mode, weighted
+):
+    device = torch.device("cuda")
+    num_rows = 131072
+    backing = torch.randn((num_rows, stride), dtype=storage_dtype, device=device)
+    borrowed = backing[:, :dim]
+    indices = torch.tensor([10, 50000, 10, 131000], dtype=torch.int64, device=device)
+    offsets = torch.tensor([0, 2, 4], dtype=torch.int64, device=device)
+    weights = (
+        torch.tensor([0.5, 1.5, 2.0, 0.25], dtype=torch.float32, device=device)
+        if weighted
+        else None
+    )
+    lookup = TorchRecLookup([dim], [0], pooling_mode, device)
+    batch = SimpleNamespace(
+        reverse_indices=indices,
+        non_admitted_positions=None,
+        unique_sizes=[num_rows],
+        unique_table_ids=torch.zeros(num_rows, dtype=torch.int64, device=device),
+    )
+
+    # Warm up cached TorchRec module once before measuring allocation delta.
+    _ = lookup(borrowed, batch, offsets, torch.float32, weights, indices=indices)
+    torch.cuda.synchronize(device)
+    torch.cuda.reset_peak_memory_stats(device)
+    before = torch.cuda.memory_allocated(device)
+    actual = lookup(borrowed, batch, offsets, torch.float32, weights, indices=indices)
+    peak_delta = torch.cuda.max_memory_allocated(device) - before
+
+    expected = torch.nn.functional.embedding_bag(
+        indices,
+        borrowed.float(),
+        offsets[:-1],
+        mode="sum" if pooling_mode == DynamicEmbPoolingMode.SUM else "mean",
+        per_sample_weights=weights,
+    )
+    torch.testing.assert_close(actual, expected)
+    # Full-table fp32 copy of 131072 x dim would exceed 3.5 MB; gathering only
+    # 4 rows keeps the temporary workspace well under 1 MB.
+    assert peak_delta < 1024 * 1024
+
+    # Empty request on a large low-precision borrowed table also avoids full copy.
+    empty_idx = torch.empty(0, dtype=torch.int64, device=device)
+    empty_offsets = torch.zeros(3, dtype=torch.int64, device=device)
+    empty_w = torch.empty(0, dtype=torch.float32, device=device) if weighted else None
+    empty_batch = SimpleNamespace(
+        reverse_indices=empty_idx,
+        non_admitted_positions=None,
+        unique_sizes=[num_rows],
+        unique_table_ids=torch.zeros(num_rows, dtype=torch.int64, device=device),
+    )
+    torch.cuda.reset_peak_memory_stats(device)
+    before_empty = torch.cuda.memory_allocated(device)
+    actual_empty = lookup(
+        borrowed, empty_batch, empty_offsets, torch.float32, empty_w, indices=empty_idx
+    )
+    assert torch.cuda.max_memory_allocated(device) - before_empty < 1024 * 1024
+    assert actual_empty.shape == (2, dim)
+    assert (actual_empty == 0).all()

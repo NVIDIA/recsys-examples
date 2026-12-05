@@ -76,6 +76,7 @@ from .hier_output_dist import (
     RwSequenceHierEmbeddingDist,
 )
 from .input_dist import RwRequesterPooledInputDist, RwSparseFeaturesDist
+from .resolved_input import ResolvedEmbeddingInput
 
 
 def dist_type_per_feature(
@@ -191,6 +192,94 @@ def sharding_takes_scores(sharding_infos: List[EmbeddingShardingInfo]) -> bool:
     return False
 
 
+def sharding_has_dynamic_tables(sharding_infos: List[EmbeddingShardingInfo]) -> bool:
+    return any(
+        info.param_sharding.compute_kernel
+        == EmbeddingComputeKernel.CUSTOMIZED_KERNEL.value
+        for info in sharding_infos
+    )
+
+
+class _DynamicLookupMixin(torch.nn.Module):
+    _emb_modules: torch.nn.ModuleList
+    _feature_splits: List[int]
+    _feature_processor: Optional[BaseGroupedFeatureProcessor]
+
+    def _prefetch_raw(self, features, forward_stream):
+        raise NotImplementedError
+
+    def register_optim_state_tracker_fn(self, record_fn):
+        if record_fn is None:
+            self.optim_state_tracker_fn = None
+            return
+
+        def track(features, values, emb_op):
+            if isinstance(features, ResolvedEmbeddingInput):
+                features = features.original_features()
+            return record_fn(features, values, emb_op)
+
+        self.optim_state_tracker_fn = track
+
+    def __init__(self, grouped_configs, *args, **kwargs) -> None:
+        super().__init__(grouped_configs, *args, **kwargs)
+        self._per_key_score: bool = any(
+            isinstance(emb_op, (BatchedDynamicEmbedding, BatchedDynamicEmbeddingBag))
+            and emb_op.emb_module.per_key_score
+            for emb_op in self._emb_modules
+        )
+
+    def resolve_input(self, features: KeyedJaggedTensor) -> KeyedJaggedTensor:
+        groups = features.split(self._feature_splits)
+        resolved = []
+        try:
+            for emb, group in zip(self._emb_modules, groups):
+                with torch.no_grad():
+                    resolved.append(
+                        emb.resolve_input(group)
+                        if isinstance(
+                            emb, (BatchedDynamicEmbedding, BatchedDynamicEmbeddingBag)
+                        )
+                        else group
+                    )
+            if not any(isinstance(group, ResolvedEmbeddingInput) for group in resolved):
+                return features
+            if len(resolved) == 1:
+                return resolved[0]
+            return ResolvedEmbeddingInput.from_groups(
+                features,
+                resolved,
+                self._feature_splits,
+            )
+        except BaseException:
+            for group in resolved:
+                state = getattr(group, "prefetch_state", None)
+                if state is not None:
+                    state.release()
+            raise
+
+    def prefetch(
+        self,
+        sparse_features: KeyedJaggedTensor,
+        forward_stream: Optional[torch.cuda.Stream] = None,
+    ) -> None:
+        if not self._per_key_score and not isinstance(
+            sparse_features, ResolvedEmbeddingInput
+        ):
+            return self._prefetch_raw(sparse_features, forward_stream)
+        features_by_group = sparse_features.split(self._feature_splits)
+        for emb_op, features in zip(self._emb_modules, features_by_group):
+            if isinstance(
+                emb_op, (BatchedDynamicEmbedding, BatchedDynamicEmbeddingBag)
+            ):
+                emb_op.prefetch(features, forward_stream)
+            elif hasattr(emb_op.emb_module, "prefetch"):
+                emb_op.emb_module.prefetch(
+                    indices=features.values(),
+                    offsets=features.offsets(),
+                    forward_stream=forward_stream,
+                )
+
+
 def built_output_dist(kind: str) -> str:
     """Output dist ``kind`` as this build of DynamicEmb runs it: ``"auto"`` is
     ``"hierarchical"`` when the build has it (``HierOutputDist``, which needs
@@ -242,7 +331,7 @@ def output_dist_options(
     return voters[0] if voters else None
 
 
-class GroupedEmbeddingsLookup(_GroupedEmbeddingsLookup):
+class GroupedEmbeddingsLookup(_DynamicLookupMixin, _GroupedEmbeddingsLookup):
     def _create_embedding_kernel(
         self,
         config: GroupedEmbeddingConfig,
@@ -269,7 +358,7 @@ class GroupedEmbeddingsLookup(_GroupedEmbeddingsLookup):
                 device=device,
             )
 
-    def prefetch(
+    def _prefetch_raw(
         self,
         sparse_features: KeyedJaggedTensor,
         forward_stream: Optional[torch.cuda.Stream] = None,
@@ -387,6 +476,8 @@ class _HierRowWiseSharding:
             str, Tuple[int, int, int]
         ] = routing_params_per_feature(sharding_infos)
         self._per_key_score: bool = sharding_takes_scores(sharding_infos)
+        self._has_dynamic_tables: bool = sharding_has_dynamic_tables(sharding_infos)
+        self._input_postprocessor = None
         self._hier: Optional[HierDist] = None
         if not enable_hier:
             return
@@ -540,8 +631,20 @@ class RwSequenceDynamicEmbeddingSharding(
                 self._routing_params_per_feature[name] for name in self.feature_names()
             ],
             per_key_score=self._per_key_score,
+            input_postprocessor=(
+                self._postprocess_input
+                if self._has_dynamic_tables
+                and self._hier is None
+                and not self._has_feature_processor
+                else None
+            ),
             hier=self._hier,
         )
+
+    def _postprocess_input(self, features: KeyedJaggedTensor) -> KeyedJaggedTensor:
+        if self._input_postprocessor is None:
+            return features
+        return self._input_postprocessor(features)
 
     def create_lookup(
         self,
@@ -551,14 +654,17 @@ class RwSequenceDynamicEmbeddingSharding(
     ) -> BaseEmbeddingLookup:
         device = device if device is not None else self._device
         if self._hier is not None:
-            return HierGroupedEmbeddingsLookup(
+            lookup = HierGroupedEmbeddingsLookup(
                 self._grouped_embedding_configs, self._hier, self._pg, device
             )
-        return GroupedEmbeddingsLookup(
-            grouped_configs=self._grouped_embedding_configs,
-            pg=self._pg,
-            device=device,
-        )
+        else:
+            lookup = GroupedEmbeddingsLookup(
+                grouped_configs=self._grouped_embedding_configs,
+                pg=self._pg,
+                device=device,
+            )
+        self._input_postprocessor = lookup.resolve_input
+        return lookup
 
     def create_output_dist(
         self,

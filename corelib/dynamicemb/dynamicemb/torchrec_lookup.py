@@ -222,9 +222,38 @@ class TorchRecLookup:
         # dtype and requires sample weights to have that same dtype. Promote
         # only this temporary embedding workspace; optimizer rows stay intact.
         if pooled:
-            unique_embs = unique_embs.float()
             if pooling_weights is not None and pooling_weights.dtype != torch.float32:
                 pooling_weights = pooling_weights.float()
+            if unique_embs.dtype != torch.float32:
+                if self._uniform and indices.numel() < unique_embs.size(0):
+                    # Gather only requested rows before promoting to fp32 so
+                    # large borrowed bf16/fp16 tables are never copied whole.
+                    if indices.numel() == 0:
+                        unique_embs = unique_embs.new_empty(
+                            (0, self._dims[0]), dtype=torch.float32
+                        )
+                    else:
+                        idx = (
+                            indices
+                            if indices.dtype == torch.int64
+                            else indices.long()
+                        )
+                        unique_embs = (
+                            unique_embs[:, : self._dims[0]]
+                            .index_select(0, idx)
+                            .float()
+                        )
+                        indices = torch.arange(
+                            indices.numel(),
+                            device=indices.device,
+                            dtype=indices.dtype,
+                        )
+                else:
+                    unique_embs = (
+                        unique_embs[:, : self._dims[0]].float()
+                        if self._uniform
+                        else unique_embs.float()
+                    )
         embeddings = module.embedding_bags if pooled else module.embeddings
         table_offsets = (
             [0, unique_embs.size(0)]
