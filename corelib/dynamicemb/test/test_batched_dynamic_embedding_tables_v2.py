@@ -4483,6 +4483,19 @@ def test_nine_cache_pins_follow_retained_and_abandoned_backward():
         score_strategy=DynamicEmbScoreStrategy.TIMESTAMP,
         caching=True,
         local_hbm_for_values=32768,
+
+@pytest.mark.parametrize("held", [False, True])
+def test_nine_cache_partial_refusal_preserves_rows_scores_and_pins(held):
+    device = torch.device("cuda", torch.cuda.current_device())
+    opts = DynamicEmbTableOptions(
+        dim=8,
+        max_capacity=1 << 16,
+        index_type=torch.int64,
+        embedding_dtype=torch.float32,
+        device_id=device.index,
+        score_strategy=DynamicEmbScoreStrategy.LFU,
+        caching=True,
+        local_hbm_for_values=1024 * 8 * 4,
         external_storage=PyDictStorage,
         initializer_args=DynamicEmbInitializerArgs(
             mode=DynamicEmbInitializerMode.CONSTANT, value=2.0
@@ -4516,3 +4529,53 @@ def test_nine_cache_pins_follow_retained_and_abandoned_backward():
     with torch.no_grad():
         recovered = model(keys, offsets)
     torch.testing.assert_close(recovered, torch.full_like(recovered, 1.25))
+
+        optimizer=EmbOptimType.ADAM,
+        learning_rate=0.25,
+    )
+    assert model._storage_layout.cache_policy == CachePolicy.NINE
+    cache, ps = model._cache, model._storage
+    counter = cache._state.key_index_map._ref_counter
+
+    def offsets(keys):
+        return torch.tensor([0, keys.numel()], dtype=torch.int64, device=device)
+
+    old = torch.arange(512, device=device)
+    model(old, offsets(old)).sum().backward()
+    tids = torch.zeros_like(old)
+    _, _, slots = cache.lookup(old, tids)
+    expected = cache._state.buffers.load_to_padded(slots, tids, copy_mode=CopyMode.VALUE)
+    assert torch.count_nonzero(expected[:, 8:]) > 0
+    assert not ps.dict
+    hits = old[:32]
+    if held:
+        model.prefetch(hits, offsets(hits))
+
+    new = torch.arange(10000, 10000 + cache._state.capacity + 512, device=device)
+    request = torch.cat([hits, new.repeat_interleave(2)])
+    with pytest.raises(RuntimeError, match="cache could not place"):
+        model.prefetch(request, offsets(request))
+
+    assert counter.sum().item() == (hits.numel() if held else 0)
+    assert ps.dict, "the rejected request did not evict any real victims"
+    for (tid, key), value in ps.dict.items():
+        assert tid == 0 and key in range(hits.numel(), old.numel())
+        torch.testing.assert_close(value, expected[key], rtol=0, atol=0)
+        assert ps.scores[(tid, key)] == 1
+
+    _, found, slots = cache.lookup(new, torch.zeros_like(new))
+    assert bool(found.any()) and not bool(found.all())
+    accepted = cache._state.buffers.load_to_padded(
+        slots[found],
+        torch.zeros_like(slots[found]),
+        copy_mode=CopyMode.VALUE,
+    )
+    torch.testing.assert_close(accepted[:, :8], torch.full_like(accepted[:, :8], 2.0))
+    torch.testing.assert_close(accepted[:, 8:], torch.zeros_like(accepted[:, 8:]))
+    with torch.no_grad():
+        if held:
+            model(hits, offsets(hits))
+        model.eval()
+        actual = model(old, offsets(old))
+    torch.testing.assert_close(actual, expected[:, :8], rtol=0, atol=0)
+    assert counter.sum().item() == 0
