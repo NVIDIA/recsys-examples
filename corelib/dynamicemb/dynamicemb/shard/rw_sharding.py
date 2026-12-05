@@ -18,6 +18,7 @@
 import logging
 import warnings
 import weakref
+from dataclasses import replace
 from functools import partial
 from itertools import accumulate
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -221,18 +222,53 @@ class _DynamicLookupMixin(torch.nn.Module):
         self.optim_state_tracker_fn = track
 
     def __init__(self, grouped_configs, *args, **kwargs) -> None:
-        super().__init__(grouped_configs, *args, **kwargs)
+        processor = kwargs.get("feature_processor")
+        self._input_processor_flags = [
+            config.compute_kernel == EmbeddingComputeKernel.CUSTOMIZED_KERNEL
+            and config.has_feature_processor
+            and isinstance(processor, BaseGroupedFeatureProcessor)
+            for config in grouped_configs
+        ]
+        lookup_configs = [
+            replace(config, has_feature_processor=False) if flag else config
+            for config, flag in zip(grouped_configs, self._input_processor_flags)
+        ]
+        super().__init__(lookup_configs, *args, **kwargs)
         self._per_key_score: bool = any(
             isinstance(emb_op, (BatchedDynamicEmbedding, BatchedDynamicEmbeddingBag))
             and emb_op.emb_module.per_key_score
             for emb_op in self._emb_modules
         )
 
+    @property
+    def resolves_input_dist(self) -> bool:
+        return any(
+            isinstance(emb, (BatchedDynamicEmbedding, BatchedDynamicEmbeddingBag))
+            and emb.resolves_input_dist
+            for emb in self._emb_modules
+        )
+
     def resolve_input(self, features: KeyedJaggedTensor) -> KeyedJaggedTensor:
         groups = features.split(self._feature_splits)
         resolved = []
         try:
-            for emb, group in zip(self._emb_modules, groups):
+            for emb, group, processed in zip(
+                self._emb_modules, groups, self._input_processor_flags
+            ):
+                if processed:
+                    assert self._feature_processor is not None
+                    group = self._feature_processor(group)
+                    weights = group.weights_or_none()
+                    if (
+                        torch.is_grad_enabled()
+                        and self.training
+                        and emb._config.is_weighted
+                        and weights is not None
+                        and weights.requires_grad
+                    ):
+                        raise ValueError(
+                            "pooling_weights with requires_grad=True is not supported"
+                        )
                 with torch.no_grad():
                     resolved.append(
                         emb.resolve_input(group)
@@ -249,6 +285,7 @@ class _DynamicLookupMixin(torch.nn.Module):
                 features,
                 resolved,
                 self._feature_splits,
+                recompute_lengths=any(self._input_processor_flags),
             )
         except BaseException:
             for group in resolved:
@@ -477,7 +514,7 @@ class _HierRowWiseSharding:
         ] = routing_params_per_feature(sharding_infos)
         self._per_key_score: bool = sharding_takes_scores(sharding_infos)
         self._has_dynamic_tables: bool = sharding_has_dynamic_tables(sharding_infos)
-        self._lookup: Optional[BaseEmbeddingLookup] = None
+        self._input_postprocessor = None
         self._hier: Optional[HierDist] = None
         if not enable_hier:
             return
@@ -496,6 +533,11 @@ class _HierRowWiseSharding:
             )
             return
         self._hier = self._hier_dist(sharding_infos, options)
+
+    def _postprocess_input(self, features: KeyedJaggedTensor) -> KeyedJaggedTensor:
+        if self._input_postprocessor is None:
+            return features
+        return self._input_postprocessor(features)
 
     def _hier_dist(
         self,
@@ -632,19 +674,10 @@ class RwSequenceDynamicEmbeddingSharding(
             ],
             per_key_score=self._per_key_score,
             input_postprocessor=(
-                self._postprocess_input
-                if self._has_dynamic_tables
-                and self._hier is None
-                and not self._has_feature_processor
-                else None
+                self._postprocess_input if self._has_dynamic_tables else None
             ),
             hier=self._hier,
         )
-
-    def _postprocess_input(self, features: KeyedJaggedTensor) -> KeyedJaggedTensor:
-        if self._lookup is None:
-            return features
-        return self._lookup.resolve_input(features)
 
     def create_lookup(
         self,
@@ -663,7 +696,7 @@ class RwSequenceDynamicEmbeddingSharding(
                 pg=self._pg,
                 device=device,
             )
-        self._lookup = lookup
+        self._input_postprocessor = lookup.resolve_input
         return lookup
 
     def create_output_dist(
@@ -681,7 +714,11 @@ class RwSequenceDynamicEmbeddingSharding(
         return super().create_output_dist(device)
 
 
-class GroupedPooledEmbeddingsLookup(_GroupedPooledEmbeddingsLookup):
+class GroupedPooledEmbeddingsLookup(
+    _DynamicLookupMixin, _GroupedPooledEmbeddingsLookup
+):
+    def _prefetch_raw(self, features, forward_stream):
+        return _GroupedPooledEmbeddingsLookup.prefetch(self, features, forward_stream)
     def _create_embedding_kernel(
         self,
         config: GroupedEmbeddingConfig,
@@ -746,6 +783,7 @@ class RequesterPooledEmbeddingsLookup(GroupedPooledEmbeddingsLookup):
                 offsets=group.offsets().long(),
                 frequency_counters=group.weights_or_none(),
                 unpooled=True,
+                prefetch_state=getattr(group, "prefetch_state", None),
             )
             for module, group in zip(self._emb_modules, groups)
         ]
@@ -847,6 +885,11 @@ class RwPooledDynamicEmbeddingSharding(_HierRowWiseSharding, RwPooledEmbeddingSh
                 self._routing_params_per_feature[name] for name in self.feature_names()
             ],
             per_key_score=self._per_key_score,
+            input_postprocessor=(
+                self._postprocess_input
+                if self._has_dynamic_tables and not self._local_pooling
+                else None
+            ),
             **kwargs,
         )
 
@@ -857,7 +900,7 @@ class RwPooledDynamicEmbeddingSharding(_HierRowWiseSharding, RwPooledEmbeddingSh
         feature_processor: Optional[BaseGroupedFeatureProcessor] = None,
     ) -> BaseEmbeddingLookup:
         if self._local_pooling:
-            return RequesterPooledEmbeddingsLookup(
+            lookup = RequesterPooledEmbeddingsLookup(
                 self._hier,
                 self._lookup_by_features,
                 grouped_configs=self._grouped_embedding_configs,
@@ -865,13 +908,16 @@ class RwPooledDynamicEmbeddingSharding(_HierRowWiseSharding, RwPooledEmbeddingSh
                 device=device if device is not None else self._device,
                 sharding_type=ShardingType.ROW_WISE,
             )
-        return GroupedPooledEmbeddingsLookup(
-            grouped_configs=self._grouped_embedding_configs,
-            pg=self._pg,
-            device=device if device is not None else self._device,
-            feature_processor=feature_processor,
-            sharding_type=ShardingType.ROW_WISE,
-        )
+        else:
+            lookup = GroupedPooledEmbeddingsLookup(
+                grouped_configs=self._grouped_embedding_configs,
+                pg=self._pg,
+                device=device if device is not None else self._device,
+                feature_processor=feature_processor,
+                sharding_type=ShardingType.ROW_WISE,
+            )
+        self._input_postprocessor = lookup.resolve_input
+        return lookup
 
     def create_output_dist(self, device=None):
         output = super().create_output_dist(device)

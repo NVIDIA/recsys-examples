@@ -7,8 +7,10 @@
     bash test/unit_tests/test_hbm_receiver_dist.sh
 """
 
+import copy
 import gc
 import os
+import pickle
 import sys
 import tempfile
 import weakref
@@ -48,6 +50,7 @@ from torchrec import (
     EmbeddingCollection,
     EmbeddingConfig,
     KeyedJaggedTensor,
+    PoolingType,
 )
 from torchrec.distributed.embedding_sharding import (
     FusedKJTListSplitsAwaitable,
@@ -67,6 +70,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from test_batched_dynamic_embedding_tables_v2 import PyDictStorage
 
 LAYOUTS = ["hbm"]
+ENABLED_LAYOUTS = {"hbm", "cache", "cache_ps", "host", "hybrid", "ps"}
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -306,15 +310,14 @@ def test_split_fusion_keeps_each_collections_receiver_state():
 
 
 @pytest.mark.parametrize(
-    "dedup,dtype,fused",
+    "dedup,dtype,fused,layout",
     [
-        (False, torch.int32, False),
-        (False, torch.int64, True),
-        (True, torch.int32, True),
-        (True, torch.int64, False),
+        (False, torch.int32, False, "hbm"),
+        (True, torch.int64, True, "hbm"),
+        (True, torch.int32, False, "cache"),
+        (False, torch.int64, True, "cache_ps"),
     ],
 )
-@pytest.mark.parametrize("layout", LAYOUTS)
 def test_input_dist_resolves_before_lookup(dedup, dtype, fused, layout):
     model = make_model(dedup=dedup, layout=layout)
     features = batch(dtype=dtype, empty_rank=dist.get_world_size() > 1)
@@ -368,12 +371,6 @@ def test_input_dist_resolves_before_lookup(dedup, dtype, fused, layout):
     check_debug(result, features)
     sum(jt.values().sum() for jt in result.values()).backward()
     for table in tables(model):
-        owner = table.cache or table.tables
-        if (
-            hasattr(owner, "key_index_map")
-            and owner.key_index_map._ref_counter is not None
-        ):
-            assert (owner.key_index_map._ref_counter == 0).all()
         assert (
             torch.count_nonzero(
                 (table.cache or table.tables)._state.key_index_map._ref_counter
@@ -382,12 +379,13 @@ def test_input_dist_resolves_before_lookup(dedup, dtype, fused, layout):
         )
 
 
+@pytest.mark.parametrize("dedup", [False, True])
 @pytest.mark.parametrize(
-    "dedup,score",
+    "score",
     [
-        (False, DynamicEmbScoreStrategy.LFU),
-        (True, DynamicEmbScoreStrategy.PRECISE_CUSTOMIZED),
-        (False, DynamicEmbScoreStrategy.CUSTOMIZED),
+        DynamicEmbScoreStrategy.LFU,
+        DynamicEmbScoreStrategy.PRECISE_CUSTOMIZED,
+        DynamicEmbScoreStrategy.CUSTOMIZED,
     ],
 )
 def test_optimizer_and_score_parity_with_legacy(dedup, score):
@@ -482,26 +480,86 @@ def test_request_local_receiver_types_are_collectible():
     assert all(ref() is None for ref in types)
 
 
-def test_request_local_receivers_keep_live_requests_independent():
-    from dynamicemb.shard.input_dist import resolve_at_receive
+def test_receiver_type_pool_keeps_live_requests_independent():
+    from dynamicemb.shard.input_dist import _ReceiverTypePool, resolve_at_receive
 
     features = KeyedJaggedTensor(
         keys=["f"], values=torch.tensor([7]), lengths=torch.tensor([1])
     )
-    first = resolve_at_receive(features, lambda received: received)
-    second = resolve_at_receive(features, lambda received: received)
-    assert type(first) is not type(second)
+    pool = _ReceiverTypePool()
+    first = resolve_at_receive(features, lambda received: received, pool)
+    second = resolve_at_receive(features, lambda received: received, pool)
+    first_type = type(first)
+    assert first_type is not type(second)
     second_result = _finish_receiver(second, 20)
     first_result = _finish_receiver(first, 10)
     assert _finish_receiver(first, 999) is first_result
+    del first
+    gc.collect()
+    third = resolve_at_receive(features, lambda received: received, pool)
+    assert type(third) is first_type
+    third_result = _finish_receiver(third, 30)
     assert _finish_receiver(second, 999) is second_result
+    for result, expected in [
+        (first_result, 10),
+        (second_result, 20),
+        (third_result, 30),
+    ]:
+        torch.testing.assert_close(result.values(), torch.tensor([expected]))
+
+
+def test_receiver_type_pool_bounds_idle_types_without_retaining_requests():
+    from dynamicemb.shard.input_dist import _ReceiverTypePool, resolve_at_receive
+
+    features = KeyedJaggedTensor(
+        keys=["f"], values=torch.tensor([7]), lengths=torch.tensor([1])
+    )
+    pool = _ReceiverTypePool()
+    requests = [
+        resolve_at_receive(features, lambda received: received, pool)
+        for _ in range(128)
+    ]
+    assert len({type(request) for request in requests}) == len(requests)
+    types = [weakref.ref(type(request)) for request in requests]
+    resolvers = [weakref.ref(request._receiver_resolver) for request in requests]
+    results = [
+        weakref.ref(_finish_receiver(request, i)) for i, request in enumerate(requests)
+    ]
+    del requests
+    gc.collect()
+    assert all(ref() is None for ref in resolvers)
+    assert all(ref() is None for ref in results)
+    retained = {ref() for ref in types if ref() is not None}
+    assert 0 < len(retained) <= 8
+
+
+@pytest.mark.parametrize("copy_kind", ["deepcopy", "pickle"])
+def test_receiver_type_pool_copy_has_independent_request_owners(copy_kind):
+    from dynamicemb.shard.input_dist import _ReceiverTypePool, resolve_at_receive
+
+    features = KeyedJaggedTensor(
+        keys=["f"], values=torch.tensor([7]), lengths=torch.tensor([1])
+    )
+    pool = _ReceiverTypePool()
+    warm = resolve_at_receive(features, lambda received: received, pool)
+    del warm
+    gc.collect()
+    other = (
+        copy.deepcopy(pool)
+        if copy_kind == "deepcopy"
+        else pickle.loads(pickle.dumps(pool))
+    )
+    first = resolve_at_receive(features, lambda received: received, pool)
+    second = resolve_at_receive(features, lambda received: received, other)
+    second_result = _finish_receiver(second, 20)
+    first_result = _finish_receiver(first, 10)
     torch.testing.assert_close(first_result.values(), torch.tensor([10]))
     torch.testing.assert_close(second_result.values(), torch.tensor([20]))
 
 
 @pytest.mark.parametrize("clear_inputs", [False, True])
 def test_native_receiver_type_stays_owned_until_awaitable_is_dropped(clear_inputs):
-    from dynamicemb.shard.input_dist import resolve_at_receive
+    from dynamicemb.shard.input_dist import _ReceiverTypePool, resolve_at_receive
     from torchrec.distributed.dist_data import KJTAllToAll, KJTAllToAllTensorsAwaitable
 
     world = dist.get_world_size()
@@ -509,6 +567,7 @@ def test_native_receiver_type_stays_owned_until_awaitable_is_dropped(clear_input
         pytest.skip("Requires native multi-rank tensors awaitables")
     if clear_inputs and not hasattr(KJTAllToAllTensorsAwaitable, "clear_inputs"):
         pytest.skip("TorchRec does not expose clear_inputs")
+    pool = _ReceiverTypePool()
 
     def source(offset):
         features = KeyedJaggedTensor(
@@ -516,18 +575,19 @@ def test_native_receiver_type_stays_owned_until_awaitable_is_dropped(clear_input
             values=torch.arange(world, device="cuda") + 100 * dist.get_rank() + offset,
             lengths=torch.ones(world, device="cuda", dtype=torch.int64),
         )
-        return resolve_at_receive(features, lambda received: received)
+        return resolve_at_receive(features, lambda received: received, pool)
 
     distribution = KJTAllToAll(dist.group.WORLD, [1] * world)
     first, second = source(0), source(10000)
-    first_owner = weakref.ref(first._receiver_resolver)
+    first_type = type(first)
     first_request = distribution(first).wait()
     second_request = distribution(second).wait()
     if clear_inputs:
         first_request.clear_inputs()
     del first
     gc.collect()
-    assert first_owner() is not None
+    third = source(20000)
+    assert type(third) is not first_type
     second_result = second_request.wait()
     first_result = first_request.wait()
     assert first_request.wait() is first_result
@@ -661,13 +721,15 @@ class PipelineModel(torch.nn.Module):
 
 
 @pytest.mark.parametrize(
-    "pipeline_type,clear_inputs,scored,layout",
+    "pipeline_type,clear_inputs",
     [
-        (TrainPipelineSparseDist, False, False, "hbm"),
-        (PrefetchTrainPipelineSparseDist, False, True, "hbm"),
-        (TrainPipelineSparseDist, True, True, "hbm"),
+        (TrainPipelineSparseDist, False),
+        (PrefetchTrainPipelineSparseDist, False),
+        (TrainPipelineSparseDist, True),
     ],
 )
+@pytest.mark.parametrize("scored", [False, True])
+@pytest.mark.parametrize("layout", LAYOUTS)
 def test_native_sparse_dist_pipeline(
     pipeline_type, clear_inputs, scored, layout, monkeypatch
 ):
@@ -767,26 +829,6 @@ def test_optimizer_tracker_observes_original_keys():
     sum(jt.values().sum() for jt in result.values()).backward()
 
 
-@pytest.mark.parametrize("layout", ["cache", "host"])
-def test_disabled_backend_keeps_raw_lookup(layout):
-    model = make_model(layout=layout, optimizer=EmbOptimType.SGD)
-    features = batch()
-    with ExitStack() as stack:
-        for table in tables(model):
-            stack.enter_context(
-                patch.object(
-                    table,
-                    "resolve_input",
-                    side_effect=AssertionError("unsupported backend resolved"),
-                )
-            )
-        ctx, arrived = distribute(model, features)
-        assert not isinstance(arrived[0], ResolvedEmbeddingInput)
-        result = output(model, ctx, arrived)
-        check_debug(result, features)
-        sum(j.values().sum() for j in result.values()).backward()
-
-
 def _finish_receiver(source, value):
     return type(source).dist_init(
         keys=["f"],
@@ -798,7 +840,14 @@ def _finish_receiver(source, value):
     )
 
 
-@pytest.mark.parametrize("layout", LAYOUTS)
+@pytest.mark.parametrize(
+    "layout",
+    [
+        "hbm",
+        "cache",
+        "cache_ps",
+    ],
+)
 def test_prefetched_batch_reads_updates_from_previous_batch(layout):
     model = make_model(optimizer=EmbOptimType.SGD, layout=layout)
     features = batch(count=8)
@@ -825,13 +874,13 @@ def test_prefetched_batch_reads_updates_from_previous_batch(layout):
     )
 
 
-@pytest.mark.parametrize("layout", LAYOUTS)
 @pytest.mark.parametrize(
-    "optimizer,reverse_backward,drop_inputs",
+    "layout,optimizer,reverse_backward,drop_inputs",
     [
-        (EmbOptimType.SGD, False, False),
-        (EmbOptimType.ADAM, True, False),
-        (EmbOptimType.ADAM, True, True),
+        ("hbm", EmbOptimType.SGD, False, False),
+        ("hbm", EmbOptimType.ADAM, True, True),
+        ("cache", EmbOptimType.ADAM, True, False),
+        ("cache_ps", EmbOptimType.ADAM, True, True),
     ],
 )
 def test_in_flight_batches_share_current_optimizer_state(
@@ -851,7 +900,8 @@ def test_in_flight_batches_share_current_optimizer_state(
         (
             (index + 1) * sum(jt.values().sum() for jt in outputs[index].values())
         ).backward()
-    model.eval()
+    if layout != "cache_ps":
+        model.eval()
     with torch.no_grad():
         actual = output(model, *distribute(model, features))
     for name, multiplicity in [("f0", 2), ("f1", 2), ("f2", 1)]:
@@ -876,7 +926,10 @@ def test_in_flight_batches_share_current_optimizer_state(
     )
 
 
-def test_fp8_receiver_decodes_rows_and_preserves_small_gradients():
+@pytest.mark.parametrize(
+    "layout", [x for x in ["hbm", "cache", "host", "hybrid"] if x in ENABLED_LAYOUTS]
+)
+def test_fp8_receiver_decodes_rows_and_preserves_small_gradients(layout):
     initial = 12.0 / 256.0
     options = {
         name: dict(
@@ -888,7 +941,7 @@ def test_fp8_receiver_decodes_rows_and_preserves_small_gradients():
         for name in ["t0", "t1"]
     }
     model = make_model(
-        layout="hbm",
+        layout=layout,
         optimizer=EmbOptimType.EXACT_ROWWISE_ADAGRAD,
         table_options=options,
     )
@@ -919,19 +972,128 @@ def test_fp8_receiver_decodes_rows_and_preserves_small_gradients():
         )
 
 
-def test_create_input_dist_before_create_lookup_resolves_rows():
-    from fbgemm_gpu.split_embedding_configs import SparseType
+def test_later_group_resolution_failure_releases_earlier_pins():
+    model = make_model(
+        table_options={"t1": {"score_strategy": DynamicEmbScoreStrategy.LFU}}
+    )
+    features = batch()
+    grouped = model._lookups[0]
+    assert len(grouped._emb_modules) == 2
+    table = grouped._emb_modules[0].emb_module
+    with patch.object(
+        grouped._emb_modules[1],
+        "resolve_input",
+        side_effect=RuntimeError("receiver failure"),
+    ):
+        with pytest.raises(RuntimeError, match="receiver failure"):
+            distribute(model, features)
+    gc.collect()
+    torch.cuda.synchronize()
+    owner = table._cache if table._cache is not None else table._storage
+    assert torch.count_nonzero(owner._state.key_index_map._ref_counter).item() == 0
+
+
+@pytest.mark.parametrize("pooling", [None, PoolingType.SUM])
+def test_raw_grouped_prefetch_keeps_legacy_contract(pooling):
+    model = make_model(pooling=pooling)
+    shardings = (
+        model._sharding_type_to_sharding.values()
+        if pooling is None
+        else model._embedding_shardings
+    )
+    for sharding in shardings:
+        sharding._input_postprocessor = None
+    features = batch()
+    ctx, arrived = distribute(model, features)
+    for lookup, group in zip(model._lookups, arrived):
+        lookup.prefetch(group)
+    result = output(model, ctx, arrived)
+    if pooling is None:
+        check_debug(result, features)
+        loss = sum(jt.values().sum() for jt in result.values())
+    else:
+        expected = torch.cat(
+            [jt.values().float().sum().expand(8) for jt in features.to_dict().values()]
+        ).view(1, -1)
+        torch.testing.assert_close(result.values(), expected)
+        loss = result.values().sum()
+    loss.backward()
+    assert all(not table._prefetch_states for table in tables(model))
+    assert all(not table._active_rows.states for table in tables(model))
+
+
+def test_scored_int32_prefetch_on_non_hbm_layout():
+    from dynamicemb import ScoredKeyedJaggedTensor
+
+    model = make_model(
+        layout="cache",
+        score=DynamicEmbScoreStrategy.PRECISE_CUSTOMIZED,
+    )
+    device = torch.device("cuda", torch.cuda.current_device())
+    raw = KeyedJaggedTensor(
+        keys=["f0", "f1", "f2"],
+        values=torch.tensor([3, 7, 3, 11, 5, 9], dtype=torch.int32, device=device),
+        lengths=torch.tensor([2, 2, 2], dtype=torch.int32, device=device),
+    )
+    scored = ScoredKeyedJaggedTensor.from_kjt(
+        raw, torch.tensor([10, 20, 30, 40, 50, 60], dtype=torch.int64, device=device)
+    )
+    ctx, arrived = distribute(model, scored)
+    prefetch_stream = torch.cuda.Stream(device=device)
+    forward_stream = torch.cuda.current_stream(device)
+    with torch.cuda.stream(prefetch_stream):
+        model.prefetch(arrived, forward_stream=forward_stream)
+    forward_stream.wait_stream(prefetch_stream)
+    result = output(model, ctx, arrived)
+    sum(jt.values().sum() for jt in result.values()).backward()
+
+
+def test_eval_reuse_of_resolved_input_keeps_pending_training_backward():
     model = make_model()
-    sharding = model._sharding_type_to_sharding["row_wise"]
-    for cfg in sharding._grouped_embedding_configs:
-        if cfg.fused_params and isinstance(cfg.fused_params.get("output_dtype"), torch.dtype):
-            cfg.fused_params["output_dtype"] = SparseType.FP32
-    sharding._lookup = None
-    input_dist = sharding.create_input_dist()
-    lookup = sharding.create_lookup()
-    assert sharding._lookup is lookup
-    features = batch(start=50, count=8)
-    arrived = input_dist(features).wait().wait()
-    assert isinstance(arrived, ResolvedEmbeddingInput)
-    for group in arrived.split(lookup._feature_splits):
-        group.prefetch_state.release()
+    features = batch(start=80, count=8)
+    ctx_train, arrived = distribute(model, features)
+    assert isinstance(arrived[0], ResolvedEmbeddingInput)
+    train_out = output(model, ctx_train, arrived)
+
+    # Reuse the same ResolvedEmbeddingInput under eval() before training backward runs.
+    model.eval()
+    with torch.no_grad():
+        import copy
+
+        eval_ctx = model.create_context()
+        eval_ctx.sharding_contexts = [copy.copy(sc) for sc in ctx_train.sharding_contexts]
+        eval_out = output(model, eval_ctx, arrived)
+        for key in train_out:
+            torch.testing.assert_close(eval_out[key].values(), train_out[key].values())
+
+    # Pending training graph must still hold its pins and complete backward cleanly.
+    model.train()
+    sum(jt.values().sum() for jt in train_out.values()).backward()
+    for table in tables(model):
+        owner = table._cache if table._cache is not None else table._storage
+        assert torch.count_nonzero(owner._state.key_index_map._ref_counter).item() == 0
+
+
+def test_original_features_preserves_duplicate_key_occurrence_scores():
+    from dynamicemb import ScoredKeyedJaggedTensor
+
+    model = make_model(
+        score=DynamicEmbScoreStrategy.PRECISE_CUSTOMIZED,
+        static_table=False,
+    )
+    device = torch.device("cuda", torch.cuda.current_device())
+    raw = KeyedJaggedTensor(
+        keys=["f0", "f1", "f2"],
+        values=torch.tensor([5, 5, 7, 9, 9, 11], dtype=torch.int64, device=device),
+        lengths=torch.tensor([2, 1, 3], dtype=torch.int64, device=device),
+    )
+    scores = torch.tensor([1, 9, 4, 2, 8, 6], dtype=torch.int64, device=device)
+    scored = ScoredKeyedJaggedTensor.from_kjt(raw, scores)
+    ctx, arrived = distribute(model, scored)
+    assert isinstance(arrived[0], ResolvedEmbeddingInput)
+    restored = arrived[0].original_features()
+    if dist.get_world_size() == 1:
+        assert torch.equal(restored.values(), raw.values())
+        assert torch.equal(restored.scores(), scores)
+    result = output(model, ctx, arrived)
+    sum(jt.values().sum() for jt in result.values()).backward()

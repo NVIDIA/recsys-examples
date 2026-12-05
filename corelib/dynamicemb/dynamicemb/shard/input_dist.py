@@ -341,7 +341,7 @@ def permute_scores_like_keys(
     key, so the score of that key goes there too. It is a permutation, so the
     scatter writes each place once and gives the same result every time.
     """
-    return torch.empty_like(scores).index_copy_(0, unbucketize_permute, scores)
+    return torch.empty_like(scores).index_copy_(0, unbucketize_permute.long(), scores)
 
 
 class _ScoredTensorsAwaitable(KJTAllToAllTensorsAwaitable):
@@ -751,6 +751,7 @@ class RwSparseFeaturesDist(_RwSparseFeaturesDist):
                 features.keys(),
                 input_features,
                 sharding_ctx,
+                self._input_postprocessor,
             )
         )
 
@@ -839,6 +840,9 @@ class HierKJTAwaitable(Awaitable[KeyedJaggedTensor]):
         keys: List[str],
         input_features: KeyedJaggedTensor,
         sharding_ctx: DynamicEmbSequenceShardingContext,
+        postprocessor: Optional[
+            Callable[[KeyedJaggedTensor], KeyedJaggedTensor]
+        ] = None,
     ) -> None:
         super().__init__()
         self._hier = hier
@@ -848,12 +852,18 @@ class HierKJTAwaitable(Awaitable[KeyedJaggedTensor]):
         self._input_features = input_features
         self._sharding_ctx = sharding_ctx
         self._kjt: Optional[KeyedJaggedTensor] = None
+        self._postprocessor = postprocessor
 
     def _wait_impl(self) -> KeyedJaggedTensor:
         if self._kjt is None:
-            self._kjt = self._hier.finish(
+            kjt = self._hier.finish(
                 self._in_dist, self._keys, self._input_features, self._sharding_ctx
             )
+            if self._postprocessor is not None:
+                resolved = self._postprocessor(kjt)
+                self._hier.rebind_input(kjt, resolved)
+                kjt = resolved
+            self._kjt = kjt
             # What only this wait needed goes: a pipeline keeps this awaitable
             # until after the backward.
             self._in_dist = self._inputs = self._input_features = None

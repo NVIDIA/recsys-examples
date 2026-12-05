@@ -182,3 +182,44 @@ def test_repeated_cache_prefetch_uses_actual_insert_capacity():
     state.release()
     torch.cuda.synchronize()
     assert pins(counter) == 0
+
+
+def test_abandoned_cancellation_records_stream_on_table_counter_tensors():
+    from unittest.mock import patch
+
+    model, counter = make_model(DynamicEmbPoolingMode.NONE, "cache")
+    keys, offsets = batch(0)
+    state = _prepare(model, keys, offsets)
+    lease = state.pin_lease
+    assert lease is not None
+    key_map = lease.owner._state.key_index_map
+    expected_ptrs = {
+        t.data_ptr()
+        for name in (
+            "_ref_counter",
+            "table_bucket_offsets_",
+            "overflow_output_offsets_",
+        )
+        for t in [getattr(key_map, name, None)]
+        if isinstance(t, torch.Tensor) and t.is_cuda
+    }
+    assert expected_ptrs, "expected at least _ref_counter and table_bucket_offsets_"
+
+    cancel_stream = torch.cuda.Stream(device=keys.device)
+    recorded = []
+    orig_record = torch.Tensor.record_stream
+
+    def spy_record(self, s):
+        recorded.append((self.data_ptr(), s))
+        return orig_record(self, s)
+
+    with patch.object(torch.Tensor, "record_stream", spy_record):
+        with torch.cuda.stream(cancel_stream):
+            # Drop the model before the last abandoned lease releases.
+            del model
+            state.release()
+
+    recorded_on_cancel = {ptr for ptr, s in recorded if s == cancel_stream}
+    assert expected_ptrs.issubset(recorded_on_cancel)
+    torch.cuda.synchronize(keys.device)
+    assert pins(counter) == 0

@@ -15,7 +15,7 @@ import torch
 from torchrec.sparse.jagged_tensor import KeyedJaggedTensor
 
 from ..batched_dynamicemb_function import PrefetchState
-from ..score.kjt import _shallow_copy_as
+from ..score.kjt import _shallow_copy_as, get_scores
 
 
 class ResolvedEmbeddingInput(KeyedJaggedTensor):
@@ -43,6 +43,7 @@ class ResolvedEmbeddingInput(KeyedJaggedTensor):
             _jt_dict=None,
             prefetch_state=state,
             _original_dtype=features.values().dtype,
+            _original_scores=get_scores(features),
             _feature_splits=[len(features.keys())],
             _groups=None,
         )
@@ -53,7 +54,16 @@ class ResolvedEmbeddingInput(KeyedJaggedTensor):
         features: KeyedJaggedTensor,
         groups: List[KeyedJaggedTensor],
         feature_splits: List[int],
+        recompute_lengths: bool = False,
     ) -> "ResolvedEmbeddingInput":
+        fields = {}
+        if recompute_lengths:
+            fields = dict(
+                _lengths=torch.cat([group.lengths() for group in groups]),
+                _offsets=None,
+                _length_per_key=None,
+                _offset_per_key=None,
+            )
         return _shallow_copy_as(
             cls,
             features,
@@ -65,11 +75,14 @@ class ResolvedEmbeddingInput(KeyedJaggedTensor):
             _jt_dict=None,
             prefetch_state=None,
             _original_dtype=features.values().dtype,
+            _original_scores=get_scores(features),
             _feature_splits=feature_splits,
             _groups=groups,
+            **fields,
         )
 
     prefetch_state: Optional[PrefetchState]
+    _original_scores: Optional[torch.Tensor] = None
     _feature_splits: List[int]
     _groups: Optional[List[KeyedJaggedTensor]]
 
@@ -94,6 +107,12 @@ class ResolvedEmbeddingInput(KeyedJaggedTensor):
             _values=values,
             _jt_dict=None,
         )
+        if self._original_scores is not None and (
+            self._original_scores.numel() == values.numel()
+        ):
+            from ..score.kjt import ScoredKeyedJaggedTensor
+
+            return ScoredKeyedJaggedTensor.from_kjt(features, self._original_scores)
         if state is not None and state.unique_scores is not None:
             from ..score.kjt import ScoredKeyedJaggedTensor
 
@@ -129,6 +148,8 @@ class ResolvedEmbeddingInput(KeyedJaggedTensor):
         super().record_stream(stream)
         if self.prefetch_state is not None:
             self.prefetch_state.record_stream(stream)
+        if self._original_scores is not None:
+            self._original_scores.record_stream(stream)
         if self._groups is not None:
             for group in self._groups:
                 group.record_stream(stream)

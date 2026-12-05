@@ -4483,19 +4483,6 @@ def test_nine_cache_pins_follow_retained_and_abandoned_backward():
         score_strategy=DynamicEmbScoreStrategy.TIMESTAMP,
         caching=True,
         local_hbm_for_values=32768,
-
-@pytest.mark.parametrize("held", [False, True])
-def test_nine_cache_partial_refusal_preserves_rows_scores_and_pins(held):
-    device = torch.device("cuda", torch.cuda.current_device())
-    opts = DynamicEmbTableOptions(
-        dim=8,
-        max_capacity=1 << 16,
-        index_type=torch.int64,
-        embedding_dtype=torch.float32,
-        device_id=device.index,
-        score_strategy=DynamicEmbScoreStrategy.LFU,
-        caching=True,
-        local_hbm_for_values=1024 * 8 * 4,
         external_storage=PyDictStorage,
         initializer_args=DynamicEmbInitializerArgs(
             mode=DynamicEmbInitializerMode.CONSTANT, value=2.0
@@ -4530,6 +4517,29 @@ def test_nine_cache_partial_refusal_preserves_rows_scores_and_pins(held):
         recovered = model(keys, offsets)
     torch.testing.assert_close(recovered, torch.full_like(recovered, 1.25))
 
+
+@pytest.mark.parametrize("held", [False, True])
+def test_nine_cache_partial_refusal_preserves_rows_scores_and_pins(held):
+    device = torch.device("cuda", torch.cuda.current_device())
+    opts = DynamicEmbTableOptions(
+        dim=8,
+        max_capacity=1 << 16,
+        index_type=torch.int64,
+        embedding_dtype=torch.float32,
+        device_id=device.index,
+        score_strategy=DynamicEmbScoreStrategy.LFU,
+        caching=True,
+        local_hbm_for_values=1024 * 8 * 4,
+        external_storage=PyDictStorage,
+        initializer_args=DynamicEmbInitializerArgs(
+            mode=DynamicEmbInitializerMode.CONSTANT, value=2.0
+        ),
+    )
+    model = BatchedDynamicEmbeddingTablesV2(
+        table_names=["t0"],
+        table_options=[opts],
+        feature_table_map=[0],
+        pooling_mode=DynamicEmbPoolingMode.NONE,
         optimizer=EmbOptimType.ADAM,
         learning_rate=0.25,
     )

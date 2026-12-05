@@ -316,8 +316,8 @@ class _ResolvedInputMixin:
             # input_dist already inserted, initialized and pinned this batch.
             return
         self._emb_module.prefetch(
-            indices=features.values(),
-            offsets=features.offsets(),
+            indices=features.values().to(self._emb_module.index_type),
+            offsets=features.offsets().long(),
             forward_stream=forward_stream,
             frequency_counters=(
                 features.weights_or_none()
@@ -329,20 +329,17 @@ class _ResolvedInputMixin:
 
     @property
     def resolves_input_dist(self) -> bool:
-        return (
-            self._emb_module.pooling_mode == DynamicEmbPoolingMode.NONE
-            and self._emb_module._storage_layout.hbm_direct
-        )
+        return True
 
     def resolve_input(self, features):
-        """Resolve rows only for native HBM sequence training."""
+        """Resolve keys for every storage layout before embedding lookup."""
         from .shard.resolved_input import ResolvedEmbeddingInput
 
-        if not self.resolves_input_dist or not self._emb_module.training:
+        if not self.resolves_input_dist:
             return features
         state = self._emb_module.resolve_input(
-            indices=features.values(),
-            offsets=features.offsets(),
+            indices=features.values().to(self._emb_module.index_type),
+            offsets=features.offsets().long(),
             frequency_counters=(
                 features.weights_or_none()
                 if self._emb_module.pooling_mode == DynamicEmbPoolingMode.NONE
