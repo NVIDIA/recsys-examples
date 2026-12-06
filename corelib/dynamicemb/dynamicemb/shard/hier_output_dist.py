@@ -908,6 +908,12 @@ class HierDist:
         )
         return kjt
 
+    def rebind_input(
+        self, original: KeyedJaggedTensor, resolved: KeyedJaggedTensor
+    ) -> None:
+        if original is not resolved:
+            self._rows[resolved] = self._rows.pop(original)
+
     def key_rows(self, kjt: KeyedJaggedTensor) -> Optional[torch.Tensor]:
         """The row of each key of ``kjt`` (an owner's KJT of a call on this
         path, :meth:`owns`) among the call's rows that its lookup writes, int64
