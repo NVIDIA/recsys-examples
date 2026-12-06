@@ -13,11 +13,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from dataclasses import dataclass
-from typing import Callable, ContextManager, Optional, Tuple, Union
+import sys
+import warnings
+from contextlib import nullcontext
+from dataclasses import dataclass, field
+from threading import RLock
+from typing import Callable, ContextManager, Optional, Tuple, Union, cast
 
 import torch
-from dynamicemb.async_erase import table_section
+from dynamicemb.async_erase import defer_table_cleanup, table_section
 from dynamicemb.dynamicemb_config import EvictedItemMode
 from dynamicemb.initializer import MultiTableInitializer
 from dynamicemb.key_value_table import (
@@ -40,8 +44,9 @@ from dynamicemb.lookup.embedding_layout import EmbeddingLayout
 from dynamicemb.optimizer import BaseDynamicEmbeddingOptimizer
 from dynamicemb.state.mixed_dim_buffers import PaddedBuffer, padded_values
 from dynamicemb.state.storage_layout import CachePolicy, StorageLayout
+from dynamicemb.torchrec_lookup import TorchRecLookup
 from dynamicemb.types import CopyMode, MultiTableAdmitter
-from dynamicemb.utils import decode_table_values, gradient_dtype
+from dynamicemb.utils import FP8_STORAGE_DTYPE, decode_table_values, gradient_dtype
 from dynamicemb_extensions import (
     EvictStrategy,
     PaddedBufferView,
@@ -193,6 +198,98 @@ def largest_score_per_unique_key(
     )
 
 
+class _PinnedRowLease:
+    """One pin reservation, returned on final backward or abandoned ownership.
+
+    Keep backend/metadata alive independently of PrefetchState (no cycle). An
+    event orders cancellation on a different stream after the last queued use.
+    """
+
+    def __init__(self, batch):
+        self.owner = batch.slot_owner
+        self.unique_keys, self.unique_table_ids = (
+            batch.unique_keys,
+            batch.unique_table_ids,
+        )
+        self.slot_indices = batch.slot_indices
+        self.key_map_generation = batch.key_map_generation
+        self.table_gate = batch.table_gate
+        self.released = False
+        self._lock = RLock()
+        self._device_index = self.unique_keys.device.index
+        # The prefetch gate already orders creation. Only a caller without a
+        # gate needs an additional creation event for abandoned input cleanup.
+        self._last_use = None
+        if self.table_gate is None:
+            self.record_use()
+
+    def record_use(self):
+        with self._lock:
+            if self._last_use is None:
+                self._last_use = torch.cuda.Event()
+            self._last_use.record(torch.cuda.current_stream(self._device_index))
+
+    def release(self, *, after_use=False):
+        with self._lock:
+            if self.released:
+                return
+            owner = self.owner
+            # Fixed hash slots cannot move while pinned. As in the existing
+            # backward contract, the atomic decrement follows this stream's
+            # final use; async erase sees the pin until that decrement. Rehash
+            # and cancellation still need the gate, as do CPU reservations.
+            fixed_slots = not owner._state.key_index_map.use_rows_
+            gate = None if after_use and fixed_slots else self.table_gate
+            # Autograd runs final backward on the forward's device/use stream.
+            # Abandoned ownership or gated releases can run from any device.
+            device_guard = (
+                nullcontext()
+                if after_use and gate is None
+                else torch.cuda.device(self._device_index)
+            )
+            with device_guard, table_section(gate):
+                stream = torch.cuda.current_stream(self._device_index)
+                # A completed use enqueues the release on its own use stream.
+                # Cancellation still has to join the last use event.
+                if not after_use and self._last_use is not None:
+                    stream.wait_event(self._last_use)
+                if not after_use:
+                    for tensor in (
+                        self.unique_keys,
+                        self.unique_table_ids,
+                        self.slot_indices,
+                    ):
+                        tensor.record_stream(stream)
+                refresh_slots_after_rehash(owner._state, self)
+                if not after_use:
+                    self.slot_indices.record_stream(stream)
+                    key_map = owner._state.key_index_map
+                    for name in (
+                        "_ref_counter",
+                        "table_bucket_offsets_",
+                        "overflow_output_offsets_",
+                    ):
+                        tensor = getattr(key_map, name, None)
+                        if isinstance(tensor, torch.Tensor) and tensor.is_cuda:
+                            tensor.record_stream(stream)
+                release_slot_pins(owner, self.slot_indices, self.unique_table_ids)
+                self.released = True
+
+    def __del__(self):
+        if self.released or sys.is_finalizing():
+            return
+        if not defer_table_cleanup(self._release_safely):
+            self._release_safely()
+
+    def _release_safely(self):
+        try:
+            self.release()
+        except Exception as error:
+            warnings.warn(
+                f"Could not release abandoned embedding rows: {error}", ResourceWarning
+            )
+
+
 @dataclass
 class PrefetchState:
     unique_keys: torch.Tensor
@@ -237,9 +334,27 @@ class PrefetchState:
             self.value_row_indices,
             self.non_admitted_positions,
             self.unique_scores,
+            self.input_frequencies,
+            self.input_scores,
+            self.occurrence_rows,
         ):
             if tensor is not None:
                 tensor.record_stream(stream)
+
+    pin_lease: Optional[_PinnedRowLease] = field(default=None, repr=False)
+    released: bool = False
+    used: bool = False
+    prepared_for_lookup: bool = False
+    input_frequencies: Optional[torch.Tensor] = None
+    input_scores: Optional[torch.Tensor] = None
+    occurrence_rows: Optional[torch.Tensor] = None
+
+    def release(self, *, after_use=False):
+        if self.released:
+            return
+        if self.pin_lease is not None:
+            self.pin_lease.release(after_use=after_use)
+        self.released = True
 
 
 def refresh_slots_after_rehash(state: DynamicEmbTableState, batch) -> None:
@@ -881,7 +996,18 @@ def _prefetch_hbm_direct_path(
             with torch.cuda.nvtx.range("op:store_to_flat"):
                 state.buffers.store_from_padded(new_rows, admitted_tids, init_values)
 
-            # Keys the insert could not place (-1) are skipped by the kernel.
+            # Pins and optimizer writes skip -1. Treat capacity refusals like
+            # admission refusals for lookup as well: TorchRec must never read
+            # -1 from a borrowed matrix or gather an uninitialized compact row.
+            n_refused, _, (refused_positions,) = flagged_compact(
+                new_rows < 0, [admitted_unique_positions]
+            )
+            if n_refused > 0:
+                non_admitted_positions = (
+                    refused_positions
+                    if non_admitted_positions is None
+                    else torch.cat((non_admitted_positions, refused_positions))
+                )
             storage.increment_counter(new_slots, admitted_tids)
 
             slot_indices[admitted_unique_positions] = new_slots
@@ -1045,7 +1171,7 @@ def dynamicemb_prefetch(
                 )
                 key_map_generation = storage._state.key_map_generation
 
-        return PrefetchState(
+        result = PrefetchState(
             unique_keys=unique_keys,
             reverse_indices=reverse_indices,
             unique_table_ids=unique_table_ids,
@@ -1061,6 +1187,9 @@ def dynamicemb_prefetch(
             key_map_generation=key_map_generation,
             table_gate=table_gate,
         )
+        if result.slot_indices is not None:
+            result.pin_lease = _PinnedRowLease(result)
+        return result
 
 
 def dynamicemb_eval_forward(
@@ -1300,6 +1429,20 @@ def _generic_forward_path(
         return unique_values, persisted_unique_indices
 
 
+def place_lookup_output(output: torch.Tensor, output_alloc: Optional[OutputAlloc]):
+    rows, cols = output.shape
+    alloc = output_alloc(rows, cols, output.dtype) if output_alloc is not None else None
+    if alloc is None:
+        return output, None
+    out, row_map = alloc
+    destination = out.data
+    if row_map is None:
+        destination.copy_(output)
+    else:
+        destination.index_copy_(0, row_map.long(), output)
+    return out, row_map
+
+
 def release_slot_pins(
     slot_owner: Union[Cache, Storage],
     slot_indices: torch.Tensor,
@@ -1368,32 +1511,35 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
         # hierarchical dist puts it in a window its node peers read in place,
         # each key's row where its row map says).
         output_alloc: Optional[OutputAlloc] = None,
+        native_lookup=None,
     ):
         with torch.cuda.nvtx.range("DynamicEmbeddingFunction.forward"):
             padded_view = _padded_buffer_view(storage)
             emb_dtype = storage.embedding_dtype()
 
-            # pooling_weights is validated by the sole caller,
-            # BatchedDynamicEmbeddingTablesV2.forward (pooling mode, dtype,
-            # numel, and exclusivity with frequency_counters), and again by
-            # TORCH_CHECK in gather_embedding_pooled / reduce_grads.
             is_pooling = layout.is_pooling
-
             use_counter = prefetch_state.slot_indices is not None
-            # A sequence lookup whose rows all come from the table, at its own
-            # dtype, loads each key's row straight into the output: no unique
-            # rows to write and read back in between.
             direct = False
+            borrowed = False
             if use_counter:
                 state = prefetch_state.slot_owner._state
                 direct = (
-                    not is_pooling
+                    native_lookup is None
+                    and not is_pooling
                     and prefetch_state.non_admitted_positions is None
                     and output_dtype == state.buffers.dtype
                 )
-                if not direct:
+                borrowed = (
+                    isinstance(native_lookup, TorchRecLookup)
+                    and emb_dtype != FP8_STORAGE_DTYPE
+                    and prefetch_state.table_num == 1
+                    and prefetch_state.non_admitted_positions is None
+                    and not is_pooling
+                )
+                if borrowed:
+                    unique_embs = native_lookup.persistent_weights(state.buffers, 0)
+                elif not direct:
                     with torch.cuda.nvtx.range("op:load_from_flat"):
-                        # Value buffer: address by row (the slot, for a cache).
                         unique_embs = state.buffers.load_to_padded(
                             prefetch_state.value_row_indices,
                             prefetch_state.unique_table_ids,
@@ -1440,60 +1586,81 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
                 # embedding ++ optimizer state; keep only the embedding.
                 unique_embs = unique_values.emb()
 
-            device = prefetch_state.unique_keys.device
-            out_rows = None  # each key's output row, None: key i's is row i
-            if is_pooling:
-                output_embs = torch.empty(
-                    *layout.pooled_shape(),
-                    dtype=output_dtype,
-                    device=device,
+            if native_lookup is not None:
+                if emb_dtype == FP8_STORAGE_DTYPE:
+                    unique_embs = decode_table_values(unique_embs, output_dtype)
+                lookup_indices = prefetch_state.occurrence_rows
+                if borrowed and lookup_indices is None:
+                    lookup_indices = cast(
+                        torch.Tensor, prefetch_state.value_row_indices
+                    )[prefetch_state.reverse_indices]
+                output_embs = native_lookup(
+                    unique_embs,
+                    prefetch_state,
+                    offsets,
+                    output_dtype,
+                    pooling_weights,
+                    **({"indices": lookup_indices} if borrowed else {}),
                 )
-                with torch.cuda.nvtx.range("op:gather_embedding"):
-                    gather_embedding_pooled(
-                        unique_embs,
-                        output_embs,
-                        prefetch_state.reverse_indices,
-                        offsets,
-                        layout.pooling_mode,
-                        layout.total_D,
-                        layout.batch_size,
-                        layout.D_offsets,
-                        layout.max_D,
-                        pooling_weights,
-                        layout.feature_dims_vec4,
+                out_rows = None
+                if not is_pooling:
+                    output_embs, out_rows = place_lookup_output(
+                        output_embs, output_alloc
                     )
             else:
-                alloc = (
-                    output_alloc(*layout.sequence_shape(), output_dtype)
-                    if output_alloc is not None
-                    else None
-                )
-                # None: no allocator, or it has no buffer for this batch.
-                if alloc is None:
+                device = prefetch_state.unique_keys.device
+                out_rows = None
+                if is_pooling:
                     output_embs = torch.empty(
-                        *layout.sequence_shape(),
+                        *layout.pooled_shape(),
                         dtype=output_dtype,
                         device=device,
                     )
-                else:
-                    output_embs, out_rows = alloc
-                if direct:
-                    with torch.cuda.nvtx.range("op:load_from_flat"):
-                        state.buffers.gather_emb_by_entry(
-                            prefetch_state.value_row_indices,
-                            prefetch_state.unique_table_ids,
-                            prefetch_state.reverse_indices,
-                            output_embs,
-                            out_rows,
-                        )
-                else:
                     with torch.cuda.nvtx.range("op:gather_embedding"):
-                        gather_embedding(
+                        gather_embedding_pooled(
                             unique_embs,
                             output_embs,
                             prefetch_state.reverse_indices,
-                            out_rows,
+                            offsets,
+                            layout.pooling_mode,
+                            layout.total_D,
+                            layout.batch_size,
+                            layout.D_offsets,
+                            layout.max_D,
+                            pooling_weights,
+                            layout.feature_dims_vec4,
                         )
+                else:
+                    alloc = (
+                        output_alloc(*layout.sequence_shape(), output_dtype)
+                        if output_alloc is not None
+                        else None
+                    )
+                    if alloc is None:
+                        output_embs = torch.empty(
+                            *layout.sequence_shape(),
+                            dtype=output_dtype,
+                            device=device,
+                        )
+                    else:
+                        output_embs, out_rows = alloc
+                    if direct:
+                        with torch.cuda.nvtx.range("op:load_from_flat"):
+                            state.buffers.gather_emb_by_entry(
+                                prefetch_state.value_row_indices,
+                                prefetch_state.unique_table_ids,
+                                prefetch_state.reverse_indices,
+                                output_embs,
+                                out_rows,
+                            )
+                    else:
+                        with torch.cuda.nvtx.range("op:gather_embedding"):
+                            gather_embedding(
+                                unique_embs,
+                                output_embs,
+                                prefetch_state.reverse_indices,
+                                out_rows,
+                            )
 
             ctx.unique_keys = prefetch_state.unique_keys
             ctx.reverse_indices = prefetch_state.reverse_indices
@@ -1501,11 +1668,9 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
             ctx.out_rows = out_rows
             ctx.unique_table_ids = prefetch_state.unique_table_ids
             ctx.storage = storage
-            ctx.slot_indices = prefetch_state.slot_indices
             # Same split as the forward: the fused optimizer writes into the
             # value buffer (rows), the ref counter is indexed by hash slot.
             ctx.update_value_rows = prefetch_state.value_row_indices
-            ctx.key_map_generation = prefetch_state.key_map_generation
             ctx.slot_owner = prefetch_state.slot_owner
             ctx.table_gate = prefetch_state.table_gate
             ctx.optimizer = optimizer
@@ -1518,11 +1683,20 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
             ctx.unique_values = unique_values
             ctx.persisted_unique_indices = persisted_unique_indices
 
+            ctx.prefetch_state = prefetch_state
+            ctx.input_count = len(ctx.needs_input_grad)
+            if prefetch_state.pin_lease is not None:
+                prefetch_state.pin_lease.record_use()
+
             return output_embs
 
     @staticmethod
     def backward(ctx, grads):
         with torch.cuda.nvtx.range("DynamicEmbeddingFunction.backward"):
+            if ctx.prefetch_state.released:
+                raise RuntimeError(
+                    "This embedding graph was already consumed; use retain_graph=True for another backward"
+                )
             storage = ctx.storage
             optimizer = ctx.optimizer
             grads = grads.contiguous()
@@ -1564,26 +1738,21 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
             with torch.cuda.nvtx.range("DynamicEmbeddingFunction.update"):
                 if ctx.use_counter:
                     state = ctx.slot_owner._state
-                    # A later batch's prefetch may have rehashed the table
-                    # since this one's prefetch (prefetch pipelines, several
-                    # forwards before their backwards).
-                    refresh_slots_after_rehash(state, ctx)
-                    with torch.cuda.nvtx.range("op:optimizer_update_fused"):
-                        optimizer.fused_update_for_flat_table(
-                            state.buffers.flat_tables_view(),
-                            unique_grads.to(
-                                gradient_dtype(ctx.emb_dtype, unique_grads.dtype)
-                            ),
-                            # Writes into the value buffer -> rows.
-                            ctx.update_value_rows,
-                            unique_table_ids,
-                        )
-
-                    release_slot_pins(
-                        ctx.slot_owner,
-                        ctx.slot_indices,
-                        ctx.unique_table_ids,
-                    )
+                    try:
+                        with torch.cuda.nvtx.range("op:optimizer_update_fused"):
+                            optimizer.fused_update_for_flat_table(
+                                state.buffers.flat_tables_view(),
+                                unique_grads.to(
+                                    gradient_dtype(ctx.emb_dtype, unique_grads.dtype)
+                                ),
+                                # Writes into the value buffer -> rows.
+                                ctx.update_value_rows,
+                                unique_table_ids,
+                            )
+                    except BaseException:
+                        if ctx.prefetch_state.pin_lease is not None:
+                            ctx.prefetch_state.pin_lease.record_use()
+                        raise
 
                 if not ctx.use_counter and ctx.unique_values is not None:
                     unique_values = ctx.unique_values
@@ -1607,4 +1776,9 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
                         ):
                             write_back_generic(storage, keys_c, tids_c, vals_c)
 
-            return (None,) * 18
+            if torch._C._autograd._get_current_graph_task_keep_graph():
+                if ctx.prefetch_state.pin_lease is not None:
+                    ctx.prefetch_state.pin_lease.record_use()
+            else:
+                ctx.prefetch_state.release(after_use=True)
+            return (None,) * ctx.input_count
