@@ -4,7 +4,6 @@ from dataclasses import replace
 from typing import Dict, List, Optional
 
 import torch
-
 from dynamicemb.dynamicemb_config import *
 from dynamicemb.types import DEFAULT_UNIFORM_LOWER, DEFAULT_UNIFORM_UPPER, group_key_of
 from dynamicemb.utils import FP8_MAX_VALUE
@@ -94,39 +93,6 @@ def _initializer_seed() -> int:
     return seed & (2**64 - 1)
 
 
-def _deterministic_indices(
-    indices: torch.Tensor,
-    keys: Optional[torch.Tensor],
-    table_ids: Optional[torch.Tensor],
-    enabled: bool,
-) -> torch.Tensor:
-    """``indices`` in an order that does not depend on how the unique op made it.
-
-    The initialization kernel gives the value at position ``p`` to
-    ``indices[p]`` from the curand stream of the thread that processes ``p``.
-    ``segmented_unique`` fills that output with atomics, so a key can land on a
-    different position from run to run -- and then receive a different vector
-    even under the same seed. Sorting by ``(table_id, key)`` pins each key to a
-    position, and so to a vector.
-
-    ``keys`` and ``table_ids`` run alongside the value buffer, one entry per
-    row of it; only the rows that ``indices`` names are put in order.
-    """
-    if not enabled:
-        return indices
-    if keys is None:
-        raise ValueError(
-            "Deterministic embedding initialization needs the keys of the rows "
-            "it initializes, to decide which key gets which vector."
-        )
-    if keys.dtype == torch.uint64:
-        keys = keys.view(torch.int64)
-    indices = indices[torch.argsort(keys[indices], stable=True)]
-    if table_ids is not None:
-        indices = indices[torch.argsort(table_ids[indices], stable=True)]
-    return indices
-
-
 class MultiTableInitializer(abc.ABC):
     """The initializer of a fused module: one object covering all its tables.
 
@@ -185,6 +151,7 @@ class MultiTableInitializer(abc.ABC):
     def table_param_rows(
         args_list: List[DynamicEmbInitializerArgs],
     ) -> List[List[float]]:
+        """One row of parameters per table, in the order the kernel reads them."""
         return [[] for _ in args_list]
 
     def _table_ids_for_kernel(self, table_ids: Optional[torch.Tensor]):
@@ -219,21 +186,16 @@ class _CurandInitializer(MultiTableInitializer):
     """Base for the initializers whose values come from a curand stream.
 
     The stream is created once per initializer, so each call continues where
-    the previous one stopped. The seed comes from the OS by default. In
-    deterministic mode it comes from the PyTorch RNG and rows are initialized
-    in the order given by ``_deterministic_indices``.
+    the previous one stopped. The seed comes from the OS by default, and from
+    the PyTorch RNG in deterministic mode.
     """
 
     def __init__(self, args, table_params=None):
         super().__init__(args, table_params)
-        self._deterministic = os.environ.get("DEMB_DETERMINISM_MODE") is not None
-        if self._deterministic:
+        if os.environ.get("DEMB_DETERMINISM_MODE") is not None:
             self._curand_state = CurandStateContext(_initializer_seed())
         else:
             self._curand_state = CurandStateContext()
-
-    def _indices_for_kernel(self, keys, table_ids, indices):
-        return _deterministic_indices(indices, keys, table_ids, self._deterministic)
 
 
 class NormalInitializer(_CurandInitializer):
@@ -242,7 +204,6 @@ class NormalInitializer(_CurandInitializer):
         return [[args.mean, args.std_dev] for args in args_list]
 
     def __call__(self, buffer, keys, table_ids, indices) -> None:
-        indices = self._indices_for_kernel(keys, table_ids, indices)
         if self._table_params is None:
             normal_init(
                 buffer,
@@ -267,7 +228,6 @@ class TruncatedNormalInitializer(_CurandInitializer):
         return [[args.mean, args.std_dev, args.lower, args.upper] for args in args_list]
 
     def __call__(self, buffer, keys, table_ids, indices) -> None:
-        indices = self._indices_for_kernel(keys, table_ids, indices)
         if self._table_params is None:
             truncated_normal_init(
                 buffer,
@@ -294,7 +254,6 @@ class UniformInitializer(_CurandInitializer):
         return [[args.lower, args.upper] for args in args_list]
 
     def __call__(self, buffer, keys, table_ids, indices) -> None:
-        indices = self._indices_for_kernel(keys, table_ids, indices)
         if self._table_params is None:
             uniform_init(
                 buffer,
