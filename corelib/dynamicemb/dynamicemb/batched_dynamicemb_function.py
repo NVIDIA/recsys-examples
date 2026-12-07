@@ -616,31 +616,28 @@ def _prefetch_inclusive_cache_path(
             return slot_indices, None
 
         # 4. Where each miss lives: storage, the tier below it, or nowhere (new).
-        # ``values`` holds the first two's rows; new ones are filled in at 6.
-        in_storage = st_founds[miss_pos]
         # Rows storage has go to the cache from storage itself, in one kernel
         # with the write-back of the evicted rows (step 8); only the rows storage
         # lacks are staged in ``values``. Tables whose rows differ in width or
         # type between the tiers take the staged route for all of them.
+        simple = admitter is None and external_storage is None
         fused = can_exchange_rows(storage._state.buffers, state.buffers)
-        if fused:
+        compact_values = fused and simple
+        values = None
+        if not fused:
+            values = _load_storage_values(storage, miss_slots, miss_tids)
+        elif not compact_values:
             values = torch.empty(
                 num_miss,
                 state.buffers.max_value_dim,
                 dtype=state.buffers.dtype,
                 device=device,
             )
-        else:
-            values = _load_storage_values(storage, miss_slots, miss_tids)
-        in_next = _lookup_next_tier(
-            external_storage, miss_keys, miss_tids, in_storage, values
-        )
 
         # 5. Admit the new ones (a key from the tier below was admitted before).
         # With no admitter and no tier below, every miss goes into the cache and
         # a miss storage lacks is a new one: three of the compactions below (and
         # the reads of their counts) are the identity or the same one.
-        simple = admitter is None and external_storage is None
         non_admitted_positions: Optional[torch.Tensor] = None
         if simple:
             num_cache = num_miss
@@ -652,7 +649,7 @@ def _prefetch_inclusive_cache_path(
                     into_storage,
                     (st_keys, st_tids, st_score_input),
                 ) = flagged_compact(
-                    ~in_storage, [miss_keys, miss_tids, miss_score_input]
+                    miss_slots < 0, [miss_keys, miss_tids, miss_score_input]
                 )
             num_adm, adm_rows, adm_keys, adm_tids = (
                 num_st,
@@ -661,6 +658,10 @@ def _prefetch_inclusive_cache_path(
                 st_tids,
             )
         else:
+            in_storage = st_founds[miss_pos]
+            in_next = _lookup_next_tier(
+                external_storage, miss_keys, miss_tids, in_storage, values
+            )
             is_new = ~(in_storage | in_next)
             admitted = is_new.clone()
             if admitter is not None:
@@ -701,9 +702,8 @@ def _prefetch_inclusive_cache_path(
             if num_cache == 0:
                 return slot_indices, non_admitted_positions
 
-            # 6. The admitted-new rows are initialized below, and everything
-            # storage lacks is put into it -- with its score -- before the cache
-            # sees it.
+            # 6. Collect the new rows to initialize and the rows to insert into
+            # storage (including any restored from the external tier).
             with torch.cuda.nvtx.range("op:flagged_compact"):
                 num_adm, adm_rows, (adm_keys, adm_tids) = flagged_compact(
                     admitted, [miss_keys, miss_tids]
@@ -719,7 +719,7 @@ def _prefetch_inclusive_cache_path(
                 )
         # 6. Initialize the admitted-new rows
         if num_adm > 0:
-            values[adm_rows] = _initialize_rows(
+            initialized = _initialize_rows(
                 state,
                 initializer,
                 adm_keys,
@@ -727,6 +727,12 @@ def _prefetch_inclusive_cache_path(
                 padded_view,
                 emb_dtype,
             ).values
+            if compact_values:
+                # Only new keys need a value buffer. Both tiers take the same
+                # compact rows, in the order produced by the compaction.
+                values = initialized
+            else:
+                values[adm_rows] = initialized
 
         def insert_new_into_storage() -> None:
             if num_st > 0:
@@ -736,7 +742,9 @@ def _prefetch_inclusive_cache_path(
                         external_storage,
                         st_keys,
                         st_tids,
-                        _select(values, into_storage, num_st == values.size(0)),
+                        _select(
+                            values, into_storage, compact_values or num_st == num_miss
+                        ),
                         st_score_input,
                     )
 
@@ -794,7 +802,7 @@ def _prefetch_inclusive_cache_path(
                 # The keys the cache had are pinned, so their rows stay put while
                 # the exchange runs.
                 sequence_args = (
-                    torch.where(founds, cache_indices, -1),
+                    cache_indices,
                     unique_table_ids,
                     sequence.reverse_indices,
                     sequence.output,
@@ -810,12 +818,11 @@ def _prefetch_inclusive_cache_path(
                     (num_miss,), -1, dtype=torch.int64, device=device
                 )
                 miss_slot_of[into_cache] = cache_slots
-            from_storage = in_storage & (miss_slot_of >= 0)
             _exchange_with_storage(
                 storage,
                 external_storage,
                 state.buffers,
-                torch.where(from_storage, miss_slots, -1),
+                miss_slots,
                 miss_slot_of,
                 miss_tids,
                 evicted_keys[:num_evicted],
@@ -824,11 +831,18 @@ def _prefetch_inclusive_cache_path(
                 sequence=sequence_args,
             )
             insert_new_into_storage()
-            staged = ~in_storage
-            with torch.cuda.nvtx.range("op:store_to_flat"):
-                state.buffers.store_from_padded(
-                    torch.where(staged, miss_slot_of, -1), miss_tids, values
-                )
+            if compact_values:
+                if num_st > 0:
+                    with torch.cuda.nvtx.range("op:store_to_flat"):
+                        new_slots = _select(
+                            cache_slots, into_storage, num_st == num_miss
+                        )
+                        state.buffers.store_from_padded(new_slots, st_tids, values)
+            else:
+                with torch.cuda.nvtx.range("op:store_to_flat"):
+                    state.buffers.store_from_padded(
+                        miss_slot_of.masked_fill(in_storage, -1), miss_tids, values
+                    )
         else:
             if num_evicted > 0:
                 _write_back_evicted(
