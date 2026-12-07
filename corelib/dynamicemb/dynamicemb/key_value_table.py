@@ -679,11 +679,11 @@ class DynamicEmbStorage:
         # The checkpoint stores multi-word scores in the user's configured
         # (logical) order; reorder each batch back into the physical device layout
         # before scatter. Identity when logical order matches the physical layout.
-        load_perm = (
-            score_load_permutation(self._state.options_list[table_id].score_strategy)
-            if num_scores > 1
-            else None
-        )
+        strategy = self._state.options_list[table_id].score_strategy
+        load_perm = score_load_permutation(strategy) if num_scores > 1 else None
+        compound_age = num_scores > 1 and params.meta_data.get("timestamp_score_as_age")
+        if compound_age and not timestamp:
+            timestamp = device_timestamp()
         for keys, embeddings, scores, opt_states in _iter_batches_from_files(
             emb_key_path,
             embedding_file_path,
@@ -701,6 +701,15 @@ class DynamicEmbStorage:
             global_capacity=params.global_capacity,
             bucket_capacity=params.bucket_capacity,
         ):
+            if scores is not None and num_scores > 1:
+                if compound_age:
+                    scores = _age_to_scores(strategy, scores, timestamp)
+                elif timestamp:
+                    # A legacy file has no source clock anchor. Keep its past
+                    # timestamps and prevent a faster source clock from making
+                    # restored rows look touched again after the next sync.
+                    for col in _timestamp_score_columns(strategy):
+                        scores[:, col].clamp_(max=timestamp)
             if (
                 scores is not None
                 and load_perm is not None
