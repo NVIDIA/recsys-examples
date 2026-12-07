@@ -31,7 +31,7 @@ The buffers themselves know nothing of optimizers.
 """
 
 from dataclasses import dataclass
-from typing import List, Optional, Sequence
+from typing import List, Optional, Sequence, Tuple
 
 import torch
 from dynamicemb.state.extendable_buffer import (
@@ -43,6 +43,7 @@ from dynamicemb.state.extendable_buffer import (
 from dynamicemb.types import CopyMode
 from dynamicemb.utils import encode_table_values
 from dynamicemb_extensions import FlatTablesView, PaddedBufferView
+from dynamicemb_extensions import exchange_flat_table_rows as _exchange_rows
 from dynamicemb_extensions import load_from_flat_table_contiguous as _load_contiguous
 from dynamicemb_extensions import load_from_flat_table_emb as _load_emb
 from dynamicemb_extensions import load_from_flat_table_value as _load_value
@@ -358,3 +359,47 @@ class MixedDimBuffers:
         This is ``load_to_padded`` (embedding only) followed by ``gather_embedding``
         over ``entry_of_row``, in one kernel and without the intermediate buffer."""
         _load_emb(self.flat_tables_view(), rows, table_ids, out, entry_of_row, out_rows)
+
+
+def can_exchange_rows(storage: "MixedDimBuffers", cache: "MixedDimBuffers") -> bool:
+    """Whether :func:`exchange_rows` can move rows between the two: the same tables,
+    each row as wide in one as in the other, in the same type."""
+    return (
+        storage.value_dims_list == cache.value_dims_list
+        and storage.emb_dims_list == cache.emb_dims_list
+        and storage.dtype == cache.dtype
+    )
+
+
+def exchange_rows(
+    storage: "MixedDimBuffers",
+    cache: "MixedDimBuffers",
+    read_rows: torch.Tensor,
+    read_tids: torch.Tensor,
+    cache_rows: torch.Tensor,
+    write_rows: torch.Tensor,
+    write_tids: torch.Tensor,
+    write_values: torch.Tensor,
+    sequence: Optional[Tuple[torch.Tensor, ...]] = None,
+) -> None:
+    """In one kernel: copy ``storage`` rows ``read_rows`` into ``cache`` rows
+    ``cache_rows``, and write the padded rows ``write_values`` to ``storage`` rows
+    ``write_rows``. A negative row skips its entry. Both directions of the link
+    to a host-resident storage run at once.
+
+    ``sequence`` is ``(slots, table_ids, reverse_indices, out)``: extra blocks of the
+    kernel copy, into row ``i`` of ``out``, the embedding at cache slot
+    ``slots[reverse_indices[i]]`` of table ``table_ids[reverse_indices[i]]``, for
+    every slot that is not negative -- the forward's output for the keys the cache
+    already had, while the link is the limit of the rest."""
+    _exchange_rows(
+        storage.flat_tables_view(),
+        cache.flat_tables_view(),
+        storage._on_device_rows(read_rows),
+        read_tids,
+        cache._on_device_rows(cache_rows),
+        storage._on_device_rows(write_rows),
+        write_tids,
+        write_values,
+        *(sequence or ()),
+    )
