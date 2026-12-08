@@ -200,11 +200,13 @@ class DynamicEmbCache:
         result = state.key_index_map.lookup_with_overflow(
             unique_keys, table_ids, score_arg
         )
-        if self._record_cache_metrics:
-            self._cache_metrics[0] = unique_keys.size(0)
-            founds = result[1]
-            self._cache_metrics[1] = founds.sum().item()
+        self.record_lookup_metrics(result[1])
         return result
+
+    def record_lookup_metrics(self, founds: torch.Tensor) -> None:
+        if self._record_cache_metrics:
+            self._cache_metrics[0] = founds.numel()
+            self._cache_metrics[1] = founds.sum().item()
 
     def insert_and_evict(
         self,

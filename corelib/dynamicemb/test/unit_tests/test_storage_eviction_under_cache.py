@@ -35,6 +35,8 @@ from dynamicemb import (
     ProbabilisticAdmissionStrategy,
 )
 from dynamicemb.batched_dynamicemb_tables import BatchedDynamicEmbeddingTablesV2
+from dynamicemb.lookup.inclusive_cache_path import _lookup_and_pin
+from dynamicemb.scored_hashtable import ScoreArg, ScorePolicy
 from dynamicemb.state.key_index_ops import _find_keys
 from dynamicemb.types import CopyMode
 
@@ -190,3 +192,91 @@ def test_backfill_waits_for_cache_optimizer_update_on_another_stream():
     )
     assert torch.count_nonzero(restored[:, DIM:]) > 0
     torch.testing.assert_close(restored[:, :DIM], actual, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "inclusive_impl,lookup_impl",
+    [("fused", "scalar"), ("fused", "sorted"), ("prefetch", "sorted")],
+)
+@pytest.mark.parametrize("probability", [0.0, 1e-8, 0.125, 1.0])
+def test_fused_lookup_matches_separate_probability_and_pins(
+    monkeypatch, inclusive_impl, lookup_impl, probability
+):
+    monkeypatch.setenv("DYNAMICEMB_CACHE_LOOKUP_IMPL", lookup_impl)
+    module = _make_backfill_model()
+    keys = torch.arange(1, 2052, dtype=torch.int64, device="cuda")
+    offsets = torch.arange(1033, dtype=torch.int64, device=keys.device)
+    tids = torch.zeros_like(keys)
+    cache = module._cache
+    storage = module._storage
+    with torch.no_grad():
+        module(keys[:1032], offsets)
+    assert storage.erase_keys(0, keys[:2]) == 2
+    assert cache._state.key_index_map._ovf_counter is not None
+    cache.training = storage.training = True
+
+    # A small p still has a substantial chance when a key occurred many times.
+    increments = (keys % 5 + 1) * (100_000_000 if probability < 1e-7 else 1)
+    strategy = ProbabilisticAdmissionStrategy(probability)
+    admitter = strategy.create_admitter([strategy], keys.device)
+    cache.set_record_cache_metrics(True)
+    with torch.random.fork_rng(devices=[keys.device.index]):
+        monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "separate")
+        torch.manual_seed(17)
+        expected = _lookup_and_pin(
+            cache, storage, keys, tids, increments, increments, admitter
+        )
+        counter = cache._state.key_index_map._ref_counter
+        expected_pins = counter.clone()
+        assert expected_pins[cache._state.key_index_map.capacity_ :].sum() > 0
+        cache.decrement_counter(expected[3], tids)
+
+        monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", inclusive_impl)
+        torch.manual_seed(17)
+        actual = _lookup_and_pin(
+            cache, storage, keys, tids, increments, increments, admitter
+        )
+        for fused_value, separate_value in zip(actual, expected):
+            torch.testing.assert_close(fused_value, separate_value, rtol=0, atol=0)
+        torch.testing.assert_close(counter, expected_pins)
+        assert cache.cache_metrics[1] == actual[2].sum()
+        cache.decrement_counter(actual[3], tids)
+
+
+@pytest.mark.parametrize("inclusive_impl", ["fused", "prefetch"])
+def test_fused_frequency_admission_in_a_full_counter_bucket(monkeypatch, inclusive_impl):
+    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", inclusive_impl)
+    monkeypatch.setenv("DYNAMICEMB_CACHE_LOOKUP_IMPL", "sorted")
+    monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
+    strategy = FrequencyAdmissionStrategy(
+        threshold=256, counter=KVCounter(capacity=128, bucket_capacity=128)
+    )
+    module = _make_backfill_model(strategy)
+    module._cache.training = module._storage.training = True
+    admitter = module._admitter
+    waiting = torch.arange(1, 129, dtype=torch.int64, device="cuda")
+    assert not admitter.admit(waiting, torch.zeros_like(waiting), waiting.clone()).any()
+    counter = admitter.state().table_
+    assert counter.bucket_sizes.tolist() == [128]
+
+    keys = torch.tensor([1000], dtype=torch.int64, device="cuda")
+    tids = torch.zeros_like(keys)
+    for increment, total, accepted in [(1, 1, False), (255, 256, True)]:
+        frequencies = torch.full_like(keys, increment)
+        *_, admitted, scores = _lookup_and_pin(
+            module._cache,
+            module._storage,
+            keys,
+            tids,
+            frequencies,
+            frequencies,
+            admitter,
+        )
+        assert admitted.tolist() == [accepted]
+        assert scores.tolist() == [total]
+
+    # The new key evicted the lowest counter, then left on admission.
+    score = ScoreArg(admitter.state().score_name_, policy=ScorePolicy.CONST)
+    removed = torch.tensor([1, 1000], dtype=torch.int64, device="cuda")
+    assert not counter.lookup(removed, torch.zeros_like(removed), score)[1].any()
+    assert counter.bucket_sizes.tolist() == [127]

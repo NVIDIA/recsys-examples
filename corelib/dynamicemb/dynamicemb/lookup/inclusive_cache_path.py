@@ -38,6 +38,7 @@ from dynamicemb.key_value_table import (
     _find_keys,
     _select,
     _write_back_evicted,
+    get_find_score_arg,
     score_source,
 )
 from dynamicemb.state.mixed_dim_buffers import can_exchange_rows
@@ -47,6 +48,7 @@ from dynamicemb_extensions import (
     PaddedBufferView,
     compact_cache_lookup,
     flagged_compact,
+    inclusive_lookup,
 )
 
 
@@ -90,6 +92,126 @@ def _admit_storage_misses(
             score_input = score_input.clone()
             score_input[positions] = counts
     return admitted, score_input
+
+
+def _table_layout(key_map):
+    return (
+        key_map.table_storage_,
+        key_map.table_bucket_offsets_,
+        key_map.bucket_capacity_,
+        key_map.num_scores_,
+        key_map.table_global_capacities_,
+    )
+
+
+def _lookup_and_pin(
+    cache: DynamicEmbCache,
+    storage: DynamicEmbStorage,
+    keys: torch.Tensor,
+    table_ids: torch.Tensor,
+    frequencies: Optional[torch.Tensor],
+    score_input: Optional[torch.Tensor],
+    admitter: Optional[MultiTableAdmitter],
+):
+    backing = storage._state
+    scores_are_frequencies = backing.evict_strategy == EvictStrategy.KLfu
+    # Large batches regress with the fused probe. Keep it opt-in for profiling.
+    lookup_impl = os.environ.get("DEMB_INCLUSIVE_LOOKUP_IMPL")
+    use_fused = lookup_impl in ("fused", "prefetch") and cache.training
+    frequency_admission = probability_admission = None
+    if use_fused and admitter is not None:
+        if (
+            type(admitter) is MultiTableFrequencyAdmitter
+            and type(admitter._counter) is MultiTableKVCounter
+            and "DEMB_DETERMINISM_MODE" not in os.environ
+        ):
+            counter = admitter._counter.table_
+            frequency_admission = (
+                _table_layout(counter),
+                counter.bucket_sizes,
+                admitter._threshold,
+            )
+            counter._occupied = None
+        elif (
+            type(admitter) is MultiTableProbabilisticAdmitter
+            and torch.get_default_dtype() == torch.float32
+        ):
+            p = admitter._probability
+            draws = (
+                torch.rand(keys.numel(), device=keys.device) if 0.0 < p < 1.0 else None
+            )
+            probability_admission = (p, admitter._log_miss or 0.0, draws)
+
+    if use_fused and (
+        admitter is None
+        or frequency_admission is not None
+        or probability_admission is not None
+    ):
+        key_map = cache._state.key_index_map
+        storage_map = backing.key_index_map
+        lookup_score, lookup_policy = storage_map._parse_score(
+            get_find_score_arg(backing, keys.numel(), keys.device, score_input)
+        )
+        with torch.cuda.nvtx.range("op:inclusive_lookup"):
+            (
+                st_founds,
+                st_slots,
+                founds,
+                cache_slots,
+                admitted,
+                admitted_scores,
+            ) = inclusive_lookup(
+                keys,
+                table_ids,
+                _table_layout(storage_map),
+                storage_map.rows_,
+                lookup_score,
+                lookup_policy,
+                (
+                    _table_layout(key_map),
+                    key_map.overflow_table_storage_,
+                    key_map.overflow_bucket_capacity_,
+                    key_map.overflow_output_offsets_,
+                    key_map._ref_counter,
+                ),
+                key_map.nearly_full(),
+                frequencies,
+                frequency_admission,
+                probability_admission,
+                frequency_admission is not None
+                and scores_are_frequencies
+                and frequencies is not None,
+                lookup_impl == "prefetch",
+            )
+        cache.record_lookup_metrics(founds)
+        return (
+            st_founds,
+            st_slots,
+            founds,
+            cache_slots,
+            admitted,
+            (score_input if admitted_scores is None else admitted_scores),
+        )
+
+    with torch.cuda.nvtx.range("op:storage_find"):
+        (_, _, _, _, _, st_founds, _, st_slots) = _find_keys(
+            backing, keys, table_ids, score_input=score_input, compact_missing=False
+        )
+    admitted = None
+    if admitter is not None:
+        admitted, score_input = _admit_storage_misses(
+            admitter,
+            ~st_founds,
+            keys,
+            table_ids,
+            frequencies,
+            score_input,
+            scores_are_frequencies,
+        )
+    with torch.cuda.nvtx.range("op:cache_lookup"):
+        _, founds, cache_slots = cache.lookup(keys, table_ids)
+    cache.increment_counter(cache_slots, table_ids)
+    return st_founds, st_slots, founds, cache_slots, admitted, score_input
 
 
 def prefetch_inclusive_cache_path(
@@ -138,32 +260,23 @@ def prefetch_inclusive_cache_path(
         score_input = score_source(
             storage._state.evict_strategy, accumulated_frequency, key_scores
         )
-        with torch.cuda.nvtx.range("op:storage_find"):
-            (_, _, _, _, _, st_founds, _, st_slots) = _find_keys(
-                storage._state,
-                unique_keys,
-                unique_table_ids,
-                score_input=score_input,
-                compact_missing=False,
-            )
-
-        admitted_by_unique = None
-        if admitter is not None:
-            admitted_by_unique, score_input = _admit_storage_misses(
-                admitter,
-                ~st_founds,
-                unique_keys,
-                unique_table_ids,
-                accumulated_frequency,
-                score_input,
-                storage._state.evict_strategy == EvictStrategy.KLfu,
-            )
-
-        # 2. Lookup with overflow fallback and pin the hits before placement.
-        with torch.cuda.nvtx.range("op:cache_lookup"):
-            _, founds, cache_indices = cache.lookup(unique_keys, unique_table_ids)
+        (
+            st_founds,
+            st_slots,
+            founds,
+            cache_indices,
+            admitted_by_unique,
+            score_input,
+        ) = _lookup_and_pin(
+            cache,
+            storage,
+            unique_keys,
+            unique_table_ids,
+            accumulated_frequency,
+            score_input,
+            admitter,
+        )
         slot_indices = cache_indices.clone()
-        cache.increment_counter(cache_indices, unique_table_ids)
 
         fused = can_exchange_rows(storage._state.buffers, state.buffers)
         compact_values = fused and admitter is None

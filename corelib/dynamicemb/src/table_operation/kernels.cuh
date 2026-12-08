@@ -94,44 +94,28 @@ constexpr int kNotProbed = -2; // probe here
 constexpr int kAbsent = -1;    // probed: not in the bucket
                                // >= 0: probed: in this slot of the bucket
 
-// Looks up the key i: in its bucket, then in the table's overflow area; for a
-// policy that keeps scores, a key found has its score updated under the slot's
-// lock (and is reported not found if the lock is not obtained). Writes the key's
-// entries of the three outputs.
+// Probe a prehashed key and update its score under the slot lock.
 template <typename Table, int ProbingGroupSize, ScorePolicyType PolicyType,
           bool EnableOverflow>
-__device__ __forceinline__ void lookup_one(
-    int64_t i, Table &table, int64_t const *__restrict__ table_bucket_offsets,
-    typename Table::KeyType const *__restrict__ input_keys,
-    int64_t const *__restrict__ table_ids, bool *__restrict__ founds,
-    IndexType *__restrict__ indices, ScoreType *__restrict__ score_input,
-    int64_t *__restrict__ score_output, Table &ovf_table,
-    int64_t const *__restrict__ ovf_output_offsets,
+__device__ __forceinline__ IndexType lookup_slot(
+    Table &table, int64_t const *__restrict__ table_bucket_offsets,
+    typename Table::KeyType key, int64_t t_id, int64_t hashcode,
+    ScoreType &score, Table &ovf_table, int64_t const *__restrict__ ovf_output_offsets,
     int probed_slot = kNotProbed) {
 
   using KeyType = typename Table::KeyType;
   using Bucket = typename Table::BucketType;
   using Iter = typename Bucket::Iterator;
 
-  KeyType key = input_keys[i];
-  ScoreType score = ScorePolicy<PolicyType>::get(score_input, i);
-
-  int64_t hashcode = 0;
   int64_t bucket_id = 0;
   int64_t bkt_begin = 0;
   int64_t table_cap = 0;
-  int64_t t_id = 0;
-  if (Bucket::is_valid(key)) {
-    hashcode = Table::hash(key);
-    t_id = table_ids[i];
-    table.home_bucket(table_bucket_offsets, t_id, hashcode, &bucket_id,
-                      &bkt_begin, &table_cap);
-  }
+  if (hashcode < 0)
+    return -1;
+  table.home_bucket(table_bucket_offsets, t_id, hashcode, &bucket_id,
+                    &bkt_begin, &table_cap);
   if (table_cap == 0) {
-    score_output[i] = static_cast<int64_t>(score);
-    founds[i] = false;
-    indices[i] = -1;
-    return;
+    return -1;
   }
   Bucket bucket = table[bucket_id];
   Iter iter = Iter(hashcode % table.bucket_capacity());
@@ -170,7 +154,7 @@ __device__ __forceinline__ void lookup_one(
   }
 
   if constexpr (EnableOverflow) {
-    if (!found && Bucket::is_valid(key)) {
+    if (!found) {
       Bucket ovf_bucket = ovf_table[t_id];
       Iter ovf_iter = Iter(hashcode % ovf_bucket.capacity());
       Iter ovf_out_iter;
@@ -199,9 +183,29 @@ __device__ __forceinline__ void lookup_one(
     }
   }
 
+  return index;
+}
+
+template <typename Table, int ProbingGroupSize, ScorePolicyType PolicyType,
+          bool EnableOverflow>
+__device__ __forceinline__ void lookup_one(
+    int64_t i, Table &table, int64_t const *__restrict__ table_bucket_offsets,
+    typename Table::KeyType const *__restrict__ input_keys,
+    int64_t const *__restrict__ table_ids, bool *__restrict__ founds,
+    IndexType *__restrict__ indices, ScoreType *__restrict__ score_input,
+    int64_t *__restrict__ score_output, Table &ovf_table,
+    int64_t const *__restrict__ ovf_output_offsets,
+    int probed_slot = kNotProbed) {
+  using Bucket = typename Table::BucketType;
+  const auto key = input_keys[i];
+  const auto hash = Bucket::is_valid(key) ? Table::hash(key) : -1;
+  auto score = ScorePolicy<PolicyType>::get(score_input, i);
+  const auto slot = lookup_slot<Table, ProbingGroupSize, PolicyType, EnableOverflow>(
+      table, table_bucket_offsets, key, hash >= 0 ? table_ids[i] : 0, hash,
+      score, ovf_table, ovf_output_offsets, probed_slot);
   score_output[i] = static_cast<int64_t>(score);
-  founds[i] = found;
-  indices[i] = index;
+  founds[i] = slot >= 0;
+  indices[i] = slot;
 }
 
 template <typename Table, int ProbingGroupSize, ScorePolicyType PolicyType,
