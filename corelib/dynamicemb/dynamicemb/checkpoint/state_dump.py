@@ -29,6 +29,7 @@ from dynamicemb.checkpoint.files import (
     dtype_to_meta_name,
     save_to_json,
 )
+from dynamicemb.score.checkpoint_columns import _scores_to_age
 from dynamicemb.score.strategy import score_dump_permutation
 from dynamicemb.types import SCORE_TYPE
 from dynamicemb.utils import checkpoint_dtype, decode_table_values
@@ -121,6 +122,10 @@ def _dump_table(
     append: bool = False,
 ) -> None:
     device = torch.device(f"cuda:{torch.cuda.current_device()}")
+    # A compound score file historically stored raw device timestamps. An
+    # explicit clock anchor requests ages; a low-level dump with timestamp=0
+    # still round-trips the raw score words.
+    compound_age = timestamp != 0 and state.key_index_map.num_scores_ > 1
     if not append and include_meta:
         meta_data = {}
         meta_data.update(state.optimizer.get_opt_args())
@@ -141,6 +146,8 @@ def _dump_table(
         meta_data[META_OPT_STATE_DTYPE] = dtype_to_meta_name(
             state.optimizer.get_state_dtype(state.buffers.dtype)
         )
+        if compound_age:
+            meta_data["timestamp_score_as_age"] = True
 
         if current_score is not None:
             meta_data["step_score"] = current_score
@@ -158,7 +165,11 @@ def _dump_table(
     ):
         fkey.write(keys.cpu().numpy().tobytes())
         fembedding.write(_raw_bytes(embeddings))
-        if state.evict_strategy == EvictStrategy.KLru:
+        if compound_age:
+            scores = _scores_to_age(
+                state.options_list[table_id].score_strategy, scores, timestamp
+            )
+        elif state.evict_strategy == EvictStrategy.KLru:
             scores = timestamp - scores
         fscore.write(scores.cpu().numpy().tobytes())
         if fopt_states and opt_states_batch is not None:
