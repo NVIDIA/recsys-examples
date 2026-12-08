@@ -52,24 +52,21 @@ using bucket_sorted_evict::kLanes;
 using bucket_sorted_evict::kThreads;
 
 // One warp for each chunk of at most kLanes keys of one bucket.
-template <typename Table, ScorePolicyType PolicyType, bool EnableOverflow>
-__global__ void __launch_bounds__(kThreads) warp_lookup(
-    Table table, int64_t const *__restrict__ table_bucket_offsets,
+template <typename Table>
+__device__ __forceinline__ int64_t warp_probe(
+    const Table &table,
     typename Table::KeyType const *__restrict__ input_keys,
-    int64_t const *__restrict__ table_ids, bool *__restrict__ founds,
-    IndexType *__restrict__ indices, ScoreType *__restrict__ score_input,
-    int64_t *__restrict__ score_output, Table ovf_table,
-    int64_t const *__restrict__ ovf_output_offsets,
     const uint64_t *__restrict__ sorted, int index_bits,
     const int *__restrict__ chunk_starts, const int *__restrict__ num_chunks,
-    const int *__restrict__ bucket_start, const int *__restrict__ bucket_keys) {
+    const int *__restrict__ bucket_start, const int *__restrict__ bucket_keys,
+    int &slot, int64_t &hash) {
   using Bucket = typename Table::BucketType;
 
   const int64_t warp =
       (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) / kLanes;
   const int lane = threadIdx.x & (kLanes - 1);
   if (warp >= *num_chunks)
-    return; // the same for all the lanes of the warp
+    return -1; // the same for all the lanes of the warp
 
   const int64_t begin = chunk_starts[warp];
   const uint64_t bucket_id = sorted[begin] >> index_bits;
@@ -91,18 +88,42 @@ __global__ void __launch_bounds__(kThreads) warp_lookup(
                  (reinterpret_cast<uintptr_t>(
                       table[bucket_id].digests(first_slot)) & 15) == 0;
   }
-  int slot = kNotProbed;
+  const auto key = mine ? input_keys[i] : typename Table::KeyType{};
+  hash = mine && Bucket::is_valid(key) ? Table::hash(key) : -1;
+  slot = kNotProbed;
   if (probe_here) {
     Bucket bucket = table[bucket_id];
-    typename Table::KeyType key = mine ? input_keys[i] : 0;
-    const int64_t hash = mine ? Table::hash(key) : 0;
     slot = bucket_sorted_evict::find_keys_in_bucket(
-        bucket, bucket_sorted_evict::load_digests(bucket), key, hash, count);
+        bucket, bucket_sorted_evict::load_digests(bucket), key,
+        hash < 0 ? 0 : hash, count);
   }
-  if (mine)
-    lookup_one<Table, 1, PolicyType, EnableOverflow>(
-        i, table, table_bucket_offsets, input_keys, table_ids, founds, indices,
-        score_input, score_output, ovf_table, ovf_output_offsets, slot);
+  return mine ? i : -1;
+}
+
+template <typename Table, ScorePolicyType PolicyType, bool EnableOverflow>
+__global__ void __launch_bounds__(kThreads) warp_lookup(
+    Table table, int64_t const *__restrict__ table_bucket_offsets,
+    typename Table::KeyType const *__restrict__ input_keys,
+    int64_t const *__restrict__ table_ids, bool *__restrict__ founds,
+    IndexType *__restrict__ indices, ScoreType *__restrict__ score_input,
+    int64_t *__restrict__ score_output, Table ovf_table,
+    int64_t const *__restrict__ ovf_output_offsets,
+    const uint64_t *__restrict__ sorted, int index_bits,
+    const int *__restrict__ chunk_starts, const int *__restrict__ num_chunks,
+    const int *__restrict__ bucket_start, const int *__restrict__ bucket_keys) {
+  int probed_slot;
+  int64_t hash;
+  const auto i = warp_probe(table, input_keys, sorted, index_bits, chunk_starts,
+                            num_chunks, bucket_start, bucket_keys, probed_slot, hash);
+  if (i >= 0) {
+    auto score = ScorePolicy<PolicyType>::get(score_input, i);
+    const auto slot = lookup_slot<Table, 1, PolicyType, EnableOverflow>(
+        table, table_bucket_offsets, input_keys[i], hash >= 0 ? table_ids[i] : 0,
+        hash, score, ovf_table, ovf_output_offsets, probed_slot);
+    score_output[i] = static_cast<int64_t>(score);
+    founds[i] = slot >= 0;
+    indices[i] = slot;
+  }
 }
 
 // Whether to look the batch up sorted by bucket. The caller knows how full the

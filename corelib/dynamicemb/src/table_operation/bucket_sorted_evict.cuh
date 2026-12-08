@@ -177,15 +177,25 @@ struct BucketDigests {
   uint32_t words[8];
 };
 
-template <typename Bucket>
-__device__ BucketDigests load_digests(const Bucket &bucket) {
+template <typename DigestVector>
+__device__ BucketDigests load_digest_vectors(const DigestVector *vectors) {
   const int lane = threadIdx.x & (kLanes - 1);
-  typename Bucket::Iterator first_slot = 0;
-  const auto *vectors = reinterpret_cast<const typename Bucket::DigestBuffer *>(
-      bucket.digests(first_slot));
   const auto low = vectors[lane];
   const auto high = vectors[lane + kLanes];
   return {{low.x, low.y, low.z, low.w, high.x, high.y, high.z, high.w}};
+}
+
+template <typename Bucket>
+__device__ const typename Bucket::DigestBuffer *digest_vectors(
+    const Bucket &bucket) {
+  typename Bucket::Iterator first_slot = 0;
+  return reinterpret_cast<const typename Bucket::DigestBuffer *>(
+      bucket.digests(first_slot));
+}
+
+template <typename Bucket>
+__device__ BucketDigests load_digests(const Bucket &bucket) {
+  return load_digest_vectors(digest_vectors(bucket));
 }
 
 // For the keys of a bucket, one in each lane (`count` lanes have one, the first

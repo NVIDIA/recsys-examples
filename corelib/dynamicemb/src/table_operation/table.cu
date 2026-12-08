@@ -86,7 +86,11 @@ std::vector<at::Tensor> tensor_partition(at::Tensor input,
 
 namespace py = pybind11;
 
+void bind_inclusive_lookup(py::module &m);
+
 void bind_table_operation(py::module &m) {
+
+  bind_inclusive_lookup(m);
 
   m.def("tensor_partition", &dyn_emb::tensor_partition,
         "split the tensor into several sub-partitions.", py::arg("input"),
