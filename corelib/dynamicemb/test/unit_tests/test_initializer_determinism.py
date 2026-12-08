@@ -18,9 +18,6 @@ Run (from ``corelib/dynamicemb``)::
 from __future__ import annotations
 
 import os
-import subprocess
-import sys
-from pathlib import Path
 
 import pytest
 import torch
@@ -32,11 +29,6 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA requ
 
 DIM = 16
 NUM_ROWS = 32
-
-# Unique within each table, and repeated across the two, so the per-table
-# parameter test can tell which rows belong to which table.
-KEYS = [11, 3, 25, 7, 31, 11, 3, 19, 7, 5]
-TABLE_IDS = [0, 0, 0, 0, 0, 1, 1, 1, 1, 1]
 
 
 @pytest.fixture
@@ -54,18 +46,11 @@ def _args(mode: DynamicEmbInitializerMode) -> DynamicEmbInitializerArgs:
     return DynamicEmbInitializerArgs(mode=mode, lower=-0.5, upper=0.5)
 
 
-def _rows(device):
-    return (
-        torch.tensor(KEYS, dtype=torch.int64, device=device),
-        torch.tensor(TABLE_IDS, dtype=torch.int64, device=device),
-    )
-
-
-def _initialize(initializer, device, rows=None):
-    keys, table_ids = _rows(device) if rows is None else rows
-    buffer = torch.empty(keys.numel(), DIM, device=device)
-    indices = torch.arange(keys.numel(), dtype=torch.int64, device=device)
-    initializer(buffer, keys, table_ids, indices)
+def _initialize(initializer, device, table_ids=None):
+    """Initialize one buffer; the random modes take no keys."""
+    buffer = torch.empty(NUM_ROWS, DIM, device=device)
+    indices = torch.arange(NUM_ROWS, dtype=torch.int64, device=device)
+    initializer(buffer, None, table_ids, indices)
     return buffer
 
 
@@ -75,15 +60,11 @@ def _make_normal(device):
     )
 
 
-def _initialize_once(args_list, device, seed=7):
+def _initialize_once(args_list, device, seed=7, table_ids=None):
     """Initialize one buffer from a seeded initializer and return it and its table ids."""
-    keys, table_ids = _rows(device)
     torch.manual_seed(seed)
     initializer = MultiTableInitializer.create(args_list, device)
-    buffer = torch.empty(keys.numel(), DIM, device=device)
-    indices = torch.arange(keys.numel(), dtype=torch.int64, device=device)
-    initializer(buffer, keys, table_ids, indices)
-    return buffer, table_ids
+    return _initialize(initializer, device, table_ids), table_ids
 
 
 def test_seeded_curand_context(device):
@@ -123,49 +104,40 @@ def test_deterministic_mode_keeps_per_table_parameters(monkeypatch, device):
             mode=DynamicEmbInitializerMode.UNIFORM, lower=0.5, upper=1.0
         ),
     ]
+    table_ids = torch.tensor(
+        [0] * (NUM_ROWS // 2) + [1] * (NUM_ROWS // 2),
+        dtype=torch.int64,
+        device=device,
+    )
 
-    buffer, table_ids = _initialize_once(args_list, device, seed=9)
+    buffer, _ = _initialize_once(args_list, device, seed=9, table_ids=table_ids)
     for tid, (lower, upper) in enumerate(((-1.0, -0.5), (0.5, 1.0))):
         rows = buffer[table_ids == tid]
         assert float(rows.min()) >= lower and float(rows.max()) <= upper
 
 
-def test_each_initializer_draws_its_own_seed(monkeypatch, device):
+def test_seeded_initializers_replay_and_advance(monkeypatch, device):
     monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
 
-    torch.manual_seed(11)
-    first = _make_normal(device)
-    second = _make_normal(device)
-    a = _initialize(first, device)
-    b = _initialize(second, device)
-    assert not torch.equal(a, b)
+    def one_round():
+        torch.manual_seed(11)
+        first = _make_normal(device)
+        second = _make_normal(device)
+        return (
+            _initialize(first, device),
+            _initialize(first, device),
+            _initialize(second, device),
+        )
 
-    # Replaying the seed and the creation order replays both draws.
-    torch.manual_seed(11)
-    first_again = _make_normal(device)
-    second_again = _make_normal(device)
-    torch.testing.assert_close(a, _initialize(first_again, device), rtol=0, atol=0)
-    torch.testing.assert_close(b, _initialize(second_again, device), rtol=0, atol=0)
-
-
-def test_a_later_call_continues_the_stream(monkeypatch, device):
-    monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
-
-    torch.manual_seed(3)
-    first = _make_normal(device)
-    a1 = _initialize(first, device)
-    a2 = _initialize(first, device)
-
-    # Replaying the seed and the creation order replays the stream, and the
-    # second draw still differs from the first: the state keeps moving.
-    torch.manual_seed(3)
-    second = _make_normal(device)
-    b1 = _initialize(second, device)
-    b2 = _initialize(second, device)
-
-    torch.testing.assert_close(a1, b1, rtol=0, atol=0)
-    torch.testing.assert_close(a2, b2, rtol=0, atol=0)
+    a1, a2, b1 = one_round()
+    # Each initializer draws its own seed, and a later call continues its
+    # stream instead of restarting it.
+    assert not torch.equal(a1, b1)
     assert not torch.equal(a1, a2)
+
+    # Replaying the seed and the creation/call order replays all three draws.
+    for actual, expected in zip(one_round(), (a1, a2, b1)):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 def test_the_rank_is_part_of_the_seed(monkeypatch, device):
@@ -190,7 +162,7 @@ def test_default_mode_leaves_the_torch_rng_alone(monkeypatch):
     assert torch.equal(torch.get_rng_state(), before)
 
 
-def _seed_worker(output: Path, seed: int) -> None:
+def _seed_worker(rank, output_dir, seed):
     """One independent process: seed the RNG, initialize, save the buffer."""
     os.environ["DEMB_DETERMINISM_MODE"] = "1"
     device = torch.device("cuda", torch.cuda.current_device())
@@ -198,42 +170,16 @@ def _seed_worker(output: Path, seed: int) -> None:
         [_args(DynamicEmbInitializerMode.NORMAL)], device, seed=seed
     )
     torch.cuda.synchronize()
-    torch.save(buffer.detach().cpu(), output)
+    torch.save(buffer.detach().cpu(), output_dir / f"run{rank}.pt")
 
 
 def test_two_processes_seed_the_same_embeddings(tmp_path):
     """Independent processes with the same seed and the same construction order
     must draw the same initial state."""
-    root = Path(__file__).resolve().parents[2]
-    env = dict(os.environ)
-    env["PYTHONPATH"] = str(root) + (
-        os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
+    torch.multiprocessing.spawn(_seed_worker, args=(tmp_path, 123), nprocs=2)
+
+    first, second = (
+        torch.load(tmp_path / f"run{rank}.pt", weights_only=True) for rank in range(2)
     )
-
-    outputs = []
-    for ordinal in range(2):
-        output = tmp_path / f"run{ordinal}.pt"
-        subprocess.run(
-            [
-                sys.executable,
-                str(Path(__file__).resolve()),
-                "--worker",
-                str(output),
-                "123",
-            ],
-            cwd=root,
-            env=env,
-            check=True,
-        )
-        outputs.append(output)
-
-    first, second = (torch.load(path, weights_only=True) for path in outputs)
-    assert first.shape == (len(KEYS), DIM)
+    assert first.shape == (NUM_ROWS, DIM)
     torch.testing.assert_close(first, second, rtol=0, atol=0)
-
-
-if __name__ == "__main__":
-    if len(sys.argv) == 4 and sys.argv[1] == "--worker":
-        _seed_worker(Path(sys.argv[2]), int(sys.argv[3]))
-    else:
-        raise SystemExit("This file is a pytest module; --worker is internal.")
