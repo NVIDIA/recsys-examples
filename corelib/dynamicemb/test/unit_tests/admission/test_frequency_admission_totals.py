@@ -32,9 +32,7 @@ def _admitter(threshold):
     strategy = FrequencyAdmissionStrategy(
         threshold=threshold, counter=KVCounter(capacity=1024)
     )
-    return FrequencyAdmissionStrategy.create_admitter(
-        [strategy], torch.device("cuda")
-    )
+    return FrequencyAdmissionStrategy.create_admitter([strategy], torch.device("cuda"))
 
 
 def _tensor(values, dtype=torch.int64):
@@ -63,3 +61,23 @@ def test_without_frequencies_each_key_counts_once_and_nothing_is_handed_back():
     keys, table_ids = _tensor([1, 2]), _tensor([0, 0])
     assert admitter.admit(keys, table_ids).tolist() == [False, False]
     assert admitter.admit(keys, table_ids).tolist() == [True, True]
+
+
+@pytest.mark.parametrize("dtype", [torch.int64, torch.uint64])
+def test_masked_frequency_admission_updates_only_the_candidates(dtype):
+    admitter = _admitter(threshold=3)
+    keys = _tensor([1, 2, -5, 4]).view(dtype)
+    table_ids = torch.zeros_like(keys, dtype=torch.int64)
+    eligible = _tensor([True, False, True, False], dtype=torch.bool)
+    frequencies = _tensor([2, 3, 3, 3])
+
+    admitted, _ = admitter._admit_masked(keys, table_ids, eligible, frequencies)
+    assert admitted.tolist() == [False, False, True, False]
+
+    # Key 1 was waiting, key 2 and 4 were skipped, and key -5 was erased
+    # from the counter after it was admitted.
+    admitted, totals = admitter._admit_masked(
+        keys, table_ids, torch.ones_like(eligible), None
+    )
+    assert totals.tolist() == [3, 1, 1, 1]
+    assert admitted.tolist() == [True, False, False, False]

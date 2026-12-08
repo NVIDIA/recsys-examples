@@ -15,6 +15,7 @@
 
 """Inclusive cache prefetch with a single backing storage tier."""
 
+import os
 from typing import Optional, Tuple
 
 import torch
@@ -23,6 +24,11 @@ from dynamicemb.batched_dynamicemb_function import (
     _admit_new_cache_keys,
     _initialize_rows,
     _load_storage_values,
+)
+from dynamicemb.embedding_admission import (
+    MultiTableFrequencyAdmitter,
+    MultiTableKVCounter,
+    MultiTableProbabilisticAdmitter,
 )
 from dynamicemb.initializer import MultiTableInitializer
 from dynamicemb.key_value_table import (
@@ -37,6 +43,7 @@ from dynamicemb.key_value_table import (
 from dynamicemb.state.mixed_dim_buffers import can_exchange_rows
 from dynamicemb.types import CopyMode, MultiTableAdmitter
 from dynamicemb_extensions import (
+    EvictStrategy,
     PaddedBufferView,
     compact_cache_misses,
     flagged_compact,
@@ -80,15 +87,7 @@ def prefetch_inclusive_cache_path(
             empty = torch.empty(0, dtype=torch.int64, device=device)
             return empty, None
 
-        # 1. Lookup with overflow fallback; pin what is found. The counter
-        # kernel skips the misses' slots (-1), so the hits need no compaction
-        # (nor its sync).
-        with torch.cuda.nvtx.range("op:cache_lookup"):
-            _, founds, cache_indices = cache.lookup(unique_keys, unique_table_ids)
-        slot_indices = cache_indices.clone()
-        cache.increment_counter(cache_indices, unique_table_ids)
-
-        # 2. Storage is the only place scores live: a key-only lookup of *every*
+        # 1. Storage is the only place scores live: a key-only lookup of *every*
         # key -- hits included, and even when nothing missed -- updates its score
         # there without moving a value. The cache only ranks by timestamp.
         # ``score_input`` is what the storage's score is made from, chosen once
@@ -105,6 +104,37 @@ def prefetch_inclusive_cache_path(
                 score_input=score_input,
                 compact_missing=False,
             )
+
+        # 2. Lookup with overflow fallback and pin the hits before placement.
+        with torch.cuda.nvtx.range("op:cache_lookup"):
+            _, founds, cache_indices = cache.lookup(unique_keys, unique_table_ids)
+        slot_indices = cache_indices.clone()
+        cache.increment_counter(cache_indices, unique_table_ids)
+
+        # Keep the built-in decisions in unique-key order on the GPU.
+        # Cache-only rows can enter storage once the value path can restore them.
+        admitted_by_unique = None
+        if type(admitter) is MultiTableProbabilisticAdmitter:
+            admitted_by_unique = admitter._admit_masked(
+                unique_keys,
+                unique_table_ids,
+                ~st_founds & ~founds,
+                accumulated_frequency,
+            )
+        elif (
+            type(admitter) is MultiTableFrequencyAdmitter
+            and type(admitter._counter) is MultiTableKVCounter
+            and unique_keys.dtype in (torch.int64, torch.uint64)
+            and "DEMB_DETERMINISM_MODE" not in os.environ
+        ):
+            eligible = ~st_founds & ~founds
+            admitted_by_unique, accumulated = admitter._admit_masked(
+                unique_keys, unique_table_ids, eligible, accumulated_frequency
+            )
+            if accumulated_frequency is not None and (
+                storage._state.evict_strategy == EvictStrategy.KLfu
+            ):
+                score_input = torch.where(eligible, accumulated, accumulated_frequency)
 
         fused = can_exchange_rows(storage._state.buffers, state.buffers)
         compact_values = fused and admitter is None
@@ -181,18 +211,26 @@ def prefetch_inclusive_cache_path(
             )
         else:
             in_storage = st_founds[miss_pos]
-            is_new = ~in_storage
-            admitted, non_admitted_positions = _admit_new_cache_keys(
-                is_new,
-                miss_keys,
-                miss_tids,
-                miss_freq,
-                miss_score_input,
-                miss_pos,
-                slot_indices,
-                storage._state.evict_strategy,
-                admitter,
-            )
+            if admitted_by_unique is None:
+                admitted, non_admitted_positions = _admit_new_cache_keys(
+                    ~in_storage,
+                    miss_keys,
+                    miss_tids,
+                    miss_freq,
+                    miss_score_input,
+                    miss_pos,
+                    slot_indices,
+                    storage._state.evict_strategy,
+                    admitter,
+                )
+            else:
+                admitted = admitted_by_unique[miss_pos]
+                with torch.cuda.nvtx.range("op:flagged_compact"):
+                    num_rejected, _, (rejected_pos,) = flagged_compact(
+                        ~(in_storage | admitted), [miss_pos]
+                    )
+                if num_rejected > 0:
+                    non_admitted_positions = rejected_pos
 
             to_cache = in_storage | admitted
             with torch.cuda.nvtx.range("op:flagged_compact"):

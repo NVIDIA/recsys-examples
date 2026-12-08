@@ -131,6 +131,20 @@ def test_probability_one_admits_everything():
     assert bool(admitted.all())
 
 
+@pytest.mark.parametrize("probability", [0.0, 0.125, 1.0])
+def test_masked_probability_matches_draws_in_unique_key_order(probability):
+    keys, table_ids = _inputs(num_keys=256)
+    eligible = keys % 3 == 1
+    frequencies = keys % 7 + 1
+    admitter = _admitter(probability)
+    with torch.random.fork_rng(devices=[keys.device.index]):
+        torch.manual_seed(42)
+        expected = eligible & admitter.admit(keys, table_ids, frequencies)
+        torch.manual_seed(42)
+        actual = admitter._admit_masked(keys, table_ids, eligible, frequencies)
+    assert torch.equal(actual, expected)
+
+
 @pytest.mark.parametrize("occurrences", [1, 20])
 def test_repeats_within_a_batch_count_as_separate_tosses(occurrences):
     """A count of one has to come out as the plain probability, and k as
