@@ -1648,6 +1648,9 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
             ctx.key_map_generation = prefetch_state.key_map_generation
             ctx.slot_owner = prefetch_state.slot_owner
             ctx.table_gate = prefetch_state.table_gate
+            ctx.cache_value_gate = (
+                cache.value_gate if isinstance(cache, DynamicEmbCache) else None
+            )
             ctx.optimizer = optimizer
             ctx.layout = layout
             ctx.offsets = offsets
@@ -1708,7 +1711,9 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
                     # since this one's prefetch (prefetch pipelines, several
                     # forwards before their backwards).
                     refresh_slots_after_rehash(state, ctx)
-                    with torch.cuda.nvtx.range("op:optimizer_update_fused"):
+                    with torch.cuda.nvtx.range(
+                        "op:optimizer_update_fused"
+                    ), table_section(ctx.cache_value_gate):
                         optimizer.fused_update_for_flat_table(
                             state.buffers.flat_tables_view(),
                             unique_grads.to(

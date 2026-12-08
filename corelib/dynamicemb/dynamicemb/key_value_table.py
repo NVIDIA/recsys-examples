@@ -150,12 +150,15 @@ class DynamicEmbCache:
         self,
         options: List[DynamicEmbTableOptions],
         optimizer: BaseDynamicEmbeddingOptimizer,
+        value_gate: Optional[Callable[[], ContextManager]] = None,
     ):
         self._state = create_table_state(
             options, optimizer, enable_overflow=True, global_bucket_layout=False
         )
         self._cache_metrics = torch.zeros(10, dtype=torch.long, device="cpu")
         self._record_cache_metrics = False
+        # Orders cache-only backing snapshots with in-place optimizer updates.
+        self.value_gate = value_gate
 
     # -- Cache interface --
 

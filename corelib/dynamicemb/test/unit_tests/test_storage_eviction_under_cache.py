@@ -25,7 +25,18 @@ import sys
 
 import pytest
 import torch
-from dynamicemb import DynamicEmbScoreStrategy
+from dynamicemb import (
+    DynamicEmbPoolingMode,
+    DynamicEmbScoreStrategy,
+    DynamicEmbTableOptions,
+    EmbOptimType,
+    FrequencyAdmissionStrategy,
+    KVCounter,
+    ProbabilisticAdmissionStrategy,
+)
+from dynamicemb.batched_dynamicemb_tables import BatchedDynamicEmbeddingTablesV2
+from dynamicemb.state.key_index_ops import _find_keys
+from dynamicemb.types import CopyMode
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "erase_async"))
 from helpers import BUCKET, DIM, build_de_table, train_step  # noqa: E402
@@ -80,3 +91,102 @@ def test_a_key_storage_evicts_for_a_new_key_of_the_batch_reads_its_own_row(
 
     # Whatever of them storage kept reads right the next time too.
     train_step(module, batch, device, scores=scores)
+
+
+def _make_backfill_model(admit_strategy=None):
+    options = DynamicEmbTableOptions(
+        dim=DIM,
+        max_capacity=STORAGE_ROWS,
+        init_capacity=STORAGE_ROWS,
+        bucket_capacity=BUCKET,
+        index_type=torch.int64,
+        embedding_dtype=torch.float32,
+        device_id=torch.cuda.current_device(),
+        score_strategy=S.LFU,
+        caching=True,
+        local_hbm_for_values=CACHE_ROWS * 3 * DIM * 4,
+        admit_strategy=admit_strategy,
+    )
+    return BatchedDynamicEmbeddingTablesV2(
+        table_options=[options],
+        table_names=["t0"],
+        feature_table_map=[0],
+        pooling_mode=DynamicEmbPoolingMode.NONE,
+        optimizer=EmbOptimType.ADAM,
+        learning_rate=0.1,
+    )
+
+
+@pytest.mark.parametrize("admission", ["none", "frequency", "probability"])
+def test_cache_only_hit_backfills_its_trained_value(admission):
+    strategy = None
+    if admission == "frequency":
+        strategy = FrequencyAdmissionStrategy(
+            threshold=3, counter=KVCounter(capacity=1024)
+        )
+    elif admission == "probability":
+        strategy = ProbabilisticAdmissionStrategy(1.0)
+    module = _make_backfill_model(strategy)
+    keys = torch.tensor([7, 17], dtype=torch.int64, device="cuda")
+    offsets = torch.arange(3, dtype=torch.int64, device=keys.device)
+    table_ids = torch.zeros_like(keys)
+
+    out = module(keys, offsets, frequency_counters=torch.full_like(keys, 3))
+    out.sum().backward()
+    _, _, slots = module._cache.lookup(keys, table_ids)
+    cached = module._cache._state.buffers.load_to_padded(
+        slots, table_ids, CopyMode.VALUE
+    )
+    assert torch.count_nonzero(cached[:, DIM:]) > 0
+    assert module._storage.erase_keys(0, keys) == 2
+
+    with torch.no_grad():
+        if admission == "frequency":
+            # Admission can reject the storage repair while forward still uses
+            # the existing cache slot. The two observations then reach 3.
+            first = module(keys, offsets, frequency_counters=torch.ones_like(keys))
+            torch.testing.assert_close(first, cached[:, :DIM])
+            assert not _find_keys(
+                module._storage._state, keys, table_ids, const_lookup=True
+            )[5].any()
+        actual = module(keys, offsets, frequency_counters=torch.full_like(keys, 2))
+    torch.testing.assert_close(actual, cached[:, :DIM])
+    result = _find_keys(module._storage._state, keys, table_ids, const_lookup=True)
+    assert result[5].all()
+    if admission == "frequency":
+        assert result[6].tolist() == [3, 3]
+    restored = module._storage._state.buffers.load_to_padded(
+        result[7], table_ids, CopyMode.VALUE
+    )
+    torch.testing.assert_close(restored, cached, rtol=0, atol=0)
+
+
+def test_backfill_waits_for_cache_optimizer_update_on_another_stream():
+    module = _make_backfill_model()
+    keys = torch.tensor([7], dtype=torch.int64, device="cuda")
+    offsets = torch.arange(2, dtype=torch.int64, device=keys.device)
+    table_ids = torch.zeros_like(keys)
+    out = module(keys, offsets)
+    loss = out.sum()
+    assert module._storage.erase_keys(0, keys) == 1
+
+    forward = torch.cuda.current_stream()
+    prefetch = torch.cuda.Stream()
+    prefetch.wait_stream(forward)
+    # Give the prefetch stream time to get to the backfill while the already
+    # launched optimizer update on the forward stream is still pending.
+    torch.cuda._sleep(80_000_000)
+    loss.backward()
+    with torch.cuda.stream(prefetch):
+        module.prefetch(keys, offsets, forward_stream=forward)
+    forward.wait_stream(prefetch)
+    with torch.no_grad():
+        actual = module(keys, offsets)
+
+    result = _find_keys(module._storage._state, keys, table_ids, const_lookup=True)
+    assert result[5].all()
+    restored = module._storage._state.buffers.load_to_padded(
+        result[7], table_ids, CopyMode.VALUE
+    )
+    assert torch.count_nonzero(restored[:, DIM:]) > 0
+    torch.testing.assert_close(restored[:, :DIM], actual, rtol=0, atol=0)

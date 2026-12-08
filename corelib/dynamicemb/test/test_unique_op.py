@@ -16,6 +16,7 @@
 import pytest
 import torch
 from dynamicemb_extensions import (
+    compact_cache_lookup,
     compact_cache_misses,
     expand_table_ids_cuda,
     flagged_compact,
@@ -545,7 +546,8 @@ def test_flagged_compact(setup_device, N, flag_mode, input_spec):
 
 @pytest.mark.parametrize("mode", ["empty", "all_hits", "resident", "all_new", "mixed"])
 @pytest.mark.parametrize("with_scores", [False, True])
-def test_compact_cache_misses(setup_device, mode, with_scores):
+@pytest.mark.parametrize("with_backfills", [False, True])
+def test_compact_cache_misses(setup_device, mode, with_scores, with_backfills):
     size = 0 if mode == "empty" else 16391
     positions = torch.arange(size, dtype=torch.int64, device=setup_device)
     keys = (positions * 7 + 3).view(torch.uint64)
@@ -562,7 +564,15 @@ def test_compact_cache_misses(setup_device, mode, with_scores):
 
     # Include scores whose high bit is set, since selection copies raw bits.
     scores = (-positions - 1).view(torch.uint64) if with_scores else None
-    misses, new = compact_cache_misses(founds, keys, table_ids, storage_rows, scores)
+    if with_backfills:
+        misses, new, backfills = compact_cache_lookup(
+            founds, keys, table_ids, storage_rows, scores, True
+        )
+        assert torch.equal(backfills, (founds & (storage_rows < 0)).nonzero().flatten())
+    else:
+        misses, new = compact_cache_misses(
+            founds, keys, table_ids, storage_rows, scores
+        )
     miss_pos = (~founds).nonzero().flatten()
     new_pos = (storage_rows[miss_pos] < 0).nonzero().flatten()
     new_unique_pos = miss_pos[new_pos]

@@ -42,6 +42,15 @@ struct CacheMiss {
   __host__ __device__ bool operator()(int64_t i) const { return !found[i]; }
 };
 
+struct BackfillCacheHit {
+  const bool *found;
+  const int64_t *storage_rows;
+
+  __host__ __device__ bool operator()(int64_t i) const {
+    return found[i] && storage_rows[i] < 0;
+  }
+};
+
 struct NewCacheMiss {
   const int64_t *miss_count;
   const int64_t *storage_rows;
@@ -283,10 +292,11 @@ using CacheMisses =
 using NewCacheKeys = std::tuple<int64_t, at::Tensor, at::Tensor, at::Tensor,
                                 c10::optional<at::Tensor>>;
 
-std::pair<CacheMisses, NewCacheKeys>
-compact_cache_misses(const at::Tensor &founds, const at::Tensor &keys,
+std::tuple<CacheMisses, NewCacheKeys, at::Tensor>
+compact_cache_lookup(const at::Tensor &founds, const at::Tensor &keys,
                      const at::Tensor &table_ids, const at::Tensor &storage_rows,
-                     const c10::optional<at::Tensor> &scores) {
+                     const c10::optional<at::Tensor> &scores,
+                     bool collect_backfills) {
   TORCH_CHECK(founds.is_cuda() && founds.dim() == 1 &&
                   founds.is_contiguous() && founds.scalar_type() == at::kBool,
               "founds must be a contiguous CUDA bool vector");
@@ -321,9 +331,10 @@ compact_cache_misses(const at::Tensor &founds, const at::Tensor &keys,
     new_scores = at::empty_like(*scores);
   }
 
-  int64_t num_miss = 0, num_new = 0;
+  auto backfill_pos = at::empty({collect_backfills ? capacity : 0}, index_options);
+  int64_t num_miss = 0, num_new = 0, num_backfill = 0;
   if (capacity > 0) {
-    auto counts = at::empty({2}, index_options);
+    auto counts = at::empty({collect_backfills ? 3 : 2}, index_options);
     auto *d_counts = counts.data_ptr<int64_t>();
     const auto stream = at::cuda::getCurrentCUDAStream(device.index()).stream();
     const auto positions = thrust::counting_iterator<int64_t>(0);
@@ -349,21 +360,44 @@ compact_cache_misses(const at::Tensor &founds, const at::Tensor &keys,
                         std::tie(keys, table_ids), std::tie(new_keys, new_tids),
                         stream, std::make_index_sequence<2>{});
     }
+    if (collect_backfills) {
+      auto backfill_flags = thrust::make_transform_iterator(
+          positions, BackfillCacheHit{founds.data_ptr<bool>(),
+                                      storage_rows.data_ptr<int64_t>()});
+      select_index_async<int64_t, int64_t>(
+          capacity, backfill_flags, backfill_pos.data_ptr<int64_t>(),
+          d_counts + 2, device, stream);
+    }
     DEMB_CUDA_KERNEL_LAUNCH_CHECK();
     const auto host_counts = counts.cpu();
     const auto *h_counts = host_counts.data_ptr<int64_t>();
     num_miss = h_counts[0];
     num_new = h_counts[1];
+    if (collect_backfills) {
+      num_backfill = h_counts[2];
+    }
   }
 
   if (new_scores) {
     *new_scores = new_scores->narrow(0, 0, num_new);
   }
-  return {{num_miss, miss_pos.narrow(0, 0, num_miss),
-           miss_keys.narrow(0, 0, num_miss), miss_tids.narrow(0, 0, num_miss),
-           miss_rows.narrow(0, 0, num_miss)},
-          {num_new, new_pos.narrow(0, 0, num_new), new_keys.narrow(0, 0, num_new),
-           new_tids.narrow(0, 0, num_new), new_scores}};
+  CacheMisses misses{num_miss, miss_pos.narrow(0, 0, num_miss),
+                     miss_keys.narrow(0, 0, num_miss),
+                     miss_tids.narrow(0, 0, num_miss),
+                     miss_rows.narrow(0, 0, num_miss)};
+  NewCacheKeys new_keys_to_insert{
+      num_new, new_pos.narrow(0, 0, num_new), new_keys.narrow(0, 0, num_new),
+      new_tids.narrow(0, 0, num_new), new_scores};
+  return {misses, new_keys_to_insert, backfill_pos.narrow(0, 0, num_backfill)};
+}
+
+std::pair<CacheMisses, NewCacheKeys>
+compact_cache_misses(const at::Tensor &founds, const at::Tensor &keys,
+                     const at::Tensor &table_ids, const at::Tensor &storage_rows,
+                     const c10::optional<at::Tensor> &scores) {
+  auto [misses, new_keys, backfills] =
+      compact_cache_lookup(founds, keys, table_ids, storage_rows, scores, false);
+  return {std::move(misses), std::move(new_keys)};
 }
 
 } // namespace dyn_emb
@@ -385,6 +419,12 @@ void bind_index_calculation_op(py::module &m) {
         "The second selection's positions index the first selection.",
         py::arg("founds"), py::arg("keys"), py::arg("table_ids"),
         py::arg("storage_rows"), py::arg("scores") = py::none());
+
+  m.def("compact_cache_lookup", &dyn_emb::compact_cache_lookup,
+        "Select cache misses, new keys and cache-only positions in one readback.",
+        py::arg("founds"), py::arg("keys"), py::arg("table_ids"),
+        py::arg("storage_rows"), py::arg("scores"),
+        py::arg("collect_backfills"));
 
   m.def("segmented_sum_cuda", &dyn_emb::segmented_sum_cuda,
         "Segmented sum: output[i] = sum(data[offsets[i]:offsets[i+1]]). data "

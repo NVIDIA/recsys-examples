@@ -786,7 +786,11 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                 # Under NINE the cache keeps the table's own strategy: it owns
                 # the scores, and the PS only stores what it is given.
 
-                self._cache = DynamicEmbCache(cache_options, self._optimizer)
+                self._cache = DynamicEmbCache(
+                    cache_options,
+                    self._optimizer,
+                    value_gate=TableAccessGate() if not PS else None,
+                )
 
                 storage_options = deepcopy(self._dynamicemb_options)
                 for storage_option in storage_options:
