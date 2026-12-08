@@ -50,6 +50,7 @@ from dynamicemb.utils import decode_table_values, gradient_dtype
 from dynamicemb_extensions import (
     EvictStrategy,
     PaddedBufferView,
+    compact_cache_misses,
     expand_table_ids_cuda,
     flagged_compact,
     gather_embedding,
@@ -590,28 +591,41 @@ def _prefetch_inclusive_cache_path(
                 compact_missing=False,
             )
 
-        # 3. The misses, with everything later steps need about them
+        simple = admitter is None and external_storage is None
+        fused = can_exchange_rows(storage._state.buffers, state.buffers)
+        compact_values = fused and simple
+
+        # 3. The misses, with everything later steps need about them. The
+        # compact path selects new keys in miss order before reading either count.
         with torch.cuda.nvtx.range("op:flagged_compact"):
-            (
-                num_miss,
-                miss_pos,
+            if compact_values:
                 (
-                    miss_keys,
-                    miss_tids,
-                    miss_freq,
-                    miss_score_input,
-                    miss_slots,
-                ),
-            ) = flagged_compact(
-                ~founds,
-                [
-                    unique_keys,
-                    unique_table_ids,
-                    accumulated_frequency,
-                    score_input,
-                    st_slots,
-                ],
-            )
+                    (num_miss, miss_pos, miss_keys, miss_tids, miss_slots),
+                    (num_st, into_storage, st_keys, st_tids, st_score_input),
+                ) = compact_cache_misses(
+                    founds, unique_keys, unique_table_ids, st_slots, score_input
+                )
+            else:
+                (
+                    num_miss,
+                    miss_pos,
+                    (
+                        miss_keys,
+                        miss_tids,
+                        miss_freq,
+                        miss_score_input,
+                        miss_slots,
+                    ),
+                ) = flagged_compact(
+                    ~founds,
+                    [
+                        unique_keys,
+                        unique_table_ids,
+                        accumulated_frequency,
+                        score_input,
+                        st_slots,
+                    ],
+                )
         if num_miss == 0:
             return slot_indices, None
 
@@ -620,9 +634,6 @@ def _prefetch_inclusive_cache_path(
         # with the write-back of the evicted rows (step 8); only the rows storage
         # lacks are staged in ``values``. Tables whose rows differ in width or
         # type between the tiers take the staged route for all of them.
-        simple = admitter is None and external_storage is None
-        fused = can_exchange_rows(storage._state.buffers, state.buffers)
-        compact_values = fused and simple
         values = None
         if not fused:
             values = _load_storage_values(storage, miss_slots, miss_tids)
@@ -643,14 +654,15 @@ def _prefetch_inclusive_cache_path(
             num_cache = num_miss
             into_cache = None  # every miss, in order
             cache_keys, cache_tids, cache_pos = miss_keys, miss_tids, miss_pos
-            with torch.cuda.nvtx.range("op:flagged_compact"):
-                (
-                    num_st,
-                    into_storage,
-                    (st_keys, st_tids, st_score_input),
-                ) = flagged_compact(
-                    miss_slots < 0, [miss_keys, miss_tids, miss_score_input]
-                )
+            if not compact_values:
+                with torch.cuda.nvtx.range("op:flagged_compact"):
+                    (
+                        num_st,
+                        into_storage,
+                        (st_keys, st_tids, st_score_input),
+                    ) = flagged_compact(
+                        miss_slots < 0, [miss_keys, miss_tids, miss_score_input]
+                    )
             num_adm, adm_rows, adm_keys, adm_tids = (
                 num_st,
                 into_storage,
