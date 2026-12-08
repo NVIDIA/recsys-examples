@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import os
 from dataclasses import dataclass
 from typing import Callable, ContextManager, Optional, Tuple, Union
 
@@ -26,7 +25,6 @@ from dynamicemb.key_value_table import (
     DynamicEmbCache,
     DynamicEmbStorage,
     DynamicEmbTableState,
-    HybridStorage,
     Storage,
     _append_evicted,
     _find_keys,
@@ -91,33 +89,6 @@ def _scalar_item(tensor: torch.Tensor):
 
 def _bool_item(tensor: torch.Tensor) -> bool:
     return bool(_scalar_item(tensor))
-
-
-def _take_rows(tensor: torch.Tensor, perm: torch.Tensor) -> torch.Tensor:
-    """Take selected rows, working around missing CUDA indexing for uint64."""
-    if tensor.dtype == torch.uint64:
-        return tensor.view(torch.int64)[perm].view(torch.uint64)
-    return tensor[perm]
-
-
-def _sorted_unique_permutation(
-    unique_keys: torch.Tensor, table_offsets: torch.Tensor
-) -> torch.Tensor:
-    """Order unique rows by ``(table_id, key)`` entirely on the GPU.
-
-    Unsigned keys are compared through their signed-int64 view; table ids form
-    the stable outer key.
-    """
-    sort_keys = (
-        unique_keys.view(torch.int64)
-        if unique_keys.dtype == torch.uint64
-        else unique_keys
-    )
-    perm = torch.argsort(sort_keys, stable=True)
-    if table_offsets.numel() > 2:
-        unique_table_ids = expand_table_ids_cuda(table_offsets, unique_keys.numel())
-        perm = perm[torch.argsort(unique_table_ids[perm], stable=True)]
-    return perm
 
 
 def segmented_unique(
@@ -198,15 +169,6 @@ def segmented_unique(
         output_scores = None
         if need_frequency_output and total_unique > 0:
             output_scores = freq_counters[:total_unique]
-
-        if os.environ.get("DEMB_DETERMINISM_MODE") is not None and total_unique > 1:
-            perm = _sorted_unique_permutation(unique_keys_out, table_offsets)
-            inv_perm = torch.empty_like(perm)
-            inv_perm[perm] = torch.arange(total_unique, dtype=perm.dtype, device=device)
-            unique_keys_out = _take_rows(unique_keys_out, perm)
-            reverse_indices = inv_perm[reverse_indices]
-            if output_scores is not None:
-                output_scores = _take_rows(output_scores, perm)
 
         return (
             unique_keys_out,
@@ -1280,22 +1242,6 @@ def _generic_forward_path(
                     n, device=device, dtype=torch.int64
                 )
             return unique_values, persisted_unique_indices
-
-        if (
-            os.environ.get("DEMB_DETERMINISM_MODE") is not None
-            and not isinstance(storage, (DynamicEmbStorage, HybridStorage))
-            and missing_indices.numel() > 1
-        ):
-            # External storage has no missing-row order contract. Restore the
-            # canonical unique-row order before admission, initialization, and
-            # insertion; tensors aligned with every unique row need no permutation.
-            # This also fixes the order of the admitter's counter-table inserts.
-            perm = torch.argsort(missing_indices)
-            missing_indices = missing_indices[perm]
-            missing_keys = _take_rows(missing_keys, perm)
-            missing_table_ids = missing_table_ids[perm]
-            if missing_scores is not None:
-                missing_scores = _take_rows(missing_scores, perm)
 
         freq_for_admission = (
             accumulated_frequency[missing_indices]
