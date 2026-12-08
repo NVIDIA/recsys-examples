@@ -16,6 +16,7 @@
 import pytest
 import torch
 from dynamicemb_extensions import (
+    compact_cache_misses,
     expand_table_ids_cuda,
     flagged_compact,
     segmented_unique_cuda,
@@ -540,6 +541,50 @@ def test_flagged_compact(setup_device, N, flag_mode, input_spec):
         else:
             assert torch.equal(out, ref), f"output {i} mismatch"
             assert out.dtype == torch.int64, f"output {i} dtype mismatch"
+
+
+@pytest.mark.parametrize("mode", ["empty", "all_hits", "resident", "all_new", "mixed"])
+@pytest.mark.parametrize("with_scores", [False, True])
+def test_compact_cache_misses(setup_device, mode, with_scores):
+    size = 0 if mode == "empty" else 16391
+    positions = torch.arange(size, dtype=torch.int64, device=setup_device)
+    keys = (positions * 7 + 3).view(torch.uint64)
+    table_ids = positions // 4096
+    founds = positions % 3 == 0
+    storage_rows = torch.where(positions % 5 < 2, -1, positions)
+    if mode == "all_hits":
+        founds.fill_(True)
+    elif mode == "all_new":
+        founds.fill_(False)
+        storage_rows.fill_(-1)
+    elif mode == "resident":
+        storage_rows = positions
+
+    # Include scores whose high bit is set, since selection copies raw bits.
+    scores = (-positions - 1).view(torch.uint64) if with_scores else None
+    misses, new = compact_cache_misses(founds, keys, table_ids, storage_rows, scores)
+    miss_pos = (~founds).nonzero().flatten()
+    new_pos = (storage_rows[miss_pos] < 0).nonzero().flatten()
+    new_unique_pos = miss_pos[new_pos]
+
+    assert misses[0] == miss_pos.numel()
+    assert torch.equal(misses[1], miss_pos)
+    assert misses[2].dtype == keys.dtype
+    assert torch.equal(misses[2].view(torch.int64), keys.view(torch.int64)[miss_pos])
+    assert torch.equal(misses[3], table_ids[miss_pos])
+    assert torch.equal(misses[4], storage_rows[miss_pos])
+    assert new[0] == new_pos.numel()
+    assert torch.equal(new[1], new_pos)
+    assert new[2].dtype == keys.dtype
+    assert torch.equal(new[2].view(torch.int64), keys.view(torch.int64)[new_unique_pos])
+    assert torch.equal(new[3], table_ids[new_unique_pos])
+    if scores is None:
+        assert new[4] is None
+    else:
+        assert new[4].dtype == scores.dtype
+        assert torch.equal(
+            new[4].view(torch.int64), scores.view(torch.int64)[new_unique_pos]
+        )
 
 
 if __name__ == "__main__":

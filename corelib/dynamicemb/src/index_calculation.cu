@@ -18,10 +18,13 @@ All rights reserved. # SPDX-License-Identifier: Apache-2.0
 #include "check.h"
 #include "index_calculation.h"
 #include "utils.h"
+#include <c10/cuda/CUDAGuard.h>
 #ifdef DEMB_USE_PYBIND11
 #include <torch/extension.h>
 #endif
 #include <thrust/iterator/transform_iterator.h>
+#include <thrust/iterator/transform_output_iterator.h>
+#include <tuple>
 
 namespace dyn_emb {
 
@@ -32,6 +35,51 @@ struct CastI32ToI64 {
     return static_cast<int64_t>(x);
   }
 };
+
+struct CacheMiss {
+  const bool *found;
+
+  __host__ __device__ bool operator()(int64_t i) const { return !found[i]; }
+};
+
+struct NewCacheMiss {
+  const int64_t *miss_count;
+  const int64_t *storage_rows;
+  const int64_t *miss_positions;
+
+  __host__ __device__ bool operator()(int64_t i) const {
+    // The miss positions outside the live prefix were not written.
+    return i < *miss_count && storage_rows[miss_positions[i]] < 0;
+  }
+};
+
+template <size_t... Fields> struct ReadSelectedCacheFields {
+  const int64_t *input_positions;
+  const int64_t *inputs[sizeof...(Fields)];
+
+  __host__ __device__ auto operator()(int64_t i) const {
+    const int64_t input = input_positions ? input_positions[i] : i;
+    return thrust::make_tuple(i, inputs[Fields][input]...);
+  }
+};
+
+template <typename Flags, typename Inputs, typename Outputs, size_t... Fields>
+void select_cache_rows(Flags flags, const int64_t *input_positions,
+                       int64_t *count, const at::Tensor &positions,
+                       const Inputs &inputs, const Outputs &outputs,
+                       cudaStream_t stream, std::index_sequence<Fields...>) {
+  auto destination = thrust::make_zip_iterator(thrust::make_tuple(
+      positions.data_ptr<int64_t>(),
+      reinterpret_cast<int64_t *>(std::get<Fields>(outputs).data_ptr())...));
+  // Read payloads only for positions selected by CUB.
+  ReadSelectedCacheFields<Fields...> gather{
+      input_positions,
+      {reinterpret_cast<const int64_t *>(
+          std::get<Fields>(inputs).data_ptr())...}};
+  auto selected = thrust::make_transform_output_iterator(destination, gather);
+  select_index_async<int64_t, int64_t>(positions.numel(), flags, selected, count,
+                                      positions.device(), stream);
+}
 
 } // namespace
 
@@ -230,6 +278,94 @@ flagged_compact(at::Tensor flags,
   return {h_count, sliced_indices, full_outputs};
 }
 
+using CacheMisses =
+    std::tuple<int64_t, at::Tensor, at::Tensor, at::Tensor, at::Tensor>;
+using NewCacheKeys = std::tuple<int64_t, at::Tensor, at::Tensor, at::Tensor,
+                                c10::optional<at::Tensor>>;
+
+std::pair<CacheMisses, NewCacheKeys>
+compact_cache_misses(const at::Tensor &founds, const at::Tensor &keys,
+                     const at::Tensor &table_ids, const at::Tensor &storage_rows,
+                     const c10::optional<at::Tensor> &scores) {
+  TORCH_CHECK(founds.is_cuda() && founds.dim() == 1 &&
+                  founds.is_contiguous() && founds.scalar_type() == at::kBool,
+              "founds must be a contiguous CUDA bool vector");
+  const auto device = founds.device();
+  const int64_t capacity = founds.numel();
+  const auto check_input = [&](const at::Tensor &input) {
+    TORCH_CHECK(input.device() == device && input.dim() == 1 &&
+                    input.numel() == capacity && input.is_contiguous() &&
+                    input.element_size() == sizeof(int64_t),
+                "cache miss fields must be contiguous 64-bit vectors matching founds");
+  };
+  check_input(keys);
+  check_input(table_ids);
+  check_input(storage_rows);
+  TORCH_CHECK(storage_rows.scalar_type() == at::kLong,
+              "storage rows must be int64");
+  if (scores) {
+    check_input(*scores);
+  }
+
+  c10::cuda::CUDAGuard guard(device);
+  const auto index_options = keys.options().dtype(at::kLong);
+  auto miss_pos = at::empty({capacity}, index_options);
+  auto miss_keys = at::empty_like(keys);
+  auto miss_tids = at::empty_like(table_ids);
+  auto miss_rows = at::empty_like(storage_rows);
+  auto new_pos = at::empty_like(miss_pos);
+  auto new_keys = at::empty_like(keys);
+  auto new_tids = at::empty_like(table_ids);
+  c10::optional<at::Tensor> new_scores;
+  if (scores) {
+    new_scores = at::empty_like(*scores);
+  }
+
+  int64_t num_miss = 0, num_new = 0;
+  if (capacity > 0) {
+    auto counts = at::empty({2}, index_options);
+    auto *d_counts = counts.data_ptr<int64_t>();
+    const auto stream = at::cuda::getCurrentCUDAStream(device.index()).stream();
+    const auto positions = thrust::counting_iterator<int64_t>(0);
+    auto miss_flags = thrust::make_transform_iterator(
+        positions, CacheMiss{founds.data_ptr<bool>()});
+    select_cache_rows(miss_flags, nullptr, d_counts, miss_pos,
+                      std::tie(keys, table_ids, storage_rows),
+                      std::tie(miss_keys, miss_tids, miss_rows), stream,
+                      std::make_index_sequence<3>{});
+
+    // Keep the live miss count on the device until both selections have run.
+    const auto *d_miss_pos = miss_pos.data_ptr<int64_t>();
+    auto new_flags = thrust::make_transform_iterator(
+        positions,
+        NewCacheMiss{d_counts, storage_rows.data_ptr<int64_t>(), d_miss_pos});
+    if (scores) {
+      select_cache_rows(new_flags, d_miss_pos, d_counts + 1, new_pos,
+                        std::tie(keys, table_ids, *scores),
+                        std::tie(new_keys, new_tids, *new_scores), stream,
+                        std::make_index_sequence<3>{});
+    } else {
+      select_cache_rows(new_flags, d_miss_pos, d_counts + 1, new_pos,
+                        std::tie(keys, table_ids), std::tie(new_keys, new_tids),
+                        stream, std::make_index_sequence<2>{});
+    }
+    DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+    const auto host_counts = counts.cpu();
+    const auto *h_counts = host_counts.data_ptr<int64_t>();
+    num_miss = h_counts[0];
+    num_new = h_counts[1];
+  }
+
+  if (new_scores) {
+    *new_scores = new_scores->narrow(0, 0, num_new);
+  }
+  return {{num_miss, miss_pos.narrow(0, 0, num_miss),
+           miss_keys.narrow(0, 0, num_miss), miss_tids.narrow(0, 0, num_miss),
+           miss_rows.narrow(0, 0, num_miss)},
+          {num_new, new_pos.narrow(0, 0, num_new), new_keys.narrow(0, 0, num_new),
+           new_tids.narrow(0, 0, num_new), new_scores}};
+}
+
 } // namespace dyn_emb
 
 #ifdef DEMB_USE_PYBIND11
@@ -243,6 +379,12 @@ void bind_index_calculation_op(py::module &m) {
         "Accepts Optional[Tensor] in inputs; None passes through. "
         "Returns (count, indices[count], [opt_tensors[count]...]).",
         py::arg("flags"), py::arg("inputs"));
+
+  m.def("compact_cache_misses", &dyn_emb::compact_cache_misses,
+        "Select cache misses and their new backing keys, reading both counts once. "
+        "The second selection's positions index the first selection.",
+        py::arg("founds"), py::arg("keys"), py::arg("table_ids"),
+        py::arg("storage_rows"), py::arg("scores") = py::none());
 
   m.def("segmented_sum_cuda", &dyn_emb::segmented_sum_cuda,
         "Segmented sum: output[i] = sum(data[offsets[i]:offsets[i+1]]). data "
