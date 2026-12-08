@@ -19,9 +19,9 @@ import os
 from typing import Optional, Tuple
 
 import torch
+from dynamicemb.async_erase import table_section
 from dynamicemb.batched_dynamicemb_function import (
     SequencePrefetch,
-    _admit_new_cache_keys,
     _initialize_rows,
     _load_storage_values,
 )
@@ -45,9 +45,51 @@ from dynamicemb.types import CopyMode, MultiTableAdmitter
 from dynamicemb_extensions import (
     EvictStrategy,
     PaddedBufferView,
-    compact_cache_misses,
+    compact_cache_lookup,
     flagged_compact,
 )
+
+
+def _admit_storage_misses(
+    admitter: MultiTableAdmitter,
+    eligible: torch.Tensor,
+    keys: torch.Tensor,
+    table_ids: torch.Tensor,
+    frequencies: Optional[torch.Tensor],
+    score_input: Optional[torch.Tensor],
+    scores_are_frequencies: bool,
+) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    if type(admitter) is MultiTableProbabilisticAdmitter:
+        return (
+            admitter._admit_masked(keys, table_ids, eligible, frequencies),
+            score_input,
+        )
+    if (
+        type(admitter) is MultiTableFrequencyAdmitter
+        and type(admitter._counter) is MultiTableKVCounter
+        and keys.dtype in (torch.int64, torch.uint64)
+        and "DEMB_DETERMINISM_MODE" not in os.environ
+    ):
+        admitted, totals = admitter._admit_masked(
+            keys, table_ids, eligible, frequencies
+        )
+        if scores_are_frequencies and frequencies is not None:
+            score_input = torch.where(eligible, totals, frequencies)
+        return admitted, score_input
+
+    # A Python admitter takes an exact-length batch. Its frequency argument is
+    # a copy, which a counting admitter replaces with the running totals.
+    with torch.cuda.nvtx.range("op:flagged_compact"):
+        count, positions, (miss_keys, miss_tids, counts) = flagged_compact(
+            eligible, [keys, table_ids, frequencies]
+        )
+    admitted = eligible
+    if count > 0:
+        admitted[positions] = admitter.admit(miss_keys, miss_tids, counts)
+        if scores_are_frequencies and score_input is not None and counts is not None:
+            score_input = score_input.clone()
+            score_input[positions] = counts
+    return admitted, score_input
 
 
 def prefetch_inclusive_cache_path(
@@ -68,14 +110,14 @@ def prefetch_inclusive_cache_path(
     ``storage`` owns every key's score. The cache ranks by timestamp and
     holds the freshest value until it writes the key back.
 
-    Only admitted keys are inserted into the cache.  Non-admitted keys get
-    slot_indices = -1 and their positions (in the unique_keys array) are
-    returned so the forward pass can lazily initialize their embeddings.
+    Storage misses are admitted independently of the cache. An admitted cache
+    hit restores its full value to storage from the cache. A key missing from
+    both tiers that fails admission gets slot_indices = -1, so forward can
+    lazily initialize its embedding.
 
     Index spaces: ``unique_*`` arrays are indexed by position in the unique
-    batch; everything after the cache lookup is over the *misses* only, indexed
-    by miss number, and ``miss_pos`` maps a miss number back to its position
-    in the unique batch.
+    batch. ``backfill_pos`` refers to its cache hits, and ``miss_pos`` maps a
+    cache miss number back to its position in that batch.
 
     Returns (slot_indices, non_admitted_positions).
     """
@@ -105,72 +147,84 @@ def prefetch_inclusive_cache_path(
                 compact_missing=False,
             )
 
+        admitted_by_unique = None
+        if admitter is not None:
+            admitted_by_unique, score_input = _admit_storage_misses(
+                admitter,
+                ~st_founds,
+                unique_keys,
+                unique_table_ids,
+                accumulated_frequency,
+                score_input,
+                storage._state.evict_strategy == EvictStrategy.KLfu,
+            )
+
         # 2. Lookup with overflow fallback and pin the hits before placement.
         with torch.cuda.nvtx.range("op:cache_lookup"):
             _, founds, cache_indices = cache.lookup(unique_keys, unique_table_ids)
         slot_indices = cache_indices.clone()
         cache.increment_counter(cache_indices, unique_table_ids)
 
-        # Keep the built-in decisions in unique-key order on the GPU.
-        # Cache-only rows can enter storage once the value path can restore them.
-        admitted_by_unique = None
-        if type(admitter) is MultiTableProbabilisticAdmitter:
-            admitted_by_unique = admitter._admit_masked(
-                unique_keys,
-                unique_table_ids,
-                ~st_founds & ~founds,
-                accumulated_frequency,
-            )
-        elif (
-            type(admitter) is MultiTableFrequencyAdmitter
-            and type(admitter._counter) is MultiTableKVCounter
-            and unique_keys.dtype in (torch.int64, torch.uint64)
-            and "DEMB_DETERMINISM_MODE" not in os.environ
-        ):
-            eligible = ~st_founds & ~founds
-            admitted_by_unique, accumulated = admitter._admit_masked(
-                unique_keys, unique_table_ids, eligible, accumulated_frequency
-            )
-            if accumulated_frequency is not None and (
-                storage._state.evict_strategy == EvictStrategy.KLfu
-            ):
-                score_input = torch.where(eligible, accumulated, accumulated_frequency)
-
         fused = can_exchange_rows(storage._state.buffers, state.buffers)
         compact_values = fused and admitter is None
 
         # 3. The misses, with everything later steps need about them. The
-        # compact path selects new keys in miss order before reading either count.
+        # compact path reads the miss, new-key and backfill counts together.
         with torch.cuda.nvtx.range("op:flagged_compact"):
             if compact_values:
                 (
                     (num_miss, miss_pos, miss_keys, miss_tids, miss_slots),
                     (num_st, into_storage, st_keys, st_tids, st_score_input),
-                ) = compact_cache_misses(
-                    founds, unique_keys, unique_table_ids, st_slots, score_input
+                    backfill_pos,
+                ) = compact_cache_lookup(
+                    founds, unique_keys, unique_table_ids, st_slots, score_input, True
                 )
             else:
                 (
                     num_miss,
                     miss_pos,
-                    (
-                        miss_keys,
-                        miss_tids,
-                        miss_freq,
-                        miss_score_input,
-                        miss_slots,
-                    ),
+                    (miss_keys, miss_tids, miss_score_input, miss_slots),
                 ) = flagged_compact(
                     ~founds,
                     [
                         unique_keys,
                         unique_table_ids,
-                        accumulated_frequency,
                         score_input,
                         st_slots,
                     ],
                 )
+                to_backfill = (
+                    ~st_founds if admitted_by_unique is None else admitted_by_unique
+                )
+                _, backfill_pos, _ = flagged_compact(founds & to_backfill, [])
+
+        def backfill_storage() -> None:
+            if backfill_pos.numel() == 0:
+                return
+            # Use signed views for gathers on uint64 keys and score words.
+            backfill_keys = unique_keys.view(torch.int64)[backfill_pos].view(
+                unique_keys.dtype
+            )
+            backfill_tids = unique_table_ids[backfill_pos]
+            backfill_slots = cache_indices[backfill_pos]
+            backfill_scores = (
+                None
+                if score_input is None
+                else score_input.view(torch.int64)[backfill_pos].view(score_input.dtype)
+            )
+            with torch.cuda.nvtx.range("op:backfill_storage"):
+                # Pins protect slot ownership. The value gate orders the copy
+                # against optimizer kernels that can still write the same row.
+                with table_section(cache.value_gate):
+                    backfill_values = state.buffers.load_to_padded(
+                        backfill_slots, backfill_tids, copy_mode=CopyMode.VALUE
+                    )
+                storage.insert(
+                    backfill_keys, backfill_tids, backfill_values, backfill_scores
+                )
+
         if num_miss == 0:
+            backfill_storage()
             return slot_indices, None
 
         # 4. If the row layouts match, exchange resident rows directly with
@@ -211,35 +265,21 @@ def prefetch_inclusive_cache_path(
             )
         else:
             in_storage = st_founds[miss_pos]
-            if admitted_by_unique is None:
-                admitted, non_admitted_positions = _admit_new_cache_keys(
-                    ~in_storage,
-                    miss_keys,
-                    miss_tids,
-                    miss_freq,
-                    miss_score_input,
-                    miss_pos,
-                    slot_indices,
-                    storage._state.evict_strategy,
-                    admitter,
-                )
-            else:
-                admitted = admitted_by_unique[miss_pos]
-                with torch.cuda.nvtx.range("op:flagged_compact"):
-                    num_rejected, _, (rejected_pos,) = flagged_compact(
-                        ~(in_storage | admitted), [miss_pos]
-                    )
-                if num_rejected > 0:
-                    non_admitted_positions = rejected_pos
-
+            admitted = admitted_by_unique[miss_pos]
             to_cache = in_storage | admitted
             with torch.cuda.nvtx.range("op:flagged_compact"):
+                num_rejected, _, (rejected_pos,) = flagged_compact(
+                    ~to_cache, [miss_pos]
+                )
                 (
                     num_cache,
                     into_cache,
                     (cache_keys, cache_tids, cache_pos),
                 ) = flagged_compact(to_cache, [miss_keys, miss_tids, miss_pos])
+            if num_rejected > 0:
+                non_admitted_positions = rejected_pos
             if num_cache == 0:
+                backfill_storage()
                 return slot_indices, non_admitted_positions
 
             with torch.cuda.nvtx.range("op:flagged_compact"):
@@ -395,6 +435,10 @@ def prefetch_inclusive_cache_path(
                     cache_tids,
                     _select(values, into_cache, num_cache == values.size(0)),
                 )
+
+        # Backing inserts may recycle source rows, so backfill follows all the
+        # exchange reads, including those for rows just brought into the cache.
+        backfill_storage()
 
         # 9. Counter & slot mapping
         cache.increment_counter(cache_slots, cache_tids)
