@@ -339,12 +339,15 @@ unaffected — `dump`/`load` address tables by name, not by module.
 ### 3.6 The initializer classes
 
 `MultiTableInitializer` is the base class, with `create` as its factory; the
-five modes are its subclasses. The three random modes share `_CurandInitializer`,
-which owns the curand state and seeds it from the PyTorch RNG in deterministic
-mode; each subclass writes down its own two calls and nothing else:
+five modes are its subclasses. Each subclass writes down its own two calls and
+nothing else:
 
 ```python
-class UniformInitializer(_CurandInitializer):
+class UniformInitializer(MultiTableInitializer):
+    def __init__(self, args, table_params=None):
+        super().__init__(args, table_params)
+        self._curand_state = CurandStateContext()
+
     @staticmethod
     def table_param_rows(args_list):
         return [[args.lower, args.upper] for args in args_list]
