@@ -38,6 +38,7 @@ All rights reserved. # SPDX-License-Identifier: Apache-2.0
 
 #pragma once
 
+#include "bucket_lookup_pipeline.cuh"
 #include "bucket_sorted_evict.cuh"
 #include "kernels.cuh"
 
@@ -52,7 +53,7 @@ using bucket_sorted_evict::kLanes;
 using bucket_sorted_evict::kThreads;
 
 // One warp for each chunk of at most kLanes keys of one bucket.
-template <typename Table>
+template <bool PrefetchCandidate = false, typename Table>
 __device__ __forceinline__ int64_t warp_probe(
     const Table &table,
     typename Table::KeyType const *__restrict__ input_keys,
@@ -93,9 +94,13 @@ __device__ __forceinline__ int64_t warp_probe(
   slot = kNotProbed;
   if (probe_here) {
     Bucket bucket = table[bucket_id];
-    slot = bucket_sorted_evict::find_keys_in_bucket(
-        bucket, bucket_sorted_evict::load_digests(bucket), key,
-        hash < 0 ? 0 : hash, count);
+    const auto digests = bucket_sorted_evict::load_digests(bucket);
+    if constexpr (PrefetchCandidate) {
+      slot = pipeline::find_keys(bucket, digests, key, hash < 0 ? 0 : hash, count);
+    } else {
+      slot = bucket_sorted_evict::find_keys_in_bucket(bucket, digests, key,
+                                                      hash < 0 ? 0 : hash, count);
+    }
   }
   return mine ? i : -1;
 }
@@ -113,8 +118,11 @@ __global__ void __launch_bounds__(kThreads) warp_lookup(
     const int *__restrict__ bucket_start, const int *__restrict__ bucket_keys) {
   int probed_slot;
   int64_t hash;
-  const auto i = warp_probe(table, input_keys, sorted, index_bits, chunk_starts,
-                            num_chunks, bucket_start, bucket_keys, probed_slot, hash);
+  constexpr bool prefetch_candidate =
+      EnableOverflow && PolicyType == ScorePolicyType::GlobalTimer;
+  const auto i = warp_probe<prefetch_candidate>(
+      table, input_keys, sorted, index_bits, chunk_starts, num_chunks,
+      bucket_start, bucket_keys, probed_slot, hash);
   if (i >= 0) {
     auto score = ScorePolicy<PolicyType>::get(score_input, i);
     const auto slot = lookup_slot<Table, 1, PolicyType, EnableOverflow>(

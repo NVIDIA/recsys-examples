@@ -539,8 +539,52 @@ What the baseline does besides (from `baseline_optimizations.md`, read from its 
 |---|---|
 | Value movement: one host-ordered exchange instead of separate storage load/store kernels | 7.15 ms (`store_to_flat` 4.02, `load_from_flat` 2.80 + 0.33) against the baseline's 3.59 ms, +3.56 |
 | The ranking (`rank_group_victims`, 0.36 ms): inside the kernel | looked into (3.11): lazy reads, BlockSelect, radix select and a warp-wide window were all no faster; dropped |
-| The sorted lookup (`warp_lookup`, 0.23 ms) and the insert (`warp_insert_and_evict`, 0.20 ms) | ncu done (3.11): latency and issue bound; the candidates (parallel candidate-key loads, reuse of the lookup's sort, fewer registers) are not tried |
+| The sorted lookup (`warp_lookup`, 0.23 ms) and the insert (`warp_insert_and_evict`, 0.20 ms) | NCU found latency and instruction issue limits (3.11). Section 6 measures candidate-key lookahead. Sort reuse and register reduction remain open. |
 | Let the insert reuse the sort of the lookup | not done |
 | Compare with the empty digest in the warp for buckets with free slots | done, correct and not faster (3.10); dropped |
 | Remove the forcing switches (`DYNAMICEMB_CACHE_EVICT_IMPL`, `DYNAMICEMB_CACHE_LOOKUP_IMPL`) and the superseded `ranked` and `sorted_thread` routes | not done |
 | Take the choice between the plain and the sorted lookup from the host's load factor instead of reading the bucket sizes back | done (`d7150cb3`); end-to-end time not measured |
+
+## 6. Candidate lookahead in the standalone cache lookup (EOS H100, December 2026)
+
+The sorted training lookup for a 1024-slot cache bucket uses a 32-bit digest-match mask per lane. It issues a relaxed atomic load of the first candidate key for the next query before verifying the current query. If several slots match the same digest, verification continues through the remaining bits. The GlobalTimer score update still locks and revalidates the live slot.
+
+The benchmark is `benchmark_batched_dynamicemb_tables.py -k "TestCaching and sgd and 0.8" --no-torchrec --num-iterations 100` on one H100 80 GB. It uses 10 tables, 128 floats per embedding, 433,723 unique keys per batch on average, 100 warmup batches, 100 measured batches, and separate storage and cache lookup. The original standalone kernel averaged 362.13 µs across two reference runs. The best live-table variant kept candidate keys in registers and overlapped one subsequent query. At lookahead distances 0, 1, 2 and 4, the means were 170.36, 152.83, 182.82 and 184.87 µs respectively. Across two unprofiled runs per version, the mean training step went from 6.701 to 6.483 ms (3.25% less time).
+
+### Candidate keys in shared memory
+
+A diagnostic copied the main table to an immutable buffer before lookup. Both kernels read candidate keys from the same snapshot and updated scores on the live table. Digests stayed in registers. Each pair ran on the same sorted batch, with the launch order reversed in a second run. The table gives mean kernel time in µs.
+
+| Subsequent queries issued before verification | Candidate keys in registers | Candidate keys copied to shared memory |
+|---:|---:|---:|
+| 0 | 167.58 | 176.11 |
+| 1 | 159.87 | 142.04 |
+| 2 | 157.10 | 142.93 |
+| 4 | 156.58 | 137.36 |
+
+At distance one, Nsight Compute recorded 529,108 executed warp-level `LDGSTS` instructions for the shared version and zero for the register version on one launch. Long-scoreboard stalls fell from 51.37% to 36.72% of active warp cycles. Distance four gave the lowest snapshot kernel time. The 266,255,360-byte snapshot cost about 173 µs per batch in separate runs. Live keys are also written during slot locking. The one-query register pipeline preserves atomic reads and avoids the copy.
+
+### Digest double buffering
+
+The tested CTA processes two rounds of eight consecutive chunks. Chunks belonging to the same bucket share its 1 KiB digest tile. Across 100 layouts, the CTA fetched an average of 15,500 tiles for 18,587 chunks, a 16.61% reduction in logical digest loads. The first live-table comparison at candidate distance one measured 152.83 µs with direct digest loads and 167.45 µs with double buffering.
+
+A fresh H100 allocation repeated the comparison. Each of 100 sorted batches ran the two kernels on the same stream with identical inputs. The first kernel alternated between batches, and a second run reversed the order for every batch. In the snapshot experiment both kernels shared one copy per batch. Times below exclude that copy.
+
+| Candidate-key access | Direct digests (µs) | Double-buffered digests (µs) | Double-buffer time change |
+|---|---:|---:|---:|
+| Live atomic loads, one query ahead | 153.816 | 168.681 | +9.66% |
+| Immutable keys copied to shared memory, four queries ahead | 137.305 | 159.816 | +16.39% |
+
+For both paths, double buffering was slower on all 100 batches after averaging the two launch orders. It adds 16 KiB of shared memory per block and two block-wide barriers. With live keys, earlier NCU measurements showed higher achieved occupancy (45.59% to 49.38%) but fewer eligible warps per scheduler (1.09 to 0.95). The tile reuse did not reduce elapsed time in this configuration. The default sorted training cache lookup therefore reads digests directly and preloads one candidate into a register.
+
+### Default path verification
+
+The final extension and the original standalone lookup ran on the same H100 with automatic dispatch. Nsight Systems recorded one `warp_lookup` per measured batch with identical grid sizes across the two runs. The final kernel used 48 registers per thread, zero shared memory and no table snapshot.
+
+| Metric | Original standalone lookup | Final default | Time reduction |
+|---|---:|---:|---:|
+| Cache lookup kernel, mean of 100 batches | 361.85 µs | 155.05 µs | 57.15% |
+| SGD forward, unprofiled | 6.041 ms | 5.823 ms | 3.60% |
+| SGD training step, unprofiled | 6.716 ms | 6.497 ms | 3.27% |
+
+All 171 selected DynamicEmb regression cases passed. The scalar-oracle test covers partial warps, digest collisions in densely populated buckets, mixed hits and misses, the reserved key, and the stored GlobalTimer scores. The timing comparison covers this H100 SGD configuration.
