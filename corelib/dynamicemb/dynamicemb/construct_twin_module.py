@@ -45,7 +45,11 @@ from torchrec.distributed.fbgemm_qcomm_codec import (
 )
 from torchrec.distributed.model_parallel import DistributedModelParallel
 from torchrec.distributed.planner import Topology
-from torchrec.distributed.types import BoundsCheckMode, ShardingType
+from torchrec.distributed.types import (
+    BoundsCheckMode,
+    QuantizedCommCodecs,
+    ShardingType,
+)
 from torchrec.modules.embedding_configs import BaseEmbeddingConfig
 
 
@@ -196,6 +200,38 @@ def get_planner(
     )
 
 
+def create_embedding_model(
+    configs: List[BaseEmbeddingConfig],
+    *,
+    is_pooled: bool,
+    is_weighted: bool,
+    use_index_dedup: bool,
+    fused_params: Dict[str, Any],
+    planner: DynamicEmbeddingShardingPlanner,
+    device: torch.device,
+    qcomm_codecs_registry: Optional[Dict[str, QuantizedCommCodecs]] = None,
+) -> DistributedModelParallel:
+    """Construct and shard an embedding collection using the supplied planner."""
+    meta = torch.device("meta")
+    if is_pooled:
+        collection = EmbeddingBagCollection(
+            tables=configs, device=meta, is_weighted=is_weighted
+        )
+        sharder_cls = DynamicEmbeddingBagCollectionSharder
+    else:
+        collection = EmbeddingCollection(tables=configs, device=meta)
+        sharder_cls = DynamicEmbeddingCollectionSharder
+    sharder = sharder_cls(
+        use_index_dedup=use_index_dedup,
+        fused_params=fused_params,
+        qcomm_codecs_registry=qcomm_codecs_registry,
+    )
+    plan = planner.collective_plan(collection, [sharder], dist.GroupMember.WORLD)
+    return DistributedModelParallel(
+        module=collection, device=device, sharders=[sharder], plan=plan
+    )
+
+
 class ConstructTwinModule:
     def __init__(
         self,
@@ -270,11 +306,6 @@ class ConstructTwinModule:
                 )
                 for feature_idx in range(self._table_num)
             ]
-            collection = torchrec.EmbeddingBagCollection(
-                device=torch.device("meta"),
-                tables=configs,
-                is_weighted=self._is_weighted,
-            )
         else:
             configs = [
                 torchrec.EmbeddingConfig(
@@ -286,10 +317,6 @@ class ConstructTwinModule:
                 )
                 for feature_idx in range(self._table_num)
             ]
-            collection = torchrec.EmbeddingCollection(
-                device=torch.device("meta"),
-                tables=configs,
-            )
 
         optimizer_kwargs_copy = copy.deepcopy(self._optimizer_kwargs)
         fused_params = {"output_dtype": self._output_dtype}
@@ -319,23 +346,6 @@ class ConstructTwinModule:
             )
         )
 
-        if isinstance(collection, EmbeddingBagCollection):
-            sharder = DynamicEmbeddingBagCollectionSharder(
-                use_index_dedup=self._use_index_dedup,
-                qcomm_codecs_registry=qcomm_codecs_registry,
-                fused_params=fused_params,
-            )
-        elif isinstance(collection, EmbeddingCollection):
-            sharder = DynamicEmbeddingCollectionSharder(
-                qcomm_codecs_registry=qcomm_codecs_registry,
-                fused_params=fused_params,
-                use_index_dedup=self._use_index_dedup,
-            )
-        else:
-            raise ValueError(
-                f"Don't support to construct DistributedModelParallel from {type(collection)}"
-            )
-
         device = torch.device(f"cuda:{self._rank}")
         planner = get_planner(
             configs,
@@ -346,12 +356,15 @@ class ConstructTwinModule:
             dist_type=self._dist_type,
             dynamicemb_options_kwargs=self._dynamicemb_options_kwargs,
         )
-        plan = planner.collective_plan(collection, [sharder], dist.GroupMember.WORLD)
-        self._dynamicemb_model = DistributedModelParallel(
-            module=collection,
+        self._dynamicemb_model = create_embedding_model(
+            configs,
+            is_pooled=self._is_pooled,
+            is_weighted=self._is_weighted,
+            use_index_dedup=self._use_index_dedup,
+            fused_params=fused_params,
+            planner=planner,
             device=device,
-            sharders=[sharder],
-            plan=plan,
+            qcomm_codecs_registry=qcomm_codecs_registry,
         )
 
         return
@@ -370,11 +383,6 @@ class ConstructTwinModule:
                 )
                 for feature_idx in range(self._table_num)
             ]
-            collection = torchrec.EmbeddingBagCollection(
-                device=torch.device("meta"),
-                tables=configs,
-                is_weighted=self._is_weighted,
-            )
         else:
             configs = [
                 torchrec.EmbeddingConfig(
@@ -386,10 +394,6 @@ class ConstructTwinModule:
                 )
                 for feature_idx in range(self._table_num)
             ]
-            collection = torchrec.EmbeddingCollection(
-                device=torch.device("meta"),
-                tables=configs,
-            )
 
         optimizer_kwargs_copy = copy.deepcopy(self._optimizer_kwargs)
         fused_params = {"output_dtype": self._output_dtype}
@@ -419,24 +423,6 @@ class ConstructTwinModule:
             )
         )
 
-        if isinstance(collection, EmbeddingBagCollection):
-            sharder = DynamicEmbeddingBagCollectionSharder(
-                qcomm_codecs_registry=qcomm_codecs_registry,
-                fused_params=fused_params,
-            )
-        elif isinstance(collection, EmbeddingCollection):
-            sharder = DynamicEmbeddingCollectionSharder(
-                qcomm_codecs_registry=qcomm_codecs_registry,
-                fused_params=fused_params,
-                use_index_dedup=self._use_index_dedup,
-            )
-        else:
-            raise ValueError(
-                f"Don't support to construct DistributedModelParallel from {type(collection)}"
-            )
-
-        # Note: 'device' is undefined in the original code
-        # Assuming it should be torch.cuda.current_device()
         device = torch.device(f"cuda:{self._rank}")
         planner = get_planner(
             configs,
@@ -445,12 +431,15 @@ class ConstructTwinModule:
             device,
             use_dynamicemb=False,
         )
-        plan = planner.collective_plan(collection, [sharder], dist.GroupMember.WORLD)
-        self._torchrec_model = DistributedModelParallel(
-            module=collection,
+        self._torchrec_model = create_embedding_model(
+            configs,
+            is_pooled=self._is_pooled,
+            is_weighted=self._is_weighted,
+            use_index_dedup=self._use_index_dedup and not self._is_pooled,
+            fused_params=fused_params,
+            planner=planner,
             device=device,
-            sharders=[sharder],
-            plan=plan,
+            qcomm_codecs_registry=qcomm_codecs_registry,
         )
 
         return
