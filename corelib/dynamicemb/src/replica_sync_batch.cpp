@@ -53,9 +53,8 @@ std::vector<Route> route_batch(const std::vector<Table> &tables,
       auto vote = votes.select(0, i);
       const auto &t = tables[i];
       vote.copy_(t.sizes.sum().eq(cache[3 * i].numel()));
-      validate(t.buckets, t.row_map, cache[3 * i], cache[3 * i + 1],
-               cache[3 * i + 2], std::get<3>(t.layout), std::get<4>(t.layout),
-               threshold, vote);
+      validate(t, cache[3 * i], cache[3 * i + 1], cache[3 * i + 2], threshold,
+               vote);
     }
     c10d::AllreduceOptions opts;
     opts.reduceOp = c10d::ReduceOp::MIN;
@@ -294,16 +293,18 @@ Result sync_batch(const Tensors &values, const Tensors &buckets,
   for (size_t i = 0; i < n; ++i) {
     auto [emb, opt, bytes, cap, scores, constant, global] = layouts[i];
     TORCH_CHECK(values[i].device() == values.front().device() &&
+                values[i].dim() == 2 &&
                 values[i].is_contiguous());
     TORCH_CHECK(rows[i].device() == values[i].device() && rows[i].dim() == 1 &&
                 rows[i].is_contiguous() && rows[i].scalar_type() == at::kLong);
     TORCH_CHECK(sizes[i].device() == values[i].device() &&
                 sizes[i].dim() == 1 && sizes[i].is_contiguous() &&
-                sizes[i].scalar_type() == at::kInt && cap > 0 &&
-                rows[i].numel() / cap == sizes[i].numel() &&
-                rows[i].numel() % cap == 0);
+                sizes[i].scalar_type() == at::kInt && cap > 0);
+    const int64_t slot_count = sizes[i].numel() * cap;
+    TORCH_CHECK(rows[i].numel() ? rows[i].numel() == slot_count
+                               : values[i].size(0) == slot_count);
     TORCH_CHECK((scores == 1 || scores == 2) &&
-                buckets[i].numel() == rows[i].numel() * (9 + 8 * scores));
+                buckets[i].numel() == slot_count * (9 + 8 * scores));
     TORCH_CHECK(fresh[i].device() == values[i].device() &&
                 fresh[i].is_contiguous() &&
                 fresh[i].scalar_type() == values[i].scalar_type() &&
@@ -315,7 +316,8 @@ Result sync_batch(const Tensors &values, const Tensors &buckets,
                       fresh[i],
                       {emb, opt, bytes, cap, scores},
                       constant,
-                      global});
+                      global,
+                      slot_count});
     wire_width(tables.back());
   }
   auto routes = route_batch(tables, cache, threshold, group);

@@ -8,11 +8,13 @@
 namespace dyn_emb::replica {
 using Layout = std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t>;
 struct Table {
-  at::Tensor values, buckets, row_map, sizes, fresh;
+  at::Tensor values, buckets;
+  at::Tensor row_map; // Empty when the hash slot is the value row.
+  at::Tensor sizes, fresh;
   Layout layout; // embedding/optimizer widths, optimizer bytes, bucket
                  // capacity, scores
   bool constant;
-  int64_t global_capacity;
+  int64_t global_capacity, slot_count;
 };
 struct Route {
   at::Tensor keys, rows,
@@ -21,9 +23,9 @@ struct Route {
   bool cached = false; // validated previous key/row/slot triple
 };
 
-void validate(const at::Tensor &, const at::Tensor &, const at::Tensor &,
-              const at::Tensor &, const at::Tensor &, int64_t, int64_t, int64_t,
-              const at::Tensor &);
+void validate(const Table &t, const at::Tensor &keys, const at::Tensor &rows,
+              const at::Tensor &slots, int64_t threshold,
+              const at::Tensor &valid);
 int64_t wire_width(const Table &t);
 at::Tensor count_touched(const Table &t, int64_t threshold);
 void export_keys(const Table &t, int64_t threshold, const at::Tensor &output);

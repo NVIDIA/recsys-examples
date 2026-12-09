@@ -73,7 +73,8 @@ __global__ void validate_kernel(uint8_t *buckets, const int64_t *table_rows,
   if (i >= n)
     return;
   int64_t slot = slots[i];
-  if (slot < 0 || slot >= slot_count || table_rows[slot] != rows[i]) {
+  if (slot < 0 || slot >= slot_count ||
+      (table_rows ? table_rows[slot] : slot) != rows[i]) {
     atomicExch(valid, 0);
     return;
   }
@@ -84,31 +85,26 @@ __global__ void validate_kernel(uint8_t *buckets, const int64_t *table_rows,
     atomicExch(valid, 0);
 }
 
-void validate(const at::Tensor &buckets, const at::Tensor &table_rows,
-              const at::Tensor &keys, const at::Tensor &rows,
-              const at::Tensor &slots, int64_t capacity, int64_t scores,
-              int64_t threshold, const at::Tensor &valid) {
+void validate(const Table &t, const at::Tensor &keys, const at::Tensor &rows,
+              const at::Tensor &slots, int64_t threshold,
+              const at::Tensor &valid) {
+  const auto &buckets = t.buckets;
   c10::cuda::CUDAGuard guard(buckets.device());
   check_indices(keys, buckets);
   check_indices(rows, buckets);
   check_indices(slots, buckets);
-  check_indices(table_rows, buckets);
   TORCH_CHECK(keys.numel() == rows.numel() && keys.numel() == slots.numel() &&
-              buckets.scalar_type() == at::kByte && buckets.is_contiguous() &&
               valid.numel() == 1 && valid.scalar_type() == at::kInt &&
-              valid.device() == buckets.device() && capacity > 0 &&
-              capacity <= INT_MAX && (scores == 1 || scores == 2) &&
-              table_rows.numel() % capacity == 0 &&
-              buckets.numel() ==
-                  table_rows.numel() *
-                      (Bucket::ScoreOffset + scores * sizeof(ScoreType)));
+              valid.device() == buckets.device());
   if (keys.numel()) {
+    const auto [emb, opt, bytes, cap, scores] = t.layout;
+    const int64_t *table_rows =
+        t.row_map.numel() ? t.row_map.const_data_ptr<int64_t>() : nullptr;
     validate_kernel<<<(keys.numel() + 255) / 256, 256, 0,
                       at::cuda::getCurrentCUDAStream()>>>(
-        buckets.data_ptr<uint8_t>(), table_rows.data_ptr<int64_t>(),
-        keys.data_ptr<int64_t>(), rows.data_ptr<int64_t>(),
-        slots.data_ptr<int64_t>(), keys.numel(), capacity, scores,
-        table_rows.numel(), threshold, valid.data_ptr<int32_t>());
+        buckets.data_ptr<uint8_t>(), table_rows, keys.data_ptr<int64_t>(),
+        rows.data_ptr<int64_t>(), slots.data_ptr<int64_t>(), keys.numel(), cap,
+        scores, t.slot_count, threshold, valid.data_ptr<int32_t>());
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
 }
@@ -361,7 +357,7 @@ __global__ void export_kernel(uint8_t *storage, int64_t capacity, int scores,
 at::Tensor count_touched(const Table &t, int64_t threshold) {
   auto [emb, opt, bytes, cap, scores] = t.layout;
   return table_count_matched(t.buckets, at::kLong, cap, threshold, 0,
-                             t.row_map.numel(), scores, 0);
+                             t.slot_count, scores, 0);
 }
 
 void export_keys(const Table &t, int64_t threshold, const at::Tensor &output) {
@@ -369,9 +365,9 @@ void export_keys(const Table &t, int64_t threshold, const at::Tensor &output) {
     return;
   auto count = at::zeros({1}, t.row_map.options());
   auto [emb, opt, bytes, cap, scores] = t.layout;
-  export_kernel<<<(t.row_map.numel() + 255) / 256, 256, 0,
+  export_kernel<<<(t.slot_count + 255) / 256, 256, 0,
                   at::cuda::getCurrentCUDAStream()>>>(
-      t.buckets.data_ptr<uint8_t>(), cap, scores, t.row_map.numel(), threshold,
+      t.buckets.data_ptr<uint8_t>(), cap, scores, t.slot_count, threshold,
       output.data_ptr<int64_t>(), output.numel(),
       reinterpret_cast<unsigned long long *>(count.data_ptr<int64_t>()));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -389,9 +385,10 @@ Route lookup(const Table &t, const at::Tensor &keys) {
   auto [unused, held, slots] = table_lookup(
       t.buckets, offsets, cap, keys, ids, std::nullopt, ScorePolicyType::Const,
       std::nullopt, 0, std::nullopt, scores, global);
-  auto rows =
-      at::where(held, t.row_map.index_select(0, slots.clamp_min(0)), -1);
-  return {keys, rows, slots};
+  auto rows = t.row_map.numel()
+                  ? t.row_map.index_select(0, slots.clamp_min(0))
+                  : slots;
+  return {keys, at::where(held, rows, -1), slots};
 }
 
 } // namespace dyn_emb::replica
