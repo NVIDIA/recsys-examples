@@ -30,14 +30,14 @@ __global__ void init_curand_state_kernel(unsigned long long seed,
 class CurandStateContext {
 
 public:
-  CurandStateContext() {
+  CurandStateContext() : CurandStateContext(std::random_device{}()) {}
+
+  explicit CurandStateContext(unsigned long long seed) {
     auto stream = at::cuda::getCurrentCUDAStream().stream();
     auto &deviceProp = DeviceProp::getDeviceProp();
     num_worker_ = deviceProp.total_threads;
     CUDACHECK(
         cudaMallocAsync(&states_, sizeof(curandState) * num_worker_, stream));
-    std::random_device rd;
-    auto seed = rd();
     int block_size = deviceProp.max_thread_per_block;
     int grid_size = num_worker_ / block_size;
     init_curand_state_kernel<<<grid_size, block_size, 0, stream>>>(seed,
@@ -307,6 +307,7 @@ void bind_initializer_op(py::module &m) {
 
   py::class_<dyn_emb::CurandStateContext>(m, "CurandStateContext")
       .def(py::init<>())
+      .def(py::init<unsigned long long>(), py::arg("seed"))
       .def("ptr", &dyn_emb::CurandStateContext::ptr,
            py::return_value_policy::reference);
 

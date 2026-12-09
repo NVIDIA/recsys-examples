@@ -1,7 +1,9 @@
 import abc
+import os
 from dataclasses import replace
 from typing import Dict, List, Optional
 
+import torch
 from dynamicemb.dynamicemb_config import *
 from dynamicemb.types import DEFAULT_UNIFORM_LOWER, DEFAULT_UNIFORM_UPPER, group_key_of
 from dynamicemb.utils import FP8_MAX_VALUE
@@ -17,6 +19,10 @@ from dynamicemb_extensions import (
     uniform_init,
     uniform_init_table_params,
 )
+
+# A 64-bit odd constant. Multiplying a rank by it spreads small ranks across
+# the seed's bits, and being odd it keeps distinct ranks distinct modulo 2**64.
+_RANK_SEED_MULTIPLIER = 0x9E3779B97F4A7C15
 
 
 def _with_default_bounds(
@@ -65,6 +71,26 @@ def fp8_out_of_range_risk(args: DynamicEmbInitializerArgs) -> Optional[str]:
     if reach <= FP8_MAX_VALUE:
         return None
     return f"{mode.value} initializer with {what}"
+
+
+def _initializer_seed() -> int:
+    """A seed for one initializer, drawn from the global PyTorch RNG.
+
+    Drawing a seed rather than reading ``torch.initial_seed()`` gives each
+    initializer one of its own: the draws advance the RNG in creation order, so
+    setting the seed and building the modules in the same order draws the same
+    sequence again. Reading the initial seed would hand every initializer the
+    same value.
+    """
+    seed = int(
+        torch.randint(0, 2**63 - 1, (), dtype=torch.int64, device="cpu").item()
+    )
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        # Without mixing the rank in, every rank draws the same sequence and,
+        # with row- or table-wise sharding, gives its first new keys the same
+        # vectors.
+        seed ^= torch.distributed.get_rank() * _RANK_SEED_MULTIPLIER
+    return seed & (2**64 - 1)
 
 
 class MultiTableInitializer(abc.ABC):
@@ -156,11 +182,23 @@ class MultiTableInitializer(abc.ABC):
         ...
 
 
-class NormalInitializer(MultiTableInitializer):
+class _CurandInitializer(MultiTableInitializer):
+    """Base for the initializers whose values come from a curand stream.
+
+    The stream is created once per initializer, so each call continues where
+    the previous one stopped. The seed comes from the OS by default, and from
+    the PyTorch RNG in deterministic mode.
+    """
+
     def __init__(self, args, table_params=None):
         super().__init__(args, table_params)
-        self._curand_state = CurandStateContext()
+        if os.environ.get("DEMB_DETERMINISM_MODE") is not None:
+            self._curand_state = CurandStateContext(_initializer_seed())
+        else:
+            self._curand_state = CurandStateContext()
 
+
+class NormalInitializer(_CurandInitializer):
     @staticmethod
     def table_param_rows(args_list):
         return [[args.mean, args.std_dev] for args in args_list]
@@ -184,11 +222,7 @@ class NormalInitializer(MultiTableInitializer):
             )
 
 
-class TruncatedNormalInitializer(MultiTableInitializer):
-    def __init__(self, args, table_params=None):
-        super().__init__(args, table_params)
-        self._curand_state = CurandStateContext()
-
+class TruncatedNormalInitializer(_CurandInitializer):
     @staticmethod
     def table_param_rows(args_list):
         return [[args.mean, args.std_dev, args.lower, args.upper] for args in args_list]
@@ -214,11 +248,7 @@ class TruncatedNormalInitializer(MultiTableInitializer):
             )
 
 
-class UniformInitializer(MultiTableInitializer):
-    def __init__(self, args, table_params=None):
-        super().__init__(args, table_params)
-        self._curand_state = CurandStateContext()
-
+class UniformInitializer(_CurandInitializer):
     @staticmethod
     def table_param_rows(args_list):
         return [[args.lower, args.upper] for args in args_list]
