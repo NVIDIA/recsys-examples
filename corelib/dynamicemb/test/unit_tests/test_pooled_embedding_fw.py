@@ -234,7 +234,7 @@ def run(args):
     ]
     output_dist_options = (
         hier_switch.options(
-            world_size=world_size,
+            world_size=1 if args.replicate else world_size,
             row_bytes=4 * args.embedding_dim,  # FP32 lookup output below
             all_dynamicemb=all(i < args.dynamicemb_num for i in row_wise_tables),
         )
