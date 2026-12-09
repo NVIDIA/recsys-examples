@@ -95,7 +95,7 @@ def test_a_key_storage_evicts_for_a_new_key_of_the_batch_reads_its_own_row(
     train_step(module, batch, device, scores=scores)
 
 
-def _make_backfill_model(admit_strategy=None):
+def _make_backfill_model(admit_strategy=None, cache_rows=CACHE_ROWS):
     options = DynamicEmbTableOptions(
         dim=DIM,
         max_capacity=STORAGE_ROWS,
@@ -106,7 +106,7 @@ def _make_backfill_model(admit_strategy=None):
         device_id=torch.cuda.current_device(),
         score_strategy=S.LFU,
         caching=True,
-        local_hbm_for_values=CACHE_ROWS * 3 * DIM * 4,
+        local_hbm_for_values=cache_rows * 3 * DIM * 4,
         admit_strategy=admit_strategy,
     )
     return BatchedDynamicEmbeddingTablesV2(
@@ -241,6 +241,42 @@ def test_fused_lookup_matches_separate_probability_and_pins(
         torch.testing.assert_close(counter, expected_pins)
         assert cache.cache_metrics[1] == actual[2].sum()
         cache.decrement_counter(actual[3], tids)
+
+
+@pytest.mark.parametrize("schedule", ["striped", "short_first"])
+def test_prefetch_storage_schedule_updates_each_original_key_once(monkeypatch, schedule):
+    # Short cache chunks span several blocks, and the last storage task is partial.
+    module = _make_backfill_model(cache_rows=17 * 1024)
+    keys = torch.arange(1, 602, device="cuda")
+    resident = keys[keys % 4 != 0]
+    with torch.no_grad():
+        module(resident, torch.arange(resident.numel() + 1, device=keys.device))
+    cache, storage = module._cache, module._storage
+    cache.training = storage.training = True
+    monkeypatch.setenv("DYNAMICEMB_CACHE_LOOKUP_IMPL", "sorted")
+    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "prefetch")
+    monkeypatch.setenv("DEMB_PREFETCH_STORAGE_SCHEDULE", schedule)
+
+    for size in (1, 31, 32, 33, 225, keys.numel()):
+        query = keys[:size]
+        tids = torch.zeros_like(query)
+        increments = query % 7 + 1
+        _, _, _, _, _, hits, before, rows = _find_keys(
+            storage._state, query, tids, const_lookup=True, compact_missing=False
+        )
+        actual_hits, actual_rows, cache_hits, slots, _, _ = _lookup_and_pin(
+            cache, storage, query, tids, increments, increments, None
+        )
+        torch.testing.assert_close(actual_hits, query % 4 != 0)
+        torch.testing.assert_close(actual_rows, rows)
+        torch.testing.assert_close(cache_hits, hits)
+        cache.decrement_counter(slots, tids)
+        after = _find_keys(
+            storage._state, query, tids, const_lookup=True, compact_missing=False
+        )[6]
+        torch.testing.assert_close(
+            after.long()[hits], before.long()[hits] + increments[hits]
+        )
 
 
 @pytest.mark.parametrize("inclusive_impl", ["fused", "prefetch"])
