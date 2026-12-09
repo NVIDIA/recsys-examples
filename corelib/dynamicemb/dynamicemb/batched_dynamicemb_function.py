@@ -595,13 +595,12 @@ def _prefetch_inclusive_cache_path(
             empty = torch.empty(0, dtype=torch.int64, device=device)
             return empty, None
 
-        # 1. Lookup with overflow fallback; pin what is found. The counter
-        # kernel skips the misses' slots (-1), so the hits need no compaction
-        # (nor its sync).
+        # 1. Lookup and pin hits in the main or overflow table.
         with torch.cuda.nvtx.range("op:cache_lookup"):
-            _, founds, cache_indices = cache.lookup(unique_keys, unique_table_ids)
+            _, founds, cache_indices = cache.lookup(
+                unique_keys, unique_table_ids, pin=True
+            )
         slot_indices = cache_indices.clone()
-        cache.increment_counter(cache_indices, unique_table_ids)
 
         # 2. Storage is the only place scores live: a key-only lookup of *every*
         # key -- hits included, and even when nothing missed -- updates its score

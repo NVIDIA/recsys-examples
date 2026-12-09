@@ -101,7 +101,7 @@ __device__ __forceinline__ IndexType lookup_slot(
     Table &table, int64_t const *__restrict__ table_bucket_offsets,
     typename Table::KeyType key, int64_t t_id, int64_t hashcode,
     ScoreType &score, Table &ovf_table, int64_t const *__restrict__ ovf_output_offsets,
-    int probed_slot = kNotProbed) {
+    int probed_slot = kNotProbed, int32_t *pin_counter = nullptr) {
 
   using KeyType = typename Table::KeyType;
   using Bucket = typename Table::BucketType;
@@ -150,6 +150,10 @@ __device__ __forceinline__ IndexType lookup_slot(
 
     if (found) {
       index = (bucket_id - bkt_begin) * bucket.capacity() + iter;
+      if constexpr (EnableOverflow) {
+        if (pin_counter)
+          atomicAdd(pin_counter + bucket_id * bucket.capacity() + iter, 1);
+      }
     }
   }
 
@@ -179,6 +183,10 @@ __device__ __forceinline__ IndexType lookup_slot(
             ovf_bucket.unlock(local, key);
           }
         }
+        if (pin_counter) {
+          const auto flat = table.capacity() + t_id * ovf_bucket.capacity() + local;
+          atomicAdd(pin_counter + flat, 1);
+        }
       }
     }
   }
@@ -195,14 +203,14 @@ __device__ __forceinline__ void lookup_one(
     IndexType *__restrict__ indices, ScoreType *__restrict__ score_input,
     int64_t *__restrict__ score_output, Table &ovf_table,
     int64_t const *__restrict__ ovf_output_offsets,
-    int probed_slot = kNotProbed) {
+    int32_t *pin_counter = nullptr) {
   using Bucket = typename Table::BucketType;
   const auto key = input_keys[i];
   const auto hash = Bucket::is_valid(key) ? Table::hash(key) : -1;
   auto score = ScorePolicy<PolicyType>::get(score_input, i);
   const auto slot = lookup_slot<Table, ProbingGroupSize, PolicyType, EnableOverflow>(
       table, table_bucket_offsets, key, hash >= 0 ? table_ids[i] : 0, hash,
-      score, ovf_table, ovf_output_offsets, probed_slot);
+      score, ovf_table, ovf_output_offsets, kNotProbed, pin_counter);
   score_output[i] = static_cast<int64_t>(score);
   founds[i] = slot >= 0;
   indices[i] = slot;
@@ -216,13 +224,13 @@ __global__ void table_lookup_kernel(
     int64_t const *__restrict__ table_ids, bool *__restrict__ founds,
     IndexType *__restrict__ indices, ScoreType *__restrict__ score_input,
     int64_t *__restrict__ score_output, Table ovf_table,
-    int64_t const *__restrict__ ovf_output_offsets) {
+    int64_t const *__restrict__ ovf_output_offsets, int32_t *pin_counter = nullptr) {
   auto tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
 
   for (int64_t i = tid; i < batch; i += gridDim.x * blockDim.x) {
     lookup_one<Table, ProbingGroupSize, PolicyType, EnableOverflow>(
         i, table, table_bucket_offsets, input_keys, table_ids, founds, indices,
-        score_input, score_output, ovf_table, ovf_output_offsets);
+        score_input, score_output, ovf_table, ovf_output_offsets, pin_counter);
   }
 }
 

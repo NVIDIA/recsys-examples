@@ -96,7 +96,7 @@ static void table_lookup_with_overflow_single_score(
     at::Tensor ovf_storage, int64_t ovf_bucket_capacity,
     at::Tensor ovf_output_offsets, int64_t num_scores,
     int64_t const *global_caps_ptr,
-    bool sorted_lookup) {
+    bool sorted_lookup, const std::optional<at::Tensor> &pin_counter) {
 
   auto key_type = get_data_type(keys);
 
@@ -148,18 +148,29 @@ static void table_lookup_with_overflow_single_score(
     auto ovf_table = Table(reinterpret_cast<uint8_t *>(ovf_storage.data_ptr()),
                            ovf_num_buckets, ovf_bucket_capacity, num_scores);
 
+    int32_t *pins = nullptr;
+    if (pin_counter) {
+      const auto &counter = *pin_counter;
+      const int64_t slots = num_buckets * bucket_capacity +
+                            ovf_num_buckets * ovf_bucket_capacity;
+      TORCH_CHECK(counter.device() == keys.device() && counter.is_contiguous() &&
+                      counter.dim() == 1 && counter.numel() == slots,
+                  "Expected one pin counter per main and overflow slot on the lookup device");
+      pins = counter.data_ptr<int32_t>();
+    }
     DISPATCH_SCORE_POLICY(policy_type, PolicyTypeV, [&] {
       if (bucket_sorted_lookup::launch_sorted_lookup<Table, PolicyTypeV, true>(
               table, table_bucket_offsets_ptr, keys_ptr, table_ids_ptr,
               num_total, founds_ptr, indices_ptr, score_input_ptr,
               score_output_ptr, ovf_table, ovf_output_offsets_ptr, sorted_lookup,
-              stream))
+              stream, pins))
         return;
       table_lookup_kernel<Table, 1, PolicyTypeV, true>
           <<<(num_total + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0,
              stream>>>(table, table_bucket_offsets_ptr, num_total, keys_ptr,
                        table_ids_ptr, founds_ptr, indices_ptr, score_input_ptr,
-                       score_output_ptr, ovf_table, ovf_output_offsets_ptr);
+                       score_output_ptr, ovf_table, ovf_output_offsets_ptr,
+                       pins);
     });
   });
   DEMB_CUDA_KERNEL_LAUNCH_CHECK();
@@ -172,7 +183,7 @@ table_lookup(at::Tensor table_storage, at::Tensor table_bucket_offsets,
              std::optional<at::Tensor> ovf_storage, int64_t ovf_bucket_capacity,
              std::optional<at::Tensor> ovf_output_offsets, int64_t num_scores,
              std::optional<at::Tensor> table_global_capacities,
-             bool sorted_lookup) {
+             bool sorted_lookup, std::optional<at::Tensor> pin_counter) {
 
   int64_t num_total = keys.size(0);
   if (num_total == 0) {
@@ -194,12 +205,13 @@ table_lookup(at::Tensor table_storage, at::Tensor table_bucket_offsets,
   auto global_caps_ptr =
       global_capacities_ptr(table_global_capacities, table_bucket_offsets);
 
+  TORCH_CHECK(!pin_counter || use_overflow, "Pinning requires a table with overflow");
   if (use_overflow) {
     table_lookup_with_overflow_single_score(
         table_storage, table_bucket_offsets, bucket_capacity, keys, table_ids,
         score_input, policy_type, score_output, founds, indices,
         ovf_storage.value(), ovf_bucket_capacity, ovf_output_offsets.value(),
-        num_scores, global_caps_ptr, sorted_lookup);
+        num_scores, global_caps_ptr, sorted_lookup, pin_counter);
   } else {
     table_lookup_single_score(table_storage, table_bucket_offsets,
                               bucket_capacity, keys, table_ids, score_input,

@@ -112,3 +112,52 @@ def test_multitable_reference_protection(
     released_key = torch.tensor([2 * bucket_capacity + 2], device=device).to(key_type)
     table.insert(released_key, new_tid, score(1, 3), result)
     assert result.item() == InsertResult.EVICT.value
+
+
+@pytest.mark.parametrize("impl", ["scalar", "sorted"])
+@pytest.mark.parametrize("policy", [ScorePolicy.CONST, ScorePolicy.GLOBAL_TIMER])
+def test_lookup_pins_main_and_overflow_once_per_hit(impl, policy, monkeypatch):
+    monkeypatch.setenv("DYNAMICEMB_CACHE_LOOKUP_IMPL", impl)
+    cap = 1024
+    device = torch.device("cuda")
+    table = get_scored_table(
+        capacity=[cap, cap],
+        bucket_capacity=cap,
+        key_type=torch.int64,
+        score_specs=[ScoreSpec(name="score", policy=ScorePolicy.ASSIGN)],
+        enable_overflow=True,
+    )
+    score = ScoreArg(name="score", policy=policy)
+    keys = torch.arange(1, 2 * cap + 1, device=device)
+    tids = torch.arange(2, device=device).repeat_interleave(cap)
+    values = ScoreArg(name="score", value=torch.ones_like(keys, dtype=torch.uint64))
+    results = torch.empty_like(keys, dtype=table.result_type)
+    slots = table.insert(keys, tids, values, results)
+    table.increment_counter(slots, tids)
+
+    # Both main tables are full and pinned, so one new key per table must
+    # land in its own overflow bucket.
+    extra = keys.new_tensor([2 * cap + 1, 2 * cap + 2])
+    extra_tids = tids.new_tensor([0, 1])
+    result = torch.empty_like(extra, dtype=table.result_type)
+    ovf_slots, *_ = table.insert_and_evict_with_counter_and_overflow(
+        extra, extra_tids,
+        ScoreArg(name="score", value=torch.ones_like(extra, dtype=torch.uint64)),
+        result,
+    )
+    assert (ovf_slots >= cap).all()
+    q = torch.cat((keys[::cap], extra, keys.new_tensor([10**7, -1])))
+    qt = tids.new_tensor([0, 1, 0, 1, 0, 1])
+    before = table._ref_counter.clone()
+    _, hits, expected_slots = table.lookup_with_overflow(q, qt, score)
+    assert hits.tolist() == [True, True, True, True, False, False]
+    torch.testing.assert_close(table._ref_counter, before)
+    expected = before.clone()
+    expected[qt[:2] * cap + slots[::cap]] += 1
+    expected[2 * cap + extra_tids * table.overflow_bucket_capacity_ + ovf_slots - cap] += 1
+    _, pinned_hits, pinned_slots = table.lookup_with_overflow(q, qt, score, pin=True)
+    torch.testing.assert_close(pinned_hits, hits)
+    torch.testing.assert_close(pinned_slots, expected_slots)
+    torch.testing.assert_close(table._ref_counter, expected)
+    table.decrement_counter(pinned_slots, qt)
+    torch.testing.assert_close(table._ref_counter, before)
