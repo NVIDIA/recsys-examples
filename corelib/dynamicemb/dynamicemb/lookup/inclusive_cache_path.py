@@ -209,8 +209,7 @@ def _lookup_and_pin(
             scores_are_frequencies,
         )
     with torch.cuda.nvtx.range("op:cache_lookup"):
-        _, founds, cache_slots = cache.lookup(keys, table_ids)
-    cache.increment_counter(cache_slots, table_ids)
+        _, founds, cache_slots = cache.lookup(keys, table_ids, pin=True)
     return st_founds, st_slots, founds, cache_slots, admitted, score_input
 
 

@@ -400,8 +400,10 @@ class Cache(abc.ABC):
         unique_keys: torch.Tensor,
         table_ids: torch.Tensor,
         score_input: Optional[torch.Tensor] = None,
+        *,
+        pin: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Lookup with overflow fallback.
+        """Lookup with overflow fallback. With pin=True, acquire one reference per hit.
 
         Returns:
             score_out: Output scores.

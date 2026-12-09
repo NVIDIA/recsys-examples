@@ -107,7 +107,7 @@ void bind_table_operation(py::module &m) {
         py::arg("ovf_storage") = py::none(), py::arg("ovf_bucket_capacity") = 0,
         py::arg("ovf_output_offsets") = py::none(), py::arg("num_scores") = 1,
         py::arg("table_global_capacities") = py::none(),
-        py::arg("sorted_lookup") = false);
+        py::arg("sorted_lookup") = false, py::arg("pin_counter") = py::none());
 
   m.def("table_insert", &dyn_emb::table_insert, "insert into the table",
         py::arg("table_storage"), py::arg("table_bucket_offsets"),

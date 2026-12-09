@@ -115,7 +115,8 @@ __global__ void __launch_bounds__(kThreads) warp_lookup(
     int64_t const *__restrict__ ovf_output_offsets,
     const uint64_t *__restrict__ sorted, int index_bits,
     const int *__restrict__ chunk_starts, const int *__restrict__ num_chunks,
-    const int *__restrict__ bucket_start, const int *__restrict__ bucket_keys) {
+    const int *__restrict__ bucket_start, const int *__restrict__ bucket_keys,
+    int32_t *pin_counter) {
   int probed_slot;
   int64_t hash;
   constexpr bool prefetch_candidate =
@@ -127,7 +128,7 @@ __global__ void __launch_bounds__(kThreads) warp_lookup(
     auto score = ScorePolicy<PolicyType>::get(score_input, i);
     const auto slot = lookup_slot<Table, 1, PolicyType, EnableOverflow>(
         table, table_bucket_offsets, input_keys[i], hash >= 0 ? table_ids[i] : 0,
-        hash, score, ovf_table, ovf_output_offsets, probed_slot);
+        hash, score, ovf_table, ovf_output_offsets, probed_slot, pin_counter);
     score_output[i] = static_cast<int64_t>(score);
     founds[i] = slot >= 0;
     indices[i] = slot;
@@ -162,7 +163,7 @@ bool launch_sorted_lookup(
     int64_t num_keys, bool *founds, IndexType *indices, ScoreType *score_input,
     int64_t *score_output, Table &ovf_table,
     const int64_t *ovf_output_offsets,
-    bool prefer_sorted, cudaStream_t stream) {
+    bool prefer_sorted, cudaStream_t stream, int32_t *pin_counter = nullptr) {
   if (!use_sorted_lookup(table, prefer_sorted, num_keys))
     return false;
   bucket_sorted_evict::SortedBatch batch;
@@ -180,7 +181,7 @@ bool launch_sorted_lookup(
                    batch.chunk_starts.data_ptr<int>(),
                    batch.num_chunks.data_ptr<int>(),
                    batch.bucket_start.data_ptr<int>(),
-                   batch.bucket_keys.data_ptr<int>());
+                   batch.bucket_keys.data_ptr<int>(), pin_counter);
   return true;
 }
 

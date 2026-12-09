@@ -73,14 +73,12 @@ def prefetch_nine_cache_path(
             state.evict_strategy, accumulated_frequency, key_scores
         )
 
-        # 1. Lookup with overflow fallback; pin what is found (the counter kernel
-        # skips the misses' slots, -1).
+        # 1. Lookup and pin hits in the main or overflow table.
         with torch.cuda.nvtx.range("op:cache_lookup"):
             _, founds, cache_indices = cache.lookup(
-                unique_keys, unique_table_ids, score_input
+                unique_keys, unique_table_ids, score_input, pin=True
             )
         slot_indices = cache_indices.clone()
-        cache.increment_counter(cache_indices, unique_table_ids)
 
         # 2. The misses. ``score_input`` is what the cache's score is made from;
         # the frequency is kept for admission, which counts by it.
