@@ -18,6 +18,8 @@ All rights reserved. # SPDX-License-Identifier: Apache-2.0
 #include "bucket_sorted_lookup.cuh"
 #include "table.cuh"
 #include <c10/cuda/CUDAGuard.h>
+#include <cstdlib>
+#include <cstring>
 
 #ifdef DEMB_USE_PYBIND11
 
@@ -37,6 +39,18 @@ using FrequencyAdmission = std::tuple<TableLayout, Tensor, int64_t>;
 using ProbabilityAdmission = std::tuple<double, double, OptionalTensor>;
 
 enum class AdmissionMode { Runtime, None, Probability, Frequency };
+enum class StorageSchedule { Linear, Striped, ShortFirst };
+
+StorageSchedule prefetch_storage_schedule() {
+  const char *name = std::getenv("DEMB_PREFETCH_STORAGE_SCHEDULE");
+  if (!name || std::strcmp(name, "linear") == 0)
+    return StorageSchedule::Linear;
+  if (std::strcmp(name, "striped") == 0)
+    return StorageSchedule::Striped;
+  TORCH_CHECK(std::strcmp(name, "short_first") == 0,
+              "Expected DEMB_PREFETCH_STORAGE_SCHEDULE=linear, striped or short_first");
+  return StorageSchedule::ShortFirst;
+}
 
 struct TableView {
   Table table;
@@ -241,7 +255,47 @@ __global__ void inclusive_lookup_kernel(
   lookup_cache(cache, i, key, tid, hash, probed_cache_slot, out);
 }
 
-template <ScorePolicyType BackingPolicy, AdmissionMode Mode>
+// Number of 32-key storage tasks assigned before this cache chunk boundary.
+__device__ __forceinline__ int storage_prefix(unsigned boundary, unsigned tasks,
+                                              unsigned chunks) {
+  const uint64_t product = uint64_t(boundary) * tasks;
+  if (product <= UINT32_MAX)
+    return static_cast<unsigned>(product) / chunks;
+  return product / chunks;
+}
+
+template <StorageSchedule Schedule>
+__device__ __forceinline__ int assigned_storage_warp(
+    int warp, int lane, int chunks, int64_t count, const int *chunk_starts) {
+  constexpr int lanes = bucket_sorted_lookup::kLanes;
+  constexpr int warps = bucket_sorted_lookup::kThreads / lanes;
+  const int tasks = (count + lanes - 1) / lanes;
+  // Each lane group reads consecutive original keys. Since one cache chunk
+  // has at most 32 keys, tasks <= chunks and every warp takes at most one task.
+  const int local = warp % warps;
+  const int first = Schedule == StorageSchedule::Striped ? warp : warp - local;
+  const int width = Schedule == StorageSchedule::Striped ? 1 : min(warps, chunks - first);
+  const unsigned boundary = lane == 0 ? first : first + width;
+  const int prefix = lane < 2 ? storage_prefix(boundary, tasks, chunks) : 0;
+  const int start = __shfl_sync(0xffffffffu, prefix, 0);
+  const int end = __shfl_sync(0xffffffffu, prefix, 1);
+  int rank = 0;
+  if constexpr (Schedule == StorageSchedule::ShortFirst) {
+    // Lanes [0, width] read the block's chunk boundaries. Rank our chunk
+    // by (length, local warp ID) without shared memory or a block barrier.
+    static_assert(warps < lanes);
+    const int begin = lane <= width && lane < chunks - first
+                          ? chunk_starts[first + lane]
+                          : static_cast<int>(count);
+    const int length = __shfl_down_sync(0xffffffffu, begin, 1) - begin;
+    const int mine = __shfl_sync(0xffffffffu, length, local);
+    const bool before = lane < width && (length < mine || (length == mine && lane < local));
+    rank = __popc(__ballot_sync(0xffffffffu, before));
+  }
+  return start + rank < end ? start + rank : -1;
+}
+
+template <ScorePolicyType BackingPolicy, AdmissionMode Mode, StorageSchedule Schedule>
 __global__ void __launch_bounds__(bucket_sorted_lookup::kThreads, 3)
 inclusive_prefetch_kernel(
     StorageView backing, CacheView cache, AdmissionView admission,
@@ -258,6 +312,10 @@ inclusive_prefetch_kernel(
   const int64_t warp = linear / lanes;
   const int lane = threadIdx.x % lanes;
   const int chunks = *sorted.num_chunks;
+  if constexpr (Schedule != StorageSchedule::Linear) {
+    if (warp >= chunks)
+      return;
+  }
   int64_t begin = 0;
   uint64_t bucket_id = cache.map.table.num_buckets_;
   if (warp < chunks) {
@@ -284,11 +342,17 @@ inclusive_prefetch_kernel(
 
   // Storage and admission use the unpermuted batch for coalesced input and
   // result accesses. Only the cache probe needs the sorted bucket groups.
-  if (linear < count) {
-    const Key key = keys[linear];
+  int64_t index = linear;
+  if constexpr (Schedule != StorageSchedule::Linear) {
+    const int task = assigned_storage_warp<Schedule>(warp, lane, chunks, count,
+                                                     sorted.chunk_starts);
+    index = int64_t(task) * lanes + lane;
+  }
+  if (index >= 0 && index < count) {
+    const Key key = keys[index];
     const int64_t hash = Bucket::is_valid(key) ? Table::hash(key) : -1;
-    lookup_backing<BackingPolicy, Mode>(backing, admission, linear, key,
-                                       table_ids[linear], hash, score_input, out,
+    lookup_backing<BackingPolicy, Mode>(backing, admission, index, key,
+                                       table_ids[index], hash, score_input, out,
                                        counter_scratch);
   }
 
@@ -470,10 +534,21 @@ inclusive_lookup(const Tensor &keys, const Tensor &table_ids,
                                sorted.bucket_keys.data_ptr<int>()};
         const int64_t sorted_blocks = (sorted.max_chunks + warps - 1) / warps;
         if (prefetch_cache) {
+          const auto schedule = prefetch_storage_schedule();
           auto launch_prefetch = [&](auto mode) {
-            inclusive_prefetch_kernel<Policy, decltype(mode)::value>
-                <<<std::max(blocks, sorted_blocks), block, scratch_bytes, stream>>>(
-                    backing_view, cache_view, admission, key_bits, tids, scores_in, n, out, order);
+            auto launch = [&](auto assignment) {
+              inclusive_prefetch_kernel<Policy, decltype(mode)::value, decltype(assignment)::value>
+                  <<<std::max(blocks, sorted_blocks), block, scratch_bytes, stream>>>(
+                      backing_view, cache_view, admission, key_bits, tids, scores_in, n, out, order);
+            };
+            switch (schedule) {
+            case StorageSchedule::Linear:
+              return launch(std::integral_constant<StorageSchedule, StorageSchedule::Linear>{});
+            case StorageSchedule::Striped:
+              return launch(std::integral_constant<StorageSchedule, StorageSchedule::Striped>{});
+            case StorageSchedule::ShortFirst:
+              return launch(std::integral_constant<StorageSchedule, StorageSchedule::ShortFirst>{});
+            }
           };
           if (frequency_admission) {
             launch_prefetch(std::integral_constant<AdmissionMode, AdmissionMode::Frequency>{});
