@@ -477,8 +477,7 @@ class _PipelineModel(torch.nn.Module):
         return rows[::2].sum() - rows[1::2].sum(), rows
 
 
-def _prefetch_model(case, device):
-    dim = 16
+def _prefetch_model(case, device, dim, output_dist_options):
     world_size = dist.get_world_size()
     pooled = case.kind == "ebc"
     features = {"t0": ["f0", "f1"], "t1": ["f2"]}
@@ -518,6 +517,7 @@ def _prefetch_model(case, device):
                 enforce_hbm=False,
                 use_dynamicemb=True,
                 dynamicemb_options=DynamicEmbTableOptions(
+                    **output_dist_options,
                     caching=True,
                     global_hbm_for_values=1024 * row_bytes * world_size,
                     bucket_capacity=128,
@@ -549,6 +549,7 @@ def _prefetch_model(case, device):
             constraints=constraints,
         ),
     )
+    hier_switch.track(model, output_dist_options)
     if case.mixed_static:
         with torch.no_grad():
             for name, param in model.named_parameters():
@@ -668,8 +669,23 @@ _PREFETCH_CASES = [
 def test_twin_prefetch_pipeline(case, backend_session, monkeypatch):
     """Compare ordinary and prefetched training on identical keys and initial tables."""
     device = torch.device("cuda", torch.cuda.current_device())
-    baseline, ref_opt = _prefetch_model(case, device)
-    prefetched, opt = _prefetch_model(case, device)
+    dim = 16
+    # Owner pooling communicates pooled rows with TorchRec reduce-scatter.
+    output_dist_options = (
+        hier_switch.options(
+            world_size=dist.get_world_size(),
+            row_bytes=4 * dim,
+            all_dynamicemb=not case.mixed_static,
+            dist_types=["roundrobin"],
+            score_strategies=[case.score_strategy],
+        )
+        if case.sharding_type == ShardingType.ROW_WISE
+        and (case.kind == "ec" or case.use_index_dedup)
+        else {}
+    )
+    # Keep the reference on TorchRec's output dist in both runs.
+    baseline, ref_opt = _prefetch_model(case, device, dim, {})
+    prefetched, opt = _prefetch_model(case, device, dim, output_dist_options)
     batches = _prefetch_batches(
         case,
         rank=dist.get_rank(),
@@ -737,6 +753,7 @@ def test_twin_prefetch_pipeline(case, backend_session, monkeypatch):
         ),
         batches,
     )
+    hier_switch.check_path(prefetched, output_dist_options)
     assert calls == {mod: len(batches) for mod in modules}
     assert len(actual) == len(reference) == len(batches)
     for got, expected in zip(actual, reference):
