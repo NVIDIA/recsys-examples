@@ -780,3 +780,35 @@ def test_twin_prefetch_pipeline(case, backend_session, monkeypatch):
             torch.testing.assert_close(
                 (values, optimizer), (ref_values, ref_optimizer), rtol=1e-5, atol=1e-5
             )
+
+
+def test_requester_prefetch_without_context_preserves_lfu_counts(backend_session):
+    device = torch.device("cuda", torch.cuda.current_device())
+    case = _PrefetchCase(
+        "ebc_requester_lfu",
+        "ebc",
+        score_strategy=DynamicEmbScoreStrategy.LFU,
+        use_index_dedup=True,
+    )
+    model, _ = _prefetch_model(case, device, dim=16, output_dist_options={})
+    collection = model.collection
+    # Round-robin sends each rank's repeated key back to that rank's shard.
+    world_size = dist.get_world_size()
+    key = world_size + dist.get_rank()
+    features = torchrec.KeyedJaggedTensor.from_lengths_sync(
+        keys=["f0", "f1", "f2"],
+        values=torch.tensor([key, key, key, key + world_size, key], device=device),
+        lengths=torch.tensor([3, 1, 1], dtype=torch.int32, device=device),
+    )
+    ctx = collection.create_context()
+    dist_input = collection.input_dist(ctx, features).wait().wait()
+
+    collection.prefetch(dist_input)
+    output = collection.compute_and_output_dist(ctx, dist_input).wait()
+    output.values().sum().backward()
+
+    table_module = next(
+        module for module in get_dynamic_emb_module(model) if "t0" in module.table_names
+    )
+    keys, _, _, scores = _prefetch_table_state(table_module)["t0"]
+    assert scores[keys == key].tolist() == [3]
