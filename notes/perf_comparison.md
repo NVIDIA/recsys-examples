@@ -601,3 +601,44 @@ On two EOS H100s, the four-lane storage lookup was slightly slower when it decid
 The benchmark used 10 tables, embedding dimension 128 and a cache footprint ratio of 0.8. Unprofiled SGD took 6.664 ms/step versus 6.452 and 6.609 for the previous version. Adam took 9.547 ms/step versus 9.664 and 9.598. The 16-slot version passed 990 regression cases and Compute Sanitizer reported zero synchronization errors.
 
 Performance verification is deferred. When revisiting, alternate the two versions on the same GPU and replay the same batches to check whether the 1–1.5% kernel regression repeats.
+
+## Storage reservation after a lost CAS (2026-12-10)
+
+Both builds use the same working tree and the inclusive placement path. The control retries a failed reservation in `finish_storage_probe` from the hash-aligned segment. The new version retries in `storage_lookup_admit_kernel` from the slot after the failed CAS. It wraps within the bucket and stops at the original probe start. During this operation the table gate excludes replacement and all input keys are unique. Earlier occupied slots cannot become vacant. Digest publication, bucket size updates and row allocation still run after the lookups.
+
+### Storage kernel timings
+
+EOS H100, 433,720 unique keys, one table, 128 slots per bucket, no admitter. Both builds restored the same table and row snapshot before every call. Timings are Nsight Systems GPU durations in µs, median of 12 measured calls after three warmups. Each total is the median of the two kernel durations summed per call. Distance instrumentation ran in a separate binary.
+
+| Actual load | Storage misses | Lanes/key | Lookup, control → inline | Finish, control → inline | Total, control → inline |
+|---:|---:|---:|---:|---:|---:|
+| 84.88% | 0% | 1 | 46.5 → 46.7 | 3.5 → 3.4 | 50.1 → 50.1 |
+| 84.88% | 20% | 1 | 108.0 → 148.6 | 123.1 → 61.6 | 231.6 → 210.3 |
+| 84.88% | 100% | 1 | 261.9 → 399.1 | 296.1 → 125.5 | 557.8 → 525.0 |
+| 96.49% | 0% | 1 | 62.4 → 62.5 | 3.5 → 3.4 | 65.9 → 65.9 |
+| 96.49% | 20% | 1 | 150.5 → 188.1 | 99.9 → 24.1 | 249.9 → 212.1 |
+| 96.49% | 100% | 1 | 279.3 → 335.9 | 163.5 → 31.4 | 443.0 → 367.2 |
+| 96.49% | 20% | 4 (forced) | 163.0 → 193.9 | 73.6 → 24.1 | 236.3 → 218.1 |
+| 96.49% | 100% | 4 (forced) | 249.0 → 288.3 | 122.7 → 31.2 | 371.4 → 319.6 |
+| 100% | 20% | 4 | 100.5 → 100.7 | 3.5 → 3.4 | 104.0 → 104.1 |
+
+At 20% misses with one lane per key, successful retries inspected a median of one additional slot at both 84.88% and 96.49% load. At 96.49% load they inspected a mean of 8.6 and a 90th percentile of 30 slots. Retries that exhausted the bucket inspected a median of 81 and a 90th percentile of 112 slots. These counts exclude the failed CAS slot and pool four repetitions. A completely full table produced zero retries.
+
+### Training benchmark
+
+A separate Nsight Systems capture on the first pass through the 100 SGD batches measured `storage_lookup_admit_kernel` at 221.2 → 232.9 µs/step and `finish_storage_probe` at 204.0 → 139.8 µs/step. The pair went from 425.2 to 372.7 µs/step (12.3% less GPU time). The downstream `evict_storage` kernel used 173.6 → 173.8 µs/step. Each kernel launched once per step.
+
+The end-to-end timings below use two fresh processes per build and optimizer on the same H100, in control / inline / inline / control order. Both optimizers used the D128 training benchmark, 10 tables, cache footprint ratio 0.8 and 100 batches per pass. Each entry is the mean of the two process means, in ms/step.
+
+| Phase | SGD control | SGD inline | Adam control | Adam inline |
+|---|---:|---:|---:|---:|
+| First pass, step 1 (includes startup) | 185.214 | 185.584 | 262.180 | 191.356 |
+| First pass, steps 2–100 | 7.878 | 7.809 | 11.659 | 11.645 |
+| First pass, all 100 steps | 9.651 | 9.587 | 14.164 | 13.443 |
+| Steady replay, all 100 steps | 6.250 | 6.217 | 9.424 | 9.412 |
+
+The standard timed pass replays the same batches after the reporting pass. Earlier instrumentation on this configuration counted zero storage misses during that replay. The first-pass kernel profile measures the path affected by the retry change directly. The first step also includes one-time initialization costs and varies across fresh processes.
+
+The collision tests covered wrapped probe chains, competing reservations in a single bucket, reclaimed and empty slots, exhausted buckets, row uniqueness, ordinary lookup and rollback. On EOS, 999 tests passed in the table-operation, placement and admission run (including four wraparound stress cases), and the two repository regression cases passed separately.
+
+EOS artifacts are under `/lustre/fsw/coreai_devtech_all/jiashuy/codex-inline-retry-20261210-0829/out/`. The `micro-*.sqlite` traces contain the table above at 84.88% and 96.49% load. The reversed-order traces (`repeat-*.sqlite`) reproduced the 96.49% load, 20% miss scalar result at 248.8 → 211.0 µs. The `full-*.sqlite` traces cover the completely full table. The distance histograms are in `micro-distance.log`, the first-pass SGD traces are in `cold-trace-*.sqlite`, and the end-to-end logs and JSONs are named by run order, build and optimizer.

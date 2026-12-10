@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import pytest
 import torch
+from dynamicemb.key_ownership import murmur3_fmix64
 from dynamicemb.lookup.inclusive_cache_path import _table_layout
 from dynamicemb.scored_hashtable import ScoreArg, ScoreSpec, get_scored_table
 from dynamicemb_extensions import (
@@ -69,6 +70,35 @@ def undo(table, ids, journal):
         ids,
         journal,
     )
+
+
+@pytest.mark.parametrize("four_lanes", [False, True])
+def test_colliding_storage_misses_wrap_to_first_segment(four_lanes):
+    table = make_table(torch.int64)
+    candidates = torch.arange(4096, device="cpu")
+    # Every key starts in the last 16-slot segment of the same 128-slot bucket.
+    home_slots = murmur3_fmix64(candidates.numpy()) % 128
+    keys = candidates[torch.from_numpy(home_slots >= 112)].cuda()
+    residents, incoming = keys[:12], keys[12:268]
+    ids = torch.zeros_like(incoming)
+    table.insert(residents, ids[:12], ScoreArg(name="count", value=ids[:12]))
+    table.erase(residents[:4], ids[:4])
+
+    _, _, _, _, journal, writes, pending, _ = lookup_insert(
+        table, incoming, ids, four_lanes
+    )
+    placed = journal >= 0
+    assert placed.sum().item() == 120
+    assert ((journal[placed] & 2) != 0).sum().item() == 4
+    full = (journal == -2).nonzero().flatten()
+    assert full.numel() == incoming.numel() - 120
+    torch.testing.assert_close(pending[: full.numel()].sort().values, full)
+    _, found, rows = table.lookup(
+        incoming, ids, ScoreArg(name="count", policy=ScorePolicy.CONST)
+    )
+    torch.testing.assert_close(found, placed)
+    torch.testing.assert_close(rows[placed], writes[placed])
+    assert writes[placed].unique().numel() == 120
 
 
 @pytest.mark.parametrize("dtype", [torch.int64, torch.uint64])
