@@ -34,6 +34,7 @@ def _find_keys(
     const_lookup: bool = False,
     return_slots: bool = False,
     compact_missing: bool = True,
+    exclusive_unique: bool = False,
 ) -> Tuple:
     """Key-only find: lookup in hash table, return missing info + indices.
 
@@ -89,7 +90,9 @@ def _find_keys(
             unique_keys, table_ids, score_arg, return_slots=True
         )
     else:
-        score_out, founds, indices = km.lookup(unique_keys, table_ids, score_arg)
+        score_out, founds, indices = km.lookup(
+            unique_keys, table_ids, score_arg, exclusive_unique=exclusive_unique
+        )
 
     if not compact_missing:
         return (

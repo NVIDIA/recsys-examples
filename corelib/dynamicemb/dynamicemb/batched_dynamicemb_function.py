@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from typing import Callable, ContextManager, Optional, Tuple, Union
 
 import torch
-from dynamicemb.async_erase import table_section
+from dynamicemb.async_erase import TableAccessGate, table_section
 from dynamicemb.dynamicemb_config import EvictedItemMode
 from dynamicemb.initializer import MultiTableInitializer
 from dynamicemb.key_value_table import (
@@ -1131,6 +1131,7 @@ def dynamicemb_prefetch(
                         admitter,
                         key_scores=unique_scores,
                         sequence=sequence,
+                        exclusive_unique=isinstance(table_gate, TableAccessGate),
                     )
                 else:
                     (

@@ -94,6 +94,24 @@ constexpr int kNotProbed = -2; // probe here
 constexpr int kAbsent = -1;    // probed: not in the bucket
                                // >= 0: probed: in this slot of the bucket
 
+template <ScorePolicyType Policy, typename Bucket>
+__device__ __forceinline__ bool read_or_update_lookup_score(
+    Bucket &bucket, typename Bucket::KeyType key, typename Bucket::Iterator iter,
+    ScoreType &score) {
+  if constexpr (Policy == ScorePolicyType::Const) {
+    score = *bucket.reduction_score(iter);
+  } else {
+    auto expected = key;
+    if (!bucket.try_lock(iter, expected)) {
+      score = ScoreType();
+      return false;
+    }
+    score = ScorePolicy<Policy>::update(bucket.scores(iter), score);
+    bucket.unlock(iter, key);
+  }
+  return true;
+}
+
 // Probe a prehashed key and update its score under the slot lock.
 template <typename Table, int ProbingGroupSize, ScorePolicyType PolicyType,
           bool EnableOverflow>
@@ -131,23 +149,7 @@ __device__ __forceinline__ IndexType lookup_slot(
   }
   IndexType index = -1;
   if (found) {
-    if constexpr (PolicyType == ScorePolicyType::Const) {
-      // Return the reduction score (frequency for LruLfu; word 0 otherwise),
-      // not word 0 which for LruLfu is the timestamp.
-      score = *bucket.reduction_score(iter);
-    } else {
-      KeyType expected_key = key;
-      if (bucket.try_lock(iter, expected_key)) {
-        // For LruLfu, update() writes both words (timestamp + frequency) and
-        // returns the frequency.
-        score = ScorePolicy<PolicyType>::update(bucket.scores(iter), score);
-        bucket.unlock(iter, key);
-      } else {
-        found = false;
-        score = ScoreType();
-      }
-    }
-
+    found = read_or_update_lookup_score<PolicyType>(bucket, key, iter, score);
     if (found) {
       index = (bucket_id - bkt_begin) * bucket.capacity() + iter;
       if constexpr (EnableOverflow) {

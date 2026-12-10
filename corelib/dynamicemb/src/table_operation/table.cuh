@@ -99,7 +99,8 @@ table_lookup(at::Tensor table_storage, at::Tensor table_bucket_offsets,
              // Look the batch up sorted by bucket (a table that is nearly full;
              // see bucket_sorted_lookup.cuh).
              bool sorted_lookup = false,
-             std::optional<at::Tensor> pin_counter = std::nullopt);
+             std::optional<at::Tensor> pin_counter = std::nullopt,
+             bool four_lane_lookup = false, bool exclusive_unique = false);
 
 at::Tensor table_insert(at::Tensor table_storage,
                         at::Tensor table_bucket_offsets,

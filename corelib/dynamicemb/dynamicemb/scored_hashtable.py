@@ -276,12 +276,12 @@ def uint64_to_int64(x):
 
 
 def _changes_occupancy(method):
-    """The method adds or removes keys: what the table knows of how full it is
-    (``LinearBucketTable._occupied``) is no longer known."""
+    """Invalidate the cached occupancy after a key mutation."""
 
     @functools.wraps(method)
     def wrapper(self, *args, **kwargs):
         self._occupied = None
+        self._storage_load_dirty = True
         return method(self, *args, **kwargs)
 
     return wrapper
@@ -498,6 +498,11 @@ class LinearBucketTable(ScoredHashTable):
         # See ``nearly_full``.
         self._occupied: Optional[int] = None
         self._full_checked = False
+        # A mutation during a pending count requests another sample. Lookups
+        # use the last completed choice while either copy is in flight.
+        self._storage_four_lanes = False
+        self._storage_load_dirty = True
+        self._pending_storage_load = None
 
         # Value rows: one int64 per slot, -1 until a key first occupies it.
         self.use_rows_ = use_rows
@@ -734,11 +739,15 @@ class LinearBucketTable(ScoredHashTable):
         table_ids: torch.Tensor,
         score: ScoreArg,
         return_slots: bool = False,
+        *,
+        exclusive_unique: bool = False,
     ) -> Tuple:
         """
         Lookup keys in the table. Score is optional input for Assign/Accumulate policies.
         Args:
             table_ids: int64 tensor of same length as keys, identifying which logical table each key belongs to.
+            exclusive_unique: keys are unique per table and concurrent accesses to its
+                keys and scores are excluded for this launch.
             return_slots: also return the hash slots as a fourth element. For a
                 table that stores rows ``indices`` are rows, but the reference
                 counters sit beside the hash table and are keyed by slot.
@@ -758,6 +767,13 @@ class LinearBucketTable(ScoredHashTable):
             score_value,
             policy,
             num_scores=num_scores,
+            exclusive_unique=exclusive_unique,
+            four_lane_lookup=(
+                self.use_rows_
+                and self.bucket_capacity_ == 128
+                and keys.numel() > 0
+                and self._prefer_four_lane_lookup()
+            ),
             table_global_capacities=self.table_global_capacities_,
         )
         if return_slots:
@@ -1118,6 +1134,29 @@ class LinearBucketTable(ScoredHashTable):
                 self.overflow_bucket_capacity_ if self.enable_overflow_ else 0
             ),
         )
+
+    def _prefer_four_lane_lookup(self) -> bool:
+        """Use the latest completed count for the whole storage, without waiting."""
+        pending = self._pending_storage_load
+        if pending is None and not self._storage_load_dirty:
+            return self._storage_four_lanes
+        if torch.cuda.is_current_stream_capturing():
+            return self._storage_four_lanes
+        if pending is not None:
+            ready, host_count = pending
+            if not ready.query():
+                return self._storage_four_lanes
+            # Only read pinned CPU memory after the copy's event has completed.
+            threshold = self.capacity_ - self.capacity_ // 20  # ceil(95% of capacity)
+            self._storage_four_lanes = self.capacity_ > 0 and host_count.item() >= threshold
+            self._pending_storage_load = None
+        if self._storage_load_dirty:
+            self._storage_load_dirty = False
+            host_count = torch.empty((), dtype=torch.int64, device="cpu", pin_memory=True)
+            host_count.copy_(self.bucket_sizes.sum(dtype=torch.int64), non_blocking=True)
+            ready = torch.cuda.current_stream(self.device).record_event()
+            self._pending_storage_load = ready, host_count
+        return self._storage_four_lanes
 
     # A lookup or an insert that sorts the batch by bucket and gives a warp the
     # keys of a bucket (src/table_operation/bucket_sorted_lookup.cuh,
