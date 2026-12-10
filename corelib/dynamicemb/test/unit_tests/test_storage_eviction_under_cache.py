@@ -163,6 +163,36 @@ def test_cache_only_hit_backfills_its_trained_value(admission):
     torch.testing.assert_close(restored, cached, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("impl", ["reserve", "separate", "fused", "prefetch", "deterministic"])
+def test_lfu_insert_inherits_admission_total_without_explicit_frequencies(monkeypatch, impl):
+    from dynamicemb.batched_dynamicemb_function import _padded_buffer_view
+    from dynamicemb.lookup.inclusive_cache_path import prefetch_inclusive_cache_path
+
+    if impl == "deterministic":
+        monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
+    else:
+        monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
+    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "separate" if impl == "deterministic" else impl)
+    module = _make_backfill_model(
+        FrequencyAdmissionStrategy(threshold=3, counter=KVCounter(capacity=1024))
+    )
+    cache, storage = module._cache, module._storage
+    cache.training = storage.training = True
+    keys = torch.tensor([7], device="cuda")
+    tids = torch.zeros_like(keys)
+    assert not module._admitter.admit(keys, tids, torch.full_like(keys, 2)).item()
+    with module._table_gate():
+        for expected_score in (3, 4):
+            slots, _ = prefetch_inclusive_cache_path(
+                cache, storage, keys, tids, _padded_buffer_view(storage),
+                storage.embedding_dtype(), module._initializer, None, module._admitter,
+                exclusive_unique=True,
+            )
+            cache.decrement_counter(slots, tids)
+            result = _find_keys(storage._state, keys, tids, const_lookup=True)
+            assert result[5].item() and result[6].item() == expected_score
+
+
 def test_backfill_waits_for_cache_optimizer_update_on_another_stream():
     module = _make_backfill_model()
     keys = torch.tensor([7], dtype=torch.int64, device="cuda")

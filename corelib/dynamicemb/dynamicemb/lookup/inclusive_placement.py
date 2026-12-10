@@ -110,13 +110,11 @@ def prefetch_with_placement(
     elif type(admitter) is MultiTableProbabilisticAdmitter:
         probability = admitter.admit(keys, tids, frequencies)
 
+    use_totals = counter is not None and backing.evict_strategy == EvictStrategy.KLfu
     insert_scores, insert_policy = table._parse_score(
-        get_insert_score_arg(backing, keys.numel(), keys.device, scores)
-    )
-    use_totals = (
-        counter is not None
-        and backing.evict_strategy == EvictStrategy.KLfu
-        and frequencies is not None
+        get_insert_score_arg(
+            backing, keys.numel(), keys.device, lookup_scores if use_totals else scores
+        )
     )
     with torch.cuda.nvtx.range("op:storage_lookup_admit_insert"):
         work_counts = new_placement_counts(tids)

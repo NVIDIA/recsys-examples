@@ -75,12 +75,21 @@ def _admit_storage_misses(
         admitted, totals = admitter._admit_masked(
             keys, table_ids, eligible, frequencies
         )
-        if scores_are_frequencies and frequencies is not None:
-            score_input = torch.where(eligible, totals, frequencies)
+        if scores_are_frequencies:
+            score_input = torch.where(
+                eligible, totals, 1 if frequencies is None else frequencies
+            )
         return admitted, score_input
 
     # A Python admitter takes an exact-length batch. Its frequency argument is
     # a copy, which a counting admitter replaces with the running totals.
+    if (
+        frequencies is None
+        and scores_are_frequencies
+        and type(admitter) is MultiTableFrequencyAdmitter
+    ):
+        frequencies = torch.ones_like(table_ids)
+        score_input = frequencies
     with torch.cuda.nvtx.range("op:flagged_compact"):
         count, positions, (miss_keys, miss_tids, counts) = flagged_compact(
             eligible, [keys, table_ids, frequencies]
@@ -179,9 +188,7 @@ def _lookup_and_pin(
                 frequencies,
                 frequency_admission,
                 probability_admission,
-                frequency_admission is not None
-                and scores_are_frequencies
-                and frequencies is not None,
+                frequency_admission is not None and scores_are_frequencies,
                 lookup_impl == "prefetch",
             )
         cache.record_lookup_metrics(founds)
