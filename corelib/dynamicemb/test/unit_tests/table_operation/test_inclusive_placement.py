@@ -101,6 +101,30 @@ def test_colliding_storage_misses_wrap_to_first_segment(four_lanes):
     assert writes[placed].unique().numel() == 120
 
 
+@pytest.mark.parametrize("four_lanes", [False, True])
+def test_storage_publication_preserves_neighbor_digests(four_lanes):
+    table = get_scored_table(capacity=[8192], bucket_capacity=128, use_rows=True)
+    initial = torch.arange(4096, device="cuda")
+    ids = torch.zeros_like(initial)
+    score = ScoreArg(name="timestamp", policy=ScorePolicy.CONST)
+    table.insert(initial, ids, score)
+    table.erase(initial[::4].contiguous(), ids[:1024])
+    residents = initial[initial % 4 != 0]
+    keys = torch.stack((residents, residents + 8192), dim=1).flatten()
+    ids = torch.zeros_like(keys)
+    before = table.digests_.clone()
+
+    stored, _, _, _, journal, _, _, _ = lookup_insert(table, keys, ids, four_lanes)
+    torch.testing.assert_close(stored, keys < 8192)
+    assert torch.all(journal[1::2] >= 0)
+    # Check every physical byte, including unchanged residents and sentinels.
+    physical_keys = table.keys_.view(torch.int64).cpu().numpy()
+    expected = (murmur3_fmix64(physical_keys) >> 32).astype("uint8")
+    torch.testing.assert_close(table.digests_.cpu(), torch.from_numpy(expected))
+    undo(table, ids, journal)
+    torch.testing.assert_close(table.digests_, before)
+
+
 @pytest.mark.parametrize("dtype", [torch.int64, torch.uint64])
 @pytest.mark.parametrize("four_lanes", [False, True])
 def test_reclaimed_reservations_and_full_bucket(dtype, four_lanes):
