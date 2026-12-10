@@ -311,6 +311,25 @@ struct LinearBucket {
     Failed = 4,
     Absent = 5,
   };
+  // Search a loaded 16-slot segment, in slot order. A digest match is only a
+  // candidate: empty and live keys can share the same digest.
+  __device__ __forceinline__ Iterator find_in_segment(
+      DigestBuffer buffer, Iterator base, DigestVector digest, KeyType key) const {
+    DigestVector words[NumVectorPerBuffer];
+    digest_buffer_to_vector(buffer, words);
+#pragma unroll
+    for (int w = 0; w < NumVectorPerBuffer; ++w) {
+      auto matches = VectorComparator::compare(words[w], digest);
+      for (int i = VectorComparator::equal_index(matches); i >= 0;
+           i = VectorComparator::equal_index(matches)) {
+        Iterator slot = base + w * VectorDim + i;
+        auto candidate = reinterpret_cast<const AtomicKey *>(keys(slot));
+        if (candidate->load(cuda::std::memory_order_relaxed) == key) return slot;
+      }
+    }
+    return -1;
+  }
+
   /*
   Let iter and step have a state, and if they have been probed, they will not be
   probed again
@@ -342,63 +361,17 @@ struct LinearBucket {
     auto empty_digest = key_to_digest(EmptyKey);
     auto empty_vec = digest_to_vector(empty_digest);
 
-    ProbeResult result = ProbeResult::Init;
-
     for (; step < capacity_; step += Stride) {
-
-      auto buffer = *(reinterpret_cast<DigestBuffer *>(digests(iter)));
-      // DigestBuffer buffer;
-
-      constexpr int Length = NumVectorPerBuffer;
-
-      DigestVector vec[Length] = {buffer.x, buffer.y, buffer.z, buffer.w};
-      // digest_buffer_to_vector(buffer, vec);
-
-      // vec[0] = buffer.x;
-      // vec[1] = buffer.y;
-      // vec[2] = buffer.z;
-      // vec[3] = buffer.w;
-
-      for (int i = 0; i < Length; i++) {
-
-        int cmp_res = VectorComparator::compare(vec[i], digest_vec);
-        while (true) {
-          int offset = VectorComparator::equal_index(cmp_res);
-          if (offset < 0)
-            break;
-
-          auto possible_iter = iter + i * VectorDim + offset;
-
-          auto possible_key_slot =
-              reinterpret_cast<AtomicKey *>(keys(possible_iter));
-
-          auto possible_key =
-              possible_key_slot->load(cuda::std::memory_order_relaxed);
-
-          if (possible_key == key) {
-            iter = possible_iter;
-            return ProbeResult::Existed;
-          }
-        }
-        cmp_res = VectorComparator::compare(vec[i], empty_vec);
-        while (true) {
-          int offset = VectorComparator::equal_index(cmp_res);
-          if (offset < 0)
-            break;
-
-          auto possible_iter = iter + i * VectorDim + offset;
-
-          auto possible_key_slot =
-              reinterpret_cast<AtomicKey *>(keys(possible_iter));
-
-          auto possible_key =
-              possible_key_slot->load(cuda::std::memory_order_relaxed);
-
-          if (possible_key == EmptyKey) {
-            iter = possible_iter;
-            return ProbeResult::Empty;
-          }
-        }
+      const auto buffer = *reinterpret_cast<const DigestBuffer *>(digests(iter));
+      auto slot = find_in_segment(buffer, iter, digest_vec, key);
+      if (slot >= 0) {
+        iter = slot;
+        return ProbeResult::Existed;
+      }
+      slot = find_in_segment(buffer, iter, empty_vec, EmptyKey);
+      if (slot >= 0) {
+        iter = slot;
+        return ProbeResult::Empty;
       }
       iter = (iter + Stride) % capacity_;
     }

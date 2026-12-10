@@ -112,6 +112,7 @@ def _lookup_and_pin(
     frequencies: Optional[torch.Tensor],
     score_input: Optional[torch.Tensor],
     admitter: Optional[MultiTableAdmitter],
+    exclusive_unique: bool = False,
 ):
     backing = storage._state
     scores_are_frequencies = backing.evict_strategy == EvictStrategy.KLfu
@@ -195,7 +196,8 @@ def _lookup_and_pin(
 
     with torch.cuda.nvtx.range("op:storage_find"):
         (_, _, _, _, _, st_founds, _, st_slots) = _find_keys(
-            backing, keys, table_ids, score_input=score_input, compact_missing=False
+            backing, keys, table_ids, score_input=score_input,
+            compact_missing=False, exclusive_unique=exclusive_unique,
         )
     admitted = None
     if admitter is not None:
@@ -225,6 +227,8 @@ def prefetch_inclusive_cache_path(
     admitter: Optional[MultiTableAdmitter],
     key_scores: Optional[torch.Tensor] = None,
     sequence: Optional[SequencePrefetch] = None,
+    *,
+    exclusive_unique: bool = False,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Prefetch into the inclusive cache backed solely by ``storage``.
 
@@ -274,6 +278,7 @@ def prefetch_inclusive_cache_path(
             accumulated_frequency,
             score_input,
             admitter,
+            exclusive_unique=exclusive_unique,
         )
         slot_indices = cache_indices.clone()
 

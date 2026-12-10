@@ -588,3 +588,16 @@ The final extension and the original standalone lookup ran on the same H100 with
 | SGD training step, unprofiled | 6.716 ms | 6.497 ms | 3.27% |
 
 All 171 selected DynamicEmb regression cases passed. The scalar-oracle test covers partial warps, digest collisions in densely populated buckets, mixed hits and misses, the reserved key, and the stored GlobalTimer scores. The timing comparison covers this H100 SGD configuration.
+
+## Storage lookup with 16-slot probe segments (2026-12-09)
+
+On two EOS H100s, the four-lane storage lookup was slightly slower when it decided hits and misses in aligned 16-slot segments. Both versions used a 128-slot bucket and read a 32-digest window. In the 16-slot version each lane pair checks one segment. A full target-key match takes priority over any empty slot in that segment. If the target is absent, the first confirmed empty slot terminates lookup and is the insertion position.
+
+| Kernel, mean of 100 launches per GPU | Previous 4-slot decision | 16-slot decision, lane pair merge | Change |
+|---|---:|---:|---:|
+| Lookup with score update | 109.30 µs | 110.51 µs | +1.1% |
+| Read-only lookup | 48.67 µs | 49.38 µs | +1.5% |
+
+The benchmark used 10 tables, embedding dimension 128 and a cache footprint ratio of 0.8. Unprofiled SGD took 6.664 ms/step versus 6.452 and 6.609 for the previous version. Adam took 9.547 ms/step versus 9.664 and 9.598. The 16-slot version passed 990 regression cases and Compute Sanitizer reported zero synchronization errors.
+
+Performance verification is deferred. When revisiting, alternate the two versions on the same GPU and replay the same batches to check whether the 1–1.5% kernel regression repeats.
