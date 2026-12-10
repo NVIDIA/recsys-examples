@@ -185,6 +185,7 @@ class DynamicEmbCache:
         score_input: Optional[torch.Tensor] = None,
         *,
         pin: bool = False,
+        exclusive_unique: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Lookup with overflow fallback. Returns (score_out, founds, indices).
 
@@ -192,6 +193,8 @@ class DynamicEmbCache:
         :func:`score_source`); only a cache that owns scores (the NINE path) takes
         one. The cache of the inclusive path ranks by timestamp and takes none.
         With ``pin=True``, each hit acquires one reference for the caller to release.
+        ``exclusive_unique`` allows a direct timestamp update when each key is
+        unique per table and other key and score accesses are ordered.
         """
         state = self._state
         score_arg = get_find_score_arg(
@@ -201,7 +204,7 @@ class DynamicEmbCache:
             score_input,
         )
         result = state.key_index_map.lookup_with_overflow(
-            unique_keys, table_ids, score_arg, pin=pin
+            unique_keys, table_ids, score_arg, pin=pin, exclusive_unique=exclusive_unique
         )
         self.record_lookup_metrics(result[1])
         return result

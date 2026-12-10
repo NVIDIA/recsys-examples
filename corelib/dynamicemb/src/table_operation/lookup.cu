@@ -176,13 +176,7 @@ __global__ void storage_lookup_four_lane_kernel(
   IndexType slot = -1;
   if (hit >= 0) {
     auto bucket = table[bucket_id];
-    bool found = true;
-    if constexpr (ExclusiveUnique && Policy != ScorePolicyType::Const) {
-      // A single owner per slot, with other table accesses ordered by the gate.
-      score = ScorePolicy<Policy>::update(bucket.scores(hit), score);
-    } else {
-      found = read_or_update_lookup_score<Policy>(bucket, key, hit, score);
-    }
+    const bool found = read_or_update_lookup_score<Policy, ExclusiveUnique>(bucket, key, hit, score);
     if (found) slot = (bucket_id - begin) * bucket.capacity() + hit;
   }
   scores[i] = static_cast<int64_t>(score);
@@ -552,7 +546,8 @@ static void table_lookup_with_overflow_single_score(
     at::Tensor ovf_storage, int64_t ovf_bucket_capacity,
     at::Tensor ovf_output_offsets, int64_t num_scores,
     int64_t const *global_caps_ptr,
-    bool sorted_lookup, const std::optional<at::Tensor> &pin_counter) {
+    bool sorted_lookup, const std::optional<at::Tensor> &pin_counter,
+    bool exclusive_unique) {
 
   auto key_type = get_data_type(keys);
 
@@ -615,18 +610,28 @@ static void table_lookup_with_overflow_single_score(
       pins = counter.data_ptr<int32_t>();
     }
     DISPATCH_SCORE_POLICY(policy_type, PolicyTypeV, [&] {
-      if (bucket_sorted_lookup::launch_sorted_lookup<Table, PolicyTypeV, true>(
-              table, table_bucket_offsets_ptr, keys_ptr, table_ids_ptr,
-              num_total, founds_ptr, indices_ptr, score_input_ptr,
-              score_output_ptr, ovf_table, ovf_output_offsets_ptr, sorted_lookup,
-              stream, pins))
-        return;
-      table_lookup_kernel<Table, 1, PolicyTypeV, true>
-          <<<(num_total + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0,
-             stream>>>(table, table_bucket_offsets_ptr, num_total, keys_ptr,
-                       table_ids_ptr, founds_ptr, indices_ptr, score_input_ptr,
-                       score_output_ptr, ovf_table, ovf_output_offsets_ptr,
-                       pins);
+      const auto launch = [&](auto exclusive) {
+        constexpr bool Exclusive = decltype(exclusive)::value;
+        if (bucket_sorted_lookup::launch_sorted_lookup<Table, PolicyTypeV, true, Exclusive>(
+                table, table_bucket_offsets_ptr, keys_ptr, table_ids_ptr,
+                num_total, founds_ptr, indices_ptr, score_input_ptr,
+                score_output_ptr, ovf_table, ovf_output_offsets_ptr, sorted_lookup,
+                stream, pins))
+          return;
+        table_lookup_kernel<Table, 1, PolicyTypeV, true, Exclusive>
+            <<<(num_total + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0,
+               stream>>>(table, table_bucket_offsets_ptr, num_total, keys_ptr,
+                         table_ids_ptr, founds_ptr, indices_ptr, score_input_ptr,
+                         score_output_ptr, ovf_table, ovf_output_offsets_ptr,
+                         pins);
+      };
+      if constexpr (PolicyTypeV == ScorePolicyType::GlobalTimer) {
+        if (exclusive_unique) {
+          launch(std::true_type{});
+          return;
+        }
+      }
+      launch(std::false_type{});
     });
   });
   DEMB_CUDA_KERNEL_LAUNCH_CHECK();
@@ -670,7 +675,7 @@ table_lookup(at::Tensor table_storage, at::Tensor table_bucket_offsets,
         table_storage, table_bucket_offsets, bucket_capacity, keys, table_ids,
         score_input, policy_type, score_output, founds, indices,
         ovf_storage.value(), ovf_bucket_capacity, ovf_output_offsets.value(),
-        num_scores, global_caps_ptr, sorted_lookup, pin_counter);
+        num_scores, global_caps_ptr, sorted_lookup, pin_counter, exclusive_unique);
   } else {
     table_lookup_single_score(table_storage, table_bucket_offsets,
                               bucket_capacity, keys, table_ids, score_input,

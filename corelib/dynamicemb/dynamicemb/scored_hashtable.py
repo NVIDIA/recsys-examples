@@ -1193,6 +1193,7 @@ class LinearBucketTable(ScoredHashTable):
         score: ScoreArg,
         *,
         pin: bool = False,
+        exclusive_unique: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Lookup with overflow buffer fallback. Indices for overflow entries
         are offset by the per-table main capacity."""
@@ -1217,6 +1218,7 @@ class LinearBucketTable(ScoredHashTable):
             table_global_capacities=self.table_global_capacities_,
             sorted_lookup=self.nearly_full(),
             pin_counter=self._ref_counter if pin else None,
+            exclusive_unique=exclusive_unique,
         )
         return score_out, founds, indices
 

@@ -116,7 +116,8 @@ def test_multitable_reference_protection(
 
 @pytest.mark.parametrize("impl", ["scalar", "sorted"])
 @pytest.mark.parametrize("policy", [ScorePolicy.CONST, ScorePolicy.GLOBAL_TIMER])
-def test_lookup_pins_main_and_overflow_once_per_hit(impl, policy, monkeypatch):
+@pytest.mark.parametrize("exclusive_unique", [False, True])
+def test_lookup_pins_main_and_overflow_once_per_hit(impl, policy, exclusive_unique, monkeypatch):
     monkeypatch.setenv("DYNAMICEMB_CACHE_LOOKUP_IMPL", impl)
     cap = 1024
     device = torch.device("cuda")
@@ -155,7 +156,15 @@ def test_lookup_pins_main_and_overflow_once_per_hit(impl, policy, monkeypatch):
     expected = before.clone()
     expected[qt[:2] * cap + slots[::cap]] += 1
     expected[2 * cap + extra_tids * table.overflow_bucket_capacity_ + ovf_slots - cap] += 1
-    _, pinned_hits, pinned_slots = table.lookup_with_overflow(q, qt, score, pin=True)
+    pinned_scores, pinned_hits, pinned_slots = table.lookup_with_overflow(
+        q, qt, score, pin=True, exclusive_unique=exclusive_unique
+    )
+    stored_scores, _, _ = table.lookup_with_overflow(
+        q, qt, ScoreArg(name="score", policy=ScorePolicy.CONST)
+    )
+    torch.testing.assert_close(stored_scores[hits], pinned_scores[hits])
+    if policy == ScorePolicy.GLOBAL_TIMER:
+        assert (pinned_scores[hits] > 1).all()
     torch.testing.assert_close(pinned_hits, hits)
     torch.testing.assert_close(pinned_slots, expected_slots)
     torch.testing.assert_close(table._ref_counter, expected)

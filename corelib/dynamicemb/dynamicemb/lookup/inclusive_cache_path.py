@@ -211,7 +211,11 @@ def _lookup_and_pin(
             scores_are_frequencies,
         )
     with torch.cuda.nvtx.range("op:cache_lookup"):
-        _, founds, cache_slots = cache.lookup(keys, table_ids, pin=True)
+        # Force the locked timestamp update for comparisons on the same path.
+        unlocked = exclusive_unique and os.environ.get("DYNAMICEMB_CACHE_LOOKUP_LOCKED") != "1"
+        _, founds, cache_slots = cache.lookup(
+            keys, table_ids, pin=True, exclusive_unique=unlocked
+        )
     return st_founds, st_slots, founds, cache_slots, admitted, score_input
 
 

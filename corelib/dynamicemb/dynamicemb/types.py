@@ -402,8 +402,12 @@ class Cache(abc.ABC):
         score_input: Optional[torch.Tensor] = None,
         *,
         pin: bool = False,
+        exclusive_unique: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Lookup with overflow fallback. With pin=True, acquire one reference per hit.
+
+        exclusive_unique permits a direct timestamp update for per-table unique
+        keys when the caller excludes other accesses to keys and scores.
 
         Returns:
             score_out: Output scores.
