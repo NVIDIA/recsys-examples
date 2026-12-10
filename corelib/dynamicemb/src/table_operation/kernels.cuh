@@ -94,12 +94,14 @@ constexpr int kNotProbed = -2; // probe here
 constexpr int kAbsent = -1;    // probed: not in the bucket
                                // >= 0: probed: in this slot of the bucket
 
-template <ScorePolicyType Policy, typename Bucket>
+template <ScorePolicyType Policy, bool ExclusiveUnique = false, typename Bucket>
 __device__ __forceinline__ bool read_or_update_lookup_score(
     Bucket &bucket, typename Bucket::KeyType key, typename Bucket::Iterator iter,
     ScoreType &score) {
   if constexpr (Policy == ScorePolicyType::Const) {
     score = *bucket.reduction_score(iter);
+  } else if constexpr (ExclusiveUnique) {
+    score = ScorePolicy<Policy>::update(bucket.scores(iter), score);
   } else {
     auto expected = key;
     if (!bucket.try_lock(iter, expected)) {
@@ -112,9 +114,10 @@ __device__ __forceinline__ bool read_or_update_lookup_score(
   return true;
 }
 
-// Probe a prehashed key and update its score under the slot lock.
+// Probe a prehashed key and update its score. ExclusiveUnique requires one
+// owner per slot and exclusion of competing key and score accesses.
 template <typename Table, int ProbingGroupSize, ScorePolicyType PolicyType,
-          bool EnableOverflow>
+          bool EnableOverflow, bool ExclusiveUnique = false>
 __device__ __forceinline__ IndexType lookup_slot(
     Table &table, int64_t const *__restrict__ table_bucket_offsets,
     typename Table::KeyType key, int64_t t_id, int64_t hashcode,
@@ -149,7 +152,7 @@ __device__ __forceinline__ IndexType lookup_slot(
   }
   IndexType index = -1;
   if (found) {
-    found = read_or_update_lookup_score<PolicyType>(bucket, key, iter, score);
+    found = read_or_update_lookup_score<PolicyType, ExclusiveUnique>(bucket, key, iter, score);
     if (found) {
       index = (bucket_id - bkt_begin) * bucket.capacity() + iter;
       if constexpr (EnableOverflow) {
@@ -173,6 +176,8 @@ __device__ __forceinline__ IndexType lookup_slot(
         if constexpr (PolicyType == ScorePolicyType::Const) {
           // Reduction score (frequency for LruLfu), not word 0 (timestamp).
           score = *ovf_bucket.reduction_score(local);
+        } else if constexpr (ExclusiveUnique) {
+          score = ScorePolicy<PolicyType>::update(ovf_bucket.scores(local), score);
         } else {
           // Maintain the overflow entry's score on access (stamp timestamp /
           // accumulate frequency), mirroring the main-table found path; for
@@ -197,7 +202,7 @@ __device__ __forceinline__ IndexType lookup_slot(
 }
 
 template <typename Table, int ProbingGroupSize, ScorePolicyType PolicyType,
-          bool EnableOverflow>
+          bool EnableOverflow, bool ExclusiveUnique = false>
 __device__ __forceinline__ void lookup_one(
     int64_t i, Table &table, int64_t const *__restrict__ table_bucket_offsets,
     typename Table::KeyType const *__restrict__ input_keys,
@@ -210,7 +215,7 @@ __device__ __forceinline__ void lookup_one(
   const auto key = input_keys[i];
   const auto hash = Bucket::is_valid(key) ? Table::hash(key) : -1;
   auto score = ScorePolicy<PolicyType>::get(score_input, i);
-  const auto slot = lookup_slot<Table, ProbingGroupSize, PolicyType, EnableOverflow>(
+  const auto slot = lookup_slot<Table, ProbingGroupSize, PolicyType, EnableOverflow, ExclusiveUnique>(
       table, table_bucket_offsets, key, hash >= 0 ? table_ids[i] : 0, hash,
       score, ovf_table, ovf_output_offsets, kNotProbed, pin_counter);
   score_output[i] = static_cast<int64_t>(score);
@@ -219,7 +224,7 @@ __device__ __forceinline__ void lookup_one(
 }
 
 template <typename Table, int ProbingGroupSize, ScorePolicyType PolicyType,
-          bool EnableOverflow = false>
+          bool EnableOverflow = false, bool ExclusiveUnique = false>
 __global__ void table_lookup_kernel(
     Table table, int64_t const *__restrict__ table_bucket_offsets,
     int64_t batch, typename Table::KeyType const *__restrict__ input_keys,
@@ -230,7 +235,7 @@ __global__ void table_lookup_kernel(
   auto tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
 
   for (int64_t i = tid; i < batch; i += gridDim.x * blockDim.x) {
-    lookup_one<Table, ProbingGroupSize, PolicyType, EnableOverflow>(
+    lookup_one<Table, ProbingGroupSize, PolicyType, EnableOverflow, ExclusiveUnique>(
         i, table, table_bucket_offsets, input_keys, table_ids, founds, indices,
         score_input, score_output, ovf_table, ovf_output_offsets, pin_counter);
   }

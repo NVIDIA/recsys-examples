@@ -105,7 +105,7 @@ __device__ __forceinline__ int64_t warp_probe(
   return mine ? i : -1;
 }
 
-template <typename Table, ScorePolicyType PolicyType, bool EnableOverflow>
+template <typename Table, ScorePolicyType PolicyType, bool EnableOverflow, bool ExclusiveUnique = false>
 __global__ void __launch_bounds__(kThreads) warp_lookup(
     Table table, int64_t const *__restrict__ table_bucket_offsets,
     typename Table::KeyType const *__restrict__ input_keys,
@@ -126,7 +126,7 @@ __global__ void __launch_bounds__(kThreads) warp_lookup(
       bucket_start, bucket_keys, probed_slot, hash);
   if (i >= 0) {
     auto score = ScorePolicy<PolicyType>::get(score_input, i);
-    const auto slot = lookup_slot<Table, 1, PolicyType, EnableOverflow>(
+    const auto slot = lookup_slot<Table, 1, PolicyType, EnableOverflow, ExclusiveUnique>(
         table, table_bucket_offsets, input_keys[i], hash >= 0 ? table_ids[i] : 0,
         hash, score, ovf_table, ovf_output_offsets, probed_slot, pin_counter);
     score_output[i] = static_cast<int64_t>(score);
@@ -156,7 +156,7 @@ bool use_sorted_lookup(const Table &table, bool prefer_sorted,
 
 // The lookup of a batch sorted by bucket, if use_sorted_lookup says so (and the
 // keys can be packed); false when nothing was launched.
-template <typename Table, ScorePolicyType PolicyType, bool EnableOverflow>
+template <typename Table, ScorePolicyType PolicyType, bool EnableOverflow, bool ExclusiveUnique = false>
 bool launch_sorted_lookup(
     Table &table, const int64_t *table_bucket_offsets,
     const typename Table::KeyType *keys, const int64_t *table_ids,
@@ -173,7 +173,7 @@ bool launch_sorted_lookup(
     return false;
   constexpr int kBlock = kThreads;
   constexpr int kWarpsPerBlock = kBlock / kLanes;
-  warp_lookup<Table, PolicyType, EnableOverflow>
+  warp_lookup<Table, PolicyType, EnableOverflow, ExclusiveUnique>
       <<<(batch.max_chunks + kWarpsPerBlock - 1) / kWarpsPerBlock, kBlock, 0,
          stream>>>(table, table_bucket_offsets, keys, table_ids, founds,
                    indices, score_input, score_output, ovf_table,
