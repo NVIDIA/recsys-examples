@@ -355,17 +355,17 @@ inclusive_lookup(const Tensor &keys, const Tensor &table_ids,
   const c10::cuda::CUDAGuard guard(device);
   const int64_t n = keys.numel();
   vector_on(table_ids, device, at::kLong, n, "table IDs");
-  const int64_t tables = std::get<1>(backing_layout).numel() - 1;
-  TORCH_CHECK(tables > 0, "inclusive lookup needs at least one table");
-  const auto backing = make_view(backing_layout, device, tables);
+  const int64_t num_tables = std::get<1>(backing_layout).numel() - 1;
+  TORCH_CHECK(num_tables > 0, "inclusive lookup needs at least one table");
+  const auto backing = make_view(backing_layout, device, num_tables);
   if (rows)
     vector_on(*rows, device, at::kLong, table_capacity(backing.table), "storage rows");
 
   const auto &[cache_main, overflow, overflow_width, overflow_offsets, pins] = cache_layout;
-  auto cache = make_view(cache_main, device, tables);
+  auto cache = make_view(cache_main, device, num_tables);
   TORCH_CHECK(cache.table.num_scores_ == 1, "inclusive cache needs one timestamp");
   const auto overflow_table = make_table(overflow, overflow_width, 1, device);
-  vector_on(overflow_offsets, device, at::kLong, tables, "overflow offsets");
+  vector_on(overflow_offsets, device, at::kLong, num_tables, "overflow offsets");
   vector_on(pins, device, at::kInt,
             table_capacity(cache.table) + table_capacity(overflow_table), "cache pins");
 
@@ -398,7 +398,7 @@ inclusive_lookup(const Tensor &keys, const Tensor &table_ids,
   }
   if (frequency_admission) {
     const auto &[layout, bucket_sizes, threshold] = *frequency_admission;
-    admission.counter = make_view(layout, device, tables);
+    admission.counter = make_view(layout, device, num_tables);
     TORCH_CHECK(admission.counter.table.num_scores_ == 1, "invalid counter layout");
     admission.bucket_sizes = vector_on(
         bucket_sizes, device, at::kInt, admission.counter.table.num_buckets_,
