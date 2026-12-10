@@ -642,3 +642,38 @@ The standard timed pass replays the same batches after the reporting pass. Earli
 The collision tests covered wrapped probe chains, competing reservations in a single bucket, reclaimed and empty slots, exhausted buckets, row uniqueness, ordinary lookup and rollback. On EOS, 999 tests passed in the table-operation, placement and admission run (including four wraparound stress cases), and the two repository regression cases passed separately.
 
 EOS artifacts are under `/lustre/fsw/coreai_devtech_all/jiashuy/codex-inline-retry-20261210-0829/out/`. The `micro-*.sqlite` traces contain the table above at 84.88% and 96.49% load. The reversed-order traces (`repeat-*.sqlite`) reproduced the 96.49% load, 20% miss scalar result at 248.8 → 211.0 µs. The `full-*.sqlite` traces cover the completely full table. The distance histograms are in `micro-distance.log`, the first-pass SGD traces are in `cold-trace-*.sqlite`, and the end-to-end logs and JSONs are named by run order, build and optimizer.
+
+## Publishing storage inserts in the lookup kernel (2026-12-10)
+
+The control is the staged inline-retry version above. The fused version allocates or reuses the row, writes the score and digest, releases the key, increments the bucket size, and records the row and rollback journal in the thread that won the slot. A miss in a full bucket still uses the eviction queue. Frequency counter publication stays in its existing kernels.
+
+The store to the digest compiles to `STG.E.U8.STRONG.GPU` on H100. Each storage probe reads a 16-byte segment as four `ld.relaxed.gpu.global.v4.u8` groups. PTX defines each vector element as a scalar memory access, so both sides address the same single-byte elements. Existing keys retain their digest, sentinel matches are checked against the physical key, and claiming a vacancy requires CAS. For four-lane storage probes, the leader reads the changing bucket size atomically and broadcasts the result before the tile branches. [NVIDIA PTX memory model](https://docs.nvidia.com/cuda/parallel-thread-execution/#memory-operations-on-vector-data-types)
+
+EOS H100, 433,720 unique keys per batch, identical table snapshots and inputs. The control column sums `storage_lookup_admit_kernel` and `finish_storage_probe` per call. The fused column measures one kernel. Values are the medians of 12 measured calls after three warmups, in µs.
+
+| Storage load | Miss rate | Lanes/key | Control | Fused | Time change |
+|---:|---:|---:|---:|---:|---:|
+| 84.88% | 0% | 1 | 49.98 | 48.45 | −3.1% |
+| 84.88% | 20% | 1 | 209.98 | 167.37 | −20.3% |
+| 84.88% | 100% | 1 | 527.67 | 355.18 | −32.7% |
+| 96.49% | 0% | 1 | 66.18 | 65.49 | −1.0% |
+| 96.49% | 20% | 1 | 210.59 | 154.85 | −26.5% |
+| 96.49% | 100% | 1 | 362.94 | 251.66 | −30.7% |
+| 96.49% | 20% | 4 (forced) | 218.48 | 162.91 | −25.4% |
+| 96.49% | 100% | 4 (forced) | 319.85 | 174.03 | −45.6% |
+| 100% | 20% | 4 | 103.92 | 102.51 | −1.4% |
+
+In the SGD training benchmark, Nsight Systems measured 100 first-pass batches. The control used 231.83 µs/step for lookup and 139.56 µs/step for publication. Fusion brought their sum from 371.39 to 351.66 µs/step (−5.3%) and removed one launch per step. Downstream storage eviction took 173.40 → 171.77 µs/step.
+
+The isolated end-to-end comparison used one H100 (GPU 4), one process per version and optimizer, D128, ten tables, cache footprint ratio 0.8, and the same 100 batches. SGD ran control then fused, and Adam ran fused then control. Other training benchmarks were idle. Values are ms/step.
+
+| Training phase | SGD control | SGD fused | Adam control | Adam fused |
+|---|---:|---:|---:|---:|
+| First pass, steps 2–100 | 7.795 | 7.794 | 11.633 | 11.614 |
+| Steady replay, all 100 steps | 6.207 | 6.217 | 9.380 | 9.380 |
+
+Each end-to-end number is from a single isolated run. The first-pass storage trace supports a reduction in kernel time. The whole-step measurements resolve much smaller differences. Separate exploratory runs of both optimizers in parallel had larger run-to-run variation.
+
+The EOS placement and table suite passed 1,003 tests, including two additional multi-bucket digest stress cases and four wraparound cases. Both permanent neighbor-byte cases passed separately. The final build passed all 33 focused placement, digest and wraparound cases, and Compute Sanitizer synccheck reported zero errors on the four selected neighbor and wraparound cases. Raw timing JSONs, Nsight Systems traces and the line-mapped SASS are in `/lustre/fsw/coreai_devtech_all/jiashuy/codex-finish-fusion-20261210-a/out/`.
+
+A single-bucket check on the final binary started at slot 112 of a 128-slot bucket. After erasing the resident at slot 114, lookup passed the reclaimed slot and found an existing target at slot 3 across the wrap. The next absent key claimed 114. A second absent key claimed empty slot 4. Both 1 and 4 lanes/key produced these results (`reclaim-demo.log`).

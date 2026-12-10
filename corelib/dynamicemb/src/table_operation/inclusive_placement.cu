@@ -33,7 +33,7 @@ __device__ Home home(TableView map, int64_t tid, int64_t hash) {
 }
 
 // A nonnegative reservation encodes a physical slot and its original sentinel.
-// Its digest stays unchanged until publication, including across CAS retries.
+// The original sentinel is needed to roll a successful insertion back.
 __device__ int64_t claim(Bucket bucket, int64_t base, int64_t slot, Key old) {
   if (!bucket.try_lock(slot, old))
     return kRetry;
@@ -45,6 +45,34 @@ struct Probe {
   Key original = Bucket::EmptyKey;
 };
 
+// PTX models a vector load as accesses to its scalar elements. Match the
+// one-byte store below so concurrent publication cannot race a wider element.
+// Resident keys keep their digest. A changing sentinel is only a candidate:
+// find_in_segment checks the physical key, and claim rechecks it with CAS.
+__device__ uint32_t load_digest_bytes(const DigestType *ptr) {
+  static_assert(sizeof(DigestType) == 1 && Bucket::BufferDim == 16);
+  uint32_t word;
+  asm volatile("{ .reg .b8 d<4>; "
+               "ld.relaxed.gpu.global.v4.u8 {d0,d1,d2,d3}, [%1]; "
+               "mov.b32 %0, {d0,d1,d2,d3}; }"
+               : "=r"(word)
+               : "l"(ptr)
+               : "memory");
+  return word;
+}
+
+template <bool Publishing>
+__device__ Bucket::DigestBuffer load_probe_digests(Bucket b, int64_t base) {
+  auto ptr = b.digests(base);
+  if constexpr (Publishing) {
+    return make_uint4(load_digest_bytes(ptr), load_digest_bytes(ptr + 4),
+                      load_digest_bytes(ptr + 8), load_digest_bytes(ptr + 12));
+  } else {
+    return *reinterpret_cast<const Bucket::DigestBuffer *>(ptr);
+  }
+}
+
+template <bool Publishing = false>
 __device__ Probe probe(Bucket b, Key key, int64_t hash) {
   Probe p;
   constexpr int stride = Bucket::BufferDim;
@@ -54,8 +82,7 @@ __device__ Probe probe(Bucket b, Key key, int64_t hash) {
   const auto empty = Bucket::digest_to_vector(Bucket::empty_digest());
   int64_t base = hash % b.capacity() / stride * stride;
   for (int64_t step = 0; step < b.capacity(); step += stride) {
-    const auto v =
-        *reinterpret_cast<const Bucket::DigestBuffer *>(b.digests(base));
+    const auto v = load_probe_digests<Publishing>(b, base);
     p.hit = b.find_in_segment(v, base, target, key);
     if (p.hit >= 0)
       return p;
@@ -78,16 +105,27 @@ __device__ Probe probe(Bucket b, Key key, int64_t hash) {
 
 // Four lanes examine four successive 16-digest segments in probe order.
 // A hit wins within its segment. Earlier empty segments terminate the search.
-template <int Lanes>
+template <int Lanes, bool Publishing>
 __device__ Probe placement_probe(
     const cg::thread_block_tile<Lanes, cg::thread_block> &tile, Bucket b,
-    Key key, int64_t hash, const int *sizes, int64_t bucket_id) {
+    Key key, int64_t hash, int *sizes, int64_t bucket_id) {
   if constexpr (Lanes == 1) {
-    return probe(b, key, hash);
+    return probe<Publishing>(b, key, hash);
   } else {
     constexpr int stride = Bucket::BufferDim;
     const int width = b.capacity();
-    const bool full = sizes[bucket_id] == width;
+    bool full;
+    if constexpr (Publishing) {
+      // All four lanes must agree before they enter the collective below.
+      int size = 0;
+      if (tile.thread_rank() == 0)
+        size =
+            cuda::atomic_ref<int, cuda::thread_scope_device>(sizes[bucket_id])
+                .load(cuda::memory_order_relaxed);
+      full = tile.shfl(size, 0) == width;
+    } else {
+      full = sizes[bucket_id] == width;
+    }
     const int first = hash % width / stride * stride;
     const auto target =
         Bucket::digest_to_vector(Bucket::hashcode_to_digest(hash));
@@ -102,8 +140,7 @@ __device__ Probe placement_probe(
         int base = first + offset;
         if (base >= width)
           base -= width;
-        const auto v =
-            *reinterpret_cast<const Bucket::DigestBuffer *>(b.digests(base));
+        const auto v = load_probe_digests<Publishing>(b, base);
         hit = b.find_in_segment(v, base, target, key);
         if (!full && hit < 0) {
           stop = b.find_in_segment(v, base, empty, Bucket::EmptyKey);
@@ -185,8 +222,7 @@ struct CounterWork {
   Queue pending;
 };
 
-// The gate and unique inputs give each installed slot a single writer. Keep
-// digests and bucket sizes stable until every vectorized probe has finished.
+// The gate and unique inputs give each installed slot a single writer.
 struct InsertBatch {
   int *sizes;
   int64_t *rows, *row_counts;
@@ -210,22 +246,38 @@ struct InsertBatch {
   }
 };
 
-__device__ void write_claimed_key(Bucket b, int64_t claim_id, Key key,
-                                  ScoreType score) {
-  int64_t slot = (claim_id / 2) % b.capacity();
+__device__ void finish_storage_insert(Bucket b, int64_t bucket, int64_t tid,
+                                      int64_t i, int64_t r, Key key,
+                                      DigestType digest, ScoreType score,
+                                      InsertBatch insert, int64_t *journal) {
+  const auto flat = r / 2;
+  auto slot = flat - bucket * b.capacity();
+  int64_t row = insert.rows[flat];
+  const bool allocated = row < 0;
+  if (allocated) {
+    row = atomicAdd(insert.row_counts + tid, int64_t{1});
+    CUDA_KERNEL_ASSERT(row < insert.row_limits[tid]);
+    insert.rows[flat] = row;
+  }
   *b.scores(slot) = score;
+  asm volatile("st.relaxed.gpu.global.u8 [%0], %1;" ::"l"(b.digests(slot)),
+               "r"(uint32_t(digest))
+               : "memory");
   b.unlock(slot, key);
+  atomicAdd(insert.sizes + bucket, 1);
+  insert.write_rows[i] = row;
+  journal[i] = 2 * r + allocated;
 }
 
 enum class Admission { Always, Probability, Frequency };
 
 template <ScorePolicyType Policy, int Lanes, Admission Mode>
 __global__ void storage_lookup_admit_kernel(
-    StorageView st, const int *sizes, CounterWork counter, int64_t n,
-    const Key *keys, const int64_t *tids, ScoreType *scores,
-    const int64_t *freq, const bool *probability_mask, bool *found,
-    int64_t *rows, bool *admit, int64_t *totals, int64_t *reservations,
-    InsertBatch insert, Queue diagnostics) {
+    StorageView st, CounterWork counter, int64_t n, const Key *keys,
+    const int64_t *tids, ScoreType *scores, const int64_t *freq,
+    const bool *probability_mask, bool *found, int64_t *rows, bool *admit,
+    int64_t *totals, int64_t *reservations, InsertBatch insert,
+    Queue diagnostics) {
   const auto tile = cg::tiled_partition<Lanes>(cg::this_thread_block());
   const int64_t i = (int64_t(blockIdx.x) * blockDim.x + threadIdx.x) / Lanes;
   if (i >= n)
@@ -249,7 +301,7 @@ __global__ void storage_lookup_admit_kernel(
   Probe p;
   if (h.capacity) {
     auto b = st.map.table[h.id];
-    p = placement_probe<Lanes>(tile, b, key, hash, sizes, h.id);
+    p = placement_probe<Lanes, true>(tile, b, key, hash, insert.sizes, h.id);
     if (p.hit >= 0) {
       if (leader) {
         auto score = ScorePolicy<Policy>::get(scores, i);
@@ -266,8 +318,8 @@ __global__ void storage_lookup_admit_kernel(
     const auto ch = home(counter.map, tid, hash);
     if (ch.capacity) {
       auto b = counter.map.table[ch.id];
-      auto cp =
-          placement_probe<Lanes>(tile, b, key, hash, counter.sizes, ch.id);
+      auto cp = placement_probe<Lanes, false>(tile, b, key, hash, counter.sizes,
+                                              ch.id);
       if (!leader)
         return;
       const int64_t offset = ch.id * b.capacity();
@@ -306,11 +358,13 @@ __global__ void storage_lookup_admit_kernel(
       r = claim_after_collision(b, offset, hash, p.vacant);
     }
   }
-  reservations[i] = r;
   auto score = insert.score(i, total);
   if (r >= 0) {
-    write_claimed_key(b, r, key, score);
+    finish_storage_insert(b, h.id, tid, i, r, key,
+                          Bucket::hashcode_to_digest(hash), score, insert,
+                          reservations);
   } else {
+    reservations[i] = kFull;
     insert.initial_scores[i] = score;
     insert.full.push(i);
   }
@@ -323,33 +377,6 @@ auto placement_kernel(bool frequency, bool probability) {
   if (probability)
     return storage_lookup_admit_kernel<Policy, Lanes, Admission::Probability>;
   return storage_lookup_admit_kernel<Policy, Lanes, Admission::Always>;
-}
-
-// Publish digests and allocate rows after all vectorized probes have finished.
-__global__ void finish_storage_probe(TableView map, int64_t n, const Key *keys,
-                                     const int64_t *tids, int64_t *journal,
-                                     InsertBatch insert) {
-  int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= n)
-    return;
-  auto r = journal[i];
-  if (r < 0)
-    return;
-  auto tid = tids[i];
-  const auto width = map.table.bucket_capacity();
-  auto flat = r / 2;
-  auto bucket = flat / width;
-  *map.table[bucket].digests(flat % width) = Bucket::key_to_digest(keys[i]);
-  atomicAdd(insert.sizes + bucket, 1);
-  int64_t row = insert.rows[flat];
-  const bool allocated = row < 0;
-  if (allocated) {
-    row = atomicAdd(insert.row_counts + tid, int64_t{1});
-    CUDA_KERNEL_ASSERT(row < insert.row_limits[tid]);
-    insert.rows[flat] = row;
-  }
-  insert.write_rows[i] = row;
-  journal[i] = 2 * r + allocated;
 }
 
 __global__ void update_counter_hits(CounterWork c, const bool *admit,
@@ -550,13 +577,11 @@ auto storage_lookup_admit_insert(
               : placement_kernel<P, 1>(frequency.has_value(), pm != nullptr);
       const int grid = (n * (four_lanes ? 4 : 1) + kBlock - 1) / kBlock;
       kernel<<<grid, kBlock, 0, stream>>>(
-          storage, sizes, c, n, k, t, sc, f, pm, hits.data_ptr<bool>(),
+          storage, c, n, k, t, sc, f, pm, hits.data_ptr<bool>(),
           row.data_ptr<int64_t>(), admitted.data_ptr<bool>(),
           total ? total->data_ptr<int64_t>() : nullptr,
           plan.data_ptr<int64_t>(), insert, diagnostics);
     });
-    finish_storage_probe<<<blocks, kBlock, 0, stream>>>(
-        map, n, k, t, plan.data_ptr<int64_t>(), insert);
     if (frequency) {
       update_counter_hits<<<blocks, kBlock, 0, stream>>>(
           c, admitted.data_ptr<bool>(), total->data_ptr<int64_t>(), n);
