@@ -23,6 +23,9 @@ asked for frequencies would have them misread as scores.
 """
 
 import inspect
+import logging
+from unittest.mock import Mock, patch
+
 import dynamicemb.batched_dynamicemb_tables as tables_module
 import pytest
 import torch
@@ -34,8 +37,19 @@ from dynamicemb import (
     ProbabilisticAdmissionStrategy,
 )
 from dynamicemb.batched_dynamicemb_tables import BatchedDynamicEmbeddingTablesV2
+from dynamicemb.score.kjt import ScoredKeyedJaggedTensor
+from dynamicemb.shard.rw_sharding import GroupedPooledEmbeddingsLookup
 from fbgemm_gpu.split_embedding_configs import EmbOptimType
+from fbgemm_gpu.split_table_batched_embeddings_ops_training import (
+    SplitTableBatchedEmbeddingBagsCodegen,
+)
+from torchrec.distributed.embedding_sharding import group_tables
+from torchrec.distributed.embedding_types import (
+    EmbeddingComputeKernel,
+    ShardedEmbeddingTable,
+)
 from torchrec.distributed.types import BoundsCheckMode
+from torchrec.sparse.jagged_tensor import KeyedJaggedTensor
 
 CAPACITY = 1024
 DIM = 8
@@ -175,3 +189,86 @@ def test_admitting_group_receives_counters(device, monkeypatch):
     assert len(seen) == 1
     assert seen[0] is not None
     assert torch.equal(seen[0].cpu(), counters.cpu())
+
+
+def test_grouped_pooled_lookup_prefetch_dispatch(caplog):
+    """Owner-pooled lookups prefetch DynamicEmb and UVM groups with their own features."""
+    demb = Mock(spec=BatchedDynamicEmbeddingTablesV2)
+    demb.per_key_score = True
+    fused = Mock(spec=SplitTableBatchedEmbeddingBagsCodegen)
+    fused.prefetch_pipeline = False
+    uvm = Mock(spec=SplitTableBatchedEmbeddingBagsCodegen)
+    uvm.prefetch_pipeline = True
+    kernels = EmbeddingComputeKernel
+
+    def make_lookup(*groups):
+        configs, ops = [], []
+        for kernel, backend in groups:
+            table = ShardedEmbeddingTable(
+                num_embeddings=16,
+                embedding_dim=DIM,
+                local_cols=DIM,
+                feature_names=[kernel.value],
+                compute_kernel=kernel,
+                fused_params={"prefetch_pipeline": kernel == kernels.FUSED_UVM_CACHING},
+            )
+            (config,) = group_tables([[table]])[0]
+            op = torch.nn.Module()
+            op.config = config
+            op.emb_module = backend
+            configs.append(config)
+            ops.append(op)
+        # Only replace table allocation. Both lookup constructors calculate their
+        # own feature splits and prefetch eligibility from TorchRec's groups.
+        with patch.object(
+            GroupedPooledEmbeddingsLookup, "_create_embedding_kernel", side_effect=ops
+        ):
+            return GroupedPooledEmbeddingsLookup(
+                grouped_configs=configs, pg=torch.distributed.ProcessGroup(0, 1)
+            )
+
+    dynamic_group = (kernels.CUSTOMIZED_KERNEL, demb)
+    fused_group = (kernels.FUSED, fused)
+    uvm_group = (kernels.FUSED_UVM_CACHING, uvm)
+    lookup = make_lookup(dynamic_group, fused_group, uvm_group)
+    kjt = KeyedJaggedTensor.from_lengths_sync(
+        keys=["f_demb", "f_fused", "f_uvm"],
+        values=torch.tensor([10, 20, 30, 40, 50], dtype=torch.int32),
+        lengths=torch.tensor([2, 1, 2], dtype=torch.int32),
+        weights=torch.tensor([0.5, 1.5, 1.0, 2.0, 3.0]),
+    )
+    scored = ScoredKeyedJaggedTensor.from_kjt(
+        kjt, torch.tensor([101, 102, 103, 104, 105])
+    )
+    stream = torch.cuda.Stream()
+    with caplog.at_level(logging.ERROR):
+        lookup.prefetch(scored, forward_stream=stream)
+    demb.prefetch.assert_called_once()
+    args = demb.prefetch.call_args.kwargs
+    assert args["indices"].dtype == torch.int32
+    assert args["indices"].tolist() == [10, 20]
+    assert args["offsets"].tolist() == [0, 2]
+    assert args["scores"].tolist() == [101, 102]
+    assert args["forward_stream"] is stream
+    assert "frequency_counters" not in args
+    fused.prefetch.assert_not_called()
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+    uvm.prefetch.assert_called_once()
+    args = uvm.prefetch.call_args.kwargs
+    assert args["indices"].tolist() == [40, 50]
+    assert args["offsets"].tolist() == [0, 2]
+    assert args["forward_stream"] is stream
+
+    uvm.prefetch.reset_mock()
+    uvm_features = kjt.split([2, 1])[1]
+    make_lookup(uvm_group).prefetch(uvm_features, forward_stream=stream)
+    uvm.prefetch.assert_called_once()
+    assert uvm.prefetch.call_args.kwargs["indices"] is uvm_features.values()
+
+    for groups in ((), (fused_group,)):
+        features = Mock(spec=KeyedJaggedTensor)
+        noop = make_lookup(*groups)
+        assert not noop._need_prefetch
+        noop.prefetch(features)
+        features.split.assert_not_called()
+    fused.prefetch.assert_not_called()

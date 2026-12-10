@@ -3751,25 +3751,30 @@ def test_multi_table_caching_flush(opt_type, opt_params):
     bdeb.enable_prefetch = True
     bdeb.set_record_cache_metrics(True)
 
-    indices = torch.tensor([0, 1, 10, 11], dtype=key_type, device=device)
-    offsets = torch.tensor([0, 1, 2, 3, 4], dtype=key_type, device=device)
+    # TorchRec can supply int32 indices and offsets to an int64 table.
+    indices = torch.tensor([0, 1, 10, 11], dtype=torch.int32, device=device)
+    offsets = torch.tensor([0, 1, 2, 3, 4], dtype=torch.int32, device=device)
 
     forward_stream = torch.cuda.Stream()
     prefetch_stream = torch.cuda.Stream()
-
-    with torch.cuda.stream(forward_stream):
-        indices + 1
-    with torch.cuda.stream(prefetch_stream):
-        indices + 1
+    prefetch_stream.wait_stream(torch.cuda.current_stream(device))
 
     with torch.cuda.stream(prefetch_stream):
-        bdeb.prefetch(indices, offsets, forward_stream)
+        bdeb.prefetch(
+            indices=indices,
+            offsets=offsets,
+            forward_stream=forward_stream,
+            batch_size_per_feature_per_rank=[[2], [2]],
+        )
+        assert len(bdeb._prefetch_states) == 1
+        assert bdeb._prefetch_states[0].unique_keys.dtype == key_type
 
     with torch.cuda.stream(forward_stream):
         torch.cuda.current_stream().wait_stream(prefetch_stream)
         embs = bdeb(indices, offsets)
         loss = embs.mean()
         loss.backward()
+        assert not bdeb._prefetch_states
 
     torch.cuda.synchronize()
 

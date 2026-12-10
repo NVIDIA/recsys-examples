@@ -313,6 +313,20 @@ class ShardedLocalDynamicEmbeddingBagCollection(ShardedDynamicEmbeddingBagCollec
             if isinstance(sharding_ctx, RequesterPoolingContext):
                 sharding_ctx.prepare_lookup(features)
 
+    def prefetch(
+        self,
+        dist_input,
+        forward_stream=None,
+        ctx=None,
+    ) -> None:
+        """Prefetch with the context from this batch's input distribution."""
+        if ctx is None:
+            # Compute binds the context before lookup, so requester keys keep
+            # their occurrence counts when the table looks them up synchronously.
+            return
+        self._prepare_requester_lookup(ctx, dist_input)
+        super().prefetch(dist_input, forward_stream=forward_stream, ctx=ctx)
+
     def compute(self, ctx, dist_input):
         self._prepare_requester_lookup(ctx, dist_input)
         return super().compute(ctx, dist_input)
