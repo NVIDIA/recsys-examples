@@ -1,8 +1,10 @@
 # Training-path performance: ours vs baseline
 
+[Current SGD and Adam measurements, including the storage and cache placement ops](#inclusive-storage-and-cache-placement-versus-baseline-2026-12-10)
+
 "Baseline" is the reference implementation we port ideas from (not cherry-picked). "Ours" is the `refactor-training-path` branch.
 
-Setup for all numbers: `T10_totalB1048570_D128_sgd_caching_cap=26843545_cfr=0.8`, EOS H100, SGD, 100 profiled iterations (nsys), per-iteration = total / 100. All values are GPU kernel time per iteration in ms unless stated.
+The original SGD tables use `T10_totalB1048570_D128_sgd_caching_cap=26843545_cfr=0.8` on an EOS H100 and average 100 profiled iterations (Nsight Systems). Later sections give the configuration for each experiment. All values are GPU kernel time per iteration in ms unless stated.
 
 Raw data: `out2/kern_{ours,bw,step1}_sgd_cuda_gpu_kern_sum.csv` and `out2/nvtx_*` under the EOS run root.
 
@@ -589,6 +591,32 @@ The final extension and the original standalone lookup ran on the same H100 with
 
 All 171 selected DynamicEmb regression cases passed. The scalar-oracle test covers partial warps, digest collisions in densely populated buckets, mixed hits and misses, the reserved key, and the stored GlobalTimer scores. The timing comparison covers this H100 SGD configuration.
 
+### One-wave persistent digest double buffering
+
+On EOS H100, the persistent variant divides the actual device-side chunk count into contiguous, nearly equal ranges, one per block. Each block has eight warps and keeps up to two rounds of digest tiles in 16 KiB of shared memory. It issues the next round's copies before probing the current round. Consecutive chunks for a bucket retain its tile across rounds. Candidate keys use the same one-query register lookahead as the fixed two-round experiment. Each build passed the scalar-oracle comparison, including a forced single-block run that recycles the tiles through long inputs.
+
+The workload is the same 100 SGD batches used above. Three traces rotated the three implementations so each ran first, second and third on every batch. Each one-wave build used its own CUDA occupancy result to size the grid. Kernel times are the means over all launch orders.
+
+| Build on the same GPU | Registers/thread, persistent | Persistent grid | Chunks/block | Rounds/block | Default lookup (µs) | Fixed two rounds (µs) | Persistent (µs) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Unconstrained | 62 | 528 | 35–36 | 5 | 155.87 | 168.98 | 232.36 |
+| Minimum five resident blocks/SM | 48 | 660 | 28–29 | 4 | 155.84 | 168.81 | 229.83 |
+
+Both persistent builds lost to the default on all 100 matched batches. In separate unprofiled runs (two per implementation, ABBA order), mean SGD training time went from 6.522 ms for the default to 6.581 ms for the 528-block version. The fixed two-round implementation already loads 15,500 logical digest tiles per batch for 15,295 distinct buckets. Even perfect cross-round and cross-block reuse could eliminate at most 205 additional tile loads on average, about 1.1% of the 18,587 chunks.
+
+A separate H100 on the same node ran four variants on each batch in all four cyclic launch positions. The three persistent variants used identical 528-block grids and identical contiguous chunk ranges.
+
+| Variant | Mean kernel time (µs) | Increment from preceding row (µs) |
+|---|---:|---:|
+| Default, one chunk per warp | 155.975 | — |
+| Fixed grid, loop over chunks, read digests directly | 190.521 | +34.546 |
+| Same direct loop with one block barrier per round | 194.810 | +4.289 |
+| Same grid with asynchronous tile staging and bucket reuse | 231.860 | +37.050 |
+
+The first increment includes the static work assignment, loop and chunk addressing. In the 528-block run the fifth round has work for only three or four of eight warps. The last increment includes tile ownership bookkeeping, async copies, waits, shared-memory reads and their register cost together. These measurements do not isolate the cost of any one of those operations.
+
+NCU confirmed 1.00 launch wave for both full persistent builds. Increasing the grid from 528 to 660 raised achieved occupancy from 43.70% to 54.22%, while eligible warps per scheduler per active cycle rose only from 0.62 to 0.65. In the 528-block controls, the two direct-read kernels used only 46 registers and had a theoretical capacity of 660 blocks, so their deliberately fixed grid covered 0.80 waves. On one matched batch, the default, direct loop, loop with barrier, and full pipeline respectively executed 70.86, 72.19, 72.24 and 85.23 million warp instructions. Eligible warps per scheduler fell from 0.98 to 0.76, 0.67 and 0.61. Relative to the direct loop with a barrier, full staging reduced long-scoreboard stalls from 35.82% to 33.16% of active warp cycles but added 18.0% more warp instructions.
+
 ## Storage lookup with 16-slot probe segments (2026-12-09)
 
 On two EOS H100s, the four-lane storage lookup was slightly slower when it decided hits and misses in aligned 16-slot segments. Both versions used a 128-slot bucket and read a 32-digest window. In the 16-slot version each lane pair checks one segment. A full target-key match takes priority over any empty slot in that segment. If the target is absent, the first confirmed empty slot terminates lookup and is the insertion position.
@@ -601,6 +629,107 @@ On two EOS H100s, the four-lane storage lookup was slightly slower when it decid
 The benchmark used 10 tables, embedding dimension 128 and a cache footprint ratio of 0.8. Unprofiled SGD took 6.664 ms/step versus 6.452 and 6.609 for the previous version. Adam took 9.547 ms/step versus 9.664 and 9.598. The 16-slot version passed 990 regression cases and Compute Sanitizer reported zero synchronization errors.
 
 Performance verification is deferred. When revisiting, alternate the two versions on the same GPU and replay the same batches to check whether the 1–1.5% kernel regression repeats.
+
+## Inclusive storage and cache placement versus baseline (2026-12-10)
+
+EOS `eos0149`, H100 80 GB HBM3, one GPU per benchmark process. `TestCaching` uses 10 tables, D128 FP32, sequence output, cache footprint ratio 0.8, host backing, and no admitter. Each run warms up on 100 batches and measures the same 100 batches, averaging 433,723 unique keys per step. The measured code is committed on `refactor-training-path` at `fc19e7e2` (parent `b1af8032`).
+
+### End-to-end training latency
+
+Milliseconds per step from CUDA events without a profiler, mean of two runs per optimizer on GPU 4. The delta is current minus the reference in that row.
+
+| Implementation | SGD forward | SGD backward | SGD train | Current SGD Δ | Adam forward | Adam backward | Adam train | Current Adam Δ |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Baseline `perf/lookup-bandwidth-h100` at `8ad5ef82` | 5.312 | 0.644 | 5.955 | +0.275 ms (+4.6%) | 8.321 | 0.961 | 9.282 | +0.239 ms (+2.6%) |
+| Independent storage and cache operations (`separate`) | 5.692 | 0.674 | 6.366 | -0.136 ms (-2.1%) | 8.590 | 0.987 | 9.577 | -0.056 ms (-0.6%) |
+| Previous placement with delayed storage commit | 5.565 | 0.675 | 6.240 | -0.010 ms (-0.2%) | 8.435 | 0.988 | 9.423 | +0.098 ms (+1.0%) |
+| Direct storage insertion and combined cache placement (`reserve`) | 5.556 | 0.674 | 6.230 | — | 8.533 | 0.989 | 9.521 | — |
+
+The two current Adam runs took 9.653 and 9.390 ms. The independent and delayed paths are different controls. Enabling `reserve` explicitly selects the new ops for this no-admitter configuration.
+
+Relative to the independent route, current training changes by -0.136 ms (-2.1%) for SGD and -0.056 ms (-0.6%) for Adam. Relative to delayed storage commit, the SGD change is smaller than 0.01 ms and the Adam run ranges overlap. Against the project baseline, most of the unprofiled training gap is in forward, with SGD +0.245 ms forward and +0.030 ms backward, Adam +0.212 ms forward and +0.028 ms backward.
+
+### Where the GPU time goes
+
+Nsight Systems on GPU 1, ms per step. The current columns average two 100-step traces per optimizer, and the reference columns use one 100-step trace each. NVTX rows sum the GPU durations of kernels launched in that range. The cache-path span measures the interval from its first kernel start to its last kernel finish. Rows include nested work and cannot be added down the table. Profiling can change timing.
+
+| Phase | SGD baseline | SGD current | Adam baseline | Adam current |
+|---|---:|---:|---:|---:|
+| Whole cache prefetch path, kernel sum¹ | 5.263 | 5.394 | 8.000 | 8.001 |
+| Whole cache prefetch path, GPU span¹ | 5.337 | 5.639 | 8.066 | 8.244 |
+| Current `storage_lookup_admit_insert` | — | 0.174 | — | 0.174 |
+| Current `cache_lookup_and_insert_and_evict` | — | 0.791 | — | 0.616 |
+| Current two ops combined | — | 0.965 | — | 0.790 |
+| Core lookup kernels² | 0.369 | 0.313 | 0.370 | 0.313 |
+| Cache victim ranking | 0.394 | 0.545 | 0.357 | 0.370 |
+| Cache slot placement³ | 0.597 | 0.041 | 0.394 | 0.041 |
+| Main exchange kernel³ | 3.624 | 4.140 | 6.572 | 6.809 |
+| Gradient reduction range | 0.357 | 0.390 | 0.358 | 0.390 |
+| Optimizer update range | 0.233 | 0.233 | 0.545 | 0.544 |
+| All GPU kernels in the captured training step | 6.099 | 6.363 | 9.428 | 9.292 |
+
+¹ The two equivalent outer ranges are `_prefetch_cache_path` and `_prefetch_inclusive_cache_path`. Both exclude segmented deduplication and backward. The wider `dynamicemb_prefetch` GPU sums, including deduplication, are SGD 5.320 → 5.453 ms, Adam 8.058 → 8.060 ms.
+
+² Baseline probes the cache and backing table together in `lookup_cache_and_backing_rows`. Current uses `storage_lookup_admit_kernel` plus `warp_lookup`. The full current ops above also cover dispatch work, sorting, cache victim selection and placement.
+
+³ Baseline SGD uses reader blocks in victim ranking and `place_cache_with_reads` to fetch a prefix of backing rows. Adam uses `table_insert_and_evict_kernel` for placement. The current placement entry is `reserve_cache_misses`. The baseline main exchange entry sums all `exchange_ordered_rows` launches, and current uses `exchange_flat_rows_kernel`. The outer cache-path timings include the work split across these kernels.
+
+### Current prefetch, additive breakdown
+
+For each optimizer the following five stages add to the GPU kernel time of the inclusive cache path. The exchange op includes its ordering kernels. Other work includes staging the evicted values, finding their backing rows and publishing cache slots.
+
+| Stage | SGD ms | SGD share | Adam ms | Adam share |
+|---|---:|---:|---:|---:|
+| Storage lookup, admission and insert | 0.174 | 3.2% | 0.174 | 2.2% |
+| Cache lookup, insert and evict | 0.791 | 14.7% | 0.616 | 7.7% |
+| Placement compaction | 0.029 | 0.5% | 0.029 | 0.4% |
+| Cache and storage row exchange | 4.186 | 77.6% | 6.855 | 85.7% |
+| Other work inside the cache path | 0.213 | 4.0% | 0.327 | 4.1% |
+| Total | 5.394 | 100.0% | 8.001 | 100.0% |
+
+Within the cache op, a warp probes the bucket digests in 0.144/0.144 ms (SGD/Adam), ranking takes 0.545/0.370 ms, and slot reservation takes 0.041/0.041 ms. These kernel times are included in the cache row above. D128 FP32 backing rows carry 512 bytes for SGD and 1,536 bytes for Adam, including the two optimizer moments.
+
+For SGD the current victim ranking averaged 0.719 and 0.372 ms across the two traces. For Adam the corresponding values were 0.371 and 0.370 ms. The profile gives the cost of the ranking kernel, while identifying which internal ranking branch ran would require additional instrumentation.
+
+The first SGD and Adam traces each recorded two recurring device-to-host copies per current step (88 bytes in segmented unique and 72 bytes in placement compaction) and one extra 8-byte occupancy sample across the whole capture. Each baseline step recorded one 32-byte copy during cache exchange. The cache-path span also includes gaps between kernels. These measurements do not isolate the latency due to any one readback.
+
+### Which changes earned the speedup?
+
+These milestones come from the paired measurements recorded earlier in this document. Each comparison uses its own control. The row differences cannot be added to the current timings.
+
+| Change | Measured effect |
+|---|---|
+| Rank cache victims once per bucket, `ad5cae8d` | SGD training went from 14.60 to 11.93 ms and Adam from 19.09 to 16.43 ms. Concurrent inserts can use successive entries in the victim list. |
+| Group requests by cache bucket and let a warp share its digest reads, `aa6b5b60`, `92fe2462`, `d7150cb3` | The warp-based insert brought SGD/Adam to 10.93/15.36 ms. Applying the cooperative probe to lookup brought them to 10.00/14.43 ms. |
+| Exchange rows in both directions in one address-ordered kernel, `751b5bba` | SGD went from 9.99 to 7.44 ms and Adam from 14.45 to 10.66 ms. This was the largest measured Adam improvement. |
+| Remove redundant compactions and host count reads, fill sequence hits during exchange, precompute exchange addresses, `84481bd5` through `96915bc1` | Together these changes moved SGD/Adam from 7.44/10.66 to 6.87/10.02 ms. |
+| Pipeline candidate key loads, fuse the hit pin, and omit the slot lock for gated timestamp updates on unique keys, `8940bda7`, `350b9951`, `b1af8032` | The candidate pipeline cut standalone SGD cache lookup from 362 to 155 µs and training from 6.716 to 6.497 ms. In subsequent paired tests, lookup plus pin fell from 170 to 162 µs, then the gated lookup kernel from 162 to 143 µs. |
+| Combine storage lookup and admission, install keys directly in vacant slots, and reuse the cache lookup's bucket order for victim selection and placement | The two new ops are timed below. True storage eviction runs after exchange has consumed the old rows. The current-versus-delayed comparison measures the implementation change as a whole, including lane dispatch. |
+
+In a separate counter run on the current forced path, the first 100 SGD batches produced 19,583,112 storage misses and 8,835,002 full-bucket requests. Replaying the same 100 batches during timing produced zero storage misses among 43,372,273 unique-key requests. Cache misses still require transfers from backing storage. The steady-state timings therefore measure cache replacement and value movement on every step, while newly admitted storage keys matter during warmup. A separate cold test with 433,720 new keys found the current storage key operations 31.6% slower than delayed insertion at 96.49% occupancy (1.580 vs 1.201 ms), and 8.6% faster at full capacity (0.998 vs 1.092 ms).
+
+### When the independent path is faster
+
+A separate H100 microbenchmark on this node measured only `m.prefetch` for 2,048 keys on one D8 FP32 Adam/LFU table with 65,536 backing rows and 128-slot storage buckets. Each batch of new keys was immediately revisited. We alternated routes in ABBA order, using the mean of two run medians per cell (30 timed batches per run). Instrumentation confirmed 0 placement calls in `separate` and all eligible calls in `reserve`.
+
+| Admitter | Batch | Independent (ms) | Placement (ms) | Placement latency change |
+|---|---|---:|---:|---:|
+| None | new | 0.832 | 0.720 | -13.5% |
+| None | revisit | 0.415 | 0.443 | +6.7% |
+| Frequency (threshold 3) | new | 6.321 | 0.786 | -87.6% |
+| Frequency (threshold 3) | revisit | 1.574 | 0.792 | -49.6% |
+| Probability (0.33) | new | 1.232 | 0.816 | -33.7% |
+| Probability (0.33) | revisit | 1.206 | 0.824 | -31.7% |
+
+The independent path was faster in both no-admitter revisit runs. Placement saved the most time on new keys with a frequency threshold. These figures are prefetch latencies on a small single-table workload. The steady-state D128 training runs above cover the whole step.
+
+`prefetch_inclusive_cache_path` is also the entry point that dispatches to `prefetch_with_placement`. Current placement requires training, gated unique inputs, row-based single-score backing, and a supported admitter. Deterministic mode, explicitly locked cache lookup, and custom admission use the independent path. Without an admitter the independent path remains the default.
+
+### Reproducing the comparison
+
+Use `benchmark/benchmark_batched_dynamicemb_tables.py --no-torchrec --num-iterations 100 -k "TestCaching and sgd and 0.8"` with pytest, and substitute `adam` for the second workload. Current uses `DEMB_INCLUSIVE_LOOKUP_IMPL=reserve`, the independent control uses `separate`, and both use `DYNAMICEMB_STORAGE_LOOKUP_IMPL=shared32_skip_zero_unlocked`. Baseline runs its own benchmark and extension from the exact `8ad5ef82` archive. The input footprints and average unique counts match.
+
+The EOS run directory is `/lustre/fsw/coreai_devtech_all/jiashuy/codex-placement-lanes-20261210-0610/out/`. The timing JSONs are in `reference-compare/` (baseline and separate), `immediate-series/` (current and delayed), and `series/4-base-*-4.json` (delayed). The current first SGD trace is `steady-current.sqlite`. All other traces and the comparison scripts are in `reference-compare/`. The storage workload counters are in `steady-misses.log`.
 
 ## Storage reservation after a lost CAS (2026-12-10)
 
