@@ -133,23 +133,40 @@ __device__ Probe placement_probe(
   }
 }
 
-// All inputs are unique and the table gate excludes replacement. During
-// reservation, slots can only move from vacant to locked. A failed CAS can
-// advance to the next slot without restarting the membership search.
+__device__ int64_t claim_if_vacant(Bucket b, int64_t offset, int64_t slot) {
+  const auto *key = reinterpret_cast<const Bucket::AtomicKey *>(b.keys(slot));
+  Key k = key->load(cuda::memory_order_relaxed);
+  if (k == Bucket::EmptyKey || k == Bucket::ReclaimKey)
+    return claim(b, offset, slot, k);
+  return kRetry;
+}
+
 __device__ int64_t claim_remaining(Bucket b, int64_t offset, int64_t hash) {
   const auto first =
       hash % b.capacity() / Bucket::BufferDim * Bucket::BufferDim;
   for (int64_t j = 0; j < b.capacity(); ++j) {
-    int64_t s = (first + j) % b.capacity();
-    Key k = reinterpret_cast<Bucket::AtomicKey *>(b.keys(s))->load(
-        cuda::memory_order_relaxed);
-    if (k == Bucket::EmptyKey || k == Bucket::ReclaimKey) {
-      const auto result = claim(b, offset, s, k);
-      if (result >= 0)
-        return result;
-    }
+    const auto r = claim_if_vacant(b, offset, (first + j) % b.capacity());
+    if (r >= 0)
+      return r;
   }
   return kFull;
+}
+
+// During storage lookup vacancies can only disappear. The original probe
+// selected the first reachable vacancy, so a lost CAS can skip that prefix.
+__device__ int64_t claim_after_collision(Bucket b, int64_t offset,
+                                         int64_t hash, int64_t failed_slot) {
+  const auto width = b.capacity();
+  const auto first = hash % width / Bucket::BufferDim * Bucket::BufferDim;
+  int64_t s = failed_slot;
+  for (;;) {
+    s = s + 1 == width ? 0 : s + 1;
+    if (s == first)
+      return kFull;
+    const auto r = claim_if_vacant(b, offset, s);
+    if (r >= 0)
+      return r;
+  }
 }
 
 struct Queue {
@@ -208,7 +225,7 @@ __global__ void storage_lookup_admit_kernel(
     const Key *keys, const int64_t *tids, ScoreType *scores,
     const int64_t *freq, const bool *probability_mask, bool *found,
     int64_t *rows, bool *admit, int64_t *totals, int64_t *reservations,
-    InsertBatch insert) {
+    InsertBatch insert, Queue diagnostics) {
   const auto tile = cg::tiled_partition<Lanes>(cg::this_thread_block());
   const int64_t i = (int64_t(blockIdx.x) * blockDim.x + threadIdx.x) / Lanes;
   if (i >= n)
@@ -279,17 +296,23 @@ __global__ void storage_lookup_admit_kernel(
   if (!accepted || !h.capacity)
     return;
   auto b = st.map.table[h.id];
-  reservations[i] = p.vacant < 0
-                        ? kFull
-                        : claim(b, h.id * b.capacity(), p.vacant, p.original);
-  auto r = reservations[i];
+  const auto offset = h.id * b.capacity();
+  auto r = kFull;
+  if (p.vacant >= 0) {
+    r = claim(b, offset, p.vacant, p.original);
+    if (r == kRetry) {
+      if (diagnostics.positions)
+        diagnostics.push(i);
+      r = claim_after_collision(b, offset, hash, p.vacant);
+    }
+  }
+  reservations[i] = r;
   auto score = insert.score(i, total);
   if (r >= 0) {
     write_claimed_key(b, r, key, score);
   } else {
     insert.initial_scores[i] = score;
-    if (r == kFull)
-      insert.full.push(i);
+    insert.full.push(i);
   }
 }
 
@@ -302,34 +325,18 @@ auto placement_kernel(bool frequency, bool probability) {
   return storage_lookup_admit_kernel<Policy, Lanes, Admission::Always>;
 }
 
-// This is the tail of the lookup op. A lost CAS scans only for another
-// vacancy. When it can claim one, it installs the key here. All digest probes
-// have finished before any digest byte is changed.
+// Publish digests and allocate rows after all vectorized probes have finished.
 __global__ void finish_storage_probe(TableView map, int64_t n, const Key *keys,
                                      const int64_t *tids, int64_t *journal,
-                                     InsertBatch insert, Queue diagnostics) {
+                                     InsertBatch insert) {
   int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= n)
     return;
   auto r = journal[i];
-  if (r < 0 && r != kRetry)
+  if (r < 0)
     return;
   auto tid = tids[i];
   const auto width = map.table.bucket_capacity();
-  if (r == kRetry) {
-    if (diagnostics.positions)
-      diagnostics.push(i);
-    auto hash = Table::hash(keys[i]);
-    auto h = home(map, tid, hash);
-    auto b = map.table[h.id];
-    r = claim_remaining(b, h.id * width, hash);
-    if (r < 0) {
-      journal[i] = kFull;
-      insert.full.push(i);
-      return;
-    }
-    write_claimed_key(b, r, keys[i], insert.initial_scores[i]);
-  }
   auto flat = r / 2;
   auto bucket = flat / width;
   *map.table[bucket].digests(flat % width) = Bucket::key_to_digest(keys[i]);
@@ -546,10 +553,10 @@ auto storage_lookup_admit_insert(
           storage, sizes, c, n, k, t, sc, f, pm, hits.data_ptr<bool>(),
           row.data_ptr<int64_t>(), admitted.data_ptr<bool>(),
           total ? total->data_ptr<int64_t>() : nullptr,
-          plan.data_ptr<int64_t>(), insert);
+          plan.data_ptr<int64_t>(), insert, diagnostics);
     });
     finish_storage_probe<<<blocks, kBlock, 0, stream>>>(
-        map, n, k, t, plan.data_ptr<int64_t>(), insert, diagnostics);
+        map, n, k, t, plan.data_ptr<int64_t>(), insert);
     if (frequency) {
       update_counter_hits<<<blocks, kBlock, 0, stream>>>(
           c, admitted.data_ptr<bool>(), total->data_ptr<int64_t>(), n);
