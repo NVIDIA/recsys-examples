@@ -816,7 +816,7 @@ class LinearBucketTable(ScoredHashTable):
             assert (
                 num_scores == 1
             ), "DEMB_DETERMINISM_MODE does not support auxiliary score columns yet."
-            slots = self._deterministic_insert(keys, table_ids, score_value, policy)
+            slots = self._deterministic_insert(keys, table_ids, score_value, policy, score_out)
             rows = self._rows_of(slots, table_ids, True)
             return (rows, slots) if return_slots else rows
 
@@ -2173,13 +2173,14 @@ class LinearBucketTable(ScoredHashTable):
         keys: torch.Tensor,
         table_ids: torch.Tensor,
         score_value: Optional[torch.Tensor],
-    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        return_positions: bool = False,
+    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
         """Bucketize keys and pad into waves of non-conflicting inserts.
 
-        Returns ``(keys_t, tids_t, scores_t)`` each shaped
+        Returns ``(keys_t, tids_t, scores_t, positions_t)`` each shaped
         ``[max_bucket_len, num_buckets]``.  Each row ("wave") contains at most
         one key per bucket so that sequential per-wave inserts are
-        deterministic.  Padding uses -1 for keys and 0 for tids/scores.
+        deterministic. Padding uses -1 for keys and input positions and 0 for tids/scores.
         """
         bkt_keys, offsets, inverse = self.bucketize_keys(keys, table_ids)
         bkt_tids = table_ids[inverse]
@@ -2200,7 +2201,7 @@ class LinearBucketTable(ScoredHashTable):
             empty_t = torch.empty(
                 (0, num_buckets), dtype=torch.int64, device=keys.device
             )
-            return empty_k, empty_t, None
+            return empty_k, empty_t, None, empty_t if return_positions else None
 
         device = keys.device
         bucket_idx = torch.repeat_interleave(
@@ -2228,7 +2229,11 @@ class LinearBucketTable(ScoredHashTable):
         scores_t = (
             pad_scores.transpose(0, 1).contiguous() if pad_scores is not None else None
         )
-        return keys_t, tids_t, scores_t
+        positions_t = None
+        if return_positions:
+            positions_t = torch.full_like(tids_t, -1)
+            positions_t[positions, bucket_idx] = inverse
+        return keys_t, tids_t, scores_t, positions_t
 
     def _deterministic_insert(
         self,
@@ -2236,15 +2241,18 @@ class LinearBucketTable(ScoredHashTable):
         table_ids: torch.Tensor,
         score_value: Optional[torch.Tensor],
         policy: ScorePolicy,
+        score_out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Deterministic insert: bucketize, insert one wave at a time, then
         lookup to get final indices."""
         if keys.numel() == 0:
             return torch.empty(0, dtype=torch.int64, device=keys.device)
 
-        keys_t, tids_t, scores_t = self._bucketize_and_pad(keys, table_ids, score_value)
+        keys_t, tids_t, scores_t, positions_t = self._bucketize_and_pad(
+            keys, table_ids, score_value, return_positions=score_out is not None
+        )
         for i in range(keys_t.size(0)):
-            valid = keys_t[i] != -1
+            valid = positions_t[i] >= 0 if positions_t is not None else keys_t[i] != -1
             if not valid.any():
                 continue
             vk = keys_t[i][valid].contiguous()
@@ -2254,6 +2262,7 @@ class LinearBucketTable(ScoredHashTable):
                 if scores_t is not None
                 else None
             )
+            wave_scores = torch.empty_like(vt) if score_out is not None else None
             table_insert(
                 self.table_storage_,
                 self.table_bucket_offsets_,
@@ -2264,8 +2273,12 @@ class LinearBucketTable(ScoredHashTable):
                 vs,
                 policy,
                 self._ref_counter,
+                score_output=wave_scores,
                 table_global_capacities=self.table_global_capacities_,
             )
+            if score_out is not None:
+                # A later wave can evict this key. Preserve its score at insertion.
+                score_out.view(torch.int64)[positions_t[i][valid]] = wave_scores
 
         _, _, indices = table_lookup(
             self.table_storage_,
@@ -2304,7 +2317,7 @@ class LinearBucketTable(ScoredHashTable):
         evicted_tids_buf = torch.empty(n, dtype=torch.int64, device=device)
         num_evicted_accum = 0
 
-        keys_t, tids_t, scores_t = self._bucketize_and_pad(keys, table_ids, score_value)
+        keys_t, tids_t, scores_t, _ = self._bucketize_and_pad(keys, table_ids, score_value)
         for i in range(keys_t.size(0)):
             valid = keys_t[i] != -1
             if not valid.any():
@@ -2395,7 +2408,7 @@ class LinearBucketTable(ScoredHashTable):
         evicted_tids_buf = torch.empty(n, dtype=torch.int64, device=device)
         num_evicted_accum = 0
 
-        keys_t, tids_t, scores_t = self._bucketize_and_pad(keys, table_ids, score_value)
+        keys_t, tids_t, scores_t, _ = self._bucketize_and_pad(keys, table_ids, score_value)
         for i in range(keys_t.size(0)):
             valid = keys_t[i] != -1
             if not valid.any():

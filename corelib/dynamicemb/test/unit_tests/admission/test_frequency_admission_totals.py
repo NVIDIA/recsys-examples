@@ -39,9 +39,14 @@ def _tensor(values, dtype=torch.int64):
     return torch.tensor(values, dtype=dtype, device="cuda")
 
 
-def test_the_frequencies_given_come_back_as_running_totals():
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_the_frequencies_given_come_back_as_running_totals(monkeypatch, deterministic):
+    if deterministic:
+        monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
+    else:
+        monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
     admitter = _admitter(threshold=3)
-    keys, table_ids = _tensor([1, 2, 3, 4]), _tensor([0, 0, 0, 0])
+    keys, table_ids = _tensor([2, 1, 4, 3]), _tensor([0, 0, 0, 0])
 
     frequencies = _tensor([1, 2, 3, 5])
     admitted = admitter.admit(keys, table_ids, frequencies)
@@ -49,7 +54,7 @@ def test_the_frequencies_given_come_back_as_running_totals():
     assert admitted.tolist() == [False, False, True, True]
     assert frequencies.tolist() == [1, 2, 3, 5]
 
-    # Keys 3 and 4 were admitted, so they stopped waiting; 1 and 2 kept their count.
+    # The last two keys were admitted; the first two kept their counts.
     frequencies = _tensor([1, 1, 1, 1])
     admitted = admitter.admit(keys, table_ids, frequencies)
     assert frequencies.tolist() == [2, 3, 1, 1]
