@@ -1,22 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""A key the cache cannot place stops the prefetch and leaves the storage intact.
+"""Cache refusal and rollback when a batch exhausts its eligible slots.
 
-The cache's insert refuses a key when its bucket and its table's overflow area
-hold only keys that cannot be evicted (pinned by batches in flight, or being
-inserted by the same call). Such a key comes back among the evicted ones with a
-negative slot, and has no row for the forward to read. The insert kernel flags a
-refused key (a variant of the kernel asked to) in pinned host memory, which the
-read of the number of evicted keys the prefetch makes anyway waits for, and the
-prefetch raises before it writes anything back: the refused key's evicted row was
-never loaded, and written back it would have overwritten the key's storage row.
-
-The cache here is one bucket (1024 slots, its buckets always hold 1024) plus an
-overflow area of 3 buckets: one prefetch of more new keys than those 4096 slots
-makes the insert refuse the rest; nothing checks the batch before the insert
-does. Unwritten memory is filled with NaN so that a row stored without being
-written shows.
+The cache has one 1,024-slot main bucket and 3,072 overflow slots. A batch
+larger than their combined capacity must raise before forward. The reserve
+path undoes the storage inserts and releases cache reservations. The separate path keeps the storage
+rows it initialized and skips write-back for a refused entry.
 """
 
 import pytest
@@ -96,7 +86,9 @@ def prefetch(model, keys):
     return model._prefetch_states[-1]
 
 
-def test_refused_keys_stop_the_prefetch_and_keep_the_storage():
+@pytest.mark.parametrize("impl", ["separate", "reserve"])
+def test_refused_keys_stop_the_prefetch_and_keep_the_storage(monkeypatch, impl):
+    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", impl)
     model = make_model()
     # More new keys than the cache's 4096 slots (bucket + overflow), all distinct.
     keys = torch.arange(1, 6001, dtype=torch.int64, device="cuda")
@@ -108,11 +100,16 @@ def test_refused_keys_stop_the_prefetch_and_keep_the_storage():
     counter = model._cache._state.key_index_map._ref_counter
     assert torch.count_nonzero(counter).item() == 0
 
-    # Every key went into the storage (it has room for all of them) with its
-    # initial value, and kept it: the prefetch raised before it wrote back.
     table_ids = torch.zeros_like(keys)
     found = model._storage.find(keys, table_ids, copy_mode=CopyMode.EMBEDDING)
     founds, values = found[5], found[7].values
+    if impl == "reserve":
+        # A refused cache placement undoes this batch's newly installed storage keys.
+        assert not founds.any()
+        retry = prefetch(model, keys[:128])
+        assert (retry.slot_indices >= 0).all()
+        return
+    # The separate path already installed the initialized storage rows.
     assert bool(founds.all())
     expected = (keys % 100000).float()[:, None].expand(-1, DIM)
     torch.testing.assert_close(values, expected, rtol=0, atol=0)
@@ -159,3 +156,136 @@ def test_the_insert_counts_the_keys_it_refuses():
         more, torch.zeros_like(more), score
     )
     assert len(result) == 6
+
+
+def test_reservation_failure_preserves_an_older_batch_pin(monkeypatch):
+    from dynamicemb.lookup import inclusive_placement as placement
+
+    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
+    model = make_model()
+    resident = torch.arange(1, 65, device="cuda")
+    first = prefetch(model, resident)
+    cache_map = model._cache._state.key_index_map
+    before = cache_map._ref_counter.clone()
+    previous_keys = cache_map.keys_.clone()
+    assert before.sum() == resident.numel()
+    new_keys = torch.arange(2001, 2065, device="cuda")
+    mixed = torch.cat((resident.flip(0), new_keys))
+
+    def fail(*args):
+        raise ValueError("initializer failed")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(placement, "_initialize_rows", fail)
+        with pytest.raises(ValueError, match="initializer failed"):
+            prefetch(model, mixed)
+    torch.testing.assert_close(cache_map.keys_, previous_keys)
+    torch.testing.assert_close(cache_map._ref_counter, before)
+    assert not model._storage.find(
+        new_keys, torch.zeros_like(new_keys), copy_mode=CopyMode.EMBEDDING
+    )[5].any()
+    successful = prefetch(model, mixed)
+    assert (successful.slot_indices >= 0).all()
+    assert cache_map._ref_counter.sum() == first.slot_indices.numel() + mixed.numel()
+
+
+def test_failed_exchange_restores_dirty_cache_victims(monkeypatch):
+    from dynamicemb.lookup import inclusive_placement as placement
+
+    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
+    model = make_model()
+    keys = torch.arange(1, CACHE_ROWS + 1, device="cuda")
+    tids = torch.zeros_like(keys)
+    offsets = torch.arange(len(keys) + 1, device="cuda")
+    model(keys, offsets).sum().backward()
+    cache = model._cache
+    _, hits, slots = cache.lookup(keys, tids)
+    assert hits.all()
+    buffers = cache._state.buffers
+    previous = buffers.load_to_padded(slots, tids, CopyMode.VALUE)
+    incoming = keys + CACHE_ROWS
+    # The values brought in by exchange are distinct from the dirty victims.
+    model._storage.insert(incoming, tids, torch.zeros_like(previous))
+    exchange = placement._exchange_with_storage
+
+    def fail_after_copy(*args, **kwargs):
+        exchange(*args, **kwargs)
+        raise ValueError("after exchange")
+
+    monkeypatch.setattr(placement, "_exchange_with_storage", fail_after_copy)
+    with pytest.raises(ValueError, match="after exchange"):
+        prefetch(model, incoming)
+    _, hits, restored_slots = cache.lookup(keys, tids)
+    assert hits.all()
+    torch.testing.assert_close(restored_slots, slots)
+    torch.testing.assert_close(buffers.load_to_padded(slots, tids, CopyMode.VALUE), previous)
+    assert not cache._state.key_index_map._ref_counter.any()
+
+
+def test_storage_insertion_is_visible_before_cache_lookup(monkeypatch):
+    from dynamicemb.lookup import inclusive_placement as placement
+    from dynamicemb.scored_hashtable import ScoreArg
+    from dynamicemb_extensions import ScorePolicy
+
+    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
+    model = make_model()
+    table = model._storage._state.key_index_map
+    cache_op = placement.cache_lookup_and_insert_and_evict
+    checked = []
+
+    def check_storage(
+        layout, sizes, overflow_sizes, keys, tids, stored, admitted, sorted_lookup
+    ):
+        assert not stored.any() and admitted.all()
+        score = ScoreArg(name=table.score_names_[0], policy=ScorePolicy.CONST)
+        _, present, rows = table.lookup(keys, tids, score)
+        assert present.all() and (rows >= 0).all()
+        checked.append(len(keys))
+        return cache_op(
+            layout, sizes, overflow_sizes, keys, tids, stored, admitted, sorted_lookup
+        )
+
+    def unexpected_eviction(*args):
+        pytest.fail("A batch placed into vacant storage slots requested eviction")
+
+    monkeypatch.setattr(placement, "cache_lookup_and_insert_and_evict", check_storage)
+    monkeypatch.setattr(placement, "evict_storage_misses", unexpected_eviction)
+    prefetch(model, torch.arange(128, device="cuda"))
+    assert checked == [128]
+
+
+def test_failed_backing_value_allocation_restores_storage_victims(monkeypatch):
+    from dynamicemb.lookup import inclusive_placement as placement
+
+    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
+    model = make_model()
+    backing = model._storage._state
+    table = backing.key_index_map
+    residents = torch.arange(2 * STORAGE_CAPACITY, device="cuda")
+    for batch in residents.split(2048):
+        model._storage.insert(
+            batch,
+            torch.zeros_like(batch),
+            batch.float()[:, None].expand(-1, DIM).contiguous(),
+        )
+    previous = table.table_storage_.clone()
+    row_counts = table.row_counters_.clone()
+    observed = []
+    evict = placement.evict_storage_misses
+
+    def record_evictions(*args):
+        result = evict(*args)
+        observed.append(len(args[-2]))
+        return result
+
+    def fail_before_write(*args):
+        raise MemoryError("injected backing value allocation failure")
+
+    monkeypatch.setattr(placement, "evict_storage_misses", record_evictions)
+    monkeypatch.setattr(backing.buffers, "store_from_padded", fail_before_write)
+    with pytest.raises(MemoryError, match="backing value allocation"):
+        prefetch(model, torch.arange(128, device="cuda") + len(residents))
+    assert observed and observed[0] > 0
+    torch.testing.assert_close(table.table_storage_, previous)
+    torch.testing.assert_close(table.row_counters_, row_counts)
+    assert not model._cache._state.key_index_map._ref_counter.any()

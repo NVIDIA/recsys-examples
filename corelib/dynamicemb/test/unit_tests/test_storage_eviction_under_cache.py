@@ -316,3 +316,48 @@ def test_fused_frequency_admission_in_a_full_counter_bucket(monkeypatch, inclusi
     removed = torch.tensor([1, 1000], dtype=torch.int64, device="cuda")
     assert not counter.lookup(removed, torch.zeros_like(removed), score)[1].any()
     assert counter.bucket_sizes.tolist() == [127]
+
+
+@pytest.mark.parametrize("impl", ["reserve", "separate"])
+def test_placement_obeys_probability_decisions_for_mixed_hits(monkeypatch, impl):
+    from dynamicemb.embedding_admission import MultiTableProbabilisticAdmitter
+
+    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", impl)
+    model = _make_backfill_model(ProbabilisticAdmissionStrategy(0.33))
+    model.set_record_cache_metrics(True)
+    keys = torch.arange(256, device="cuda")
+    tids = torch.zeros_like(keys)
+    frequency = keys % 4 + 1
+    resident = torch.zeros_like(keys, dtype=torch.bool)
+    decisions = torch.zeros_like(resident)
+    draw = MultiTableProbabilisticAdmitter.admit
+
+    def record_draw(admitter, unique, table_ids, increments):
+        mask = draw(admitter, unique, table_ids, increments)
+        # Unique extraction can assign the same random draw to different keys
+        # across executions. Compare each key against its own actual decision.
+        decisions[unique.long()] = mask
+        return mask
+
+    monkeypatch.setattr(MultiTableProbabilisticAdmitter, "admit", record_draw)
+    with torch.random.fork_rng(devices=[keys.device.index]):
+        for seed, query in [(17, keys[:128]), (31, keys)]:
+            torch.manual_seed(seed)
+            n = query.numel()
+            offsets = torch.arange(n + 1, device=query.device)
+            model.prefetch(query, offsets, frequency_counters=frequency[:n])
+            state = model._prefetch_states[-1]
+            rejected = state.non_admitted_positions
+            assert rejected is not None and 0 < rejected.numel() < n
+            expected = resident[:n] | decisions[:n]
+            found = _find_keys(
+                model._storage._state, query, tids[:n], const_lookup=True
+            )[5]
+            torch.testing.assert_close(found, expected)
+            torch.testing.assert_close(
+                state.unique_keys[rejected].sort().values, query[~expected]
+            )
+            assert (state.slot_indices[rejected] == -1).all()
+            assert model._cache.cache_metrics[1].item() == resident[:n].sum().item()
+            resident[:n] = expected
+            model(query, offsets, frequency_counters=frequency[:n]).sum().backward()

@@ -248,6 +248,11 @@ def prefetch_inclusive_cache_path(
     batch. ``backfill_pos`` refers to its cache hits, and ``miss_pos`` maps a
     cache miss number back to its position in that batch.
 
+    Built-in admission on gated single-score storage installs keys in vacant slots
+    during storage lookup. Full buckets recycle rows after exchange.
+    DEMB_INCLUSIVE_LOOKUP_IMPL=reserve also enables this path without admission.
+    The independent ops can be selected with separate.
+
     Returns (slot_indices, non_admitted_positions).
     """
     with torch.cuda.nvtx.range("_prefetch_inclusive_cache_path"):
@@ -257,6 +262,30 @@ def prefetch_inclusive_cache_path(
         if unique_keys.numel() == 0:
             empty = torch.empty(0, dtype=torch.int64, device=device)
             return empty, None
+
+        impl = os.environ.get("DEMB_INCLUSIVE_LOOKUP_IMPL")
+        use_placement = impl == "reserve" or (
+            impl is None
+            and admitter is not None
+            and not os.environ.get("DYNAMICEMB_CACHE_EVICT_IMPL")
+        )
+        if (
+            exclusive_unique
+            and use_placement
+            and os.environ.get("DYNAMICEMB_CACHE_LOOKUP_LOCKED") != "1"
+            and "DEMB_DETERMINISM_MODE" not in os.environ
+        ):
+            from dynamicemb.lookup.inclusive_placement import (
+                prefetch_with_placement,
+                supports_placement,
+            )
+
+            if supports_placement(cache, storage, admitter):
+                return prefetch_with_placement(
+                    cache, storage, unique_keys, unique_table_ids, padded_view,
+                    emb_dtype, initializer, accumulated_frequency, admitter,
+                    key_scores, sequence,
+                )
 
         # 1. Storage is the only place scores live: a key-only lookup of *every*
         # key -- hits included, and even when nothing missed -- updates its score
