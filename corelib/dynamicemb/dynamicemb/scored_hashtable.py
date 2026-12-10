@@ -499,8 +499,8 @@ class LinearBucketTable(ScoredHashTable):
         self._occupied: Optional[int] = None
         self._full_checked = False
         # A mutation during a pending count requests another sample. Lookups
-        # use the last completed choice while either copy is in flight.
-        self._storage_four_lanes = False
+        # use the last completed count while a copy is in flight.
+        self._sampled_storage_count = 0
         self._storage_load_dirty = True
         self._pending_storage_load = None
 
@@ -1135,20 +1135,23 @@ class LinearBucketTable(ScoredHashTable):
             ),
         )
 
-    def _prefer_four_lane_lookup(self) -> bool:
-        """Use the latest completed count for the whole storage, without waiting."""
+    def _prefer_four_lane_lookup(self, min_load: float = 0.95) -> bool:
+        """Compare the latest completed storage count with the caller's cutoff."""
+        if self._storage_load_dirty or self._pending_storage_load is not None:
+            if not torch.cuda.is_current_stream_capturing():
+                self._refresh_storage_count()
+        return (
+            self.capacity_ > 0
+            and self._sampled_storage_count >= min_load * self.capacity_
+        )
+
+    def _refresh_storage_count(self) -> None:
         pending = self._pending_storage_load
-        if pending is None and not self._storage_load_dirty:
-            return self._storage_four_lanes
-        if torch.cuda.is_current_stream_capturing():
-            return self._storage_four_lanes
         if pending is not None:
             ready, host_count = pending
             if not ready.query():
-                return self._storage_four_lanes
-            # Only read pinned CPU memory after the copy's event has completed.
-            threshold = self.capacity_ - self.capacity_ // 20  # ceil(95% of capacity)
-            self._storage_four_lanes = self.capacity_ > 0 and host_count.item() >= threshold
+                return
+            self._sampled_storage_count = host_count.item()
             self._pending_storage_load = None
         if self._storage_load_dirty:
             self._storage_load_dirty = False
@@ -1156,7 +1159,6 @@ class LinearBucketTable(ScoredHashTable):
             host_count.copy_(self.bucket_sizes.sum(dtype=torch.int64), non_blocking=True)
             ready = torch.cuda.current_stream(self.device).record_event()
             self._pending_storage_load = ready, host_count
-        return self._storage_four_lanes
 
     # A lookup or an insert that sorts the batch by bucket and gives a warp the
     # keys of a bucket (src/table_operation/bucket_sorted_lookup.cuh,
