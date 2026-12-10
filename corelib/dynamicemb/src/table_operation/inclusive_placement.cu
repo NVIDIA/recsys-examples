@@ -496,9 +496,9 @@ auto storage_lookup_admit_insert(
     const Tensor &work_counts, const OptionalTensor &retry_offsets) {
   const auto *k = key_vector(keys);
   c10::cuda::CUDAGuard guard(keys.device());
-  const auto n = keys.numel(), tables = std::get<1>(layout).numel() - 1;
+  const auto n = keys.numel(), num_tables = std::get<1>(layout).numel() - 1;
   const auto dev = keys.device();
-  auto map = make_view(layout, dev, tables);
+  auto map = make_view(layout, dev, num_tables);
   TORCH_CHECK(map.table.num_scores_ == 1 && policy != ScorePolicyType::LruLfu,
               "expected single-score storage");
   TORCH_CHECK(!four_lanes || map.table.bucket_capacity_ == 128,
@@ -533,9 +533,9 @@ auto storage_lookup_admit_insert(
   InsertBatch insert{
       sizes,
       rows.data_ptr<int64_t>(),
-      vector_on(row_counts, dev, at::kLong, tables, "row counters")
+      vector_on(row_counts, dev, at::kLong, num_tables, "row counters")
           .data_ptr<int64_t>(),
-      vector_on(row_limits, dev, at::kLong, tables, "row limits")
+      vector_on(row_limits, dev, at::kLong, num_tables, "row limits")
           .data_ptr<int64_t>(),
       insert_policy,
       score_vector(insert_scores, keys, insert_policy),
@@ -553,7 +553,7 @@ auto storage_lookup_admit_insert(
   OptionalTensor total;
   if (frequency) {
     const auto &[cl, sizes, threshold] = *frequency;
-    c.map = make_view(cl, dev, tables);
+    c.map = make_view(cl, dev, num_tables);
     TORCH_CHECK(c.map.table.num_scores_ == 1, "invalid counter score layout");
     c.sizes = vector_on(sizes, dev, at::kInt, c.map.table.num_buckets_,
                         "counter sizes")
@@ -601,8 +601,8 @@ void undo_storage_inserts(const TableLayout &layout, const Tensor &sizes,
                           const Tensor &tids, const Tensor &journal) {
   c10::cuda::CUDAGuard guard(journal.device());
   auto dev = journal.device();
-  const auto n = journal.numel(), tables = std::get<1>(layout).numel() - 1;
-  auto map = make_view(layout, dev, tables);
+  const auto n = journal.numel(), num_tables = std::get<1>(layout).numel() - 1;
+  auto map = make_view(layout, dev, num_tables);
   if (n) {
     undo_new_keys<<<(n + kBlock - 1) / kBlock, kBlock, 0,
                     at::cuda::getCurrentCUDAStream()>>>(
@@ -611,7 +611,7 @@ void undo_storage_inserts(const TableLayout &layout, const Tensor &sizes,
             .data_ptr<int>(),
         vector_on(rows, dev, at::kLong, table_capacity(map.table), "rows")
             .data_ptr<int64_t>(),
-        vector_on(row_counts, dev, at::kLong, tables, "row counters")
+        vector_on(row_counts, dev, at::kLong, num_tables, "row counters")
             .data_ptr<int64_t>(),
         vector_on(tids, dev, at::kLong, n, "table IDs").data_ptr<int64_t>(),
         vector_on(journal, dev, at::kLong, n, "insert journal")
@@ -984,21 +984,21 @@ struct CacheArgs {
 CacheArgs cache_args(const CacheLayout &layout, const Tensor &sizes,
                      const Tensor &ov_sizes, const c10::Device &dev) {
   const auto &[main, overflow, width, offsets, pins] = layout;
-  auto tables = std::get<1>(main).numel() - 1;
-  auto map = make_view(main, dev, tables);
+  auto num_tables = std::get<1>(main).numel() - 1;
+  auto map = make_view(main, dev, num_tables);
   TORCH_CHECK(map.table.num_scores_ == 1, "cache must use timestamps");
   auto ov = make_table(overflow, width, 1, dev);
-  TORCH_CHECK(ov.num_buckets_ == tables,
+  TORCH_CHECK(ov.num_buckets_ == num_tables,
               "expected one overflow bucket per table");
   return {{map, ov,
-           vector_on(offsets, dev, at::kLong, tables, "overflow offsets")
+           vector_on(offsets, dev, at::kLong, num_tables, "overflow offsets")
                .data_ptr<int64_t>(),
            vector_on(pins, dev, at::kInt,
                      table_capacity(map.table) + table_capacity(ov), "pins")
                .data_ptr<int>()},
           vector_on(sizes, dev, at::kInt, map.table.num_buckets_, "sizes")
               .data_ptr<int>(),
-          vector_on(ov_sizes, dev, at::kInt, tables, "overflow sizes")
+          vector_on(ov_sizes, dev, at::kInt, num_tables, "overflow sizes")
               .data_ptr<int>()};
 }
 

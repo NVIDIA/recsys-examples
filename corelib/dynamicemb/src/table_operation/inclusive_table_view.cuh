@@ -78,11 +78,11 @@ inline int64_t table_capacity(const Table &table) {
 }
 
 inline TableView make_view(const TableLayout &layout, const c10::Device &device,
-                           int64_t tables) {
+                           int64_t num_tables) {
   const auto &[bytes, offsets, width, scores, global] = layout;
-  vector_on(offsets, device, at::kLong, tables + 1, "bucket offsets");
+  vector_on(offsets, device, at::kLong, num_tables + 1, "bucket offsets");
   if (global)
-    vector_on(*global, device, at::kLong, tables, "global capacities");
+    vector_on(*global, device, at::kLong, num_tables, "global capacities");
   return {make_table(bytes, width, scores, device,
                      global_capacities_ptr(global, offsets)),
           offsets.data_ptr<int64_t>()};
