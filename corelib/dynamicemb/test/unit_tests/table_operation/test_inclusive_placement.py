@@ -9,8 +9,6 @@ from dynamicemb_extensions import (
     ScorePolicy,
     new_placement_counts,
     storage_lookup_admit_insert,
-    undo_storage_inserts,
-    undo_storage_evictions,
 )
 
 
@@ -37,7 +35,8 @@ def lookup_insert(
     mask=None,
     insert_policy=ScorePolicy.CONST,
     insert_scores=None,
-    counts=None
+    counts=None,
+    retain_keys=False,
 ):
     return storage_lookup_admit_insert(
         keys,
@@ -57,18 +56,73 @@ def lookup_insert(
         insert_scores,
         False,
         new_placement_counts(ids) if counts is None else counts,
+        retain_keys=retain_keys,
     )
 
 
-def undo(table, ids, journal):
-    undo_storage_inserts(
-        _table_layout(table),
-        table.bucket_sizes,
-        table.rows_,
-        table.row_counters_,
-        ids,
-        journal,
+@pytest.mark.parametrize("width,four_lanes", [(64, False), (128, False), (128, True)])
+def test_protected_bucket_scores_and_unplaced_miss(width, four_lanes):
+    table = make_table(torch.int64, bucket_capacity=width)
+    candidates = torch.arange(2048)
+    buckets = murmur3_fmix64(candidates.numpy()) % 128 // width
+    # Exercise the last bucket, including bucket zero for the 128-slot layout.
+    bucket = 128 // width - 1
+    colliding = candidates[torch.from_numpy(buckets == bucket)][: width + 2].cuda()
+    existing = colliding[:width]
+    ids = torch.zeros_like(colliding)
+    original = torch.arange(width, device=ids.device)
+    original[-1] = -1  # A real UINT64_MAX score is already ineligible.
+    table.insert(existing, ids[:width], ScoreArg(name="count", value=original))
+    mask = torch.ones_like(ids, dtype=torch.bool)
+    mask[-1] = False
+    delta = torch.ones_like(ids)
+    delta[width - 1] = 0
+    result = lookup_insert(
+        table, colliding, ids, four_lanes, policy=ScorePolicy.ACCUMULATE,
+        scores=delta, mask=mask, insert_policy=ScorePolicy.ASSIGN,
+        insert_scores=delta,
     )
+    hits, _, _, _, status, writes, pending, victim_keys, slots, saved = result
+    assert status.tolist() == [1] * width + [4, 0]
+    assert slots[-2:].tolist() == [-(bucket + 1), -1]
+    assert writes[-2:].tolist() == [-1, -1]
+    assert pending[0].item() == width and victim_keys is None
+    assert saved[-2:].tolist() == [1, 0]
+    assert hits[:width].all() and slots[:width].unique().numel() == width
+    torch.testing.assert_close(table.keys_.view(torch.long).flatten()[slots[:width]], existing)
+    expected = original + delta[:width]
+    torch.testing.assert_close(saved[:width].long(), expected)
+    scores, found, _ = table.lookup(existing, ids[:width], ScoreArg(name="count", policy=ScorePolicy.CONST))
+    assert found.all()
+    torch.testing.assert_close(scores.long(), expected)
+
+
+@pytest.mark.parametrize("four_lanes", [False, True])
+def test_concurrent_warps_take_lowest_unprotected_scores(four_lanes):
+    table = make_table(torch.int64)
+    residents = torch.arange(128, device="cuda")
+    ids = torch.zeros_like(residents)
+    scores = residents.clone()
+    scores[1] = -1  # Unqueried resident with a genuine UINT64_MAX score.
+    table.insert(residents, ids, ScoreArg(name="count", value=scores))
+    before = table.keys_.clone()
+    keys = torch.cat((residents[:1], residents[:80] + 128))
+    counts = new_placement_counts(ids)
+    result = lookup_insert(
+        table, keys, ids[:len(keys)], four_lanes, counts=counts,
+        retain_keys=True,
+    )
+    _, _, _, _, status, writes, positions, victim_keys, slots, _ = result
+    assert status.tolist() == [1] + [4] * 80
+    assert slots.unique().numel() == 81 and (slots >= 0).all()
+    assert (writes[1:] >= 0).all()
+    torch.testing.assert_close(before.view(torch.long).flatten()[slots[positions[:80]]], victim_keys[:80].long())
+    torch.testing.assert_close(victim_keys[:80].long().sort().values, residents[2:82])
+    remaining_scores, found, _ = table.lookup(
+        residents, ids, ScoreArg(name="count", policy=ScorePolicy.CONST)
+    )
+    torch.testing.assert_close(found, (residents < 2) | (residents >= 82))
+    torch.testing.assert_close(remaining_scores.long()[found], scores[found])
 
 
 @pytest.mark.parametrize("four_lanes", [False, True])
@@ -83,13 +137,12 @@ def test_colliding_storage_misses_wrap_to_first_segment(four_lanes):
     table.insert(residents, ids[:12], ScoreArg(name="count", value=ids[:12]))
     table.erase(residents[:4], ids[:4])
 
-    _, _, _, _, journal, writes, pending, _ = lookup_insert(
+    _, _, _, _, status, writes, pending, _, slots, _ = lookup_insert(
         table, incoming, ids, four_lanes
     )
-    placed = journal >= 0
+    placed = (status == 2) | (status == 3)
     assert placed.sum().item() == 120
-    assert ((journal[placed] & 2) != 0).sum().item() == 4
-    full = (journal == -2).nonzero().flatten()
+    full = (status == 4).nonzero().flatten()
     assert full.numel() == incoming.numel() - 120
     torch.testing.assert_close(pending[: full.numel()].sort().values, full)
     _, found, rows = table.lookup(
@@ -101,6 +154,11 @@ def test_colliding_storage_misses_wrap_to_first_segment(four_lanes):
     assert found[placed].all() and int(found.sum()) == 128
     torch.testing.assert_close(rows[found], writes[found])
     assert writes[placed].unique().numel() == 120
+    assert int((status == 2).sum()) == 116
+    assert int((status == 3).sum()) == 4
+    assert (status[full] == 4).all()
+    assert slots[found].unique().numel() == 128
+    assert (slots[~found] == -1).all()
 
 
 @pytest.mark.parametrize("four_lanes", [False, True])
@@ -114,17 +172,14 @@ def test_storage_publication_preserves_neighbor_digests(four_lanes):
     residents = initial[initial % 4 != 0]
     keys = torch.stack((residents, residents + 8192), dim=1).flatten()
     ids = torch.zeros_like(keys)
-    before = table.digests_.clone()
 
-    stored, _, _, _, journal, _, _, _ = lookup_insert(table, keys, ids, four_lanes)
+    stored, _, _, _, status, *_ = lookup_insert(table, keys, ids, four_lanes)
     torch.testing.assert_close(stored, keys < 8192)
-    assert torch.all(journal[1::2] >= 0)
+    assert torch.all((status[1::2] == 2) | (status[1::2] == 3))
     # Check every physical byte, including unchanged residents and sentinels.
     physical_keys = table.keys_.view(torch.int64).cpu().numpy()
     expected = (murmur3_fmix64(physical_keys) >> 32).astype("uint8")
     torch.testing.assert_close(table.digests_.cpu(), torch.from_numpy(expected))
-    undo(table, ids, journal)
-    torch.testing.assert_close(table.digests_, before)
 
 
 @pytest.mark.parametrize("dtype", [torch.int64, torch.uint64])
@@ -138,25 +193,21 @@ def test_reclaimed_reservations_and_full_bucket(dtype, four_lanes):
     table.erase(keys[:3], tids[:3])
     incoming = torch.arange(200, 220, device="cuda").to(dtype)
     ids = tids[: len(incoming)]
-    layout = _table_layout(table)
 
     scores = torch.full_like(ids, 10)
 
     counts = new_placement_counts(ids)
-    previous = table.keys_.clone()
     rows_before = table.row_counters_.clone()
-    hits, rows, admitted, _, journal, writes, _, replacements = lookup_insert(
+    hits, rows, admitted, _, status, writes, inputs, victims, slots, _ = lookup_insert(
         table, incoming, ids, four_lanes, insert_policy=ScorePolicy.ASSIGN,
-        insert_scores=scores, counts=counts,
+        insert_scores=scores, counts=counts, retain_keys=True,
     )
     assert not hits.any() and (rows == -1).all() and admitted.all()
-    claimed = journal[journal >= 0]
-    assert len(claimed.unique()) == 3 and (claimed & 2).all()
-    n_full = int((journal == -2).sum())
+    assert slots[status == 3].unique().numel() == 3
+    n_full = int((status == 4).sum())
     assert n_full == len(incoming) - 3
     torch.testing.assert_close(table.row_counters_, rows_before)
-    flat, victims, _ = replacements
-    assert (flat[:n_full] >= 0).all()
+    assert (slots[inputs[:n_full]] >= 0).all()
     assert writes.unique().numel() == len(incoming)
     assert table.bucket_sizes.item() == 128
     assert set(victims[:n_full].tolist()).issubset(set(range(3, 128)))
@@ -169,10 +220,6 @@ def test_reclaimed_reservations_and_full_bucket(dtype, four_lanes):
     assert found.all()
     torch.testing.assert_close(result.long(), scores)
     torch.testing.assert_close(table._rows_of(actual, ids, False), writes)
-
-    undo_storage_evictions(layout, replacements, counts)
-    undo(table, ids, journal)
-    torch.testing.assert_close(table.keys_, previous)
 
 
 @pytest.mark.parametrize("four_lanes", [False, True])
@@ -190,7 +237,7 @@ def test_frequency_counter_pending_insert_and_resident_bypass(
     const = ScoreArg(name="count", policy=ScorePolicy.CONST)
     for delta in (1, 2):
         values = torch.full_like(keys, delta)
-        stored, _, admitted, totals, journal, _, _, _ = lookup_insert(
+        stored, _, admitted, totals, *_ = lookup_insert(
             table,
             keys,
             ids,
@@ -205,7 +252,6 @@ def test_frequency_counter_pending_insert_and_resident_bypass(
         assert (totals[~stored] == (1 if delta == 1 else 3)).all()
         _, pending, _ = counters.lookup(keys, ids, const)
         torch.testing.assert_close(pending, (keys >= 10) & (delta == 1))
-        undo(table, ids, journal)
     actual, _, _ = table.lookup(keys[:10], ids[:10], const)
     assert (actual == 4).all()
 
@@ -290,12 +336,11 @@ def test_reservation_prefers_reclaimed_before_first_empty(four_lanes):
         return_slots=True,
     )
     table.erase(keys[2:3], ids[:1])
-    hits, _, admitted, _, journal, _, _, _ = lookup_insert(
+    hits, _, admitted, _, status, _, _, _, slots, _ = lookup_insert(
         table, keys[-1:], ids[:1], four_lanes
     )
     assert not hits.item() and admitted.item()
-    assert journal.item() // 4 == previous.item() and journal.item() & 2
-    undo(table, ids[:1], journal)
+    assert slots.item() == previous.item() and status.item() == 3
 
 
 @pytest.mark.parametrize("four_lanes", [False, True])
@@ -310,7 +355,7 @@ def test_pending_counter_insert_reuses_slot_freed_by_admission(four_lanes):
     # this batch. The third passes on first sight and needs no counter slot.
     keys = resident.new_tensor([999, 0, 777])
     delta = resident.new_tensor([1, 1, 3])
-    _, _, admitted, totals, journal, _, _, _ = lookup_insert(
+    _, _, admitted, totals, *_ = lookup_insert(
         table,
         keys,
         ids[:3],
@@ -320,7 +365,6 @@ def test_pending_counter_insert_reuses_slot_freed_by_admission(four_lanes):
     )
     assert admitted.tolist() == [False, True, True]
     assert totals.tolist() == [1, 3, 3]
-    undo(table, ids[:3], journal)
     const = ScoreArg(name="count", policy=ScorePolicy.CONST)
     counts, found, _ = counter.lookup(keys, ids[:3], const)
     assert found.tolist() == [True, False, False]
@@ -335,7 +379,7 @@ def test_storage_probability_reserves_only_accepted_misses(four_lanes):
     ids = torch.zeros_like(keys)
     table.insert(keys[:16], ids[:16], ScoreArg(name="count", value=keys[:16]))
     decisions = keys.remainder(2) == 0
-    hits, _, accepted, totals, journal, _, _, _ = lookup_insert(
+    hits, _, accepted, totals, status, *_ = lookup_insert(
         table,
         keys,
         ids,
@@ -344,9 +388,8 @@ def test_storage_probability_reserves_only_accepted_misses(four_lanes):
     )
     torch.testing.assert_close(hits, keys < 16)
     torch.testing.assert_close(accepted, decisions & ~hits)
-    torch.testing.assert_close(journal >= 0, accepted)
+    torch.testing.assert_close(status == 2, accepted)
     assert totals is None
-    undo(table, ids, journal)
 
 
 def test_placement_uses_its_own_cutoff_on_the_same_completed_count():
@@ -383,16 +426,15 @@ def test_eviction_count_and_launch_for_full_mixed_and_reserved_batches(
     )
     keys = torch.arange(200, 216, device="cuda")
     tids = torch.zeros_like(keys)
-    layout = _table_layout(table)
     counts = new_placement_counts(tids)
     previous_counts = table.row_counters_.clone()
-    previous_rows = table.rows_.clone()
-    stored, _, admitted, _, journal, writes, _, replacements = lookup_insert(
+    stored, _, admitted, _, _, writes, inputs, victims, slots, _ = lookup_insert(
         table,
         keys,
         tids,
         four_lanes,
         counts=counts,
+        retain_keys=True,
     )
     work, refused, n_full = compact_placement(
         torch.zeros_like(stored),
@@ -407,8 +449,7 @@ def test_eviction_count_and_launch_for_full_mixed_and_reserved_batches(
     assert refused == 0 and n_full == len(keys) - vacancies
     assert work[1].numel() == len(keys)
     if n_full:
-        replaced, victims, _ = replacements
-        assert (replaced[:n_full] >= 0).all()
+        assert (slots[inputs[:n_full]] >= 0).all()
         assert torch.isin(victims[:n_full].long(), residents).all()
     assert writes.unique().numel() == len(keys) and (writes >= 0).all()
     _, found, actual_rows = table.lookup(
@@ -416,18 +457,8 @@ def test_eviction_count_and_launch_for_full_mixed_and_reserved_batches(
     )
     assert found.all()
     torch.testing.assert_close(actual_rows, writes)
-    if n_full:
-        undo_storage_evictions(layout, replacements, counts)
-    undo(table, tids, journal)
-    torch.testing.assert_close(table.rows_, previous_rows)
-    torch.testing.assert_close(table.row_counters_, previous_counts)
-    assert not table.lookup(
-        keys, tids, ScoreArg(name="count", policy=ScorePolicy.CONST)
-    )[1].any()
-    restored_scores, restored, _ = table.lookup(
-        residents,
-        torch.zeros_like(residents),
-        ScoreArg(name="count", policy=ScorePolicy.CONST),
+    kept_scores, kept, _ = table.lookup(
+        residents, torch.zeros_like(residents), ScoreArg(name="count", policy=ScorePolicy.CONST)
     )
-    assert restored.all()
-    torch.testing.assert_close(restored_scores.long(), residents)
+    assert int((~kept).sum()) == n_full
+    torch.testing.assert_close(kept_scores.long()[kept], residents[kept])

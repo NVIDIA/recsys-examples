@@ -162,7 +162,7 @@ def _make_backfill_model(admit_strategy=None, cache_rows=CACHE_ROWS):
     )
 
 
-def test_adam_reads_evicted_hits_old_embedding_and_optimizer_state(monkeypatch):
+def test_adam_preserves_storage_hit_and_its_optimizer_state(monkeypatch):
     monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
     module = _make_backfill_model()
     storage = module._storage
@@ -185,13 +185,14 @@ def test_adam_reads_evicted_hits_old_embedding_and_optimizer_state(monkeypatch):
     module.prefetch(batch, torch.arange(3, device=keys.device),
                     frequency_counters=torch.tensor([1, 1000], device=keys.device))
     _, _, _, _, _, found, _, rows = _find_keys(backing, batch, tids[:2], const_lookup=True)
-    assert found.tolist() == [False, True]
-    torch.testing.assert_close(rows[1:], original_row)
+    assert found.all()
+    torch.testing.assert_close(rows[:1], original_row)
+    assert rows[1].item() != original_row.item()
     _, hits, slots = module._cache.lookup(batch, tids[:2])
     assert hits.all()
     cached = module._cache._state.buffers.load_to_padded(slots, tids[:2], CopyMode.VALUE)
     torch.testing.assert_close(cached[0], values[0], rtol=0, atol=0)
-    replacement = backing.buffers.load_to_padded(original_row, tids[:1], CopyMode.VALUE)
+    replacement = backing.buffers.load_to_padded(rows[1:], tids[:1], CopyMode.VALUE)
     torch.testing.assert_close(replacement, cached[1:], rtol=0, atol=0)
     assert not torch.equal(cached[0, DIM:], cached[1, DIM:])
 
