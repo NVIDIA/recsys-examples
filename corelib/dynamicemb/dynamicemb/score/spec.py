@@ -16,6 +16,7 @@
 """The physical score of a table (``ScoreSpec``) and the score handed to a call (``ScoreArg``)."""
 
 from dataclasses import dataclass
+from typing import Optional
 
 import torch
 from dynamicemb.score.strategy import DynamicEmbScoreStrategy, get_score_part

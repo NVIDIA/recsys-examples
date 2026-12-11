@@ -37,7 +37,9 @@ def write_checkpoint(path, name, keys, values, num_shards, with_capacities=True)
     for shard in range(num_shards):
         mine = owner == shard
         suffix = f"rank_{shard}.world_size_{num_shards}"
-        (path / f"{name}_emb_keys.{suffix}").write_bytes(keys[mine].numpy().tobytes())
+        (path / f"{name}_emb_keys.{suffix}").write_bytes(
+            keys[mine].numpy().tobytes()
+        )
         (path / f"{name}_emb_values.{suffix}").write_bytes(
             values[mine].numpy().tobytes()
         )

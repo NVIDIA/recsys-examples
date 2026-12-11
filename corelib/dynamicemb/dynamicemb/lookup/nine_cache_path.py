@@ -20,7 +20,12 @@ from typing import Optional, Tuple
 import torch
 from dynamicemb.batched_dynamicemb_function import _bool_item, _initialize_rows
 from dynamicemb.initializer import MultiTableInitializer
-from dynamicemb.key_value_table import DynamicEmbCache, Storage, _select, score_source
+from dynamicemb.key_value_table import (
+    DynamicEmbCache,
+    Storage,
+    _select,
+    score_source,
+)
 from dynamicemb.state.mixed_dim_buffers import padded_values
 from dynamicemb.types import CopyMode, MultiTableAdmitter
 from dynamicemb_extensions import EvictStrategy, PaddedBufferView, flagged_compact

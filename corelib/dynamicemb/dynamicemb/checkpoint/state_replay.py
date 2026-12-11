@@ -22,7 +22,9 @@ from typing import TYPE_CHECKING, Optional
 import torch
 from dynamicemb.dynamicemb_config import ReplayContent
 from dynamicemb.score.checkpoint_columns import _fresh_score_block, _replay_score_block
-from dynamicemb.state.value_rows import _row_differs_from_slot
+from dynamicemb.state.value_rows import (
+    _row_differs_from_slot,
+)
 from dynamicemb.types import ReplayStats
 from dynamicemb.utils import encode_table_values
 
