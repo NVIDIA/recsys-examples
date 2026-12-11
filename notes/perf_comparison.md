@@ -1,6 +1,8 @@
 # Training-path performance: ours vs baseline
 
-[Current SGD and Adam measurements, including the storage and cache placement ops](#inclusive-storage-and-cache-placement-versus-baseline-2026-12-10)
+[Latest SGD and Adam measurements for fused storage and cache placement](#latest-fused-placement-versus-baseline-on-eos-38a6696e)
+
+[Storage eviction inside storage lookup/admit/insert, compared with 38a6696e](#storage-eviction-inside-storage-lookupadmitinsert)
 
 "Baseline" is the reference implementation we port ideas from (not cherry-picked). "Ours" is the `refactor-training-path` branch.
 
@@ -806,3 +808,215 @@ Each end-to-end number is from a single isolated run. The first-pass storage tra
 The EOS placement and table suite passed 1,003 tests, including two additional multi-bucket digest stress cases and four wraparound cases. Both permanent neighbor-byte cases passed separately. The final build passed all 33 focused placement, digest and wraparound cases, and Compute Sanitizer synccheck reported zero errors on the four selected neighbor and wraparound cases. Raw timing JSONs, Nsight Systems traces and the line-mapped SASS are in `/lustre/fsw/coreai_devtech_all/jiashuy/codex-finish-fusion-20261210-a/out/`.
 
 A single-bucket check on the final binary started at slot 112 of a 128-slot bucket. After erasing the resident at slot 114, lookup passed the reclaimed slot and found an existing target at slot 3 across the wrap. The next absent key claimed 114. A second absent key claimed empty slot 4. Both 1 and 4 lanes/key produced these results (`reclaim-demo.log`).
+
+## Latest fused placement versus baseline on EOS (38a6696e)
+
+Fresh H100 measurements on EOS `eos0149`, GPU 4, with DynamicEmb built separately from current commit `38a6696e` and baseline `perf/lookup-bandwidth-h100` at `8ad5ef82`. Each process ran alone on the GPU and was pinned to its local CPU set. Both branches ran their own `TestCaching` with ten D128 FP32 tables, host backing, sequence output, cache footprint ratio 0.8 and no admitter. Both used power-law input (alpha 1.05), 1,048,570 input IDs per step and averaged 433,722.73 unique keys. Current explicitly selected `DEMB_INCLUSIVE_LOOKUP_IMPL=reserve` and `DYNAMICEMB_STORAGE_LOOKUP_IMPL=shared32_skip_zero_unlocked`. The trace verified the fused storage kernel ran 100 times in steady state and the standalone storage publication kernel ran zero times.
+
+### End-to-end CUDA event timings
+
+Values are ms/step. The steady columns average two fresh runs per optimizer and branch with the launch order reversed for the second pair. Each run measures 100 steps after warming up on the same 100 batches. First-pass steps 2–100 come from the reporting loop with cache hit-rate recording enabled and exclude first-step initialization. Recording is disabled for steady timings.
+
+| Metric, ms/step | SGD baseline | SGD current | Adam baseline | Adam current |
+|---|---:|---:|---:|---:|
+| Steady forward | 5.322 | 5.549 | 8.356 | 8.405 |
+| Steady backward | 0.644 | 0.674 | 0.960 | 0.988 |
+| Steady train | 5.967 | 6.223 | 9.316 | 9.392 |
+| First-pass train, steps 2–100 | 6.913 | 7.784 | 10.905 | 11.613 |
+| Evaluation after training | 0.899 | 1.835 | 0.998 | 1.956 |
+
+Individual steady train means (first / second run, ms): baseline-sgd 5.980 / 5.953, current-sgd 6.220 / 6.225, baseline-adam 9.308 / 9.324, current-adam 9.377 / 9.407.
+
+### Steady training kernel breakdown
+
+One fresh Nsight Systems trace per branch and optimizer. Each kernel is attributed to its CPU launch using the CUDA correlation ID, including PyTorch autograd worker launches inside the training-step window. These rows are disjoint GPU kernel durations summed per step. The profiler creates a gradient with `ones_like` inside the backward range, while the ordinary timing loop reuses a preallocated gradient. The event timer also includes gaps between kernels.
+
+| Metric, ms/step | SGD baseline | SGD current | Adam baseline | Adam current |
+|---|---:|---:|---:|---:|
+| Segmented unique | 0.054 | 0.054 | 0.055 | 0.054 |
+| Initial storage/cache lookup | 0.369 | 0.304 | 0.370 | 0.304 |
+| Rank cache victims | 0.253 | 0.219 | 0.216 | 0.219 |
+| Place cache misses (main kernel) | 0.597 | 0.041 | 0.394 | 0.041 |
+| Row exchange (main kernel) | 3.610 | 4.123 | 6.554 | 6.813 |
+| Other cache-path work | 0.279 | 0.350 | 0.308 | 0.464 |
+| Other forward | 0.003 | 0.106 | 0.279 | 0.114 |
+| Reduce gradients | 0.358 | 0.390 | 0.358 | 0.390 |
+| Optimizer update | 0.233 | 0.233 | 0.545 | 0.544 |
+| Other backward | 0.188 | 0.188 | 0.191 | 0.190 |
+| All training kernels | 5.945 | 6.007 | 9.270 | 9.132 |
+
+Because baseline SGD overlaps backing-row reads with placement, summing the placement and exchange main kernels gives a closer comparison. This subtotal is already included above.
+
+| Metric, ms/step | SGD baseline | SGD current | Adam baseline | Adam current |
+|---|---:|---:|---:|---:|
+| Placement + exchange main kernels | 4.207 | 4.164 | 6.948 | 6.853 |
+
+Within each profiled training step, we measured the first-to-last kernel span and the time inside that span with no kernel from that step active. Gaps can contain copies, synchronization and host launch delays. Instrumentation can affect them.
+
+| Metric, ms/step | SGD baseline | SGD current | Adam baseline | Adam current |
+|---|---:|---:|---:|---:|
+| First-to-last kernel span | 6.047 | 6.440 | 9.368 | 9.593 |
+| Gaps inside that span | 0.102 | 0.433 | 0.098 | 0.460 |
+
+The initial lookup row counts `lookup_cache_and_backing_rows` on baseline and `storage_lookup_admit_kernel` plus `warp_lookup` on current. Placement counts `place_cache_with_reads` (SGD) and `table_insert_and_evict_kernel` (Adam) on baseline, versus `reserve_cache_misses` on current. Baseline SGD also fetches some backing rows inside placement. The main exchange row counts all `exchange_ordered_rows` launches on baseline and `exchange_flat_rows_kernel` on current. Other cache-path work covers the remaining kernels in each corresponding outer range, including sorting, publication and any separate row installation.
+
+### Storage and cache work during the first pass and replay
+
+The first-pass trace covers the 100 reporting batches, starting with a cold cache after backing-table population. The replay trace covers the 100 standard profiled training batches. Nested range values in this table are lookups into the GPU profile and overlap the additive breakdown above.
+
+| Metric, ms/step | SGD baseline | SGD current | Adam baseline | Adam current |
+|---|---:|---:|---:|---:|
+| First pass cache path, all kernels | 5.522 | 6.122 | 9.215 | 9.631 |
+| First pass main row exchange | 0.000 | 1.209 | 0.000 | 1.845 |
+| Steady replay cache path, all kernels | 5.109 | 5.037 | 7.842 | 7.841 |
+| Steady replay main row exchange | 3.610 | 4.123 | 6.554 | 6.813 |
+
+The first pass uses additional movement kernels. The durations below count only launches inside the corresponding cache path and are already included in its total.
+
+| Metric, ms/step | SGD baseline | SGD current | Adam baseline | Adam current |
+|---|---:|---:|---:|---:|
+| `install_rows` | 3.042 | 0.000 | 5.748 | 0.000 |
+| `install_rows_tiled` | 0.084 | 0.000 | 0.227 | 0.000 |
+| `copy_victims` | 0.616 | 0.000 | 1.428 | 0.000 |
+| `load_from_flat_table_kernel_vec4` | 0.000 | 0.016 | 0.000 | 0.044 |
+| `store_to_flat_table_kernel_vec4` | 0.000 | 3.258 | 0.000 | 5.979 |
+| `initialize_with_index_addressor_kernel` | 0.000 | 0.226 | 0.000 | 0.224 |
+| `evict_storage` | 0.000 | 0.171 | 0.000 | 0.172 |
+
+| Current placement NVTX range, ms/step | SGD first pass | SGD replay | Adam first pass | Adam replay |
+|---|---:|---:|---:|---:|
+| `op:storage_lookup_admit_insert` | 0.371 | 0.162 | 0.372 | 0.161 |
+| `op:cache_lookup_and_insert_and_evict` | 0.622 | 0.464 | 0.621 | 0.465 |
+| `op:compact_placement` | 0.037 | 0.029 | 0.037 | 0.029 |
+| `op:exchange_rows` | 1.243 | 4.169 | 1.880 | 6.859 |
+| `op:evict_storage_misses` | 0.204 | 0.000 | 0.204 | 0.000 |
+| `op:write_storage_values` | 3.188 | 0.000 | 5.772 | 0.000 |
+
+The baseline uses a different split. Its `op:prepare_cache_lookup` and `op:exchange_cache_storage` ranges are shown below. The latter includes cache placement and additional value movement.
+
+| Baseline NVTX range, ms/step | SGD first pass | SGD replay | Adam first pass | Adam replay |
+|---|---:|---:|---:|---:|
+| `op:prepare_cache_lookup` | 0.487 | 0.396 | 0.527 | 0.397 |
+| `op:exchange_cache_storage` | 5.025 | 4.713 | 8.677 | 7.445 |
+
+### Comparison
+
+- **SGD.** Current minus baseline on steady training was +0.256 ms/step (+4.3%), split into +0.227 ms forward and +0.029 ms backward. In the steady GPU trace, the combined cache path changed by -0.071 ms, initial lookup by -0.065 ms and the main row-exchange kernel by +0.513 ms. On the first pass, the full cache path changed by +0.599 ms and timed training (steps 2–100) changed by +0.871 ms.
+- **Adam.** Current minus baseline on steady training was +0.076 ms/step (+0.8%), split into +0.048 ms forward and +0.028 ms backward. In the steady GPU trace, the combined cache path changed by -0.001 ms, initial lookup by -0.066 ms and the main row-exchange kernel by +0.259 ms. On the first pass, the full cache path changed by +0.415 ms and timed training (steps 2–100) changed by +0.708 ms.
+
+Current steady storage lookup/admit/insert, combined cache lookup/insert/evict and compaction each stay within 0.002 ms across optimizers. The cost of moving rows changes most between SGD and Adam. On the first pass, current also writes newly initialized values to storage. The table above gives the duration of that range for each optimizer.
+
+The EOS run directory is `/lustre/fsw/coreai_devtech_all/jiashuy/codex-bench-38a6696e-a/out/`. It contains both source archives, build logs, driver scripts, timing JSONs, Nsight Systems reports and SQLite exports. The analysis script and `measurements.json` include the full per-kernel breakdown for both passes.
+
+## Storage eviction inside storage lookup/admit/insert
+
+EOS `eos0065`, H100 80GB HBM3, GPU 4. Control is commit `38a6696e`. The candidate replaces full-bucket storage victims inside `storage_lookup_admit_insert`. Both use `DEMB_INCLUSIVE_LOOKUP_IMPL=reserve` and `DYNAMICEMB_STORAGE_LOOKUP_IMPL=shared32_skip_zero_unlocked`. Each process ran alone on the GPU, pinned to its local CPUs. TestCaching uses ten D128 FP32 tables, host backing, sequence output, cache footprint ratio 0.8 and no admitter. Both inputs average 433,722.73 unique keys per step out of 1,048,570 IDs.
+
+CUDA event timings in ms/step average two fresh processes in opposite orders. The first-pass reporting loop includes cache metrics and excludes the initialization-heavy first step. Steady state covers 100 training steps replaying the same 100 batches, with metrics disabled.
+
+| Metric (ms/step) | SGD control | SGD fused | Adam control | Adam fused |
+|---|---:|---:|---:|---:|
+| First pass, steps 2–100 | 7.785 | 7.792 | 11.609 | 11.614 |
+| Steady training | 6.230 | 6.246 | 9.323 | 9.348 |
+| Steady forward | 5.556 | 5.573 | 8.335 | 8.360 |
+| Steady backward | 0.674 | 0.673 | 0.988 | 0.988 |
+| Steady training, run a | 6.233 | 6.252 | 9.306 | 9.351 |
+| Steady training, run b | 6.227 | 6.241 | 9.341 | 9.345 |
+
+One separate Nsight Systems capture per optimizer and version spans the first pass and replay. The GPU times below count kernels attributed by the CPU launch correlation ID. The storage subtotal adds both storage index ranges on the control and uses the integrated storage index range on the candidate. Kernel rows are included in that subtotal.
+
+| Metric (ms/step) | SGD control | SGD fused | Adam control | Adam fused |
+|---|---:|---:|---:|---:|
+| First pass storage index subtotal | 0.577 | 0.588 | 0.579 | 0.588 |
+| First pass storage probe | 0.352 | 0.361 | 0.354 | 0.362 |
+| First pass victim selection | 0.172 | 0.185 | 0.172 | 0.185 |
+| First pass publish replacement keys (fused also publishes direct inserts) | 0.007 | 0.021 | 0.007 | 0.021 |
+| First pass entire inclusive cache path | 6.126 | 6.130 | 9.637 | 9.640 |
+| First pass backing value write | 3.193 | 3.183 | 5.773 | 5.772 |
+| Steady replay storage index subtotal | 0.161 | 0.162 | 0.161 | 0.162 |
+| Steady replay storage probe | 0.160 | 0.158 | 0.159 | 0.157 |
+| Steady replay victim selection | 0.000 | 0.002 | 0.000 | 0.002 |
+| Steady replay publish replacement keys (fused also publishes direct inserts) | 0.000 | 0.001 | 0.000 | 0.001 |
+| Steady replay entire inclusive cache path | 5.036 | 5.045 | 7.802 | 7.782 |
+| Steady replay backing value write | 0.000 | 0.000 | 0.000 | 0.000 |
+
+The trace covers every step, including the first. A kernel that checks an empty device queue still contributes its early-exit time to the candidate. Value writes follow exchange on the same stream. The steady replay of this workload triggers no storage evictions in the control.
+
+- SGD fused minus control was +0.007 ms (+0.09%) on the first pass and +0.016 ms (+0.26%) on steady training.
+- Adam fused minus control was +0.004 ms (+0.04%) on the first pass and +0.024 ms (+0.26%) on steady training.
+
+The EOS run directory is `/lustre/fsw/coreai_devtech_all/jiashuy/codex-storage-evict-20261210b/out/`. It contains the source patch, test logs, timing JSONs, Nsight Systems reports, SQLite exports and the derived comparison.
+
+The retained implementation caps victim selection at 256 blocks. The original SGD control launched 656–1,000 blocks (128 threads each) in its first 100 steps. An isolated candidate raising only the fused victim kernel’s cap to 1,024 blocks measured 0.1873 ms/step for first-pass victim selection and 0.0021 ms/step for the empty steady queue, versus 0.1850 and 0.0016 with the 256-block cap. This extra experiment used one SGD Nsight trace.
+
+EOS verification passed 69 focused placement, rollback, dirty-row and retention cases plus a dedicated Adam embedding/optimizer-state case. The broader table, admission and retention selection passed 983 cases. Ten parameterized runs verified the row-counter deltas across direct insertion, reclaimed-row reuse and full-bucket replacement for both one and four lanes per key. These selections overlap.
+
+## Protecting batch hits and using one warp per storage victim
+
+EOS job 6832460 ran on GPU 4 of eos0152 (H100 80 GB HBM3). The control was the staged storage-eviction implementation on top of 38a6696e. The candidate protected storage hits and successful inserts with UINT64_MAX until every full-bucket miss finished victim selection. A CUDA release store published direct inserts in the probe. One warp chose and claimed each victim by score CAS. A final kernel restored the saved scores of all placed inputs.
+
+The TestCaching runs used ten D128 FP32 tables, cache footprint ratio 0.8, host backing and no admitter. Each timing is the mean of two fresh processes on the same GPU, with the order reversed on the second run. The first-pass timing covers reporting steps 2–100. The steady timing covers 100 training steps replaying the same batches.
+
+| Training time (ms/step) | SGD control | SGD candidate | Adam control | Adam candidate |
+|---|---:|---:|---:|---:|
+| First pass | 7.799 | 7.736 | 11.604 | 11.540 |
+| Steady training | 6.246 | 6.319 | 9.427 | 9.479 |
+| Steady forward | 5.570 | 5.645 | 8.440 | 8.491 |
+| Steady backward | 0.675 | 0.675 | 0.988 | 0.989 |
+
+Nsight Systems GPU durations below are means over 100 steps per phase, including the first step. The selection row sums the CUB initialization and flagged-selection sweep. The final-write row covers key publication in the control and score restoration in the candidate.
+
+| Phase and operation (µs/step) | SGD control | SGD candidate | Adam control | Adam candidate |
+|---|---:|---:|---:|---:|
+| First, Storage lookup/admit/insert | 584.5 | 511.9 | 585.2 | 511.7 |
+| First, Probe | 359.3 | 360.5 | 360.2 | 360.1 |
+| First, Flagged selection | 0.0 | 14.9 | 0.0 | 14.9 |
+| First, Victim selection | 183.8 | 83.1 | 183.8 | 83.2 |
+| First, Final write | 21.0 | 33.1 | 20.9 | 33.1 |
+| Steady, Storage lookup/admit/insert | 162.3 | 213.3 | 162.3 | 213.3 |
+| Steady, Probe | 158.2 | 165.7 | 158.2 | 165.7 |
+| Steady, Flagged selection | 0.0 | 13.9 | 0.0 | 13.9 |
+| Steady, Victim selection | 1.6 | 2.2 | 1.6 | 2.2 |
+| Steady, Final write | 1.3 | 30.3 | 1.3 | 30.3 |
+
+All four traces reported the same per-step counts. First-pass batches averaged 88,350 storage misses requiring a victim. All 100 replay batches had zero. Compaction and score restoration still traversed about 434,000 inputs per replay step. The two timing runs per optimizer consistently showed a first-pass gain and a steady-state regression. Both variants used the same number of input batches and full-bucket misses. The new policy also keeps a hit resident if another key in that batch needs its bucket.
+
+Both EOS H100 and SC GH200 passed the 75 focused cases and the 988-case integration selection. The two selections overlap. On GH200 another 200 contention trials verified unique victim slots, minimum-score selection, hit protection and rollback.
+
+EOS artifacts are under `/lustre/fsw/coreai_devtech_all/jiashuy/codex-score-warp-20261211a/out/`.
+
+### Storage placement buffers
+
+For the measured path without an admitter, the candidate allocates ten 64-bit vectors and three byte vectors at the input length. Their payload totals 83 bytes per input (34.33 MiB at the mean batch size), excluding CUB workspace, allocator rounding and small counts. Relative to the staged control it adds status, one slot index, one saved score and one compacted key per input, or 25 bytes (10.34 MiB).
+
+- The saved per-input score and final slot drive score restoration. The byte status distinguishes hits, empty inserts, reclaimed inserts, full buckets and skipped inputs.
+- Selecting only the input position would let each eviction warp gather its key and bucket from the original inputs. The same per-input slot can record a successful replacement and locate it during undo through the compacted positions. This would remove the compacted-key and replacement-slot vectors (6.62 MiB). Gathering the key may change memory access cost.
+- The compaction pass writes the incoming score into the replacement-score vector. The consumer overwrites it with the victim score on success. The incoming copy is redundant. The victim score and old key remain necessary for rollback.
+- The direct-insert journal duplicates the final slot and the original sentinel, while also recording whether this insertion allocated a row. Encoding that extra bit in status and updating rollback would remove another 3.31 MiB.
+- Each lane reads only its own four 64-bit values from the shared bucket snapshot. Four register-held scores per lane could implement the same retry logic, with a possible register-pressure cost. The benchmark measured the shared-memory version.
+
+These savings are derived from the indexed data flow. The benchmark used the buffers listed in its candidate configuration.
+
+## Storage placement without rollback versus the project baseline
+
+EOS H100 80 GB on eos0152, GPU 4, job 6832460. The candidate was the working tree on 08629591 with score protection, warp victim selection and input-position compaction. The reference used the perf/lookup-bandwidth-h100 build from 8ad5ef82. Each version ran TestCaching for SGD and Adam with ten D128 FP32 tables, host backing, cache footprint ratio 0.8, no admitter, 1,048,570 IDs and 433,722.73 unique keys per step on average. Each timing came from one fresh process pinned to the GPU-local CPUs. The first pass covers steps 2–100 with cache metrics enabled. Steady training replays the 100 batches with cache metrics disabled.
+
+| Time (ms/step) | SGD baseline | SGD working tree | Difference | Adam baseline | Adam working tree | Difference |
+|---|---:|---:|---:|---:|---:|---:|
+| First pass | 6.891 | 7.740 | +0.849 (+12.3%) | 10.866 | 11.581 | +0.715 (+6.6%) |
+| Steady training | 5.942 | 6.291 | +0.349 (+5.9%) | 9.292 | 9.540 | +0.248 (+2.7%) |
+| Steady forward | 5.299 | 5.616 | +0.316 (+6.0%) | 8.333 | 8.551 | +0.217 (+2.6%) |
+| Steady backward | 0.643 | 0.676 | +0.033 (+5.1%) | 0.958 | 0.989 | +0.030 (+3.2%) |
+
+A separate SGD Nsight Systems run on the same GPU captured 100 steps in each phase. The table sums GPU kernel durations within the respective prefetch range. The baseline first pass also moves values in install and copy kernels outside its main exchange entry. The initial lookup includes the fused cache/backing lookup on baseline and the storage probe plus cache warp lookup on the working tree. Baseline overlaps some row reads with cache placement. Individual kernel sums consequently describe how work was distributed across the two implementations.
+
+| SGD kernel time (ms/step) | First-pass baseline | First-pass working tree | Steady baseline | Steady working tree |
+|---|---:|---:|---:|---:|
+| Initial lookup | 0.255 | 0.399 | 0.369 | 0.310 |
+| Placement and main row exchange | 0.583 | 1.628 | 4.197 | 4.172 |
+| Main row exchange alone | 0.000 | 1.215 | 3.603 | 4.131 |
+| Entire prefetch path | 5.531 | 6.051 | 5.099 | 5.089 |
+
+Across the entire SGD steady training step, the mean time between consecutive GPU kernels inside the trace window was 0.465 ms in aggregate per step on the working tree and 0.109 ms on baseline. These gaps include launch and scheduling effects. The trace does not isolate a particular host synchronization as their cause.
+
+The timing JSONs, pytest logs and both SGD trace databases are in `/lustre/fsw/coreai_devtech_all/jiashuy/codex-score-warp-20261211a/no-storage-undo/out/`.
