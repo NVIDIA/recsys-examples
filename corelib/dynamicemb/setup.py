@@ -22,6 +22,7 @@ import sys
 from pathlib import Path
 
 import torch
+from packaging.version import Version
 from setuptools import Extension, find_packages, setup
 from torch.utils.cpp_extension import CUDA_HOME, BuildExtension, CUDAExtension
 
@@ -58,7 +59,7 @@ def check_torchrec_version():
         import torchrec
 
         version = re.match(r"^\d+\.\d+\.\d+", torchrec.__version__).group()
-        if version >= compatible_versions:
+        if Version(version) >= Version(compatible_versions):
             print(f"torchrec version {version} is installed.")
             return
         else:
