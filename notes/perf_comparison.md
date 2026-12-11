@@ -1,5 +1,7 @@
 # Training-path performance: ours vs baseline
 
+[Three storage placement outputs and optional victim retention](#three-storage-placement-outputs-and-optional-victim-retention)
+
 [Latest SGD and Adam measurements for fused storage and cache placement](#latest-fused-placement-versus-baseline-on-eos-38a6696e)
 
 [Storage eviction inside storage lookup/admit/insert, compared with 38a6696e](#storage-eviction-inside-storage-lookupadmitinsert)
@@ -1020,3 +1022,39 @@ A separate SGD Nsight Systems run on the same GPU captured 100 steps in each pha
 Across the entire SGD steady training step, the mean time between consecutive GPU kernels inside the trace window was 0.465 ms in aggregate per step on the working tree and 0.109 ms on baseline. These gaps include launch and scheduling effects. The trace does not isolate a particular host synchronization as their cause.
 
 The timing JSONs, pytest logs and both SGD trace databases are in `/lustre/fsw/coreai_devtech_all/jiashuy/codex-score-warp-20261211a/no-storage-undo/out/`.
+
+## Three storage placement outputs and optional victim retention
+
+The control was `f34c72f9` on `refactor-training-path`. The candidate working tree returned `(status, slot_indices, rows)`, shared one scratch buffer between storage scores and admission totals, and gathered cache-miss exchange metadata in one kernel. With `RETAIN_KEY` enabled, eviction reused the full-bucket queue to record victim keys and counted failed replacements.
+
+Both builds ran `TestCaching` on EOS node `eos0075`, H100 GPU 4, job `6835843`, pinned to the GPU-local CPUs. The benchmark used ten D128 FP32 tables, host backing, a cache footprint ratio of 0.8 and no admitter. Each step processed 1,048,570 IDs and averaged 433,722.73 unique keys. Both builds used `DEMB_INCLUSIVE_LOOKUP_IMPL=reserve` and `DYNAMICEMB_STORAGE_LOOKUP_IMPL=shared32_skip_zero_unlocked`.
+
+### Training time
+
+Each independent run used a fresh process. First pass averages steps 2–100 with cache metrics enabled. Steady training replays all 100 batches with cache metrics disabled. All times are ms/step.
+
+| Optimizer | Retention | Runs per build | First pass control → candidate (ms) | Steady control → candidate (ms) | Steady forward control → candidate (ms) | Steady backward control → candidate (ms) |
+|---|---|---:|---:|---:|---:|---:|
+| sgd | discard | 3 | 7.745 → 7.690 | 6.289 → 6.272 | 5.615 → 5.596 | 0.675 → 0.676 |
+| sgd | retain | 1 | 8.435 → 8.200 | 6.387 → 6.346 | 5.715 → 5.672 | 0.672 → 0.674 |
+| adam | discard | 3 | 11.582 → 11.523 | 9.424 → 9.406 | 8.435 → 8.418 | 0.988 → 0.988 |
+| adam | retain | 1 | 12.263 → 12.029 | 9.650 → 9.610 | 8.552 → 8.507 | 1.098 → 1.104 |
+
+With retention off, mean steady time fell by 0.27% for SGD and 0.19% for Adam. These differences were small relative to run-to-run variation. In the third Adam run the candidate took 9.456 ms versus 9.391 ms for the control. With retention on, first-pass time fell by 2.79% for SGD and 1.91% for Adam in the single run per build. Both builds retained 8,835,002 keys in 100 chunks for each optimizer.
+
+### SGD storage kernel time with retention off
+
+A separate Nsight Systems trace for each build captured 100 steps per phase on the same GPU. The times below sum GPU kernel execution inside the storage extension call, in µs/step.
+
+| Storage kernel (µs/step) | Control first | Candidate first | Control steady | Candidate steady |
+|---|---:|---:|---:|---:|
+| storage_lookup_admit_kernel | 356.06 | 348.15 | 163.80 | 162.10 |
+| DeviceCompactInitKernel | 1.03 | 1.03 | 1.04 | 1.02 |
+| DeviceSelectSweepKernel | 4.58 | 4.55 | 4.35 | 4.34 |
+| replace_storage_victims | 96.53 | 95.65 | 2.00 | 2.00 |
+| restore_batch_scores | 32.82 | 32.80 | 31.60 | 31.57 |
+| All storage kernels | 491.02 | 482.18 | 202.78 | 201.03 |
+
+Both builds sent an average of 88,350.02 inputs per first-pass step to full-bucket eviction and zero on replay. Across the full training step, mean kernel launches fell from 69.06 to 67.06 on the first pass and from 71.02 to 69.02 on replay. Gathering the cache slot, table ID and storage read row together replaced three separate gathers.
+
+The focused suite passed 76 tests and the broader suite passed 989, with overlap. Timing JSONs, per-run logs, retained-key counts and both SGD traces are under `/lustre/fsw/coreai_devtech_all/jiashuy/codex-storage-status-20261211b/out/` on EOS.

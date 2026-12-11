@@ -224,15 +224,15 @@ def test_storage_insertion_is_visible_before_cache_lookup(monkeypatch):
     checked = []
 
     def check_storage(
-        layout, sizes, overflow_sizes, keys, tids, stored, admitted, sorted_lookup
+        layout, sizes, overflow_sizes, keys, tids, status, sorted_lookup
     ):
-        assert not stored.any() and admitted.all()
+        assert (status >= 2).all()
         score = ScoreArg(name=table.score_names_[0], policy=ScorePolicy.CONST)
         _, present, rows = table.lookup(keys, tids, score)
         assert present.all() and (rows >= 0).all()
         checked.append(len(keys))
         return cache_op(
-            layout, sizes, overflow_sizes, keys, tids, stored, admitted, sorted_lookup
+            layout, sizes, overflow_sizes, keys, tids, status, sorted_lookup
         )
 
     monkeypatch.setattr(placement, "cache_lookup_and_insert_and_evict", check_storage)
@@ -259,21 +259,21 @@ def test_early_storage_eviction_propagates_placement_failure(monkeypatch, cache_
     cache_op = placement.cache_lookup_and_insert_and_evict
 
     def check_replaced(
-        layout, sizes, overflow, keys, tids, stored, admitted, sorted_lookup
+        layout, sizes, overflow, keys, tids, status, sorted_lookup
     ):
         from dynamicemb.scored_hashtable import ScoreArg
         from dynamicemb_extensions import ScorePolicy
 
         score = ScoreArg(name=table.score_names_[0], policy=ScorePolicy.CONST)
         _, present, rows = table.lookup(keys, tids, score)
-        assert not stored.any() and admitted.all() and present.all()
+        assert (status >= 2).all() and present.all()
         # Index replacement is visible but the physical rows still hold the
         # victims' values. New keys here are all beyond the resident range.
         values = backing.buffers.load_to_padded(rows, tids, CopyMode.VALUE)
         assert (values[:, 0] < len(residents)).all()
         observed.append(keys.numel())
         return cache_op(
-            layout, sizes, overflow, keys, tids, stored, admitted, sorted_lookup
+            layout, sizes, overflow, keys, tids, status, sorted_lookup
         )
 
     def fail_before_write(*args):
