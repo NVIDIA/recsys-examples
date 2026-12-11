@@ -245,16 +245,13 @@ def test_storage_insertion_is_visible_before_cache_lookup(monkeypatch):
             layout, sizes, overflow_sizes, keys, tids, stored, admitted, sorted_lookup
         )
 
-    def unexpected_eviction(*args):
-        pytest.fail("A batch placed into vacant storage slots requested eviction")
-
     monkeypatch.setattr(placement, "cache_lookup_and_insert_and_evict", check_storage)
-    monkeypatch.setattr(placement, "evict_storage_misses", unexpected_eviction)
     prefetch(model, torch.arange(128, device="cuda"))
     assert checked == [128]
 
 
-def test_failed_backing_value_allocation_restores_storage_victims(monkeypatch):
+@pytest.mark.parametrize("cache_refuses", [False, True])
+def test_failed_placement_restores_early_storage_victims(monkeypatch, cache_refuses):
     from dynamicemb.lookup import inclusive_placement as placement
 
     monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
@@ -271,20 +268,39 @@ def test_failed_backing_value_allocation_restores_storage_victims(monkeypatch):
     previous = table.table_storage_.clone()
     row_counts = table.row_counters_.clone()
     observed = []
-    evict = placement.evict_storage_misses
+    cache_op = placement.cache_lookup_and_insert_and_evict
 
-    def record_evictions(*args):
-        result = evict(*args)
-        observed.append(len(args[-2]))
-        return result
+    def check_replaced(
+        layout, sizes, overflow, keys, tids, stored, admitted, sorted_lookup
+    ):
+        from dynamicemb.scored_hashtable import ScoreArg
+        from dynamicemb_extensions import ScorePolicy
+
+        score = ScoreArg(name=table.score_names_[0], policy=ScorePolicy.CONST)
+        _, present, rows = table.lookup(keys, tids, score)
+        assert not stored.any() and admitted.all() and present.all()
+        # Index replacement is visible but the physical rows still hold the
+        # victims' values. New keys here are all beyond the resident range.
+        values = backing.buffers.load_to_padded(rows, tids, CopyMode.VALUE)
+        assert (values[:, 0] < len(residents)).all()
+        observed.append(keys.numel())
+        return cache_op(
+            layout, sizes, overflow, keys, tids, stored, admitted, sorted_lookup
+        )
 
     def fail_before_write(*args):
         raise MemoryError("injected backing value allocation failure")
 
-    monkeypatch.setattr(placement, "evict_storage_misses", record_evictions)
+    monkeypatch.setattr(placement, "cache_lookup_and_insert_and_evict", check_replaced)
     monkeypatch.setattr(backing.buffers, "store_from_padded", fail_before_write)
-    with pytest.raises(MemoryError, match="backing value allocation"):
-        prefetch(model, torch.arange(128, device="cuda") + len(residents))
+    if cache_refuses:
+        failure = pytest.raises(RuntimeError, match="could not place")
+        count = CACHE_SLOTS + 1
+    else:
+        failure = pytest.raises(MemoryError, match="backing value allocation")
+        count = 128
+    with failure:
+        prefetch(model, torch.arange(count, device="cuda") + len(residents))
     assert observed and observed[0] > 0
     torch.testing.assert_close(table.table_storage_, previous)
     torch.testing.assert_close(table.row_counters_, row_counts)

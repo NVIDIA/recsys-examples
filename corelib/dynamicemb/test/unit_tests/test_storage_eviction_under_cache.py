@@ -30,11 +30,13 @@ from dynamicemb import (
     DynamicEmbScoreStrategy,
     DynamicEmbTableOptions,
     EmbOptimType,
+    EvictedItemMode,
     FrequencyAdmissionStrategy,
     KVCounter,
     ProbabilisticAdmissionStrategy,
 )
 from dynamicemb.batched_dynamicemb_tables import BatchedDynamicEmbeddingTablesV2
+from dynamicemb.key_ownership import murmur3_fmix64
 from dynamicemb.lookup.inclusive_cache_path import _lookup_and_pin
 from dynamicemb.scored_hashtable import ScoreArg, ScorePolicy
 from dynamicemb.state.key_index_ops import _find_keys
@@ -95,6 +97,47 @@ def test_a_key_storage_evicts_for_a_new_key_of_the_batch_reads_its_own_row(
     train_step(module, batch, device, scores=scores)
 
 
+@pytest.mark.parametrize("flat_exchange", [True, False])
+def test_same_batch_storage_and_cache_victims_retained_once(monkeypatch, flat_exchange):
+    from dynamicemb.lookup import inclusive_placement as placement
+
+    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
+    device = torch.device("cuda", torch.cuda.current_device())
+    if not flat_exchange:
+        monkeypatch.setattr(placement, "can_exchange_rows", lambda *_: False)
+    capacity = 8192
+    module = build_de_table(
+        device.index, S.PRECISE_CUSTOMIZED, caching=True,
+        local_hbm_for_values=CACHE_ROWS * DIM * 4, max_capacity=capacity,
+        init_capacity=capacity, evicted_item_mode=EvictedItemMode.RETAIN_KEY,
+    )
+    for first in range(1, 2 * capacity + 1, CHUNK):
+        keys = list(range(first, first + CHUNK))
+        train_step(module, keys, device, scores=keys)
+    backing = module._storage._state
+    table = backing.key_index_map
+    assert (table.bucket_sizes == BUCKET).all()
+    # Put residents of every bucket into the cache and make them the lowest
+    # scoring storage entries. The next batch evicts from both tiers.
+    residents = table.keys_.view(torch.int64).reshape(-1, BUCKET)[:, :16].flatten()
+    train_step(module, residents.tolist(), device, scores=[0] * len(residents))
+    backing.evicted_key_chunks.clear()
+    backing.evicted_tid_chunks.clear()
+    overlap = set()
+    exclude = placement._exclude_storage_victims
+
+    def observe(keys, tids, values, gone, gone_tids):
+        overlap.update(set(keys.tolist()).intersection(gone.tolist()))
+        return exclude(keys, tids, values, gone, gone_tids)
+
+    monkeypatch.setattr(placement, "_exclude_storage_victims", observe)
+    keys = list(range(3 * capacity, 3 * capacity + CHUNK))
+    train_step(module, keys, device, scores=keys)
+    recorded = torch.cat(backing.evicted_key_chunks).tolist()
+    assert overlap and overlap.issubset(recorded)
+    assert len(recorded) == len(set(recorded))
+
+
 def _make_backfill_model(admit_strategy=None, cache_rows=CACHE_ROWS):
     options = DynamicEmbTableOptions(
         dim=DIM,
@@ -117,6 +160,40 @@ def _make_backfill_model(admit_strategy=None, cache_rows=CACHE_ROWS):
         optimizer=EmbOptimType.ADAM,
         learning_rate=0.1,
     )
+
+
+def test_adam_reads_evicted_hits_old_embedding_and_optimizer_state(monkeypatch):
+    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
+    module = _make_backfill_model()
+    storage = module._storage
+    backing = storage._state
+    table = backing.key_index_map
+    candidates = torch.arange(3 * STORAGE_ROWS)
+    bucket_zero = (murmur3_fmix64(candidates.numpy()) % table.capacity_) < BUCKET
+    colliding = candidates[torch.from_numpy(bucket_zero)][: BUCKET + 1].cuda()
+    assert len(colliding) == BUCKET + 1
+    keys = colliding[:BUCKET]
+    tids = torch.zeros_like(keys)
+    scores = torch.full_like(keys, 100)
+    scores[0] = 1
+    width = backing.buffers.value_dim(0)
+    values = torch.arange(BUCKET * width, device=keys.device).float().reshape(BUCKET, width)
+    storage.insert(keys, tids, values, scores=scores)
+    original_row = _find_keys(backing, keys[:1], tids[:1], const_lookup=True)[7]
+
+    batch = colliding[[0, BUCKET]]
+    module.prefetch(batch, torch.arange(3, device=keys.device),
+                    frequency_counters=torch.tensor([1, 1000], device=keys.device))
+    _, _, _, _, _, found, _, rows = _find_keys(backing, batch, tids[:2], const_lookup=True)
+    assert found.tolist() == [False, True]
+    torch.testing.assert_close(rows[1:], original_row)
+    _, hits, slots = module._cache.lookup(batch, tids[:2])
+    assert hits.all()
+    cached = module._cache._state.buffers.load_to_padded(slots, tids[:2], CopyMode.VALUE)
+    torch.testing.assert_close(cached[0], values[0], rtol=0, atol=0)
+    replacement = backing.buffers.load_to_padded(original_row, tids[:1], CopyMode.VALUE)
+    torch.testing.assert_close(replacement, cached[1:], rtol=0, atol=0)
+    assert not torch.equal(cached[0, DIM:], cached[1, DIM:])
 
 
 @pytest.mark.parametrize("admission", ["none", "frequency", "probability"])
