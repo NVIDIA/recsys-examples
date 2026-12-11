@@ -323,3 +323,36 @@ def test_padded_buffer_finds_the_parts_of_a_row():
 def test_padded_buffer_rejects_values_of_the_wrong_width():
     with pytest.raises(ValueError):
         PaddedBuffer(torch.zeros(3, 10, device="cuda"), _padded_view([4, 8], 12))
+
+
+@pytest.mark.parametrize(
+    "emb_dims,value_dims",
+    [ALIGNED, UNALIGNED, ((4, 8), (4, 8)), ((3, 5), (3, 5))],
+    ids=["vec4_with_state", "scalar_with_state", "vec4_no_state", "scalar_no_state"],
+)
+def test_store_from_padded_embedding_mode_writes_only_embeddings(emb_dims, value_dims):
+    """CopyMode.EMBEDDING takes [N, max_emb_dim] rows, skips negative indices,
+    and writes only each table's embedding columns without touching optimizer state."""
+    b = make(emb_dims=emb_dims, value_dims=value_dims)
+    for t in range(b.num_tables):
+        b.tensor(t).fill_(-9.0)
+
+    rows = idx([1, -1, 3, 2])
+    table_ids = idx([0, 0, 1, 0])
+    embs = torch.randn(4, b.max_emb_dim, device="cuda")
+    b.store_from_padded(rows, table_ids, embs, copy_mode=CopyMode.EMBEDDING)
+
+    expected = [torch.full_like(b.tensor(t), -9.0) for t in range(b.num_tables)]
+    for i, (r, t) in enumerate(zip(rows.tolist(), table_ids.tolist())):
+        if r < 0:
+            continue
+        e = b.emb_dim(t)
+        expected[t][r, :e] = embs[i, :e]
+
+    for t in range(b.num_tables):
+        torch.testing.assert_close(b.tensor(t), expected[t])
+
+    got = b.load_to_padded(idx([1, 3, 2]), idx([0, 1, 0]), CopyMode.EMBEDDING)
+    torch.testing.assert_close(got[0, : b.emb_dim(0)], embs[0, : b.emb_dim(0)])
+    torch.testing.assert_close(got[1, : b.emb_dim(1)], embs[2, : b.emb_dim(1)])
+    torch.testing.assert_close(got[2, : b.emb_dim(0)], embs[3, : b.emb_dim(0)])
