@@ -33,6 +33,7 @@ from utils import (
     DatasetArgs,
     DynamicEmbeddingArgs,
     EmbeddingArgs,
+    MixedPrecisionArgs,
     NetworkArgs,
     OptimizerArgs,
     TensorModelParallelArgs,
@@ -51,8 +52,11 @@ def get_embedding_vector_storage_multiplier(optimizer_type: str) -> int:
 
 
 def create_hstu_config(
-    network_args: NetworkArgs, tensor_model_parallel_args: TensorModelParallelArgs
+    network_args: NetworkArgs,
+    tensor_model_parallel_args: TensorModelParallelArgs,
+    mixed_precision_args: MixedPrecisionArgs | None = None,
 ):
+    """Build the HSTU configuration from training and precision arguments."""
     dtype = None
     if network_args.dtype_str == "bfloat16":
         dtype = torch.bfloat16
@@ -89,6 +93,21 @@ def create_hstu_config(
         )
     else:
         hstu_preprocessing_config = None
+    attention_quant_mode, up_projection_precision, down_projection_precision = (
+        (-1, None, None)
+        if mixed_precision_args is None
+        else (
+            mixed_precision_args.attention_quant_mode,
+            mixed_precision_args.up_projection_precision,
+            mixed_precision_args.down_projection_precision,
+        )
+    )
+    if dtype == torch.float16 and (
+        attention_quant_mode != -1
+        or up_projection_precision == "fp8"
+        or down_projection_precision == "fp8"
+    ):
+        raise ValueError("The HSTU training scripts require BF16 when FP8 is enabled")
     return get_hstu_config(
         hidden_size=network_args.hidden_size,
         kv_channels=network_args.kv_channels,
@@ -107,6 +126,9 @@ def create_hstu_config(
         recompute_input_silu=network_args.recompute_input_silu,
         scaling_seqlen=network_args.scaling_seqlen,
         disable_contextual_mask=network_args.disable_contextual_mask,
+        attention_quant_mode=attention_quant_mode,
+        up_projection_precision=up_projection_precision,
+        down_projection_precision=down_projection_precision,
     )
 
 

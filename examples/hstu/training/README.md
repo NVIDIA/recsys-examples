@@ -83,6 +83,29 @@ mkdir -p ./tmp_data && python3 ./hstu_data_preprocessor.py --dataset_name <"ml-1
 ```
 
 ### Start training
+
+Enable the Hopper FP8 projections in fused BF16 training with tensor parallel
+size 1. This example uses BF16 attention and backward.
+
+```gin
+NetworkArgs.dtype_str = "bfloat16"
+MixedPrecisionArgs.up_projection_precision = "fp8"
+MixedPrecisionArgs.down_projection_precision = "fp8"
+```
+
+`MixedPrecisionArgs.projection_scaling_mode` accepts `"row-wise"` and defaults
+to it. Following the [ULTRA-HSTU paper](https://arxiv.org/abs/2602.16986), the
+input LayerNorm and post-attention norm, gate, and dropout kernels fuse
+activation quantization. The FP8 GEMMs use one scale per token and one per
+weight output channel. The output projection can also fuse the residual with
+`scaled_addmm` on supported PyTorch builds.
+
+`MixedPrecisionArgs.attention_quant_mode` defaults to `-1` (model dtype).
+Modes `0`–`5` enable FP8 attention forward on Hopper. Attention backward uses
+BF16. FP8 forward requires CUTLASS and matching Q/K/V head dimensions of 64,
+128, or 256. Mode `1` requires sequence lengths divisible by 16.
+[FBGEMM modes](https://github.com/jiayus-nvidia/FBGEMM/blob/d6249db5f885da62ef43d9d0b31e14e72972f264/fbgemm_gpu/experimental/hstu/hstu/cuda_hstu_attention.py#L460-L485)
+
 The entrypoint for training are `pretrain_gr_retrieval.py` or `pretrain_gr_ranking.py`. We use gin-config to specify the model structure, training arguments, hyper-params etc.
 
 Command to run retrieval task with `MovieLens 20m` dataset:
