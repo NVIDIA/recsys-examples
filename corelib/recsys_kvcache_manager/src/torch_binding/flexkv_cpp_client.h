@@ -27,7 +27,8 @@ public:
      * @param dpClientId data-parallel client ID
      * @param tpSize tensor-parallel size for registration bookkeeping
      */
-    explicit FlexKVCppClient(const std::string& serverAddr, int32_t dpClientId, int32_t tpSize = 1);
+    explicit FlexKVCppClient(const std::string& serverAddr, int32_t dpClientId, int32_t tpSize = 1,
+                             int recvTimeoutMs = 25000);
     ~FlexKVCppClient();
 
     FlexKVCppClient(const FlexKVCppClient&) = delete;
@@ -44,6 +45,11 @@ public:
         const std::optional<at::Tensor>& token_mask,
         int layer_granularity = -1,
         const std::vector<std::string>& namespace_list = {});
+
+    std::vector<std::pair<int64_t, at::Tensor>> get_match_batch(
+        const std::vector<at::Tensor>& token_ids,
+        int layer_granularity,
+        const std::vector<std::vector<std::string>>& namespaces);
 
     int64_t put_async(
         const at::Tensor& token_ids,
@@ -63,17 +69,18 @@ public:
         const std::vector<at::Tensor>& slot_mappings,
         bool as_batch = false);
 
-    std::unordered_map<int, KVTaskResponse> wait(
+    std::unordered_map<int64_t, KVTaskResponse> wait(
         const std::vector<int64_t>& task_ids,
         float timeout_sec = 20.0f,
         bool completely = false);
 
-    std::unordered_map<int, KVTaskResponse> try_wait(
+    std::unordered_map<int64_t, KVTaskResponse> try_wait(
         const std::vector<int64_t>& task_ids);
 
     void cancel(const std::vector<int64_t>& task_ids);
 
-    bool is_ready();
+    // timeout_ms < 0: the client's receive timeout.
+    bool is_ready(int timeout_ms = -1);
 
     void shutdown();
 

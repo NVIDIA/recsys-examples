@@ -31,6 +31,7 @@ endif()
 
 find_package(Torch REQUIRED)
 find_package(CUDAToolkit REQUIRED)
+find_package(Threads REQUIRED)
 
 
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
@@ -99,6 +100,7 @@ target_compile_definitions(kvcache_manager_ops PRIVATE
 target_link_libraries(kvcache_manager_ops PRIVATE
     ${TORCH_LIBRARIES}
     CUDA::cudart
+    Threads::Threads
     zmq
 )
 
