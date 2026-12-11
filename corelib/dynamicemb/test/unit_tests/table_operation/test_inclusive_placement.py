@@ -7,7 +7,6 @@ from dynamicemb.lookup.inclusive_cache_path import _table_layout
 from dynamicemb.scored_hashtable import ScoreArg, ScoreSpec, get_scored_table
 from dynamicemb_extensions import (
     ScorePolicy,
-    evict_storage_misses,
     new_placement_counts,
     storage_lookup_admit_insert,
     undo_storage_inserts,
@@ -96,8 +95,11 @@ def test_colliding_storage_misses_wrap_to_first_segment(four_lanes):
     _, found, rows = table.lookup(
         incoming, ids, ScoreArg(name="count", policy=ScorePolicy.CONST)
     )
-    torch.testing.assert_close(found, placed)
-    torch.testing.assert_close(rows[placed], writes[placed])
+    # Direct inserts remain protected while the other inputs compete for the
+    # eight original residents. Once every victim is reserved, misses stay -1.
+    torch.testing.assert_close(found, writes >= 0)
+    assert found[placed].all() and int(found.sum()) == 128
+    torch.testing.assert_close(rows[found], writes[found])
     assert writes[placed].unique().numel() == 120
 
 
@@ -140,49 +142,24 @@ def test_reclaimed_reservations_and_full_bucket(dtype, four_lanes):
 
     scores = torch.full_like(ids, 10)
 
-    def place():
-        return lookup_insert(
-            table,
-            incoming,
-            ids,
-            four_lanes,
-            insert_policy=ScorePolicy.ASSIGN,
-            insert_scores=scores,
-        )
-
+    counts = new_placement_counts(ids)
     previous = table.keys_.clone()
-    _, _, _, _, journal, _, _, _ = place()
-    undo(table, ids, journal)
-    torch.testing.assert_close(table.keys_, previous)
-    hits, rows, admitted, _, journal, writes, pending, initial = place()
+    rows_before = table.row_counters_.clone()
+    hits, rows, admitted, _, journal, writes, _, replacements = lookup_insert(
+        table, incoming, ids, four_lanes, insert_policy=ScorePolicy.ASSIGN,
+        insert_scores=scores, counts=counts,
+    )
     assert not hits.any() and (rows == -1).all() and admitted.all()
     claimed = journal[journal >= 0]
     assert len(claimed.unique()) == 3 and (claimed & 2).all()
     n_full = int((journal == -2).sum())
     assert n_full == len(incoming) - 3
-    # Ordinary lookup already sees exactly the successful inserts, with rows.
-    _, present, assigned = table.lookup(
-        incoming, ids, ScoreArg(name="count", policy=ScorePolicy.CONST)
-    )
-    torch.testing.assert_close(present, journal >= 0)
-    torch.testing.assert_close(assigned[present], writes[present])
-    n, victims, _, _ = evict_storage_misses(
-        layout,
-        table.bucket_sizes,
-        table.rows_,
-        incoming,
-        ids,
-        initial,
-        journal,
-        writes,
-        torch.arange(len(incoming), device=ids.device),
-        pending[:n_full],
-        True,
-    )
-    slots = writes
-    assert slots.unique().numel() == len(incoming)
-    assert table.bucket_sizes.item() == 128 and n.item() == len(incoming) - 3
-    assert set(victims[: n.item()].tolist()).issubset(set(range(3, 128)))
+    torch.testing.assert_close(table.row_counters_, rows_before)
+    flat, victims, _ = replacements
+    assert (flat[:n_full] >= 0).all()
+    assert writes.unique().numel() == len(incoming)
+    assert table.bucket_sizes.item() == 128
+    assert set(victims[:n_full].tolist()).issubset(set(range(3, 128)))
     result, found, _, actual = table.lookup(
         incoming,
         ids,
@@ -192,6 +169,10 @@ def test_reclaimed_reservations_and_full_bucket(dtype, four_lanes):
     assert found.all()
     torch.testing.assert_close(result.long(), scores)
     torch.testing.assert_close(table._rows_of(actual, ids, False), writes)
+
+    undo_storage_evictions(layout, replacements, counts)
+    undo(table, ids, journal)
+    torch.testing.assert_close(table.keys_, previous)
 
 
 @pytest.mark.parametrize("four_lanes", [False, True])
@@ -406,7 +387,7 @@ def test_eviction_count_and_launch_for_full_mixed_and_reserved_batches(
     counts = new_placement_counts(tids)
     previous_counts = table.row_counters_.clone()
     previous_rows = table.rows_.clone()
-    stored, _, admitted, _, journal, writes, pending, initial = lookup_insert(
+    stored, _, admitted, _, journal, writes, _, replacements = lookup_insert(
         table,
         keys,
         tids,
@@ -422,28 +403,13 @@ def test_eviction_count_and_launch_for_full_mixed_and_reserved_batches(
         False,
         counts,
     )
+    torch.testing.assert_close(table.row_counters_, previous_counts + vacancies)
     assert refused == 0 and n_full == len(keys) - vacancies
     assert work[1].numel() == len(keys)
-    _, before, direct_rows = table.lookup(
-        keys, tids, ScoreArg(name="count", policy=ScorePolicy.CONST)
-    )
-    torch.testing.assert_close(before, journal >= 0)
-    torch.testing.assert_close(direct_rows[before], writes[before])
     if n_full:
-        count, victims, _, replacements = evict_storage_misses(
-            layout,
-            table.bucket_sizes,
-            table.rows_,
-            keys,
-            tids,
-            initial,
-            journal,
-            writes,
-            work[1],
-            pending[:n_full],
-            True,
-        )
-        assert count.item() == n_full and torch.isin(victims[:n_full], residents).all()
+        replaced, victims, _ = replacements
+        assert (replaced[:n_full] >= 0).all()
+        assert torch.isin(victims[:n_full].long(), residents).all()
     assert writes.unique().numel() == len(keys) and (writes >= 0).all()
     _, found, actual_rows = table.lookup(
         keys, tids, ScoreArg(name="count", policy=ScorePolicy.CONST)
@@ -451,7 +417,7 @@ def test_eviction_count_and_launch_for_full_mixed_and_reserved_batches(
     assert found.all()
     torch.testing.assert_close(actual_rows, writes)
     if n_full:
-        undo_storage_evictions(layout, replacements)
+        undo_storage_evictions(layout, replacements, counts)
     undo(table, tids, journal)
     torch.testing.assert_close(table.rows_, previous_rows)
     torch.testing.assert_close(table.row_counters_, previous_counts)

@@ -24,7 +24,6 @@ from dynamicemb_extensions import (
     EvictStrategy,
     cache_lookup_and_insert_and_evict,
     compact_placement,
-    evict_storage_misses,
     finish_cache_insert,
     new_placement_counts,
     storage_lookup_admit_insert,
@@ -41,6 +40,33 @@ _FOUR_LANE_PLACEMENT_LOAD = 0.9999
 def _take(values, positions):
     # CUDA gather supports signed 64-bit words for both index dtypes.
     return values.view(torch.int64).index_select(0, positions).view(values.dtype)
+
+
+def _retained_victims(replacements, full_inputs, tids, key_dtype, n_full):
+    slots, previous_keys, _ = replacements
+    placed = torch.nonzero(slots[:n_full] >= 0).flatten()
+    gone = _take(previous_keys.view(key_dtype), placed)
+    return gone, tids[full_inputs[placed]]
+
+
+def _exclude_storage_victims(keys, tids, values, gone, gone_tids):
+    """A key evicted by both tiers is retained once, by storage at commit."""
+    if not keys.numel() or not gone.numel():
+        return keys, tids, values
+    pairs = torch.stack(
+        (
+            torch.cat((gone_tids, tids)),
+            torch.cat((gone.view(torch.int64), keys.view(torch.int64))),
+        ),
+        dim=1,
+    )
+    unique, inverse = torch.unique(pairs, dim=0, return_inverse=True)
+    replaced = torch.zeros(len(unique), dtype=torch.bool, device=keys.device)
+    replaced.index_fill_(0, inverse[: len(gone)], True)
+    keep = torch.nonzero(~replaced[inverse[len(gone) :]]).flatten()
+    if keep.numel() == keys.numel():
+        return keys, tids, values
+    return _take(keys, keep), tids[keep], values[keep]
 
 
 def supports_placement(cache, storage, admitter):
@@ -75,7 +101,8 @@ def prefetch_with_placement(
 ):
     """Place this unique batch while its caller holds the table access gate.
 
-    Storage lookup installs admitted keys in vacant slots and assigns their rows.
+    Storage lookup installs admitted keys in vacant or evicted slots. A hit's
+    read row still holds its old value even when another input inherits it.
     Cache slots can hold dirty victims until exchange, and cache-only hits can
     supply the current embedding and optimizer state for a storage backfill.
     """
@@ -129,7 +156,7 @@ def prefetch_with_placement(
             journal,
             write_rows,
             full_inputs,
-            initial_scores,
+            replacements,
         ) = storage_lookup_admit_insert(
             keys,
             tids,
@@ -154,7 +181,9 @@ def prefetch_with_placement(
     evicted_values = None
     publish = False
     backing_written = False
-    replacements = None
+    retain = EvictedItemMode.RETAIN_KEY in backing.evicted_item_mode
+    retained_chunks = len(backing.evicted_key_chunks) if retain else 0
+    gone = gone_tids = None
     try:
         with torch.cuda.nvtx.range("op:cache_lookup_and_insert_and_evict"):
             cache_plan = cache_lookup_and_insert_and_evict(
@@ -184,6 +213,10 @@ def prefetch_with_placement(
         if n_refused:
             raise RuntimeError(
                 f"The cache could not place {n_refused} keys of this batch: all candidate slots are pinned or reserved."
+            )
+        if n_full and retain:
+            gone, gone_tids = _retained_victims(
+                replacements, full_inputs, tids, keys.dtype, n_full
             )
         nv = victim_pos.numel()
         buffers = cache._state.buffers
@@ -218,6 +251,11 @@ def prefetch_with_placement(
             evicted_values = buffers.load_to_padded(
                 victim_slots, victim_tids, copy_mode=CopyMode.VALUE
             )
+            writeback_tids, writeback_values = victim_tids, evicted_values
+            if gone is not None and nv:
+                victims, writeback_tids, writeback_values = _exclude_storage_victims(
+                    victims, victim_tids, evicted_values, gone, gone_tids
+                )
             if can_exchange_rows(backing.buffers, cache._state.buffers):
                 sequence_args = None
                 if (
@@ -239,17 +277,17 @@ def prefetch_with_placement(
                     miss_slots,
                     miss_tids,
                     victims,
-                    victim_tids,
-                    evicted_values,
+                    writeback_tids,
+                    writeback_values,
                     sequence=sequence_args,
                 )
                 if sequence_args is not None:
                     sequence.pending_rows = slots.masked_fill(hits, -1)
             else:
                 vals = _load_storage_values(storage, read_rows, miss_tids)
-                if nv:
+                if victims.numel():
                     _write_back_evicted(
-                        storage, None, victims, victim_tids, evicted_values
+                        storage, None, victims, writeback_tids, writeback_values
                     )
                 buffers.store_from_padded(
                     miss_slots.masked_fill(read_rows < 0, -1), miss_tids, vals
@@ -269,31 +307,15 @@ def prefetch_with_placement(
             table._occupied = None
             table._storage_load_dirty = True
 
-            # Only a full bucket needs more key work. Exchange has consumed
-            # the old rows, so these victims can now give their rows to misses.
-            if n_full:
-                retain = EvictedItemMode.RETAIN_KEY in backing.evicted_item_mode
-                with torch.cuda.nvtx.range("op:evict_storage_misses"):
-                    count, gone, gone_tids, replacements = evict_storage_misses(
-                        storage_layout,
-                        table.bucket_sizes,
-                        table.rows_,
-                        keys,
-                        tids,
-                        initial_scores,
-                        journal,
-                        write_rows,
-                        new_pos,
-                        full_inputs[:n_full],
-                        retain,
-                    )
+            # Storage has already replaced the keys. Exchange has now consumed
+            # their old values, so the new owners may overwrite those rows.
             with torch.cuda.nvtx.range("op:write_storage_values"):
                 backing.buffers.store_from_padded(
                     write_rows[new_pos], new_tids, new_values
                 )
             backing_written = True
-            if n_full and retain:
-                _append_evicted(backing, gone, gone_tids, count)
+            if gone is not None and gone.numel():
+                _append_evicted(backing, gone, gone_tids, torch.tensor(gone.numel()))
         if cache._record_cache_metrics:
             cache._cache_metrics[0] = keys.numel()
             cache._cache_metrics[1] = keys.numel() - miss_pos.numel() - rejected.numel()
@@ -307,8 +329,10 @@ def prefetch_with_placement(
         try:
             if not publish:
                 if not backing_written:
-                    if replacements is not None:
-                        undo_storage_evictions(storage_layout, replacements)
+                    if retain:
+                        del backing.evicted_key_chunks[retained_chunks:]
+                        del backing.evicted_tid_chunks[retained_chunks:]
+                    undo_storage_evictions(storage_layout, replacements, work_counts)
                     undo_storage_inserts(
                         storage_layout,
                         table.bucket_sizes,
