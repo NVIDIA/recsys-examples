@@ -60,6 +60,7 @@ from dynamicemb.dynamicemb_config import (
     DynamicEmbTableOptions,
     EvictedItemMode,
     ReplayContent,
+    has_no_eviction,
     score_load_permutation,
 )
 from dynamicemb.optimizer import BaseDynamicEmbeddingOptimizer
@@ -297,8 +298,14 @@ class DynamicEmbStorage:
             # DynamicEmbStorage is always a last tier (single tier or the backing
             # store under a cache), so it honors evicted_item_mode.
             evicted_item_mode=options[0].evicted_item_mode,
-            # Every key keeps its own value row, so a rehash never moves values.
-            use_rows=True,
+            # A fused group shares one key map. Keep rows stable across rehash if
+            # any table can grow, including beyond max_capacity in NO_EVICTION.
+            use_rows=any(
+                opt.max_capacity is None
+                or opt.init_capacity != opt.max_capacity
+                or has_no_eviction(opt.score_strategy)
+                for opt in options
+            ),
             use_ref_counter=use_ref_counter,
         )
 
@@ -504,9 +511,8 @@ class DynamicEmbStorage:
         return _pop_state_erased_keys(self._state, table_id)
 
     def pop_erased_slot_index(self, table_id: int) -> torch.Tensor:
-        """Return + clear the ``[M, 2]`` (slot, row) of each slot an explicit
-        erase left reclaimed in ``table_id`` (empty unless the table stores
-        rows)."""
+        """Return + clear the ``[M]`` slots an explicit erase left reclaimed in
+        ``table_id``, or ``[M, 2]`` (slot, row) pairs if the table stores rows."""
         return _pop_state_erased_slot_index(self._state, table_id)
 
     # -- Storage interface --
@@ -930,8 +936,8 @@ class DynamicEmbStorage:
         Returns how many of them were actually present. *mode* decides whether
         the keys actually removed are recorded for :meth:`pop_erased_keys`.
 
-        A table that stores a row per key leaves each erased slot reclaimed with
-        its row, and only a retained erase (``RETAIN_KEY``) lets an incremental
+        The table leaves each erased slot reclaimed, with its row if stored
+        separately, and only a retained erase (``RETAIN_KEY``) lets an incremental
         dump tell a replica to recreate it. Erasing without it is allowed, but
         marks the table (:meth:`erase_untracked`): a delta dumped from it can no
         longer be replayed exactly, and ``replay_increment`` refuses one.
@@ -939,7 +945,7 @@ class DynamicEmbStorage:
         not this table's own to report.
         """
         return _erase_state_keys(
-            self._state, table_id, keys, mode, track_untracked=not from_replay
+            self._state, table_id, keys, mode, track_slots=not from_replay
         )
 
     def erase_untracked(self, table_id: int) -> bool:
@@ -950,7 +956,7 @@ class DynamicEmbStorage:
     def restore_reclaimed_slots(self, table_id: int, slot_index: Tensor) -> None:
         """Recreate the reclaimed slots a delta reports, with their rows.
 
-        ``slot_index`` is the ``[M, 2]`` (slot, row) that
+        ``slot_index`` names the slots (and any independent rows) that
         :meth:`pop_erased_slot_index` returned on the source. Applied after the
         delta's removals and before its upserts, so a slot an erased key left and
         another key then took ends up holding that key, while one nobody took
@@ -1608,7 +1614,7 @@ class HybridStorage:
         """
         removed = 0
         for state in self.tables:
-            removed += _erase_state_keys(state, table_id, keys, mode)
+            removed += _erase_state_keys(state, table_id, keys, mode, track_slots=False)
         return removed
 
     # -- Dump: write host first, then append HBM --

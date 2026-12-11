@@ -735,9 +735,9 @@ def _prefetch_hbm_direct_path(
     and their positions are returned for lazy initialization at forward time.
 
     Returns ``(slot_indices, non_admitted_positions, value_row_indices)``. The
-    two index spaces are kept apart because they only coincide by accident:
+    two index spaces are kept apart because they can differ:
     ``slot_indices`` addresses the hash table (and the ref counter beside it),
-    ``value_row_indices`` addresses the flat value buffer. A storage stores a
+    ``value_row_indices`` addresses the flat value buffer. Growable storage stores a
     row per key, so they differ: rows are handed out densely while slots come
     from the key's hash, and the key map of a table that never evicts is sized
     ``1 / load factor`` times the value buffer, so a slot can point past the end

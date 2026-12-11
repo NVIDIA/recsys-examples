@@ -26,6 +26,9 @@ Modes:
     average of the replicas' rows (a fresh row standing in for a replica that
     lacked the key), and the replicas agree exactly. A second sync with no
     lookup in between covers no key.
+``slot_reuse``
+    One sync handles both row layouts, and revalidates its cached route after
+    a key in the fixed-capacity table is evicted.
 ``checkpoint``
     ``DynamicEmbDump`` of a ``DMPCollection`` is written by the first replica
     alone: replicas that disagree dump, and a fresh model's every replica loads
@@ -67,6 +70,7 @@ from torchrec.distributed.types import BoundsCheckMode, ShardingType
 TABLES = ["t0", "t1"]
 EMBEDDING_DIM = 8
 NUM_EMBEDDINGS = 1 << 16
+SINGLE_BUCKET_CAPACITY = 128
 INIT_VALUE = 0.125
 INITIAL_ACCUMULATOR = 0.375
 KEYS_PER_REPLICA = 4
@@ -105,14 +109,20 @@ def _layout(args, table):
     return EMBEDDING_DIM, DTYPES[args.embedding_dtype], args.score_strategy
 
 
-def _build(args, initial_accumulator=INITIAL_ACCUMULATOR) -> DMPCollection:
+def _build(
+    args, initial_accumulator=INITIAL_ACCUMULATOR, *, mixed_row_layouts=False
+) -> DMPCollection:
     ebc = torchrec.EmbeddingBagCollection(
         device=torch.device("meta"),
         tables=[
             torchrec.EmbeddingBagConfig(
                 name=table,
                 embedding_dim=_layout(args, table)[0],
-                num_embeddings=NUM_EMBEDDINGS,
+                num_embeddings=(
+                    SINGLE_BUCKET_CAPACITY
+                    if mixed_row_layouts and table == TABLES[0]
+                    else NUM_EMBEDDINGS
+                ),
                 feature_names=[_feature(table)],
                 pooling=torchrec.PoolingType.SUM,
             )
@@ -127,7 +137,11 @@ def _build(args, initial_accumulator=INITIAL_ACCUMULATOR) -> DMPCollection:
             use_dynamicemb=True,
             dynamicemb_options=DynamicEmbTableOptions(
                 global_hbm_for_values=1024**3,
-                init_capacity=GROW_CAPACITY if args.grow else None,
+                init_capacity=(
+                    GROW_CAPACITY
+                    if args.grow or (mixed_row_layouts and table == TABLES[1])
+                    else None
+                ),
                 embedding_dtype=_layout(args, table)[1],
                 index_type=torch.uint64 if args.uint64_keys else torch.int64,
                 score_strategy=SCORES[_layout(args, table)[2]],
@@ -381,6 +395,59 @@ def check_sync(args) -> None:
     assert all(table.union_keys == 0 for table in again), again
 
 
+def check_slot_reuse(args) -> None:
+    assert args.sharding_group_size == 1, "each replica must own the full bucket"
+    args.mixed_tables = True
+    model = _build(args, mixed_row_layouts=True)
+    fixed, growing = TABLES
+    key_map = next(
+        kernel.tables.tables[0].key_index_map
+        for kernel in get_dynamic_emb_module(model)
+        if fixed in kernel.table_names
+    )
+    assert key_map.bucket_sizes.numel() == 1
+    assert key_map.bucket_capacity_ == SINGLE_BUCKET_CAPACITY
+
+    keys = list(range(SINGLE_BUCKET_CAPACITY))
+    _train(args, model, keys)
+    sync = DynamicEmbReplicaSync(model)
+    before = _gather_replicas(model, _rows(model))
+    with patch.object(
+        torch.ops.dyn_emb,
+        "replica_sync_batch_",
+        wraps=torch.ops.dyn_emb.replica_sync_batch_,
+    ) as dispatch:
+        result = sync.sync()
+    dispatch.assert_called_once()
+    stats = {table.table_name: table for table in result}
+    row_maps = dict(zip(stats, dispatch.call_args.args[2]))
+    assert row_maps[fixed].numel() == 0
+    assert row_maps[growing].numel() > 0
+    _check_rows(args, model, before, _gather_replicas(model, _rows(model)), stats)
+
+    route_index = 3 * list(stats).index(fixed)
+    assert sorted(sync._routes[route_index].tolist()) == keys
+    newcomer = SINGLE_BUCKET_CAPACITY
+    probe = torch.tensor([keys[0], newcomer], dtype=torch.int64, device=key_map.device)
+    table_ids = torch.zeros_like(probe)
+    victim_slot, missing = key_map.slots_of(probe, table_ids).tolist()
+    assert victim_slot >= 0 and missing == -1
+
+    # Touch every survivor and leave the first key at the lowest frequency.
+    # The replacement keeps the live count unchanged, so validation must
+    # detect that the cached slot now belongs to a different key.
+    _train(args, model, keys[1:], active_tables=[fixed])
+    _train(args, model, [newcomer], active_tables=[fixed])
+    assert key_map.slots_of(probe, table_ids).tolist() == [-1, victim_slot]
+    touched = {fixed: set(keys[1:]) | {newcomer}, growing: set()}
+    before = _gather_replicas(model, _rows(model))
+    stats = {table.table_name: table for table in sync.sync()}
+    _check_rows(
+        args, model, before, _gather_replicas(model, _rows(model)), stats, touched
+    )
+    assert set(sync._routes[route_index].tolist()) == touched[fixed]
+
+
 def check_checkpoint(args) -> None:
     model = _build(args)
     _train(args, model)
@@ -434,7 +501,12 @@ def check_reject(args) -> None:
         raise AssertionError("a table without a timestamp score was accepted")
 
 
-MODES = {"sync": check_sync, "checkpoint": check_checkpoint, "reject": check_reject}
+MODES = {
+    "sync": check_sync,
+    "slot_reuse": check_slot_reuse,
+    "checkpoint": check_checkpoint,
+    "reject": check_reject,
+}
 
 
 def main(argv) -> None:

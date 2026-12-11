@@ -97,14 +97,14 @@ class DynamicEmbTableState:
     evicted_tid_chunks: List[torch.Tensor] = field(default_factory=list)
     erased_key_chunks: List[torch.Tensor] = field(default_factory=list)
     erased_tid_chunks: List[torch.Tensor] = field(default_factory=list)
-    # A table that stores a row per key also records where each erased key sat:
-    # the (slot, row) pair of the slot it left reclaimed. A reclaimed
+    # A retained erase in single-tier storage records where each erased key sat:
+    # the slot it left reclaimed, or (slot, row) for independent rows. A reclaimed
     # slot keeps its row, and a replica can only keep the same rows if it
     # recreates those slots, including for keys it never held.
     erased_slot_chunks: List[torch.Tensor] = field(default_factory=list)
     erased_slot_tid_chunks: List[torch.Tensor] = field(default_factory=list)
-    # The logical tables that stored rows and erased keys without retaining them:
-    # those slots were left reclaimed with their rows and nothing reports them,
+    # The logical tables in this storage that erased keys without retaining them:
+    # those slots were left reclaimed and nothing reports them,
     # so no delta from such a table can be replayed exactly any more. Sticky -- a
     # replica built from earlier deltas cannot be brought back in line. Per
     # table: the state covers every logical table of a storage, and one table's

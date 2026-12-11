@@ -119,8 +119,8 @@ def _erase_state_by_score(
     ``counts`` is the device tensor of :meth:`LinearBucketTable.erase_by_score`,
     added to by every chunk.
 
-    The keys it removes are not recorded (no ``RETAIN_KEY``), and a table that stores a
-    row per key leaves each erased slot reclaimed with its row, which only a recorded
+    The keys it removes are not recorded (no ``RETAIN_KEY``), and each erased slot
+    is left reclaimed (with its row if stored separately), which only a recorded
     erase lets an incremental dump report. So a table it removed any key from is marked,
     as :func:`_erase_state_keys` marks one (``erase_untracked_tables``): a delta dumped
     from it cannot be replayed exactly, and ``replay_increment`` refuses it. A table
@@ -172,7 +172,7 @@ def _erase_state_by_score(
                 in_flight.append(chunk_launched)
         finally:
             counts.add_(table_counts)
-            if state.key_index_map.use_rows_ and int(table_counts[0]) > 0:
+            if int(table_counts[0]) > 0:
                 state.erase_untracked_tables.add(table_id)
 
 
@@ -181,7 +181,8 @@ def _erase_state_keys(
     table_id: int,
     keys: torch.Tensor,
     mode: EvictedItemMode = EvictedItemMode.DISCARD,
-    track_untracked: bool = True,
+    *,
+    track_slots: bool = True,
 ) -> int:
     """Erase keys from one table state. Returns how many were actually present.
 
@@ -193,9 +194,10 @@ def _erase_state_keys(
     of keys already in hand, so there is nothing to configure up front and each
     caller can decide whether its removals are worth reporting.
 
-    A table that stores rows leaves each erased slot reclaimed with its row, which
-    only a retained erase reports (see ``erase_untracked``). ``track_untracked``
-    is off for a replica applying a delta's removals, which are not its own.
+    Single-tier storage leaves each erased slot reclaimed, with any independent
+    row, which only a retained erase reports (see ``erase_untracked``).
+    ``track_slots`` is off for hybrid tiers and for a replica applying a delta's
+    removals, which are not its own.
     """
     n = keys.numel()
     if n == 0:
@@ -210,19 +212,15 @@ def _erase_state_keys(
         # table never held, and reporting those as removed would make a replica
         # replay removals that never happened.
         slot_index = None
-        if state.key_index_map.use_rows_:
-            # The slot stays reclaimed with its row; record both so a replica can
-            # recreate it, laid out the way a dumped slot_index is.
-            slots = indices[removed]
-            rows = state.key_index_map._rows_of(slots, tids[removed], False)
-            slot_index = torch.stack([slots, rows], dim=1)
+        if track_slots:
+            slot_index = indices[removed]
+            if state.key_index_map.use_rows_:
+                # The slot stays reclaimed with its row; record both so a replica can
+                # recreate it, laid out the way a dumped slot_index is.
+                rows = state.key_index_map._rows_of(slot_index, tids[removed], False)
+                slot_index = torch.stack([slot_index, rows], dim=1)
         _append_erased(state, keys[removed], table_id, slot_index)
     num_removed = int(removed.sum().item())
-    if (
-        track_untracked
-        and num_removed > 0
-        and state.key_index_map.use_rows_
-        and EvictedItemMode.RETAIN_KEY not in mode
-    ):
+    if track_slots and num_removed > 0 and EvictedItemMode.RETAIN_KEY not in mode:
         state.erase_untracked_tables.add(table_id)
     return num_removed

@@ -202,7 +202,11 @@ class DynamicEmbReplicaSync:
                 self._buckets.append(
                     key_map.table_storage_[start * width : end * width]
                 )
-                self._rows.append(key_map.rows_[start * cap : end * cap])
+                self._rows.append(
+                    key_map.rows_[start * cap : end * cap]
+                    if key_map.rows_ is not None
+                    else torch.empty(0, dtype=torch.int64, device=state.device)
+                )
                 self._sizes.append(key_map.bucket_sizes[start:end])
                 emb = buffers.emb_dim(i)
                 initializer = state.options_list[i].initializer_args
