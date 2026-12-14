@@ -12,13 +12,6 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, Optional
 
 import torch
-from flexkv.common.config import (  # noqa: E402
-    CacheConfig,
-    ModelConfig,
-    RankInfo,
-    UserConfig,
-    update_default_config_from_user_config,
-)
 from flexkv.server.server import KVServer  # noqa: E402
 from kvcache_runtime_config import (  # noqa: E402
     DEFAULT_KVCACHE_CONFIG_FILE,
@@ -28,6 +21,8 @@ from kvcache_runtime_config import (  # noqa: E402
     config_torch_dtype,
     extra_flexkv_configs,
     load_kvcache_runtime_yaml,
+    make_flexkv_server_configs,
+    quiet_flexkv_server_logs,
     required_config,
     reset_ipc_socket,
 )
@@ -131,19 +126,6 @@ def _make_kvcache_config_from_yaml(
 
 
 def _start_flexkv_server(kvcache_config: KVCacheConfig):
-    model_config = ModelConfig()
-    cache_config = CacheConfig()
-    user_config = UserConfig()
-
-    model_config.num_layers = kvcache_config.num_layers
-    model_config.num_kv_heads = kvcache_config.num_heads
-    model_config.head_size = kvcache_config.head_dim
-    model_config.dtype = kvcache_config.dtype
-    model_config.kv_dim = 2
-    model_config.tp_size = 1
-    model_config.dp_size = 1
-    cache_config.tokens_per_block = kvcache_config.page_size
-
     cpu_cache_gb = kvcache_config.cpu_cache_gb or max(
         1,
         math.ceil(
@@ -152,18 +134,15 @@ def _start_flexkv_server(kvcache_config: KVCacheConfig):
             / (1024**3)
         ),
     )
-    ssd_cache_gb = kvcache_config.ssd_cache_gb
-    user_config.cpu_cache_gb = cpu_cache_gb
-    user_config.ssd_cache_gb = ssd_cache_gb
-    for name, value in (kvcache_config.extra_configs or {}).items():
-        setattr(user_config, name, value)
-
-    update_default_config_from_user_config(
-        RankInfo(model_config=model_config), cache_config, user_config
+    model_config, cache_config = make_flexkv_server_configs(
+        kvcache_config,
+        cpu_cache_gb,
+        kvcache_config.ssd_cache_gb,
     )
 
     reset_ipc_socket(kvcache_config.server_recv_port)
     reset_ipc_socket(kvcache_config.gpu_register_port)
+    quiet_flexkv_server_logs()
 
     server_handle = KVServer.create_server(
         model_config=model_config,
@@ -175,6 +154,24 @@ def _start_flexkv_server(kvcache_config: KVCacheConfig):
     print("[INFO] Started FlexKV server for kvcache C++ demo", flush=True)
     time.sleep(3)
     return server_handle
+
+
+def _stop_flexkv_server(server_handle) -> None:
+    """Stops the server and its worker processes. Terminating the server
+    process alone leaves its transfer workers running, holding GPU memory."""
+    workers = []
+    try:
+        import psutil
+
+        workers = psutil.Process(server_handle.process.pid).children(recursive=True)
+    except Exception:
+        pass
+    server_handle.shutdown()
+    for worker in workers:
+        try:
+            worker.kill()
+        except Exception:
+            pass
 
 
 def parse_args() -> argparse.Namespace:
@@ -242,7 +239,7 @@ def main() -> int:
                 start_time = time.time()
 
         if server_handle is not None:
-            server_handle.shutdown()
+            _stop_flexkv_server(server_handle)
         return 0
     except BaseException as exc:
         print("[ERROR] FlexKV C++ demo server helper failed:", flush=True)
@@ -253,7 +250,7 @@ def main() -> int:
                     "[INFO] Attempting to shut down FlexKV server after error.",
                     flush=True,
                 )
-                server_handle.shutdown()
+                _stop_flexkv_server(server_handle)
             except BaseException as shutdown_exc:
                 print("[ERROR] FlexKV server shutdown also failed:", flush=True)
                 traceback.print_exception(

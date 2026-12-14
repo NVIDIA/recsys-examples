@@ -8,7 +8,7 @@ Goals:
 2. Support both default and export paths with shared workflow.
 3. Keep stateful runtime logic in C++ for export and AOTI compatibility.
 4. Keep torch custom ops thin and tensor-only.
-5. Use thread-local runtime context instead of explicit context_id in this phase.
+5. Use process-wide runtime context instead of explicit context_id in this phase.
 
 ## 2. Final Naming
 
@@ -21,7 +21,7 @@ Goals:
 6. `FlexKVStorage`: FlexKV-backed host storage component.
 
 ### 2.2 C++ layer
-1. `KVCacheRuntimeContext`: thread-local context holder for current runtime instance.
+1. `KVCacheRuntimeContext`: process-wide context holder for current runtime instance.
 2. `IKVCacheRuntime`: abstract C++ runtime interface.
 3. `ExportKVCacheRuntime`: concrete C++ runtime implementation.
 
@@ -45,22 +45,22 @@ Goals:
 - Owns references to device and host storage runtime components.
 
 5. `KVCacheRuntimeContext`
-- Holds the current `IKVCacheRuntime` pointer in `thread_local` storage.
-- Serves runtime resolution for all kvcache torch ops on the active thread.
+- Holds the current `IKVCacheRuntime` pointer in process-wide storage.
+- Serves runtime resolution for all kvcache torch ops on all threads.
 
 ## 3.2 Ownership model
-1. One inference instance owns one `ExportKVCacheRuntime`.
-2. The runtime is set into `KVCacheRuntimeContext` on inference entry.
+1. One process owns one `ExportKVCacheRuntime`; its inference instances share it, one request per thread at a time.
+2. The runtime is created in `KVCacheRuntimeContext` on first use.
 3. Torch ops read runtime from context and invoke methods.
-4. Runtime owns mutable state and backend handles.
-5. Context is cleared at inference exit.
+4. Runtime owns mutable state and backend handles, and is safe to call from any thread.
+5. `shutdown_runtime` drains transfers and releases the runtime.
 
 ## 4. Key Relations (Composition + Shared Workflow)
 1. `KVCacheManager` has-a `KVCacheBackend`.
 2. `DefaultKVCacheBackend` has-a `DeviceKVCache` and host storage component.
 3. Export path calls ops from `torch.ops.kvcache_manager_ops`
 4. `ExportKVCacheRuntime` implements `IKVCacheRuntime`.
-5. `KVCacheRuntimeContext` stores `std::shared_ptr<IKVCacheRuntime>` per thread.
+5. `KVCacheRuntimeContext` stores `std::shared_ptr<IKVCacheRuntime>` per process.
 
 ## 5. lookup_kvcache: Implementation Outline
 
@@ -75,7 +75,7 @@ Goals:
 5. Backend returns merged result to `KVCacheManager`.
 
 ## 5.3 Export path (AOTI and torch.export focus)
-1. Inference initialization sets `ExportKVCacheRuntime` into `KVCacheRuntimeContext`.
+1. Inference initialization (`init_kvcache`) or the first kvcache op creates `ExportKVCacheRuntime` in `KVCacheRuntimeContext`.
 2. Lookup in model forward calls `torch.ops.kvcache_manager_ops.lookup_kvcache(...)`.
 3. C++ op shim resolves runtime from `KVCacheRuntimeContext`.
 4. C++ op shim calls `ExportKVCacheRuntime::lookup_kvcache(...)`.
@@ -112,12 +112,13 @@ std::vector<at::Tensor> ExportKVCacheRuntime::lookup_kvcache(
 }
 ```
 
-## 6. Thread-Local Context Decision
-1. Current phase uses thread-local context and does not use explicit `context_id` op arguments.
-2. This is valid under these assumptions:
-- Each inference instance has its own device KV cache table.
-- Host backend handles concurrency outside this layer.
-3. If future execution interleaves multiple inference instances on the same thread, add explicit `context_id` to op schemas.
+## 6. Process-Wide Context Decision
+1. Current phase uses process-wide context and does not use explicit `context_id` op arguments.
+2. Each runtime allocates a full GPU cache and registers as the only client (dp id 0) of its FlexKV server. All inference instances of a process therefore share one runtime, and a user's cached history serves every instance. Instances in separate processes need one FlexKV server each.
+3. The runtime keys a request by its calling thread. If future execution interleaves requests on the same thread, add an explicit request id to op schemas.
+4. A request owns its users from `lookup` to commit; another request that needs one of them waits. A request acquires all its users at once, so waits never form a cycle.
+5. GPU work is ordered with CUDA events, not host waits. A request that allocated records an event on its stream when it commits or rolls back. A later request on another stream waits on that event before it uses those users' pages or reuses pages they freed. FlexKV transfers run in another process, so they wait for this ordering on the host.
+6. A request that calls no operator for `request_timeout_ms` while another request needs its users or pages is revoked. It may be slow rather than failed, so its users keep only their complete valid pages, and pages it may still write return to the free list, behind an event on its stream, only when its thread next calls a request operator.
 
 ## 7. Torch Op Design Constraints
 1. Torch ops remain thin adapters only.
@@ -133,6 +134,5 @@ std::vector<at::Tensor> ExportKVCacheRuntime::lookup_kvcache(
 5. Keep fallback to `DefaultKVCacheBackend` while validating export path.
 
 ## 9. Optional Additions
-1. Add an RAII helper around thread-local context set and restore in C++ implementation.
-2. Add a backend selection config flag to switch default and export implementations.
-3. Add parity tests that compare default and export lookup outputs for identical inputs.
+1. Add a backend selection config flag to switch default and export implementations.
+2. Add parity tests that compare default and export lookup outputs for identical inputs.

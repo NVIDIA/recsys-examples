@@ -131,6 +131,9 @@ The executable will:
 4. Compare C++ outputs against exported reference tensors
 5. Report `max_abs_diff` for each batch
 
+With `KVCACHE_CPP_INSTANCES=2` it replays the batches on two threads, each with
+its own CUDA stream and AOTI runner of the one loaded package.
+
 ### Step 5: Triton Server Demo for the KV-Cache AOTI Model
 
 This section shows how to deploy the exported AOTI model with Triton Server. It has four major parts:
@@ -337,6 +340,20 @@ python3 inference_aoti/test_tritonserver_aoti_hstu_model.py \
   --batch_size 2
 ```
 
+The client sends three disjoint user sets. Each set runs as KV-cache misses
+(run 1), then as GPU KV-cache hits (run 2). After all sets, each set runs
+again as CPU KV-cache hits (run 3): the other sets have pushed its users out
+of the GPU cache, so their histories come back from the FlexKV CPU tier.
+
+- Run 3 needs a CPU tier that holds all three sets and a GPU cache that does
+  not. `--skip_cpu_hit_runs` skips it, for example for a GPU-only export.
+- Each run starts after a pause (`--settle_seconds`, default 5) so that
+  earlier publications to the CPU tier finish. Run 3 relies on it: users with
+  a publication in flight stay in the GPU cache.
+
+When `--batch_size` equals the dumped batch size, the client also checks the
+measured responses against the exported logits (`max_abs_diff <= 0.0625`).
+
 This request path validates that:
 
 1. Triton can load the exported AOTI package
@@ -344,3 +361,4 @@ This request path validates that:
 3. the custom operator libraries are visible
 4. the KV-cache runtime service is reachable
 5. the model input/output contract matches the dumped replay data
+6. histories restored from the FlexKV CPU tier (run 3) give the exported logits

@@ -31,12 +31,14 @@ void log_flexkv_client_message(const std::string& message) {
 
 class FlexKVCppClient::Impl {
 public:
-    explicit Impl(const std::string& serverAddr, int32_t dpClientId, int32_t tpSize)
+    explicit Impl(const std::string& serverAddr, int32_t dpClientId, int32_t tpSize,
+                  int recvTimeoutMs)
         : server_addr_(serverAddr),
           dp_client_id_(dpClientId),
           tp_size_(tpSize),
-          task_counter_(static_cast<int64_t>(dpClientId) * 10000000),
-          task_id_end_(static_cast<int64_t>(dpClientId + 1) * 10000000),
+          recv_timeout_ms_(recvTimeoutMs),
+          // Ids never wrap, so a new id cannot match a record the server holds.
+          task_counter_(static_cast<int64_t>(dpClientId) << 40),
                     registered_(false),
           context_(std::make_shared<zmq::context_t>(2)),
           send_sock_(std::make_shared<zmq::socket_t>(*context_, zmq::socket_type::push)),
@@ -85,8 +87,15 @@ public:
         TORCH_CHECK(sent.has_value(), "Timed out sending FlexKV request to ", server_addr_);
     }
 
-    std::vector<uint8_t> send_and_recv(const std::vector<uint8_t>& payload, int timeoutMs = 25000) {
+    // The protocol carries no request id: replies are matched by FIFO order.
+    // After a timeout or an unexpected reply, no later reply can be trusted.
+    std::vector<uint8_t> send_and_recv(const std::vector<uint8_t>& payload, int timeoutMs = -1) {
         send_only(payload);
+        return recv_response(timeoutMs);
+    }
+
+    std::vector<uint8_t> recv_response(int timeoutMs = -1) {
+        if (timeoutMs < 0) timeoutMs = recv_timeout_ms_;
         log_flexkv_client_message(
             "waiting for response timeout_ms=" + std::to_string(timeoutMs)
         );
@@ -103,19 +112,13 @@ public:
         return std::vector<uint8_t>(begin, begin + response.size());
     }
 
-    int64_t next_task_id() {
-        const auto task_id = task_counter_++;
-        if (task_counter_ >= task_id_end_) {
-            task_counter_ = static_cast<int64_t>(dp_client_id_) * 10000000;
-        }
-        return task_id;
-    }
+    int64_t next_task_id() { return task_counter_++; }
 
     std::string server_addr_;
     int32_t dp_client_id_;
     int32_t tp_size_;
+    int recv_timeout_ms_;
     int64_t task_counter_;
-    int64_t task_id_end_;
     bool registered_;
     std::string recv_port_;
     std::string recv_dir_;
@@ -125,8 +128,9 @@ public:
     std::shared_ptr<zmq::socket_t> recv_sock_;
 };
 
-FlexKVCppClient::FlexKVCppClient(const std::string& serverAddr, int32_t dpClientId, int32_t tpSize)
-    : impl_(std::make_unique<Impl>(serverAddr, dpClientId, tpSize)) {}
+FlexKVCppClient::FlexKVCppClient(const std::string& serverAddr, int32_t dpClientId, int32_t tpSize,
+                                 int recvTimeoutMs)
+    : impl_(std::make_unique<Impl>(serverAddr, dpClientId, tpSize, recvTimeoutMs)) {}
 
 FlexKVCppClient::~FlexKVCppClient() = default;
 
@@ -170,7 +174,36 @@ std::pair<int64_t, at::Tensor> FlexKVCppClient::get_match(
         token_mask,
         layer_granularity,
         namespace_list);
-    return decodeGetMatchResponse(impl_->send_and_recv(request));
+    auto response = decodeGetMatchResponse(impl_->send_and_recv(request));
+    TORCH_CHECK(response.first == task_id, "FlexKV get_match reply for task ", response.first,
+                " does not match request ", task_id, "; the connection is out of sync");
+    return response;
+}
+
+std::vector<std::pair<int64_t, at::Tensor>> FlexKVCppClient::get_match_batch(
+    const std::vector<at::Tensor>& token_ids,
+    int layer_granularity,
+    const std::vector<std::vector<std::string>>& namespaces) {
+    TORCH_CHECK(token_ids.size() == namespaces.size(), "lookup batch size mismatch");
+    std::vector<std::pair<int64_t, at::Tensor>> results(token_ids.size());
+    std::unordered_map<int64_t, size_t> expected;
+    // Send every lookup before reading any reply, then match replies by task
+    // id. The caller must own the client, with no other reply outstanding.
+    for (size_t i = 0; i < token_ids.size(); ++i) {
+        const auto task = impl_->next_task_id();
+        expected.emplace(task, i);
+        impl_->send_only(encodeGetMatchRequest(impl_->dp_client_id_, task, token_ids[i],
+                                               std::nullopt, layer_granularity, namespaces[i]));
+    }
+    for (size_t i = 0; i < token_ids.size(); ++i) {
+        auto response = decodeGetMatchResponse(impl_->recv_response());
+        const auto it = expected.find(response.first);
+        TORCH_CHECK(it != expected.end(), "unexpected or duplicate batched lookup response: ",
+                    response.first);
+        results[it->second] = std::move(response);
+        expected.erase(it);
+    }
+    return results;
 }
 
 int64_t FlexKVCppClient::put_async(
@@ -229,26 +262,26 @@ std::vector<int64_t> FlexKVCppClient::launch_tasks(
     return task_ids;
 }
 
-std::unordered_map<int, KVTaskResponse> FlexKVCppClient::wait(
+std::unordered_map<int64_t, KVTaskResponse> FlexKVCppClient::wait(
     const std::vector<int64_t>& task_ids,
     float timeout_sec,
     bool completely) {
+    // The server answers after at most timeout_sec; allow for that before the
+    // receive itself times out, or the late reply would desynchronize.
+    const int recv_ms = std::max(impl_->recv_timeout_ms_,
+                                 static_cast<int>(timeout_sec * 1000.0f) + 5000);
     auto decoded = decodeWaitResponse(
         impl_->send_and_recv(encodeWaitRequest(
             FlexKVOpcode::Wait,
             impl_->dp_client_id_,
             task_ids,
             timeout_sec,
-            completely)),
+            completely), recv_ms),
         FlexKVOpcode::WaitResponse);
-    std::unordered_map<int, KVTaskResponse> result;
-    for (const auto& entry : decoded) {
-        result.emplace(static_cast<int>(entry.first), entry.second);
-    }
-    return result;
+    return decoded;
 }
 
-std::unordered_map<int, KVTaskResponse> FlexKVCppClient::try_wait(
+std::unordered_map<int64_t, KVTaskResponse> FlexKVCppClient::try_wait(
     const std::vector<int64_t>& task_ids) {
     auto decoded = decodeWaitResponse(
         impl_->send_and_recv(encodeWaitRequest(
@@ -258,23 +291,19 @@ std::unordered_map<int, KVTaskResponse> FlexKVCppClient::try_wait(
             0.0,
             false)),
         FlexKVOpcode::TryWaitResponse);
-    std::unordered_map<int, KVTaskResponse> result;
-    for (const auto& entry : decoded) {
-        result.emplace(static_cast<int>(entry.first), entry.second);
-    }
-    return result;
+    return decoded;
 }
 
 void FlexKVCppClient::cancel(const std::vector<int64_t>& task_ids) {
     impl_->send_only(encodeCancelTaskRequest(impl_->dp_client_id_, task_ids));
 }
 
-bool FlexKVCppClient::is_ready() {
+bool FlexKVCppClient::is_ready(int timeout_ms) {
     log_flexkv_client_message(
         "is_ready request begin dp=" + std::to_string(impl_->dp_client_id_)
     );
     return decodeIsReadyResponse(
-        impl_->send_and_recv(encodeIsReadyRequest(impl_->dp_client_id_)));
+        impl_->send_and_recv(encodeIsReadyRequest(impl_->dp_client_id_), timeout_ms));
 }
 
 void FlexKVCppClient::shutdown() {

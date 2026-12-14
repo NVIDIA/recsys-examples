@@ -13,10 +13,16 @@
 TORCH_LIBRARY_FRAGMENT(kvcache_manager_ops, m) {
     m.def("init_kvcache(Tensor ordering_tensor) -> int");
     m.def("shutdown_runtime(Tensor ordering_tensor) -> ()");
+    m.def("request_finish(Tensor output, Tensor? dependency=None) -> Tensor");
     m.def("lookup(Tensor user_ids, Tensor seqlens, Tensor ordering_tensor) -> Tensor[]");
     m.def("allocate(Tensor user_ids, Tensor seqlens, Tensor merged_cached_lengths, Tensor host_cached_lengths) -> Tensor[]");
     m.def("onboard_launch(Tensor user_ids, Tensor seqlens, Tensor[] lookup_results, Tensor kv_page_indices, Tensor kv_page_indptr) -> (Tensor, Tensor, Tensor)");
     m.def("onboard_wait(Tensor task_ids, Tensor? ordering_tensor=None) -> Tensor[]");
+    // Diagnostics: [publications sent, completed, failed, dropped, pending,
+    // quarantined onboard transfers, rollbacks, completion rows dropped,
+    // CPU tier disabled, requests that waited for another request's users,
+    // requests revoked after request_timeout_ms].
+    m.def("runtime_stats(Tensor anchor) -> Tensor");
     m.def("offload_launch(Tensor user_ids, Tensor seqlens, Tensor merged_cached_lengths, Tensor host_cached_lengths, Tensor gpu_cached_startpos, Tensor gpu_cached_lengths, Tensor kv_page_indices, Tensor kv_page_indptr, Tensor[] slot_mappings, Tensor ordering_tensor) -> Tensor");
     m.def("offload_reap_completed(Tensor ordering_tensor) -> Tensor");
     m.def("get_cache_tables(Tensor ordering_tensor) -> Tensor[]");
@@ -75,10 +81,21 @@ int64_t init_kvcache(at::Tensor ordering_tensor) {
     return 0;
 }
 
+at::Tensor request_finish_impl(at::Tensor output, std::optional<at::Tensor> dependency) {
+    // Commits the calling thread's request: the model has issued every
+    // KV-cache write. A request that fails before this point is rolled back.
+    // In exported graphs the output keeps this op live, and the dependency
+    // (the offload ticket) keeps offload_launch live. The output is a clone
+    // because the schema declares no aliasing.
+    (void)dependency;
+    KVCacheRuntimeContext::instance().manager()->commit_request();
+    return output.clone();
+}
+
 void shutdown_runtime_impl(at::Tensor ordering_tensor) {
     (void)ordering_tensor;
     log_op("shutdown_runtime", "enter");
-    KVCacheRuntimeContext::instance().clear_manager();
+    KVCacheRuntimeContext::shutdown_current();
     log_op("shutdown_runtime", "exit");
 }
 
@@ -182,6 +199,11 @@ std::vector<at::Tensor> onboard_wait_impl(
     return result;
 }
 
+at::Tensor runtime_stats_impl(at::Tensor anchor) {
+    (void)anchor;
+    return KVCacheRuntimeContext::instance().manager()->runtime_stats();
+}
+
 at::Tensor offload_launch_impl(
     at::Tensor user_ids,
     at::Tensor seqlens,
@@ -246,16 +268,19 @@ std::vector<at::Tensor> get_cache_tables_impl(at::Tensor ordering_tensor) {
 
 at::Tensor offload_flush_impl(at::Tensor ordering_tensor) {
     log_op("offload_flush", "enter");
+    (void)ordering_tensor;
     auto runtime = KVCacheRuntimeContext::instance().manager();
-    at::Tensor reap_result = at::empty(
-        {0, 3}, at::dtype(torch::kInt64).device(at::kCPU));
-    while (runtime->get_num_offload_tasks() > 0) {
-        reap_result = runtime->offload_kvcache_reap_completed();
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));  // sleep for a while before checking again
-        log_tensor("offload_flush_result", reap_result);
+    // Waits for every pending publication and returns the (user_id, handle,
+    // status) rows completed since the last reap; raises if one failed.
+    auto completed = runtime->offload_kvcache_flush();
+    const auto* rows = completed.data_ptr<int64_t>();
+    for (int64_t i = 0; i < completed.size(0); ++i) {
+        TORCH_CHECK(rows[3 * i + 2] == 0, "FlexKV publication of user ", rows[3 * i],
+                    " failed with status ", rows[3 * i + 2]);
     }
+    log_tensor("offload_flush_result", completed);
     log_op("offload_flush", "exit");
-    return reap_result;
+    return completed;
 }
 
 at::Tensor evict_kvcache_impl(
@@ -280,10 +305,12 @@ at::Tensor evict_kvcache_impl(
 TORCH_LIBRARY_IMPL(kvcache_manager_ops, CUDA, m) {
     m.impl("init_kvcache", &kvcache_manager::init_kvcache);
     m.impl("shutdown_runtime", &kvcache_manager::shutdown_runtime_impl);
+    m.impl("request_finish", &kvcache_manager::request_finish_impl);
     m.impl("lookup", &kvcache_manager::lookup_impl);
     m.impl("allocate", &kvcache_manager::allocate_impl);
     m.impl("onboard_launch", &kvcache_manager::onboard_launch_impl);
     m.impl("onboard_wait", &kvcache_manager::onboard_wait_impl);
+    m.impl("runtime_stats", &kvcache_manager::runtime_stats_impl);
     m.impl("offload_launch", &kvcache_manager::offload_launch_impl);
     m.impl("offload_reap_completed", &kvcache_manager::offload_reap_completed_impl);
     m.impl("get_cache_tables", &kvcache_manager::get_cache_tables_impl);
@@ -295,10 +322,12 @@ TORCH_LIBRARY_IMPL(kvcache_manager_ops, CUDA, m) {
 TORCH_LIBRARY_IMPL(kvcache_manager_ops, CPU, m) {
     m.impl("init_kvcache", &kvcache_manager::init_kvcache);
     m.impl("shutdown_runtime", &kvcache_manager::shutdown_runtime_impl);
+    m.impl("request_finish", &kvcache_manager::request_finish_impl);
     m.impl("lookup", &kvcache_manager::lookup_impl);
     m.impl("allocate", &kvcache_manager::allocate_impl);
     m.impl("onboard_launch", &kvcache_manager::onboard_launch_impl);
     m.impl("onboard_wait", &kvcache_manager::onboard_wait_impl);
+    m.impl("runtime_stats", &kvcache_manager::runtime_stats_impl);
     m.impl("offload_launch", &kvcache_manager::offload_launch_impl);
     m.impl("offload_reap_completed", &kvcache_manager::offload_reap_completed_impl);
     m.impl("get_cache_tables", &kvcache_manager::get_cache_tables_impl);

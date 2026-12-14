@@ -6,14 +6,20 @@
 #include <torch/script.h>
 #include <torch/torch.h>
 
+#include <c10/cuda/CUDAStream.h>
+
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <mutex>
 #include <regex>
+#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "nve_loader_plugin.h"
@@ -158,6 +164,29 @@ torch::Tensor load_tensor(const std::string& path) {
 
 bool file_exists(const std::string& path) {
   return std::filesystem::exists(std::filesystem::path(path));
+}
+
+std::mutex output_mutex;  // keeps lines of concurrent instances whole
+
+void print_line(const std::string& line) {
+  std::lock_guard<std::mutex> lock(output_mutex);
+  std::cout << line << std::endl;
+}
+
+int env_int(const char* name, int fallback) {
+  const char* value = std::getenv(name);
+  if (value == nullptr || *value == '\0') {
+    return fallback;
+  }
+  size_t parsed = 0;
+  int result = 0;
+  try {
+    result = std::stoi(value, &parsed);
+  } catch (const std::exception&) {
+    parsed = 0;
+  }
+  TORCH_CHECK(parsed > 0 && value[parsed] == '\0', name, " must be an integer, got '", value, "'");
+  return result;
 }
 
 bool env_flag_enabled(const char* name) {
@@ -354,7 +383,7 @@ bool run_one_batch(torch::inductor::AOTIModelPackageLoader &loader,
       " loader.run returned outputs=" + std::to_string(outputs.size()));
   check_cuda_after("loader.run");
   TORCH_CHECK(outputs.size() == 1,
-              "Expected one logits output from the no-offload model, got ",
+              "Expected one logits output from the KV-cache model, got ",
               outputs.size(), ".");
 
   log_demo_debug("[INFO] Batch " + std::to_string(batch_idx) +
@@ -375,9 +404,10 @@ bool run_one_batch(torch::inductor::AOTIModelPackageLoader &loader,
   const double max_abs_diff = diff.max().item<double>();
   const bool pass = max_abs_diff <= 0.0625;
 
-  std::cout << "[INFO] Batch " << batch_idx << ": max_abs_diff=" << max_abs_diff
-            << "; pass(max_abs_diff<=0.0625)=" << (pass ? "True" : "False")
-            << '\n';
+  std::ostringstream line;
+  line << "[INFO] Batch " << batch_idx << ": max_abs_diff=" << max_abs_diff
+       << "; pass(max_abs_diff<=0.0625)=" << (pass ? "True" : "False");
+  print_line(line.str());
   return pass;
 }
 
@@ -414,12 +444,20 @@ int main(int argc, char** argv) {
     c10::cuda::CUDAGuard device_guard(device);
 
     load_required_libraries(cfg);
-    init_kvcache_runtime();
 
     const bool run_single_threaded = env_flag_enabled("KVCACHE_CPP_RUN_SINGLE_THREADED");
     log_demo_debug(
       std::string("[INFO] AOTI run_single_threaded=")
       + (run_single_threaded ? "true" : "false"));
+    // KVCACHE_CPP_INSTANCES threads replay batches concurrently, each on its
+    // own CUDA stream and runner of one AOTI loader, sharing the KV-cache
+    // runtime like Triton model instances. Checked before the runtime starts.
+    const int instances = env_int("KVCACHE_CPP_INSTANCES", 1);
+    TORCH_CHECK(instances >= 1, "KVCACHE_CPP_INSTANCES must be at least 1");
+    TORCH_CHECK(!(run_single_threaded && instances > 1),
+                "KVCACHE_CPP_RUN_SINGLE_THREADED runs one AOTI model without locking, "
+                "so it supports only KVCACHE_CPP_INSTANCES=1");
+    init_kvcache_runtime();
 
     // Declared before the AOTI loader so NVE state outlives it.
     recsys::nve_loader::NveLoaderPlugin nve_plugin(cfg.package_path);
@@ -431,7 +469,7 @@ int main(int argc, char** argv) {
         cfg.package_path + "/model.pt2",
         cfg.model_name,
         /*run_single_threaded=*/run_single_threaded,
-        /*num_runners=*/1,
+        /*num_runners=*/instances,
         cfg.device_index);
     if (nve_plugin.requires_aoti_loader()) {
       nve_plugin.create_state(&loader, cfg.device_index);
@@ -452,20 +490,43 @@ int main(int argc, char** argv) {
     TORCH_CHECK(
         !batch_indices.empty(), "No dumped batches found in ", cfg.dump_dir);
 
-    int passed = 0;
-    int total = 0;
-    for (int idx : batch_indices) {
-      std::cout << "[INFO] Running batch " << idx << "...\n";
-      ++total;
-      if (run_one_batch(loader, cfg.dump_dir, idx, device)) {
-        ++passed;
+    std::atomic<int> passed{0};
+    const int total = static_cast<int>(batch_indices.size());
+    auto replay = [&](int instance) {
+      c10::InferenceMode instance_guard;
+      c10::cuda::CUDAGuard instance_device(device);
+      c10::cuda::CUDAStreamGuard stream_guard(
+          instances == 1 ? c10::cuda::getCurrentCUDAStream(cfg.device_index)
+                         : c10::cuda::getStreamFromPool(false, cfg.device_index));
+      for (int i = instance; i < total; i += instances) {
+        const int idx = batch_indices[i];
+        print_line("[INFO] Instance " + std::to_string(instance) + " running batch " +
+                   std::to_string(idx) + "...");
+        try {
+          if (run_one_batch(loader, cfg.dump_dir, idx, device)) {
+            ++passed;
+          }
+        } catch (const std::exception& e) {
+          print_line("[ERROR] Batch " + std::to_string(idx) + ": " + e.what());
+        }
+      }
+    };
+    if (instances == 1) {
+      replay(0);
+    } else {
+      std::vector<std::thread> workers;
+      for (int instance = 0; instance < instances; ++instance) {
+        workers.emplace_back(replay, instance);
+      }
+      for (auto& worker : workers) {
+        worker.join();
       }
     }
 
     shutdown_kvcache_runtime();
-    std::cout << "[INFO] max_abs_diff<=0.0625 passed " << passed << "/"
-              << total << " batches.\n";
-    return (passed == total) ? 0 : 2;
+    std::cout << "[INFO] max_abs_diff<=0.0625 passed " << passed.load() << "/"
+              << total << " batches with " << instances << " instance(s).\n";
+    return (passed.load() == total) ? 0 : 2;
   } catch (const c10::Error& e) {
     std::cerr << "PyTorch error: " << e.what() << std::endl;
     shutdown_kvcache_runtime();

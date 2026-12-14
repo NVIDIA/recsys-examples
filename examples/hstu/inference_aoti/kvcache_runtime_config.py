@@ -25,6 +25,12 @@ def load_kvcache_runtime_yaml(
     return config, path
 
 
+def quiet_flexkv_server_logs() -> None:
+    """Default the FlexKV server to WARNING logs; at INFO it logs every lookup,
+    put and launch. The spawned server inherits this environment."""
+    os.environ.setdefault("FLEXKV_LOG_LEVEL", "WARNING")
+
+
 def required_config(config: Dict[str, Any], name: str) -> Any:
     value = config.get(name)
     if value is None or value == "":
@@ -116,3 +122,27 @@ def extra_flexkv_configs(config: Dict[str, Any]) -> Dict[str, Any]:
     if redis_port is not None:
         configs["redis_port"] = redis_port
     return configs
+
+
+def make_flexkv_server_configs(kvcache_config, cpu_cache_gb: int, ssd_cache_gb: int):
+    """Build the FlexKV server ModelConfig and CacheConfig."""
+    from flexkv.common import config as flexkv_config
+
+    model = flexkv_config.ModelConfig(
+        num_layers=kvcache_config.num_layers,
+        num_kv_heads=kvcache_config.num_heads,
+        head_size=kvcache_config.head_dim,
+        dtype=kvcache_config.dtype,
+        tp_size=1,
+        dp_size=1,
+    )
+    cache = flexkv_config.CacheConfig(tokens_per_block=kvcache_config.page_size)
+    user = flexkv_config.UserConfig()
+    user.cpu_cache_gb = cpu_cache_gb
+    user.ssd_cache_gb = ssd_cache_gb
+    for name, value in (kvcache_config.extra_configs or {}).items():
+        setattr(user, name, value)
+    flexkv_config.update_default_config_from_user_config(
+        flexkv_config.RankInfo(model_config=model), cache, user
+    )
+    return model, cache

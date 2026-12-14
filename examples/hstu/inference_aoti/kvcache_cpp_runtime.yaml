@@ -16,12 +16,17 @@ dtype: bfloat16
 
 host_capacity_per_layer: 6710886400
 host_kvstorage_backend: flexkv
+# Onboarding deadline in ms (0 uses 30000).
 onload_timeout_ms: 0.0
 offload_timeout_ms: 100.0
 offload_mode: lazy
+# fail_open: if FlexKV fails after startup, keep serving from the GPU cache.
 host_kvstorage_fail_policy: fail_open
 
-cpu_cache_gb: 1
+# FlexKV CPU tier in GB; takes precedence over host_capacity_per_layer.
+cpu_cache_gb: 40
+# Wait in ms for the FlexKV server to be ready at runtime startup.
+startup_timeout_ms: 120000
 ssd_cache_gb: 0
 enable_p2p_cpu: false
 enable_p2p_ssd: false

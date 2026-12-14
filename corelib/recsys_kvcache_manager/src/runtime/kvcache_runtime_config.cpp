@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <fstream>
+#include <limits>
 #include <vector>
 
 namespace kvcache_manager {
@@ -105,9 +106,76 @@ std::string get_required_config_string(const ConfigMap& config, const std::strin
     return iter->second;
 }
 
+namespace {
+std::string lower_copy(std::string value) {
+    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char ch) {
+        return static_cast<char>(std::tolower(ch));
+    });
+    return value;
+}
+
+int64_t parse_int(const std::string& name, const std::string& value) {
+    size_t used = 0;
+    int64_t parsed = 0;
+    try {
+        parsed = std::stoll(value, &used);
+    } catch (const std::exception&) {
+        used = 0;
+    }
+    TORCH_CHECK(used == value.size() && !value.empty(),
+                "KV-cache config value ", name, " must be an integer, got '", value, "'");
+    return parsed;
+}
+
+const std::string* optional_value(const ConfigMap& config, const std::string& name) {
+    const auto iter = config.find(name);
+    return iter == config.end() || iter->second.empty() ? nullptr : &iter->second;
+}
+} // namespace
+
 int get_config_int(const ConfigMap& config, const std::string& name) {
-    auto value = get_required_config_string(config, name);
-    return std::stoi(value);
+    const auto parsed = parse_int(name, get_required_config_string(config, name));
+    TORCH_CHECK(parsed >= std::numeric_limits<int>::min() && parsed <= std::numeric_limits<int>::max(),
+                "KV-cache config value ", name, " is out of range");
+    return static_cast<int>(parsed);
+}
+
+int64_t get_config_int_or(const ConfigMap& config, const std::string& name, int64_t fallback) {
+    const auto* value = optional_value(config, name);
+    return value ? parse_int(name, *value) : fallback;
+}
+
+double get_config_double_or(const ConfigMap& config, const std::string& name, double fallback) {
+    const auto* value = optional_value(config, name);
+    if (!value) return fallback;
+    size_t used = 0;
+    double parsed = 0.0;
+    try {
+        parsed = std::stod(*value, &used);
+    } catch (const std::exception&) {
+        used = 0;
+    }
+    TORCH_CHECK(used == value->size(),
+                "KV-cache config value ", name, " must be a number, got '", *value, "'");
+    return parsed;
+}
+
+bool get_config_bool_or(const ConfigMap& config, const std::string& name, bool fallback) {
+    const auto* value = optional_value(config, name);
+    if (!value) return fallback;
+    const auto normalized = lower_copy(*value);
+    if (normalized == "1" || normalized == "true" || normalized == "yes" || normalized == "on")
+        return true;
+    if (normalized == "0" || normalized == "false" || normalized == "no" || normalized == "off")
+        return false;
+    TORCH_CHECK(false, "KV-cache config value ", name, " must be a boolean, got '", *value, "'");
+    return fallback;
+}
+
+std::string get_config_string_or(const ConfigMap& config, const std::string& name,
+                                 const std::string& fallback) {
+    const auto* value = optional_value(config, name);
+    return value ? *value : fallback;
 }
 
 at::ScalarType get_config_dtype(const ConfigMap& config) {
