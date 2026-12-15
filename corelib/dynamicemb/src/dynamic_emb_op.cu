@@ -857,12 +857,8 @@ void store_to_flat_table_value(const FlatTablesView &view, at::Tensor indices,
 constexpr int kExchangeRegionBits = 19;
 constexpr int kExchangeIndexBits = 34;
 
-// An entry's addresses, worked out here once so that the copy kernel needs one
-// load to know where its row is: the source of entry k (reads, then writes), with
-// its table id in the 16 bits above the address, and its destination. 0 for an
-// entry to skip.
-constexpr int kTableShift = 48;
-
+// Store full source and destination addresses in input order (reads, then
+// writes). Zero addresses mark entries for the copy kernel to skip.
 template <typename ValueT>
 __global__ void exchange_order_keys_kernel(
     int region_bits, int64_t n_read, int64_t const *__restrict__ read_rows,
@@ -888,13 +884,12 @@ __global__ void exchange_order_keys_kernel(
                       (uint64_t)row * storage.value_dims[tid] * sizeof(ValueT);
       region = host >> region_bits;
       if (write) {
-        src = (uint64_t)(write_values + idx * write_stride) |
-              ((uint64_t)tid << kTableShift);
+        src = reinterpret_cast<uint64_t>(write_values + idx * write_stride);
         dst = host;
       } else {
         int64_t dst_row = read_dst_rows[idx];
         if (dst_row >= 0) {
-          src = host | ((uint64_t)tid << kTableShift);
+          src = host;
           dst = (uint64_t)cache.ptrs[tid] +
                 (uint64_t)dst_row * cache.value_dims[tid] * sizeof(ValueT);
         }
@@ -932,7 +927,8 @@ template <typename ValueT>
 __global__ void exchange_flat_rows_kernel(
     int main_blocks, SequenceGather<ValueT> seq, int64_t total, int64_t n_read,
     uint64_t const *__restrict__ keys, uint64_t const *__restrict__ src_addr,
-    uint64_t const *__restrict__ dst_addr, FlatTablesParams storage,
+    uint64_t const *__restrict__ dst_addr, int64_t const *__restrict__ read_tids,
+    int64_t const *__restrict__ write_tids, FlatTablesParams storage,
     FlatTablesParams cache, bool vec4) {
   constexpr int kWarpSize = 32;
   const int lane = threadIdx.x % kWarpSize;
@@ -1013,10 +1009,9 @@ __global__ void exchange_flat_rows_kernel(
       const uint64_t to = dst_addr[entry];
       if (from == 0 || to == 0)
         continue;
-      const int64_t tid = from >> kTableShift;
+      const int64_t tid = write ? write_tids[idx] : read_tids[idx];
       const int64_t vdim = storage.value_dims[tid];
-      src[r] = reinterpret_cast<ValueT const *>(from &
-                                                ((1ull << kTableShift) - 1));
+      src[r] = reinterpret_cast<ValueT const *>(from);
       dst[r] = reinterpret_cast<ValueT *>(to);
       len[r] = vdim;
       edim[r] = write ? storage.emb_dims[tid] : -1;
@@ -1169,6 +1164,7 @@ void exchange_flat_table_rows(const FlatTablesView &storage_view,
         grid, seq, total, n_read, d_sorted,
         reinterpret_cast<uint64_t const *>(src_addr.data_ptr()),
         reinterpret_cast<uint64_t const *>(dst_addr.data_ptr()),
+        get_pointer<int64_t>(read_tids), get_pointer<int64_t>(write_tids),
         storage_view.params(), cache_view.params(), vec4);
   });
   DEMB_CUDA_KERNEL_LAUNCH_CHECK();
