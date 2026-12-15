@@ -402,13 +402,14 @@ def exchange_rows(
     write_values: torch.Tensor,
     sequence: Optional[Tuple[torch.Tensor, ...]] = None,
     *,
-    region_bytes: int = 512 * 1024,
+    region_bytes: Optional[int] = None,
 ) -> None:
     """Copy ``storage`` rows ``read_rows`` into ``cache`` rows
     ``cache_rows``, and write the padded rows ``write_values`` to ``storage`` rows
     ``write_rows``. A negative row skips its entry. Both directions of the link
     to a host-resident storage run at once. Within a table, write destinations
-    must be unique and disjoint from the rows being read.
+    must be unique and disjoint from the rows being read. Omit ``region_bytes``
+    to use the native 4 KiB sort region.
 
     ``sequence`` is ``(slots, table_ids, reverse_indices, out)``: extra blocks of the
     kernel copy, into row ``i`` of ``out``, the embedding at cache slot
@@ -426,5 +427,5 @@ def exchange_rows(
         write_values,
         *(sequence or ()),
         host_tables=storage._writeback_tables if cache.on_device else (),
-        region_bytes=region_bytes,
+        **({"region_bytes": region_bytes} if region_bytes is not None else {}),
     )

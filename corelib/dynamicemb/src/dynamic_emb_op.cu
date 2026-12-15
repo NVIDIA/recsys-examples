@@ -854,7 +854,7 @@ void store_to_flat_table_value(const FlatTablesView &view, at::Tensor indices,
 // of the page of each row, and neighbours in the list share pages, and in a region
 // both directions of the link are busy together. A warp takes four entries at a
 // time (see the kernel).
-constexpr int64_t kDefaultExchangeRegionBytes = 512 * 1024;
+constexpr int64_t kDefaultExchangeRegionBytes = 4 * 1024;
 constexpr int kExchangeIndexBits = 34;
 constexpr uint64_t kExchangeRegionMask = ~0ull >> (kExchangeIndexBits + 1);
 
