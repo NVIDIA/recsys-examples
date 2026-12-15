@@ -24,7 +24,6 @@ from dynamicemb_extensions import (
     EvictStrategy,
     cache_lookup_and_insert_and_evict,
     compact_placement,
-    finish_cache_insert,
     gather_cache_miss_rows,
     new_placement_counts,
     storage_lookup_admit_insert,
@@ -105,8 +104,9 @@ def prefetch_with_placement(
     Storage lookup protects batch hits and new placements from eviction until
     every admitted miss has had a chance to claim a slot. A cache refusal
     terminates training because storage keys precede their value writes.
-    Cache slots can hold dirty victims until exchange, and cache-only hits can
-    supply the current embedding and optimizer state for a storage backfill.
+    Cache placement publishes and pins the new keys under the same gate. Their
+    slots still hold the victim values until exchange. A failure during value
+    movement is fatal for this table instance.
     """
     backing = storage._state
     table = backing.key_index_map
@@ -118,13 +118,6 @@ def prefetch_with_placement(
         cmap.overflow_bucket_capacity_,
         cmap.overflow_output_offsets_,
         cmap._ref_counter,
-    )
-    cache_args = (
-        cache_layout,
-        cmap.bucket_sizes,
-        cmap.overflow_bucket_sizes,
-        keys,
-        tids,
     )
     scores = score_source(backing.evict_strategy, frequencies, key_scores)
     lookup_scores, policy = table._parse_score(
@@ -174,154 +167,145 @@ def prefetch_with_placement(
         )
         del slot_indices
 
-    cache_plan = None
-    evicted_values = None
-    publish = False
-    gone = gone_tids = None
-    try:
-        with torch.cuda.nvtx.range("op:cache_lookup_and_insert_and_evict"):
-            cache_plan = cache_lookup_and_insert_and_evict(
-                *cache_args, status, cmap.nearly_full()
-            )
-            hits, slots, old, refused = cache_plan
-        with torch.cuda.nvtx.range("op:compact_placement"):
+    with torch.cuda.nvtx.range("op:cache_lookup_and_insert_and_evict"):
+        hits, slots, old, refused = cache_lookup_and_insert_and_evict(
+            cache_layout,
+            cmap.bucket_sizes,
+            cmap.overflow_bucket_sizes,
+            keys,
+            tids,
+            status,
+            cmap.nearly_full(),
+        )
+    with torch.cuda.nvtx.range("op:compact_placement"):
+        (
             (
-                (
-                    miss_pos,
-                    init_pos,
-                    backfill,
-                    rejected,
-                    victim_pos,
-                ),
-                n_refused,
-                n_full,
-                n_failed,
-            ) = compact_placement(
-                hits,
-                status,
-                old,
-                refused,
-                admitter is not None or cache._record_cache_metrics,
-                work_counts,
+                miss_pos,
+                init_pos,
+                backfill,
+                rejected,
+                victim_pos,
+            ),
+            n_refused,
+            n_full,
+            n_failed,
+        ) = compact_placement(
+            hits,
+            status,
+            old,
+            refused,
+            admitter is not None or cache._record_cache_metrics,
+            work_counts,
+        )
+    if n_refused:
+        raise RuntimeError(
+            f"The cache could not place {n_refused} keys of this batch. All candidate slots "
+            "are pinned or reserved. Training must stop because storage placement has already run."
+        )
+    gone = gone_tids = None
+    if retain and n_full > n_failed:
+        gone, gone_tids = _retained_victims(
+            retained, keys.dtype, n_full, n_failed
+        )
+    nv = victim_pos.numel()
+    buffers = cache._state.buffers
+    fresh = cached = None
+    if init_pos.numel():
+        init_tids = tids[init_pos]
+        fresh = _initialize_rows(
+            cache._state,
+            initializer,
+            _take(keys, init_pos),
+            init_tids,
+            padded_view,
+            emb_dtype,
+        ).values
+    if backfill.numel():
+        with table_section(cache.value_gate):
+            cached = buffers.load_to_padded(
+                slots[backfill], tids[backfill], copy_mode=CopyMode.VALUE
             )
-        if n_refused:
-            raise RuntimeError(
-                f"The cache could not place {n_refused} keys of this batch. All candidate slots "
-                "are pinned or reserved. Training must stop because storage placement has already run."
-            )
-        if retain and n_full > n_failed:
-            gone, gone_tids = _retained_victims(
-                retained, keys.dtype, n_full, n_failed
-            )
-        nv = victim_pos.numel()
-        buffers = cache._state.buffers
-        fresh = cached = None
-        if init_pos.numel():
-            init_tids = tids[init_pos]
-            fresh = _initialize_rows(
-                cache._state,
-                initializer,
-                _take(keys, init_pos),
-                init_tids,
-                padded_view,
-                emb_dtype,
-            ).values
-        if backfill.numel():
-            with table_section(cache.value_gate):
-                cached = buffers.load_to_padded(
-                    slots[backfill], tids[backfill], copy_mode=CopyMode.VALUE
-                )
 
-        if miss_pos.numel():
-            miss_slots, miss_tids, read_rows = gather_cache_miss_rows(
-                miss_pos, slots, tids, rows, status
+    if miss_pos.numel():
+        miss_slots, miss_tids, read_rows = gather_cache_miss_rows(
+            miss_pos, slots, tids, rows, status
+        )
+        victims, writeback_tids, victim_slots = (
+            _take(old, victim_pos),
+            tids[victim_pos],
+            slots[victim_pos],
+        )
+        writeback_values = buffers.load_to_padded(
+            victim_slots, writeback_tids, copy_mode=CopyMode.VALUE
+        )
+        if gone is not None and nv:
+            victims, writeback_tids, writeback_values = _exclude_storage_victims(
+                victims, writeback_tids, writeback_values, gone, gone_tids
             )
-            victims, victim_tids, victim_slots = (
-                _take(old, victim_pos),
-                tids[victim_pos],
-                slots[victim_pos],
+        if can_exchange_rows(backing.buffers, cache._state.buffers):
+            sequence_args = None
+            if (
+                sequence is not None
+                and admitter is None
+                and sequence.output.dtype == cache._state.buffers.dtype
+            ):
+                sequence_args = (
+                    slots.masked_fill(~hits, -1),
+                    tids,
+                    sequence.reverse_indices,
+                    sequence.output,
+                )
+            _exchange_with_storage(
+                storage,
+                None,
+                cache._state.buffers,
+                read_rows,
+                miss_slots,
+                miss_tids,
+                victims,
+                writeback_tids,
+                writeback_values,
+                sequence=sequence_args,
             )
-            evicted_values = buffers.load_to_padded(
-                victim_slots, victim_tids, copy_mode=CopyMode.VALUE
+            if sequence_args is not None:
+                sequence.pending_rows = slots.masked_fill(hits, -1)
+        else:
+            vals = _load_storage_values(storage, read_rows, miss_tids)
+            if victims.numel():
+                _write_back_evicted(
+                    storage, None, victims, writeback_tids, writeback_values
+                )
+            buffers.store_from_padded(
+                miss_slots.masked_fill(read_rows < 0, -1), miss_tids, vals
             )
-            writeback_tids, writeback_values = victim_tids, evicted_values
-            if gone is not None and nv:
-                victims, writeback_tids, writeback_values = _exclude_storage_victims(
-                    victims, victim_tids, evicted_values, gone, gone_tids
-                )
-            if can_exchange_rows(backing.buffers, cache._state.buffers):
-                sequence_args = None
-                if (
-                    sequence is not None
-                    and admitter is None
-                    and sequence.output.dtype == cache._state.buffers.dtype
-                ):
-                    sequence_args = (
-                        slots.masked_fill(~hits, -1),
-                        tids,
-                        sequence.reverse_indices,
-                        sequence.output,
-                    )
-                _exchange_with_storage(
-                    storage,
-                    None,
-                    cache._state.buffers,
-                    read_rows,
-                    miss_slots,
-                    miss_tids,
-                    victims,
-                    writeback_tids,
-                    writeback_values,
-                    sequence=sequence_args,
-                )
-                if sequence_args is not None:
-                    sequence.pending_rows = slots.masked_fill(hits, -1)
-            else:
-                vals = _load_storage_values(storage, read_rows, miss_tids)
-                if victims.numel():
-                    _write_back_evicted(
-                        storage, None, victims, writeback_tids, writeback_values
-                    )
-                buffers.store_from_padded(
-                    miss_slots.masked_fill(read_rows < 0, -1), miss_tids, vals
-                )
-            if fresh is not None:
-                buffers.store_from_padded(slots[init_pos], init_tids, fresh)
+        if fresh is not None:
+            buffers.store_from_padded(slots[init_pos], init_tids, fresh)
 
-        if fresh is not None or cached is not None:
-            if cached is None:
-                new_pos, new_values = init_pos, fresh
-            elif fresh is None:
-                new_pos, new_values = backfill, cached
-            else:
-                new_pos = torch.cat((init_pos, backfill))
-                new_values = torch.cat((fresh, cached))
-            new_tids = tids[new_pos]
-            table._occupied = None
-            table._storage_load_dirty = True
+    if fresh is not None or cached is not None:
+        if cached is None:
+            new_pos, new_values = init_pos, fresh
+        elif fresh is None:
+            new_pos, new_values = backfill, cached
+        else:
+            new_pos = torch.cat((init_pos, backfill))
+            new_values = torch.cat((fresh, cached))
+        new_tids = tids[new_pos]
+        table._occupied = None
+        table._storage_load_dirty = True
 
-            # Storage has already replaced the keys. Exchange has now consumed
-            # their old values, so the new owners may overwrite those rows.
-            with torch.cuda.nvtx.range("op:write_storage_values"):
-                backing.buffers.store_from_padded(
-                    rows[new_pos], new_tids, new_values
-                )
-            if gone is not None and gone.numel():
-                _append_evicted(backing, gone, gone_tids, torch.tensor(gone.numel()))
-        if cache._record_cache_metrics:
-            cache._cache_metrics[0] = keys.numel()
-            cache._cache_metrics[1] = keys.numel() - miss_pos.numel() - rejected.numel()
-            cache._cache_metrics[2] = miss_pos.numel()
-            cache._cache_metrics[3] = nv
-        if cmap._occupied is not None:
-            cmap._occupied = min(cmap.capacity_, cmap._occupied + miss_pos.numel() - nv)
-        publish = True
-        return slots, rejected if admitter is not None and rejected.numel() else None
-    finally:
-        try:
-            if not publish and evicted_values is not None and victim_pos.numel():
-                # Release the cache reservations with their original dirty values.
-                buffers.store_from_padded(victim_slots, victim_tids, evicted_values)
-        finally:
-            if cache_plan is not None:
-                finish_cache_insert(*cache_args, *cache_plan, publish)
+        # Storage has already replaced the keys. Exchange has now consumed
+        # their old values, so the new owners may overwrite those rows.
+        with torch.cuda.nvtx.range("op:write_storage_values"):
+            backing.buffers.store_from_padded(
+                rows[new_pos], new_tids, new_values
+            )
+        if gone is not None and gone.numel():
+            _append_evicted(backing, gone, gone_tids, torch.tensor(gone.numel()))
+    if cache._record_cache_metrics:
+        cache._cache_metrics[0] = keys.numel()
+        cache._cache_metrics[1] = keys.numel() - miss_pos.numel() - rejected.numel()
+        cache._cache_metrics[2] = miss_pos.numel()
+        cache._cache_metrics[3] = nv
+    if cmap._occupied is not None:
+        cmap._occupied = min(cmap.capacity_, cmap._occupied + miss_pos.numel() - nv)
+    return slots, rejected if admitter is not None and rejected.numel() else None

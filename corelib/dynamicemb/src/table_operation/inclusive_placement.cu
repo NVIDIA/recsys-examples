@@ -908,7 +908,7 @@ __global__ void finish_cache_plan(CacheView c, int *sizes, int *overflow_sizes,
                                   const int64_t *tids, int64_t n,
                                   const bool *hits, const int64_t *slots,
                                   const Key *keys, const Key *old,
-                                  const int64_t *refused, bool publish) {
+                                  const int64_t *refused) {
   int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= n || slots[i] < 0)
     return;
@@ -920,7 +920,7 @@ __global__ void finish_cache_plan(CacheView c, int *sizes, int *overflow_sizes,
   auto b = overflow ? c.overflow[id] : c.map.table[id];
   int64_t s = overflow ? slot - c.overflow_offsets[tid] : slot % w;
   auto pin = c.pins + (overflow ? c.map.table.capacity() : 0) + id * w + s;
-  if (!publish || *refused) {
+  if (*refused) {
     if (hits[i])
       atomicAdd(pin, -1);
     else
@@ -1030,6 +1030,10 @@ auto cache_lookup_and_insert_and_evict(const CacheLayout &layout,
       reserve_cache_misses<false><<<blocks, kBlock, 0, stream>>>(
           c, sz, k, ids, n, st, found, dest, old_data, failures, {});
     }
+    // All reservations and the batch refusal count are ready on this stream.
+    // The table gate orders later lookups after the caller has filled the values.
+    finish_cache_plan<<<blocks, kBlock, 0, stream>>>(
+        c, sz, osz, ids, n, found, dest, k, old_data, failures);
     DEMB_CUDA_KERNEL_LAUNCH_CHECK();
   }
   return std::make_tuple(hits, slots, old, refused);
@@ -1150,31 +1154,6 @@ auto gather_cache_miss_rows(const Tensor &positions, const Tensor &slots,
   return std::make_tuple(miss_slots, miss_tids, read_rows);
 }
 
-void finish_cache_insert(const CacheLayout &layout, const Tensor &sizes,
-                         const Tensor &ov_sizes, const Tensor &keys,
-                         const Tensor &tids, const Tensor &hits,
-                         const Tensor &slots, const Tensor &old,
-                         const Tensor &refused, bool publish) {
-  const auto *k = key_vector(keys);
-  auto dev = keys.device();
-  c10::cuda::CUDAGuard guard(dev);
-  auto [c, sz, osz] = cache_args(layout, sizes, ov_sizes, dev);
-  auto n = keys.numel();
-  if (n) {
-    auto stream = at::cuda::getCurrentCUDAStream().stream();
-    finish_cache_plan<<<(n + kBlock - 1) / kBlock, kBlock, 0, stream>>>(
-        c, sz, osz,
-        vector_on(tids, dev, at::kLong, n, "table IDs").data_ptr<int64_t>(), n,
-        vector_on(hits, dev, at::kBool, n, "hits").data_ptr<bool>(),
-        vector_on(slots, dev, at::kLong, n, "slots").data_ptr<int64_t>(), k,
-        reinterpret_cast<const Key *>(
-            vector_on(old, dev, keys.scalar_type(), n, "previous keys")
-                .data_ptr()),
-        vector_on(refused, dev, at::kLong, 1, "refusals").data_ptr<int64_t>(),
-        publish);
-    DEMB_CUDA_KERNEL_LAUNCH_CHECK();
-  }
-}
 } // namespace
 } // namespace dyn_emb::inclusive
 
@@ -1189,7 +1168,9 @@ void bind_inclusive_placement(pybind11::module &m) {
         arg("insert_scores"), arg("use_totals"), arg("work_counts"),
         arg("retry_offsets") = std::nullopt, arg("retained") = std::nullopt);
   m.def("cache_lookup_and_insert_and_evict",
-        &cache_lookup_and_insert_and_evict);
+        &cache_lookup_and_insert_and_evict,
+        "Publish and pin placements, or release the batch's reservations on refusal. "
+        "The caller must order later lookups after filling the reserved value rows.");
   m.def(
       "new_placement_counts",
       [](const Tensor &tids, bool retain) {
@@ -1205,6 +1186,5 @@ void bind_inclusive_placement(pybind11::module &m) {
     return std::make_tuple(work, failures);
   });
   m.def("gather_cache_miss_rows", &gather_cache_miss_rows);
-  m.def("finish_cache_insert", &finish_cache_insert);
 }
 #endif

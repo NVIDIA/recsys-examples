@@ -277,10 +277,7 @@ def test_frequency_counter_pending_insert_and_resident_bypass(
 
 @pytest.mark.parametrize("impl", ["sorted", "scalar"])
 def test_cache_placement_keeps_batch_hits_in_main_and_overflow(impl, monkeypatch):
-    from dynamicemb_extensions import (
-        cache_lookup_and_insert_and_evict,
-        finish_cache_insert,
-    )
+    from dynamicemb_extensions import cache_lookup_and_insert_and_evict
 
     monkeypatch.setenv("DYNAMICEMB_CACHE_LOOKUP_IMPL", impl)
     table = get_scored_table(
@@ -299,7 +296,6 @@ def test_cache_placement_keeps_batch_hits_in_main_and_overflow(impl, monkeypatch
         status = stored.to(torch.uint8) + 2 * admitted.to(torch.uint8)
         result = cache_lookup_and_insert_and_evict(*args, status, True)
         assert result[-1].item() == 0
-        finish_cache_insert(*args, *result, True)
         return result[:3]
 
     keys = torch.arange(1050, device="cuda").repeat_interleave(2)

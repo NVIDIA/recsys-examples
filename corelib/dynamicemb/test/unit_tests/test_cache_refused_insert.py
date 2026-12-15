@@ -154,9 +154,7 @@ def test_the_insert_counts_the_keys_it_refuses():
     assert len(result) == 6
 
 
-def test_reservation_failure_preserves_an_older_batch_pin(monkeypatch):
-    from dynamicemb.lookup import inclusive_placement as placement
-
+def test_refusal_restores_reservations_and_preserves_an_older_batch_pin(monkeypatch):
     monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
     model = make_model()
     resident = torch.arange(1, 65, device="cuda")
@@ -165,21 +163,17 @@ def test_reservation_failure_preserves_an_older_batch_pin(monkeypatch):
     before = cache_map._ref_counter.clone()
     previous_keys = cache_map.keys_.clone()
     assert before.sum() == resident.numel()
-    new_keys = torch.arange(2001, 2065, device="cuda")
+    new_keys = torch.arange(2001, 2001 + CACHE_SLOTS, device="cuda")
     mixed = torch.cat((resident.flip(0), new_keys))
 
-    def fail(*args):
-        raise ValueError("initializer failed")
-
-    with monkeypatch.context() as fault:
-        fault.setattr(placement, "_initialize_rows", fail)
-        with pytest.raises(ValueError, match="initializer failed"):
-            prefetch(model, mixed)
+    with pytest.raises(RuntimeError, match="could not place"):
+        prefetch(model, mixed)
     torch.testing.assert_close(cache_map.keys_, previous_keys)
     torch.testing.assert_close(cache_map._ref_counter, before)
+    assert cache_map.overflow_bucket_sizes.sum() == 0
 
 
-def test_failed_exchange_restores_dirty_cache_victims(monkeypatch):
+def test_cache_publishes_before_exchange_and_orders_next_prefetch(monkeypatch):
     from dynamicemb.lookup import inclusive_placement as placement
 
     monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
@@ -192,24 +186,44 @@ def test_failed_exchange_restores_dirty_cache_victims(monkeypatch):
     _, hits, slots = cache.lookup(keys, tids)
     assert hits.all()
     buffers = cache._state.buffers
-    previous = buffers.load_to_padded(slots, tids, CopyMode.VALUE)
+    dirty = buffers.load_to_padded(slots, tids, CopyMode.VALUE)
     incoming = keys + CACHE_ROWS
-    # The values brought in by exchange are distinct from the dirty victims.
-    model._storage.insert(incoming, tids, torch.zeros_like(previous))
+    expected = -incoming.float()[:, None].expand(-1, DIM).contiguous()
+    model._storage.insert(incoming, tids, expected)
     exchange = placement._exchange_with_storage
+    victims_seen = []
 
-    def fail_after_copy(*args, **kwargs):
-        exchange(*args, **kwargs)
-        raise ValueError("after exchange")
+    def check_then_exchange(storage, tier, cache_buffers, rows, dest, read_tids,
+                            victims, victim_tids, values, **kwargs):
+        # New owners are already searchable, but each captured victim still
+        # has its original trained value at this point.
+        _, found, assigned = cache.lookup(incoming, tids)
+        assert found.all()
+        assert assigned.unique().numel() == len(incoming)
+        assert victims.numel() > 0
+        torch.testing.assert_close(values, dirty[victims - 1])
+        victims_seen.append(victims)
+        exchange(storage, tier, cache_buffers, rows, dest, read_tids,
+                 victims, victim_tids, values, **kwargs)
 
-    monkeypatch.setattr(placement, "_exchange_with_storage", fail_after_copy)
-    with pytest.raises(ValueError, match="after exchange"):
-        prefetch(model, incoming)
-    _, hits, restored_slots = cache.lookup(keys, tids)
-    assert hits.all()
-    torch.testing.assert_close(restored_slots, slots)
-    torch.testing.assert_close(buffers.load_to_padded(slots, tids, CopyMode.VALUE), previous)
-    assert not cache._state.key_index_map._ref_counter.any()
+    monkeypatch.setattr(placement, "_exchange_with_storage", check_then_exchange)
+    first, second = torch.cuda.Stream(), torch.cuda.Stream()
+    first.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(first):
+        model.prefetch(incoming, offsets)
+    # No explicit wait between the two prefetch streams: the table gate orders them.
+    with torch.cuda.stream(second):
+        model.prefetch(incoming, offsets)
+        outputs = [model(incoming, offsets) for _ in range(2)]
+        for output in outputs:
+            torch.testing.assert_close(output, expected)
+        sum(out.sum() for out in outputs).backward()
+        assert cache._state.key_index_map._ref_counter.sum() == 0
+        (victims,) = victims_seen
+        stored = model._storage.find(victims, torch.zeros_like(victims), copy_mode=CopyMode.VALUE)
+        assert stored[5].all()
+        torch.testing.assert_close(stored[7].values, dirty[victims - 1])
+    torch.cuda.current_stream().wait_stream(second)
 
 
 def test_storage_insertion_is_visible_before_cache_lookup(monkeypatch):
@@ -294,4 +308,5 @@ def test_early_storage_eviction_propagates_placement_failure(monkeypatch, cache_
     # Verify the published index without reading unfinished values or retrying training.
     assert torch.isin(keys, table.keys_.view(torch.long).flatten()).all()
     assert not model._prefetch_states
-    assert not model._cache._state.key_index_map._ref_counter.any()
+    pins = model._cache._state.key_index_map._ref_counter
+    assert pins.sum().item() == (0 if cache_refuses else count)
