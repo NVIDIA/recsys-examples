@@ -496,3 +496,48 @@ def test_host_writeback_graph_replays_changed_victims():
     values.fill_(3)
     graph.replay()
     torch.testing.assert_close(storage.load(0, rows), values, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("policy", ["base", "thp"])
+@pytest.mark.parametrize("region_bytes", [4096, 512 << 10, 2 << 20])
+def test_exchange_across_regions_after_host_growth(policy, region_bytes, monkeypatch):
+    monkeypatch.setenv("DYNAMICEMB_HOST_PAGE_POLICY", policy)
+    # A 4100-byte row straddles base pages. Read rows straddling a 2 MiB
+    # boundary as well, including one in the newly mapped tail.
+    width = 1025
+    storage = make("host", (1024,), (width,), (width,))
+    cache = make("fixed", (4,), (width,), (width,))
+    initial = torch.randn(1024, width, device="cuda")
+    storage.tensor(0).copy_(initial)
+    assert storage.grow_to(0, 2048)
+    tail = torch.randn_like(initial)
+    storage.tensor(0)[1024:].copy_(tail)
+    address = storage.tensor(0).data_ptr()
+    row_bytes = width * initial.element_size()
+
+    def crossing(start):
+        boundary = ((address + start * row_bytes) // (2 << 20) + 1) * (2 << 20)
+        if (boundary - address) % row_bytes == 0:
+            boundary += 2 << 20
+        return (boundary - address) // row_bytes
+
+    prefix_row, tail_row = crossing(0), crossing(1024)
+    write = torch.randn(2, width, device="cuda")
+    exchange_rows(
+        storage,
+        cache,
+        idx([prefix_row, tail_row]),
+        idx([0, 0]),
+        idx([0, 1]),
+        idx([1023, 2047]),
+        idx([0, 0]),
+        write,
+        region_bytes=region_bytes,
+    )
+    torch.testing.assert_close(cache.tensor(0)[0], initial[prefix_row], rtol=0, atol=0)
+    torch.testing.assert_close(
+        cache.tensor(0)[1], tail[tail_row - 1024], rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        storage.tensor(0)[idx([1023, 2047])], write, rtol=0, atol=0
+    )

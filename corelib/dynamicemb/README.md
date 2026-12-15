@@ -141,6 +141,12 @@ In the H100 `TestCaching` benchmark (10 FP32 D128 tables, cache footprint ratio
 1,536-byte rows the GPU exchange took 9.40 ms/step and CPU writeback took
 11.20 ms/step. The automatic width limit reflects these two measured layouts.
 
+Set `DYNAMICEMB_HOST_PAGE_POLICY` before constructing host-backed tables.
+The default, `system`, follows the Linux policy for anonymous memory.
+`base` requests base pages and `thp` requests transparent huge pages before
+the backing is touched and registered with CUDA. The mapping retains its
+policy through growth. Linux determines actual huge-page coverage.
+
 ### Optional: standalone CPU indexing library
 
 This developer target builds only `inference_emb_ops.so`: CPU key-to-row indexing,
