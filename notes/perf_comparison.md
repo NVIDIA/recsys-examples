@@ -1190,3 +1190,37 @@ The candidate sent even and odd chunks to separate streams and kept CPU scatter 
 Backing-read bandwidth uses valid rows × 512 bytes divided by the interval of the 48 GPU blocks that read backing into cache. A separate instrumented run timed those blocks independently of the sequence-output blocks. In all 200 two-stream trace steps, the ten payload copies completed in order `0,2,4,6,8,1,3,5,7,9`, with zero overlap between D2H activities. The CPU waited for chunk 1 while later even chunks were ready. The longer scatter tail raised training time by 0.197 ms/step (4.3%).
 
 EOS artifacts are under `/lustre/fsw/coreai_devtech_all/jiashuy/`. The standalone reproducer is `copy-engines-20261215a/balanced.cu`, with `balanced.nsys-rep`, `balanced_timeline.csv` and `channel_timeline.csv` in its `out/` directory. The SGD traces and unprofiled timings are in `exchange-duald2h-20261215a/out/`. The original per-chunk measurements are in `exchange-chunk-20261215a/out/`.
+
+## Host backing pages and exchange sort regions on H100
+
+On EOS node `eos0373`, 2 MiB transparent huge pages (THP) reduced mean model creation time from 47.81 s to 24.90 s. At the default 512 KiB sort region, steady-state SGD training increased from 4.557 to 4.782 ms/step (+4.9%). Changing only the sort region moved the step mean by less than 0.02 ms within either page policy.
+
+The test used GPU 0, eight NUMA-local scatter threads, 10 D128 FP32 tables, cache footprint ratio 0.8, and a single D2H stream with 8 MiB chunks. The CUDA-registered backing occupied 128 GiB. Linux reported 0% THP coverage for the base-page runs and 99.987% for the THP runs, before and after training. On this node the base page size is 4 KiB and the anonymous THP size is 2 MiB. The GPU-local NUMA node had zero reserved and free 1 GiB HugeTLB pages. The coverage measurement describes host mappings.
+
+| Host pages | Sort region | Train (ms/step) | Exchange (ms/step) | CPU scatter (ms/step) | GPU backing reads (GB/s) |
+|---|---:|---:|---:|---:|---:|
+| 4 KiB | 4 KiB | 4.549 | 2.394 | 1.544 | 36.7 |
+| 4 KiB | 512 KiB | 4.557 | 2.399 | 1.469 | 36.4 |
+| 4 KiB | 2 MiB | 4.565 | 2.411 | 1.270 | 36.3 |
+| 2 MiB THP | 4 KiB | 4.775 | 2.635 | 1.520 | 32.3 |
+| 2 MiB THP | 512 KiB | 4.782 | 2.633 | 1.353 | 32.2 |
+| 2 MiB THP | 2 MiB | 4.783 | 2.645 | 1.103 | 32.0 |
+
+Training is the mean of four unprofiled 100-step replays per combination across two model initializations. Exchange uses CUDA events around the full operation in a separate production build run. CPU scatter sums chunk durations from a separate Nsight Systems trace. GPU backing-read bandwidth uses valid row bytes and device timestamps from the 48 blocks copying backing into cache, excluding sequence-output blocks. The stage measurements each cover 200 steps per combination and overlap in execution. The experiment observed lower backing-read bandwidth with THP. GPU page sizes, TLB misses and page-walk costs were not measured.
+
+The six combinations passed cross-page row exchange after host-buffer growth. Source, test logs, coverage snapshots, timings and raw traces are in `/lustre/fsw/coreai_devtech_all/jiashuy/exchange-pages-20261215a/` on EOS. See `out/summary.csv` for the combined results.
+
+### Where THP reduces initialization time
+
+A separate run on EOS H100 node `eos0072` timed the host calls inside each of the ten backing allocations and synchronized CUDA around `fill_tables()` and the whole constructor. The same 128 GiB SGD configuration ran in four fresh processes in base / THP / THP / base order. The table gives the mean per model in seconds over the two processes for each policy.
+
+| Creation phase | 4 KiB base pages | 2 MiB THP | Seconds saved with THP |
+|---|---:|---:|---:|
+| First write to every base page | 37.325 | 20.068 | 17.257 |
+| `mlock` after first touch | 6.457 | 0.029 | 6.429 |
+| `cudaHostRegister` | 3.653 | 3.790 | −0.138 |
+| `fill_tables()` | 0.729 | 0.732 | −0.003 |
+| Remaining creation work | 0.022 | 0.021 | <0.001 |
+| **Total** | **48.186** | **24.640** | **23.546** |
+
+Both policies wrote one byte at the same 4 KiB stride. During that loop the allocating thread recorded 33,554,560 minor faults with base pages and 69,752 with THP, with zero major faults in either case. Registered THP coverage was 99.987%. First touch and Linux page locking account for the time saved. CUDA registration was slightly slower with THP. Per-process and per-table timings are under `/lustre/fsw/coreai_devtech_all/jiashuy/exchange-init-20261215b/out/`.

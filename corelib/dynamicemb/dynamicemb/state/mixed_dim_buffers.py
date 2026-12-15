@@ -401,6 +401,8 @@ def exchange_rows(
     write_tids: torch.Tensor,
     write_values: torch.Tensor,
     sequence: Optional[Tuple[torch.Tensor, ...]] = None,
+    *,
+    region_bytes: int = 512 * 1024,
 ) -> None:
     """Copy ``storage`` rows ``read_rows`` into ``cache`` rows
     ``cache_rows``, and write the padded rows ``write_values`` to ``storage`` rows
@@ -424,4 +426,5 @@ def exchange_rows(
         write_values,
         *(sequence or ()),
         host_tables=storage._writeback_tables if cache.on_device else (),
+        region_bytes=region_bytes,
     )

@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import abc
+import os
 import platform
 from typing import List, Tuple, Union
 
@@ -197,7 +198,12 @@ class HostExtendableBuffer(ExtendableBuffer):
         self._shape = tuple(int(d) for d in shape)
         self._dtype = dtype
         self._device = device
-        self.vmm_tensor = HostVMMTensor(numel, dtype, device_id)
+        self.vmm_tensor = HostVMMTensor(
+            numel,
+            dtype,
+            device_id,
+            os.environ.get("DYNAMICEMB_HOST_PAGE_POLICY", "system"),
+        )
 
     def extend(self, shape: Union[List[int], Tuple[int, ...]]) -> None:
         numel_add = _shape_to_numel(shape)

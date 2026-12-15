@@ -848,14 +848,15 @@ void store_to_flat_table_value(const FlatTablesView &view, at::Tensor indices,
 // A negative row skips the entry. The cache and storage rows of a table must have
 // the same width (checked by the caller).
 //
-// The entries are put in one list ordered by the 512 KiB region of host memory
+// The entries are put in one list ordered by the region of host memory
 // their storage row lies in (reads before writes inside a region, the rest in no
 // order): the copy between random rows of a large table waits for the translation
 // of the page of each row, and neighbours in the list share pages, and in a region
 // both directions of the link are busy together. A warp takes four entries at a
 // time (see the kernel).
-constexpr int kExchangeRegionBits = 19;
+constexpr int64_t kDefaultExchangeRegionBytes = 512 * 1024;
 constexpr int kExchangeIndexBits = 34;
+constexpr uint64_t kExchangeRegionMask = ~0ull >> (kExchangeIndexBits + 1);
 
 // Store full source and destination addresses in input order (reads, then
 // writes). Zero addresses mark entries for the copy kernel to skip.
@@ -876,13 +877,14 @@ __global__ void exchange_order_keys_kernel(
     bool write = k >= n_read;
     int64_t idx = write ? k - n_read : k;
     int64_t row = write ? write_rows[idx] : read_rows[idx];
-    uint64_t region = ~0ull >> (kExchangeIndexBits + 1);  // skipped: at the end
+    uint64_t region = kExchangeRegionMask;  // skipped
     uint64_t src = 0, dst = 0;
     if (row >= 0) {
       int64_t tid = write ? write_tids[idx] : read_tids[idx];
       uint64_t host = (uint64_t)storage.ptrs[tid] +
                       (uint64_t)row * storage.value_dims[tid] * sizeof(ValueT);
-      region = host >> region_bits;
+      // Region aliases only affect sort order. The copy uses the full addresses.
+      region = (host >> region_bits) & kExchangeRegionMask;
       if (write) {
         src = reinterpret_cast<uint64_t>(write_values + idx * write_stride);
         dst = host;
@@ -1071,10 +1073,14 @@ void exchange_flat_table_rows(const FlatTablesView &storage_view,
                               c10::optional<at::Tensor> seq_tids,
                               c10::optional<at::Tensor> seq_reverse,
                               c10::optional<at::Tensor> seq_out,
-                              const std::vector<at::Tensor> &host_tables) {
+                              const std::vector<at::Tensor> &host_tables,
+                              int64_t region_bytes) {
   int64_t n_read = read_rows.size(0);
   int64_t n_write = write_rows.size(0);
-  if (n_read + n_write == 0 && !seq_out.has_value())
+  TORCH_CHECK(region_bytes > 0 && (region_bytes & (region_bytes - 1)) == 0,
+              "exchange region_bytes must be a positive power of two");
+  const int region_bits = __builtin_ctzll(static_cast<uint64_t>(region_bytes));
+  if (n_read == 0 && n_write == 0 && !seq_out.has_value())
     return;
   for (const at::Tensor *t : {&read_rows, &read_tids, &read_dst_rows,
                               &write_rows, &write_tids}) {
@@ -1098,6 +1104,9 @@ void exchange_flat_table_rows(const FlatTablesView &storage_view,
   const auto destinations = writeback_destinations(host_tables, write_values,
       storage_view.num_tables(), storage_view.max_value_dim(), producer);
   const int64_t gpu_writes = destinations.empty() ? n_write : 0;
+  TORCH_CHECK(n_read <= (int64_t{1} << kExchangeIndexBits) &&
+                  gpu_writes <= (int64_t{1} << kExchangeIndexBits),
+              "exchange input index exceeds the sort key's 34-bit field");
   const int64_t total = n_read + gpu_writes;
   at::cuda::CUDAEvent ready;
   if (!destinations.empty()) {
@@ -1119,7 +1128,7 @@ void exchange_flat_table_rows(const FlatTablesView &storage_view,
     at::Tensor src_addr = at::empty({std::max<int64_t>(total, 1)}, u64);
     at::Tensor dst_addr = at::empty({std::max<int64_t>(total, 1)}, u64);
     exchange_order_keys_kernel<ValueType><<<key_grid, 256, 0, stream>>>(
-        kExchangeRegionBits, n_read, get_pointer<int64_t>(read_rows),
+        region_bits, n_read, get_pointer<int64_t>(read_rows),
         get_pointer<int64_t>(read_tids), get_pointer<int64_t>(read_dst_rows),
         gpu_writes, get_pointer<int64_t>(write_rows),
         get_pointer<int64_t>(write_tids), get_pointer<ValueType>(write_values),
@@ -1403,7 +1412,8 @@ void bind_dyn_emb_op(py::module &m) {
         py::arg("write_tids"), py::arg("write_values"),
         py::arg("seq_slots") = py::none(), py::arg("seq_tids") = py::none(),
         py::arg("seq_reverse") = py::none(), py::arg("seq_out") = py::none(),
-        py::arg("host_tables") = std::vector<at::Tensor>{});
+        py::arg("host_tables") = std::vector<at::Tensor>{},
+        py::arg("region_bytes") = kDefaultExchangeRegionBytes);
 
   m.def("select_insert_failed_values", &select_insert_failed_values,
         "select_insert_failed_values", py::arg("indices"),
