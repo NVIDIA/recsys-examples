@@ -1943,12 +1943,12 @@ def _exchange_with_storage(
     values: torch.Tensor,
     sequence=None,
 ) -> None:
-    """The traffic of a prefetch with storage, in one kernel: ``read_rows`` (storage
-    rows, negative for an entry that has none to read) go to ``cache_slots`` of the
-    cache, and the evicted ``keys``' ``values`` go back to their storage rows. Both
-    directions of a link to host memory are busy at once, and no staging buffer holds
-    what is read. A key storage no longer has goes to ``next_tier`` as in
-    :func:`_write_back_evicted`."""
+    """Read backing rows directly into cache slots while writing victims back.
+
+    Negative ``read_rows`` skip the cache fill. Victims still present in storage
+    return to their backing rows through the exchange. A key storage no longer
+    has goes to ``next_tier`` as in :func:`_write_back_evicted`.
+    """
     st = storage._state
     num_evicted = keys.numel()
     # Only a tier below, or a storage that keeps its evicted keys, takes a key

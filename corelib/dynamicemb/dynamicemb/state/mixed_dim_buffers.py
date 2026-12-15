@@ -30,6 +30,7 @@ that work on a padded buffer (the output of ``load_to_padded``), which needs onl
 The buffers themselves know nothing of optimizers.
 """
 
+import os
 from dataclasses import dataclass
 from typing import List, Optional, Sequence, Tuple
 
@@ -178,6 +179,7 @@ class MixedDimBuffers:
         ]
         self.ptrs = self._base_pointers()
         self._flat_view = self._make_flat_view()
+        self._writeback_tables = self._mapped_writeback_tables()
         # Only the dims decide a padded buffer's view, and a growth leaves them alone.
         self._padded_views = {
             mode: self._make_padded_view(mode)
@@ -224,6 +226,22 @@ class MixedDimBuffers:
             self.emb_dims, self.max_emb_dim, max_value_dim, self.all_dims_vec4
         )
 
+    def _mapped_writeback_tables(self) -> List[torch.Tensor]:
+        # With uniform dimensions the physical rows match the padded payload.
+        if (
+            self.kind != "host"
+            or len(set(self.emb_dims_list)) != 1
+            or len(set(self.value_dims_list)) != 1
+        ):
+            return []
+        mode = os.environ.get("DYNAMICEMB_HOST_WRITEBACK", "auto")
+        if mode not in ("auto", "0", "1"):
+            raise ValueError("DYNAMICEMB_HOST_WRITEBACK must be auto, 0 or 1")
+        row_bytes = self.max_value_dim * self.dtype.itemsize
+        if mode == "0" or (mode == "auto" and row_bytes > 512):
+            return []
+        return [buffer.tensor() for buffer in self._buffers]
+
     def _base_pointers(self) -> torch.Tensor:
         return torch.tensor(
             [b.tensor().data_ptr() for b in self._buffers],
@@ -261,6 +279,8 @@ class MixedDimBuffers:
         self._buffers[table].extend((num_rows - have, self.value_dims_list[table]))
         self.ptrs.copy_(self._base_pointers())
         self._flat_view = self._make_flat_view()
+        if self._writeback_tables:
+            self._writeback_tables[table] = self._buffers[table].tensor()
         return True
 
     def emb_dim(self, table: int) -> int:
@@ -382,10 +402,11 @@ def exchange_rows(
     write_values: torch.Tensor,
     sequence: Optional[Tuple[torch.Tensor, ...]] = None,
 ) -> None:
-    """In one kernel: copy ``storage`` rows ``read_rows`` into ``cache`` rows
+    """Copy ``storage`` rows ``read_rows`` into ``cache`` rows
     ``cache_rows``, and write the padded rows ``write_values`` to ``storage`` rows
     ``write_rows``. A negative row skips its entry. Both directions of the link
-    to a host-resident storage run at once.
+    to a host-resident storage run at once. Within a table, write destinations
+    must be unique and disjoint from the rows being read.
 
     ``sequence`` is ``(slots, table_ids, reverse_indices, out)``: extra blocks of the
     kernel copy, into row ``i`` of ``out``, the embedding at cache slot
@@ -402,4 +423,5 @@ def exchange_rows(
         write_tids,
         write_values,
         *(sequence or ()),
+        host_tables=storage._writeback_tables if cache.on_device else (),
     )

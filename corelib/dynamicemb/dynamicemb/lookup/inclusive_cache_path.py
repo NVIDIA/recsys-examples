@@ -542,9 +542,8 @@ def prefetch_inclusive_cache_path(
                     sequence.output,
                 )
             # Everything below is indexed by miss number. The rows storage has go
-            # from storage itself into their cache slots, in one kernel with the
-            # write-back of the evicted rows; the newly admitted rows
-            # were staged in ``values`` and go in from there.
+            # directly into cache slots during victim write-back. Newly admitted
+            # rows are staged in ``values``.
             if into_cache is None:
                 miss_slot_of = cache_slots
             else:
