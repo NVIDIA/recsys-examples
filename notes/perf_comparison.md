@@ -1150,3 +1150,43 @@ During the first pass, baseline moves values through separate install and copy k
 - **Adam.** Steady training took +0.066 ms/step relative to baseline, including +0.038 ms in forward. The main placement and exchange kernels together took 6.982 ms on baseline and 6.808 ms on current. The first-pass storage/cache path took +0.329 ms relative to baseline.
 
 Steady training launched 36 kernels per step on baseline and 69.02 on current for both optimizers. Longer inter-kernel gaps accompanied the smaller placement kernels. The trace measures idle intervals within each training step. Identifying a specific host synchronization requires separate attribution.
+
+## H100 copy-engine concurrency and SGD host writeback
+
+### Which transfers overlap on one H100
+
+On EOS node `eos0373`, GPU 0 sustained three concurrent transfers when their directions were host → GPU 0 (H2D), GPU 0 → host (D2H), and GPU 0 → GPU 1 (P2P over NVLink). Three D2H transfers serialized. Both H100s reported `asyncEngineCount=3`.
+
+The standalone CUDA test created all three nonblocking streams on GPU 0, enabled peer access, and used disjoint buffers with pinned host memory. The host queued all copies before a common CUDA event released the streams. It rotated submission order and verified the complete destination buffers. Nsight Systems recorded all three GPU activities on GPU 0. Each result below is the median of 30 repetitions. The span runs from the first copy starting to the last one finishing. Three-way overlap is the intersection of the three GPU activity intervals.
+
+| Transfers (MiB) | Span (ms) | Three-way overlap (ms) | Fraction of span |
+|---|---:|---:|---:|
+| D2H 64 + D2H 64 + D2H 64 | 3.667 | 0 | 0% |
+| H2D 64 + D2H 64 + P2P 64 | 1.339 | 0.172 | 12.9% |
+| H2D 64 + D2H 64 + P2P 384 | 1.369 | 1.013 | 73.9% |
+| H2D 64 + D2H 64 + P2P 512 | 1.387 | 1.290 | 92.9% |
+| Same 64 / 64 / 512 transfers on a single stream | 3.782 | 0 | 0% |
+
+The larger P2P payload kept the faster NVLink transfer active for roughly as long as the two PCIe transfers. At 64 / 64 / 512 MiB, effective throughput over the common span was 48.4 GB/s H2D, 48.4 GB/s D2H, and 387.0 GB/s P2P. Elapsed time improved by 2.73× over serial execution. Three concurrent D2H submissions delivered 54.9 GB/s in aggregate, matching the 54.9 GB/s single-D2H control.
+
+An independent CUPTI capture of the 64 / 64 / 384 MiB case found three GPU 0 hardware channels of type `ASYNC_MEMCPY`. H2D used channel 10, D2H used 14, and P2P used 17. They overlapped for 1.010 ms. These IDs describe the observed driver mapping on this machine. The application selected streams and transfer directions.
+
+### Effect on steady-state SGD training
+
+Keep one D2H stream for victim writeback on this workload. At `c72619d0`, the D128 FP32 SGD benchmark on GPU 0 used ten tables, a cache-footprint ratio of 0.8 and eight NUMA-local scatter threads. A typical step returned about 83.25 MB of payload in nine full 8 MiB chunks and a tail. In an initial 200-step trace, a full chunk took 2.37 µs to submit, 193 µs to transfer (43.4 GB/s), and 132 µs to scatter on the CPU (medians).
+
+The candidate sent even and odd chunks to separate streams and kept CPU scatter in input order. An isolated copy of the same payload measured 53.87 GB/s on one stream and 53.84 GB/s on two (320 repetitions per configuration). In training, the A/B runs alternated configurations on the same GPU. Training times below are unprofiled means over 800 steady steps per configuration. Other rows are per-step medians from 200-step traces per configuration.
+
+| Metric | One D2H stream | Two D2H streams |
+|---|---:|---:|
+| Training (ms/step) | 4.553 | 4.750 |
+| Forward (ms/step) | 3.870 | 4.069 |
+| Complete host writeback including CPU scatter (ms) | 2.225 | 2.656 |
+| Payload D2H bandwidth including inter-chunk gaps (GB/s) | 41.8 | 41.4 |
+| GPU backing-read bandwidth during exchange (GB/s) | 36.8 | 36.1 |
+| Fraction of complete host writeback overlapping GPU backing reads | 99.0% | 88.4% |
+| Time from the last payload DMA ending to host writeback returning (ms) | 0.122 | 0.512 |
+
+Backing-read bandwidth uses valid rows × 512 bytes divided by the interval of the 48 GPU blocks that read backing into cache. A separate instrumented run timed those blocks independently of the sequence-output blocks. In all 200 two-stream trace steps, the ten payload copies completed in order `0,2,4,6,8,1,3,5,7,9`, with zero overlap between D2H activities. The CPU waited for chunk 1 while later even chunks were ready. The longer scatter tail raised training time by 0.197 ms/step (4.3%).
+
+EOS artifacts are under `/lustre/fsw/coreai_devtech_all/jiashuy/`. The standalone reproducer is `copy-engines-20261215a/balanced.cu`, with `balanced.nsys-rep`, `balanced_timeline.csv` and `channel_timeline.csv` in its `out/` directory. The SGD traces and unprofiled timings are in `exchange-duald2h-20261215a/out/`. The original per-chunk measurements are in `exchange-chunk-20261215a/out/`.
