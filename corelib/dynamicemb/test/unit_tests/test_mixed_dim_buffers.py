@@ -407,3 +407,92 @@ def test_exchange_rows_reads_into_the_cache_and_writes_back_in_one_kernel(
         torch.testing.assert_close(
             cache.load(t, idx([int(cache_slots[i])]))[0], before[t][r]
         )
+
+
+@pytest.mark.parametrize("value_dim", [128, 384])
+def test_host_writeback_across_chunks_after_growth(value_dim, monkeypatch):
+    """Distinct streams, negative rows, sequence hits, and full optimizer payloads."""
+    monkeypatch.setenv("DYNAMICEMB_HOST_WRITEBACK", "1")
+    # End with a partial chunk. The larger payload also reuses the staging window.
+    chunk = (8 << 20) // (value_dim * 4)
+    n = chunk * (2 if value_dim == 128 else 16) + 19
+    storage = make("host", (8, n), (128, 128), (value_dim, value_dim))
+    cache = make("fixed", (8, 8), (128, 128), (value_dim, value_dim))
+    assert storage.grow_to(0, n)
+    rows = torch.arange(n, device="cuda")
+    tids = rows % 2
+    # Read untouched rows; the evicted payload goes back to distinct rows.
+    writes = rows.clone()
+    writes[0:2] = -1
+    values = torch.randn(n, value_dim, device="cuda")
+    source = torch.randn(2, value_dim, device="cuda")
+    hit = torch.randn(2, value_dim, device="cuda")
+    for t in range(2):
+        storage.store(t, idx([t]), source[t : t + 1])
+        cache.store(t, idx([1]), hit[t : t + 1])
+    output = torch.full((3, 128), -7.0, device="cuda")
+    sequence = (idx([1, -1]), idx([1, 0]), idx([0, 1, 0]), output)
+    producer = torch.cuda.Stream()
+    producer.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(producer):
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CPU]
+        ) as prof:
+            exchange_rows(
+                storage,
+                cache,
+                idx([0, 1, -1]),
+                idx([0, 1, 0]),
+                idx([0, 0, 2]),
+                writes,
+                tids,
+                values,
+                sequence,
+            )
+    ran_on_host = "dynamicemb::host_writeback" in {
+        event.key for event in prof.key_averages()
+    }
+    assert ran_on_host == (torch.get_num_threads() >= 4)
+    torch.cuda.current_stream().wait_stream(producer)
+    for t in range(2):
+        selected = rows[(tids == t) & (writes >= 0)]
+        torch.testing.assert_close(
+            storage.load(t, selected), values[selected], rtol=0, atol=0
+        )
+        torch.testing.assert_close(
+            storage.load(t, idx([t])), source[t : t + 1], rtol=0, atol=0
+        )
+        torch.testing.assert_close(
+            cache.load(t, idx([0])), source[t : t + 1], rtol=0, atol=0
+        )
+    torch.testing.assert_close(output[[0, 2]], hit[1, :128].expand(2, -1))
+    assert (output[1] == -7).all()
+
+
+def test_host_writeback_auto_selects_narrow_rows(monkeypatch):
+    monkeypatch.delenv("DYNAMICEMB_HOST_WRITEBACK", raising=False)
+    storage = make("host", (8,), (128,), (128,))
+    wide = make("host", (8,), (128,), (384,))
+    assert storage._writeback_tables and not wide._writeback_tables
+    monkeypatch.setenv("DYNAMICEMB_HOST_WRITEBACK", "0")
+    assert not make("host", (8,), (128,), (128,))._writeback_tables
+    assert storage.grow_to(0, 16)
+    table = storage._writeback_tables[0]
+    assert table.shape == (16, 128) and table.data_ptr() == storage.tensor(0).data_ptr()
+
+
+def test_host_writeback_graph_replays_changed_victims():
+    n = 16384
+    storage = make("host", (n,), (128,), (128,))
+    cache = make("fixed", (1,), (128,), (128,))
+    rows = torch.arange(n, device="cuda")
+    tids = torch.zeros_like(rows)
+    values = torch.ones(n, 128, device="cuda")
+    empty = rows[:0]
+    exchange_rows(storage, cache, empty, empty, empty, rows, tids, values)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        exchange_rows(storage, cache, empty, empty, empty, rows, tids, values)
+    values.fill_(3)
+    graph.replay()
+    torch.testing.assert_close(storage.load(0, rows), values, rtol=0, atol=0)

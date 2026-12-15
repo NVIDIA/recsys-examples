@@ -218,6 +218,9 @@ def get_extensions():
         ],
     }
 
+    extra_compile_args["cxx"].append("-fopenmp")
+    extra_link_args.append("-fopenmp")
+
     exclude_files = [
         "lookup_torch_binding.cu",
         "get_table_range_torch_binding.cu",

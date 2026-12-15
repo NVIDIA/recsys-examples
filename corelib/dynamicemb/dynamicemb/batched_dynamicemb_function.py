@@ -648,9 +648,8 @@ def _prefetch_inclusive_cache_path(
             return slot_indices, None
 
         # 4. Where each miss lives: storage, the tier below it, or nowhere (new).
-        # Rows storage has go to the cache from storage itself, in one kernel
-        # with the write-back of the evicted rows (step 8); only the rows storage
-        # lacks are staged in ``values``. Tables whose rows differ in width or
+        # Step 8 reads storage rows directly into cache during victim write-back.
+        # Rows missing from storage are staged in ``values``. Tables whose rows differ in width or
         # type between the tiers take the staged route for all of them.
         if not fused:
             values = _load_storage_values(storage, miss_slots, miss_tids)
@@ -774,9 +773,8 @@ def _prefetch_inclusive_cache_path(
             )
         if fused:
             # Everything below is indexed by miss number. The rows storage has go
-            # from storage itself into their cache slots, in one kernel with the
-            # write-back of the evicted rows; the rest (new, or from a tier below)
-            # were staged in ``values`` and go in from there.
+            # directly into cache slots during victim write-back. Other rows
+            # (new or from a lower tier) are staged in ``values``.
             miss_slot_of = torch.full((num_miss,), -1, dtype=torch.int64, device=device)
             miss_slot_of[into_cache] = cache_slots
             _exchange_with_storage(

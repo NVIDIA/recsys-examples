@@ -121,6 +121,26 @@ Docker build continues to configure CMake first; `setup.py` reuses its `torch_bi
 and incrementally builds the targets. Reconfigure that directory with CMake when
 changing dependency paths or GPU architecture targets.
 
+### Training with host-backed tables
+
+For uniform contiguous rows, the training exchange can copy evicted cache rows
+into pinned staging buffers and scatter them to their backing rows on the CPU.
+The GPU concurrently reads backing rows and gathers the sequence output. The
+copy stream queues up to sixteen 8 MiB payload chunks ahead of the CPU. The
+exchange uses up to eight threads within the PyTorch intra-op thread budget
+and finishes the host writes before returning. Small transfers (under 8 MiB),
+mixed-width rows, CUDA graph capture and PyTorch thread budgets below four
+use the GPU exchange. Automatic selection enables CPU scatter for rows up to
+512 bytes, including their optimizer state. Set `DYNAMICEMB_HOST_WRITEBACK=1` to try
+wider uniform rows or `0` to use the GPU exchange throughout. The buffers read
+this setting at construction.
+
+In the H100 `TestCaching` benchmark (10 FP32 D128 tables, cache footprint ratio
+0.8, eight CPU threads), CPU writeback reduced SGD training from 6.28 to about
+4.58 ms/step. Adam rows contain two additional moment vectors. On those
+1,536-byte rows the GPU exchange took 9.40 ms/step and CPU writeback took
+11.20 ms/step. The automatic width limit reflects these two measured layouts.
+
 ### Optional: standalone CPU indexing library
 
 This developer target builds only `inference_emb_ops.so`: CPU key-to-row indexing,
