@@ -1,5 +1,7 @@
 # Training-path performance: ours vs baseline
 
+[Current storage placement versus the project baseline (573bf5b6)](#storage-placement-versus-project-baseline-on-eos-573bf5b6)
+
 [Three storage placement outputs and optional victim retention](#three-storage-placement-outputs-and-optional-victim-retention)
 
 [Latest SGD and Adam measurements for fused storage and cache placement](#latest-fused-placement-versus-baseline-on-eos-38a6696e)
@@ -1058,3 +1060,93 @@ A separate Nsight Systems trace for each build captured 100 steps per phase on t
 Both builds sent an average of 88,350.02 inputs per first-pass step to full-bucket eviction and zero on replay. Across the full training step, mean kernel launches fell from 69.06 to 67.06 on the first pass and from 71.02 to 69.02 on replay. Gathering the cache slot, table ID and storage read row together replaced three separate gathers.
 
 The focused suite passed 76 tests and the broader suite passed 989, with overlap. Timing JSONs, per-run logs, retained-key counts and both SGD traces are under `/lustre/fsw/coreai_devtech_all/jiashuy/codex-storage-status-20261211b/out/` on EOS.
+
+## Storage placement versus project baseline on EOS (573bf5b6)
+
+The current build used `573bf5b6` on `refactor-training-path`. The project baseline used `perf/lookup-bandwidth-h100` at `8ad5ef82`. Both ran on GPU 4 of `eos0075` (H100 80 GB HBM3, Slurm job `6835843`), pinned to the GPU-local CPUs. TestCaching used 10 D128 FP32 tables, host backing, sequence output, cache footprint ratio 0.8, no admitter and retention off. Each batch contained 1,048,570 IDs and averaged 433,722.73 unique keys. The current build used `DEMB_INCLUSIVE_LOOKUP_IMPL=reserve` and `DYNAMICEMB_STORAGE_LOOKUP_IMPL=shared32_skip_zero_unlocked`. The baseline used its default dispatch.
+
+### Unprofiled timings
+
+Each value averages three independent processes per build and optimizer. The first pass covers steps 2–100 with cache metrics enabled. Steady training replays all 100 batches with cache metrics disabled. Differences are current minus baseline.
+
+| ms/step | SGD baseline | SGD current | Difference | Adam baseline | Adam current | Difference |
+|---|---:|---:|---:|---:|---:|---:|
+| First pass | 6.904 | 7.733 | +0.829 (+12.0%) | 10.880 | 11.524 | +0.643 (+5.9%) |
+| Steady training | 5.936 | 6.272 | +0.337 (+5.7%) | 9.321 | 9.387 | +0.066 (+0.7%) |
+| Steady forward | 5.292 | 5.598 | +0.307 (+5.8%) | 8.360 | 8.398 | +0.038 (+0.5%) |
+| Steady backward | 0.644 | 0.674 | +0.030 (+4.7%) | 0.961 | 0.989 | +0.028 (+2.9%) |
+| Eval | 0.912 | 1.855 | +0.943 (+103.4%) | 0.973 | 1.932 | +0.960 (+98.6%) |
+
+### GPU breakdown by training phase
+
+Each build and optimizer had a separate Nsight Systems trace covering 100 steps per phase. Kernel durations were attributed to the launch range using CUDA correlation IDs. Kernel rows through “Total GPU kernel time” are disjoint. The prefetch-path subtotal is included in that total. The inter-kernel gap is the aggregate time within a step’s first-to-last kernel span with no kernel from that step running. It may include copies and host or scheduling delays. GPU kernel sums and ordinary step timings use separate runs.
+
+Lookup includes fused cache/backing lookup on the baseline. On current it includes the storage probe and either the sorted cache probe or the scalar cache probe with vacancy reservation. Baseline SGD can read backing rows during cache placement. Separate row install, copy and initialization includes the baseline install and victim-copy kernels and the current flat-table load/store and initialization kernels.
+
+#### First pass
+
+| ms/step except launch count | SGD baseline | SGD current | Adam baseline | Adam current |
+|---|---:|---:|---:|---:|
+| Storage and cache lookup | 0.255 | 0.478 | 0.255 | 0.479 |
+| Rank cache victims | 0.385 | 0.055 | 0.366 | 0.055 |
+| Place cache misses | 0.584 | 0.413 | 0.581 | 0.417 |
+| Main row exchange | 0.000 | 1.210 | 0.000 | 1.848 |
+| Separate row install, copy and initialization | 3.735 | 3.486 | 7.400 | 6.249 |
+| Other storage/cache work | 0.584 | 0.375 | 0.616 | 0.499 |
+| Segmented unique | 0.054 | 0.054 | 0.054 | 0.054 |
+| Reduce gradients | 0.358 | 0.389 | 0.358 | 0.389 |
+| Optimizer update | 0.233 | 0.233 | 0.546 | 0.544 |
+| Other training kernels | 0.469 | 0.311 | 0.470 | 0.325 |
+| Total GPU kernel time | 6.656 | 7.005 | 10.646 | 10.859 |
+| Storage/cache prefetch path subtotal | 5.542 | 6.018 | 9.218 | 9.547 |
+| Inter-kernel gap | 1.033 | 3.547 | 1.593 | 3.108 |
+| First-to-last kernel span | 7.689 | 10.551 | 12.240 | 13.967 |
+| Kernel launches per step | 34.420 | 67.060 | 32.740 | 69.060 |
+
+#### Steady replay
+
+| ms/step except launch count | SGD baseline | SGD current | Adam baseline | Adam current |
+|---|---:|---:|---:|---:|
+| Storage and cache lookup | 0.369 | 0.308 | 0.370 | 0.308 |
+| Rank cache victims | 0.251 | 0.218 | 0.215 | 0.219 |
+| Place cache misses | 0.594 | 0.041 | 0.393 | 0.041 |
+| Main row exchange | 3.579 | 4.136 | 6.588 | 6.767 |
+| Separate row install, copy and initialization | 0.067 | 0.061 | 0.189 | 0.174 |
+| Other storage/cache work | 0.212 | 0.316 | 0.119 | 0.316 |
+| Segmented unique | 0.054 | 0.053 | 0.055 | 0.053 |
+| Reduce gradients | 0.358 | 0.390 | 0.358 | 0.390 |
+| Optimizer update | 0.233 | 0.233 | 0.546 | 0.544 |
+| Other training kernels | 0.191 | 0.294 | 0.470 | 0.304 |
+| Total GPU kernel time | 5.908 | 6.049 | 9.303 | 9.116 |
+| Storage/cache prefetch path subtotal | 5.072 | 5.080 | 7.875 | 7.825 |
+| Inter-kernel gap | 0.109 | 0.442 | 0.107 | 0.474 |
+| First-to-last kernel span | 6.017 | 6.491 | 9.411 | 9.590 |
+| Kernel launches per step | 36.000 | 69.020 | 36.000 | 69.020 |
+
+### Prefetch operations within each build
+
+These rows sum GPU kernels in named NVTX ranges. Operations are shown in their own build because the branches group placement and value transfer differently. The storage extension row is nested inside the current storage operation.
+
+| current NVTX range (ms/step) | SGD first | SGD steady | Adam first | Adam steady |
+|---|---:|---:|---:|---:|
+| `op:storage_lookup_admit_insert` | 0.503 | 0.202 | 0.503 | 0.202 |
+| `op:storage_extension_only` | 0.482 | 0.201 | 0.483 | 0.201 |
+| `op:cache_lookup_and_insert_and_evict` | 0.617 | 0.465 | 0.620 | 0.465 |
+| `op:compact_placement` | 0.034 | 0.027 | 0.034 | 0.027 |
+| `op:initializer` | 0.229 | 0.000 | 0.228 | 0.000 |
+| `op:exchange_rows` | 1.245 | 4.182 | 1.883 | 6.814 |
+| `op:write_storage_values` | 3.174 | 0.000 | 5.772 | 0.000 |
+
+| baseline NVTX range (ms/step) | SGD first | SGD steady | Adam first | Adam steady |
+|---|---:|---:|---:|---:|
+| `op:prepare_cache_lookup` | 0.487 | 0.396 | 0.528 | 0.397 |
+| `op:exchange_cache_storage` | 5.045 | 4.677 | 8.679 | 7.478 |
+
+During the first pass, baseline moves values through separate install and copy kernels. This accounts for the zero in the main row-exchange row. Timing JSONs, per-process logs, source manifests and the four trace databases are under `/lustre/fsw/coreai_devtech_all/jiashuy/codex-573bf5b6-baseline-11b/out/` on EOS.
+
+### Interpreting the measurements
+
+- **SGD.** Steady training took +0.337 ms/step relative to baseline, including +0.307 ms in forward. The main placement and exchange kernels together took 4.173 ms on baseline and 4.177 ms on current. The first-pass storage/cache path took +0.476 ms relative to baseline.
+- **Adam.** Steady training took +0.066 ms/step relative to baseline, including +0.038 ms in forward. The main placement and exchange kernels together took 6.982 ms on baseline and 6.808 ms on current. The first-pass storage/cache path took +0.329 ms relative to baseline.
+
+Steady training launched 36 kernels per step on baseline and 69.02 on current for both optimizers. Longer inter-kernel gaps accompanied the smaller placement kernels. The trace measures idle intervals within each training step. Identifying a specific host synchronization requires separate attribution.
