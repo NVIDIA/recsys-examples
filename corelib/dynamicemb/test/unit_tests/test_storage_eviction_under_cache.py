@@ -121,21 +121,32 @@ def test_same_batch_storage_and_cache_victims_retained_once(monkeypatch, flat_ex
     # scoring storage entries. The next batch evicts from both tiers.
     residents = table.keys_.view(torch.int64).reshape(-1, BUCKET)[:, :16].flatten()
     train_step(module, residents.tolist(), device, scores=[0] * len(residents))
-    backing.evicted_key_chunks.clear()
-    backing.evicted_tid_chunks.clear()
-    overlap = set()
-    exclude = placement._exclude_storage_victims
+    module._storage.pop_evicted_keys(0)
+    tids = torch.zeros_like(residents)
+    old_rows = _find_keys(backing, residents, tids, const_lookup=True)[7]
+    # Cache holds the live values. Mark the old backing rows to detect a
+    # cache write landing in a row after storage has reassigned it.
+    marker = torch.full((len(residents), DIM), -1.0, device=device)
+    backing.buffers.store(0, old_rows, marker)
 
-    def observe(keys, tids, values, gone, gone_tids):
-        overlap.update(set(keys.tolist()).intersection(gone.tolist()))
-        return exclude(keys, tids, values, gone, gone_tids)
-
-    monkeypatch.setattr(placement, "_exclude_storage_victims", observe)
     keys = list(range(3 * capacity, 3 * capacity + CHUNK))
     train_step(module, keys, device, scores=keys)
-    recorded = torch.cat(backing.evicted_key_chunks).tolist()
-    assert overlap and overlap.issubset(recorded)
-    assert len(recorded) == len(set(recorded))
+    in_storage = _find_keys(backing, residents, tids, const_lookup=True)[5]
+    in_cache = module._cache.lookup(residents, tids)[1]
+    both_evicted = ~in_storage & ~in_cache
+    assert both_evicted.any()
+    incoming = torch.tensor(keys, device=device)
+    _, _, _, _, _, found, _, new_rows = _find_keys(
+        backing, incoming, torch.zeros_like(incoming), const_lookup=True
+    )
+    assert found.all()
+    reused = old_rows[both_evicted]
+    assert torch.isin(reused, new_rows).all()
+    torch.testing.assert_close(backing.buffers.load(0, reused), marker[both_evicted])
+
+    recorded = module._storage.pop_evicted_keys(0)
+    assert torch.isin(residents[both_evicted], recorded).all()
+    assert recorded.numel() == recorded.unique().numel()
 
 
 def _make_backfill_model(admit_strategy=None, cache_rows=CACHE_ROWS):
