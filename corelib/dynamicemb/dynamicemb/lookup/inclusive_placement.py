@@ -3,10 +3,7 @@
 """Inclusive prefetch with storage lookup, admission, insertion and cache placement."""
 
 import torch
-from dynamicemb.batched_dynamicemb_function import (
-    _initialize_rows,
-    _load_storage_values,
-)
+from dynamicemb.batched_dynamicemb_function import _initialize_rows
 from dynamicemb.dynamicemb_config import EvictedItemMode
 from dynamicemb.embedding_admission import (
     MultiTableFrequencyAdmitter,
@@ -14,10 +11,9 @@ from dynamicemb.embedding_admission import (
     MultiTableProbabilisticAdmitter,
 )
 from dynamicemb.lookup.inclusive_cache_path import _table_layout
-from dynamicemb.key_value_table import _exchange_with_storage, _write_back_evicted
+from dynamicemb.key_value_table import _exchange_with_storage
 from dynamicemb.score.args import get_find_score_arg, get_insert_score_arg, score_source
 from dynamicemb.state.evicted_items import _append_evicted
-from dynamicemb.state.mixed_dim_buffers import can_exchange_rows
 from dynamicemb.types import CopyMode
 from dynamicemb_extensions import (
     EvictStrategy,
@@ -206,42 +202,32 @@ def prefetch_with_placement(
         writeback_values = buffers.load_to_padded(
             victim_slots, writeback_tids, copy_mode=CopyMode.VALUE
         )
-        if can_exchange_rows(backing.buffers, cache._state.buffers):
-            sequence_args = None
-            if (
-                sequence is not None
-                and admitter is None
-                and sequence.output.dtype == cache._state.buffers.dtype
-            ):
-                sequence_args = (
-                    slots.masked_fill(~hits, -1),
-                    tids,
-                    sequence.reverse_indices,
-                    sequence.output,
-                )
-            _exchange_with_storage(
-                storage,
-                None,
-                cache._state.buffers,
-                read_rows,
-                miss_slots,
-                miss_tids,
-                victims,
-                writeback_tids,
-                writeback_values,
-                sequence=sequence_args,
+        sequence_args = None
+        if (
+            sequence is not None
+            and admitter is None
+            and sequence.output.dtype == buffers.dtype
+        ):
+            sequence_args = (
+                slots.masked_fill(~hits, -1),
+                tids,
+                sequence.reverse_indices,
+                sequence.output,
             )
-            if sequence_args is not None:
-                sequence.pending_rows = slots.masked_fill(hits, -1)
-        else:
-            vals = _load_storage_values(storage, read_rows, miss_tids)
-            if victims.numel():
-                _write_back_evicted(
-                    storage, None, victims, writeback_tids, writeback_values
-                )
-            buffers.store_from_padded(
-                miss_slots.masked_fill(read_rows < 0, -1), miss_tids, vals
-            )
+        _exchange_with_storage(
+            storage,
+            None,
+            buffers,
+            read_rows,
+            miss_slots,
+            miss_tids,
+            victims,
+            writeback_tids,
+            writeback_values,
+            sequence=sequence_args,
+        )
+        if sequence_args is not None:
+            sequence.pending_rows = slots.masked_fill(hits, -1)
         if fresh is not None:
             buffers.store_from_padded(slots[init_pos], init_tids, fresh)
 

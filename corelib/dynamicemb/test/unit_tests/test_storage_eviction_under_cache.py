@@ -97,14 +97,9 @@ def test_a_key_storage_evicts_for_a_new_key_of_the_batch_reads_its_own_row(
     train_step(module, batch, device, scores=scores)
 
 
-@pytest.mark.parametrize("flat_exchange", [True, False])
-def test_same_batch_storage_and_cache_victims_retained_once(monkeypatch, flat_exchange):
-    from dynamicemb.lookup import inclusive_placement as placement
-
+def test_same_batch_storage_and_cache_victims_retained_once(monkeypatch):
     monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
     device = torch.device("cuda", torch.cuda.current_device())
-    if not flat_exchange:
-        monkeypatch.setattr(placement, "can_exchange_rows", lambda *_: False)
     capacity = 8192
     module = build_de_table(
         device.index, S.PRECISE_CUSTOMIZED, caching=True,
