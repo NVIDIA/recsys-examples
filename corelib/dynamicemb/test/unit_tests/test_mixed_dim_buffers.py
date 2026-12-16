@@ -593,3 +593,104 @@ def test_exchange_across_regions_after_host_growth(policy, region_bytes, monkeyp
     torch.testing.assert_close(
         storage.tensor(0)[idx([1023, 2047])], write, rtol=0, atol=0
     )
+
+
+@pytest.mark.parametrize("per_table", [False, True])
+def test_normal_inplace_writes_only_selected_cache_rows(per_table):
+    from dynamicemb import DynamicEmbInitializerArgs, DynamicEmbInitializerMode
+    from dynamicemb.initializer import MultiTableInitializer
+
+    buffers = make(rows=(6, 5), emb_dims=(3, 7), value_dims=(3, 21))
+    means = [1.25, -4.75 if per_table else 1.25]
+    initializer = MultiTableInitializer.create(
+        [DynamicEmbInitializerArgs(mode=DynamicEmbInitializerMode.NORMAL, mean=m, std_dev=0)
+         for m in means], buffers.device,
+    )
+    for t in range(2):
+        buffers.tensor(t).fill_(-17)
+    expected = [buffers.tensor(t).clone() for t in range(2)]
+    slots = idx([4, 2, 1, 3, 0])
+    tids = idx([0, 1, 1, 0, 1])
+    initializer.initialize_cache_rows(buffers, idx([2, 0, 4]), slots, tids)
+    expected[0][4] = means[0]
+    expected[1][[1, 0], :7] = means[1]
+    expected[1][[1, 0], 7:] = 0
+    for t in range(2):
+        torch.testing.assert_close(buffers.tensor(t), expected[t], rtol=0, atol=0)
+
+
+def test_normal_inplace_uses_table_distribution_and_advances_rng():
+    from dynamicemb import DynamicEmbInitializerArgs, DynamicEmbInitializerMode
+    from dynamicemb.initializer import MultiTableInitializer
+
+    n = 4096
+    buffers = make(rows=(n, n), emb_dims=(3, 7), value_dims=(3, 21))
+    params = [(1.25, 0.25), (-4.75, 1.5)]
+    initializer = MultiTableInitializer.create(
+        [DynamicEmbInitializerArgs(mode=DynamicEmbInitializerMode.NORMAL, mean=m, std_dev=s)
+         for m, s in params],
+        buffers.device,
+    )
+    pos = torch.arange(2 * n, device=buffers.device)
+    slots = pos // 2
+    tids = pos % 2
+    previous = None
+    for _ in range(2):
+        initializer.initialize_cache_rows(buffers, pos, slots, tids)
+        for t, (m, s) in enumerate(params):
+            vals = buffers.tensor(t)[:, :buffers.emb_dim(t)]
+            # Six standard errors, including the narrower table.
+            assert abs(vals.mean().item() - m) < 6 * s / vals.numel() ** 0.5
+            assert abs(vals.std().item() - s) < 6 * s / (2 * (vals.numel() - 1)) ** 0.5
+        current = buffers.tensor(0)
+        if previous is not None:
+            assert not torch.equal(previous, current)
+        previous = current.clone()
+
+
+@pytest.mark.parametrize("dim", [7, 128])
+@pytest.mark.parametrize("exchange_active", [False, True])
+def test_chain_publishes_fresh_slots_before_sequence_gather(dim, exchange_active, monkeypatch):
+    from dynamicemb import DynamicEmbInitializerArgs, DynamicEmbInitializerMode
+    from dynamicemb.initializer import MultiTableInitializer
+
+    monkeypatch.setenv("DYNAMICEMB_SEQUENCE_PDL", "1")
+    # Interleave one existing hit, many fresh slots, and a backing fill that
+    # the early gather must skip. CUDA checks run only after all three launches.
+    n = 8192
+    cache = make("fixed", (n + 2,), (dim,), (3 * dim,))
+    storage = make("fixed", (1,), (dim,), (3 * dim,))
+    storage.tensor(0).fill_(13)
+    slots = torch.arange(n + 2, device=cache.device)
+    fresh = slots[1:-1]
+    tids = torch.zeros_like(slots)
+    visible = slots.clone()
+    visible[-1] = -1
+    reverse = slots.flip(0).repeat(3)
+    empty = slots[:0]
+    read = slots[:1] if exchange_active else empty
+    for mean in (3.0, -2.0):
+        args = DynamicEmbInitializerArgs(mode=DynamicEmbInitializerMode.NORMAL, mean=mean, std_dev=0)
+        initializer = MultiTableInitializer.create([args], cache.device)
+        cache.tensor(0).fill_(-9)
+        output = torch.full((reverse.numel(), dim), -17.0, device=cache.device)
+        launches = []
+
+        def initialize(pdl=False):
+            launches.append(pdl)
+            initializer.initialize_cache_rows(cache, fresh, slots, tids, pdl)
+
+        with cache.sequence_exchange(
+            (visible, tids, reverse, output), initialize=initialize,
+            initialize_pdl=lambda: initialize(True),
+        ) as exchange:
+            exchange(storage, cache, read, read, slots[-1:] if exchange_active else empty,
+                     empty, empty, cache.tensor(0)[:0])
+        expected_pdl = exchange_active and torch.cuda.get_device_capability(cache.device)[0] >= 9
+        assert launches == [expected_pdl]
+        expected = torch.full_like(output, mean)
+        expected[reverse == 0] = -9
+        expected[reverse == n + 1] = -17
+        torch.testing.assert_close(output, expected, atol=0, rtol=0)
+        assert torch.count_nonzero(cache.tensor(0)[1:-1, dim:]) == 0
+        assert (cache.tensor(0)[-1] == (13 if exchange_active else -9)).all()

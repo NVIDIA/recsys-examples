@@ -144,6 +144,8 @@ class MixedDimBuffers:
         self.dtype = dtype
         self.device = device
         self._sequence_pdl = os.getenv("DYNAMICEMB_SEQUENCE_PDL") == "1"
+        self._combined_wait = os.getenv("DYNAMICEMB_PDL_COMBINED_WAIT", "host")
+        self._inplace_fresh = os.getenv("DYNAMICEMB_INPLACE_FRESH") == "1"
         self._sequence_stream = None
         self.kind = kind
         self.num_tables = len(emb_dims)
@@ -368,46 +370,90 @@ class MixedDimBuffers:
         )
 
     @contextmanager
-    def sequence_exchange(self, sequence):
-        """Schedule the exchange with the gather of already-pinned sequence hits."""
+    def sequence_exchange(self, sequence, *, initialize=None, initialize_pdl=None):
+        """Submit the exchange, then initialize fresh slots before gathering them."""
         if sequence is not None and self._sequence_pdl:
-            yield partial(exchange_rows, sequence=sequence, pdl_sequence=True)
-        elif sequence is not None:
-            with self.gather_sequence_hits(sequence) as writebacks:
-                yield partial(exchange_rows, writebacks=writebacks)
-        else:
-            yield exchange_rows
+            if initialize is None:
+                yield partial(exchange_rows, sequence=sequence, pdl_sequence=True)
+                return
+            if initialize_pdl is not None:
+                # The three launches are adjacent on the producer stream.
+                # Native code selects ordinary init if no PDL exchange launches.
+                yield partial(
+                    exchange_rows, sequence=sequence, pdl_sequence=True,
+                    prepare_sequence=initialize,
+                    initialize_after_exchange_trigger=initialize_pdl,
+                )
+                return
+            producer = torch.cuda.current_stream(self.device)
+            reader = self._sequence_reader()
+            reader.wait_stream(producer)  # snapshot dirty slots before recycling them
+            if self._combined_wait == "before":
+                try:
+                    with torch.cuda.stream(reader):
+                        initialize()
+                finally:
+                    producer.wait_stream(reader)
+                yield partial(exchange_rows, sequence=sequence, pdl_sequence=True)
+                return
 
-    @contextmanager
-    def gather_sequence_hits(self, sequence):
-        """Let the producer submit its exchange, then gather pinned hits on the side stream.
+            def prepare_sequence():
+                # On the PDL path bulk is already queued. Publish fresh rows
+                # before the combined gather can read any cache slot.
+                with torch.cuda.stream(reader):
+                    initialize()
+                    ready = reader.record_event()
+                if self._combined_wait == "event" or torch.cuda.is_current_stream_capturing():
+                    producer.wait_event(ready)
+                else:
+                    ready.synchronize()
 
-        The exchange can append a host writeback callback. It runs after the gather
-        launch, before the caller releases the table gate.
-        """
-        if sequence is None:
-            yield
+            try:
+                yield partial(
+                    exchange_rows, sequence=sequence, pdl_sequence=True,
+                    prepare_sequence=prepare_sequence,
+                )
+            finally:
+                producer.wait_stream(reader)
             return
-        slots, tids, reverse, output = sequence
-        producer = torch.cuda.current_stream(self.device)
+        if sequence is None and initialize is None:
+            yield exchange_rows
+            return
+        with self.gather_sequence_hits(sequence, initialize) as writebacks:
+            yield partial(exchange_rows, writebacks=writebacks)
+
+    def _sequence_reader(self):
         if self._sequence_stream is None:
             self._sequence_stream = torch.cuda.Stream(device=self.device)
             props = torch.cuda.get_device_properties(self.device)
             self._sequence_sms = props.multi_processor_count
-        reader = self._sequence_stream
+        return self._sequence_stream
+
+    @contextmanager
+    def gather_sequence_hits(self, sequence, initialize=None):
+        """Fork after the victim snapshot and rejoin before releasing the cache slots."""
+        if sequence is None and initialize is None:
+            yield
+            return
+        producer = torch.cuda.current_stream(self.device)
+        reader = self._sequence_reader()
         reader.wait_stream(producer)
         writebacks = []
         try:
             yield writebacks
-            # The bulk exchange is queued. GPU read/write exchange needs fewer
-            # competing warps than a backing read with CPU victim writeback.
-            sms = self._sequence_sms
-            max_blocks = 4 * sms if writebacks else max(1, sms // 2)
             with torch.cuda.stream(reader):
-                _load_emb(
-                    self.flat_tables_view(), slots, tids, output, reverse, None,
-                    max_blocks,
-                )
+                if initialize is not None:
+                    initialize()
+                if sequence is not None:
+                    slots, tids, reverse, output = sequence
+                    sms = self._sequence_sms
+                    max_blocks = 4 * sms if writebacks else max(1, sms // 2)
+                    if initialize is not None:
+                        # Measured with fresh rows on the H100, using the same cap as PDL.
+                        max_blocks = 264
+                    _load_emb(
+                        self.flat_tables_view(), slots, tids, output, reverse, None, max_blocks
+                    )
         finally:
             try:
                 for finish in writebacks:
@@ -457,6 +503,8 @@ def exchange_rows(
     *,
     region_bytes: Optional[int] = None,
     pdl_sequence: bool = False,
+    prepare_sequence: Optional[Callable[[], None]] = None,
+    initialize_after_exchange_trigger: Optional[Callable[[], None]] = None,
     writebacks: Optional[List[Callable[[], None]]] = None,
 ) -> None:
     """Copy ``storage`` rows ``read_rows`` into ``cache`` rows
@@ -473,7 +521,11 @@ def exchange_rows(
     passing ``(slots, table_ids, reverse_indices, out)``. Negative slots skip a row.
     With ``pdl_sequence=True`` the gather can overlap the exchange on SM90+.
     Every nonnegative sequence slot must then be disjoint from the cache fill
-    destinations, and its value must already be ready on the current stream.
+    destinations. Its value must be ready before the gather starts. The optional
+    prepare_sequence callback establishes this dependency just before its launch.
+    When an exchange actually triggers PDL, initialize_after_exchange_trigger
+    can replace prepare_sequence with a kernel that publishes fresh rows and
+    triggers the gather. Without a bulk exchange, prepare_sequence runs normally.
     """
     finish = _exchange_rows(
         storage.flat_tables_view(),
@@ -488,6 +540,9 @@ def exchange_rows(
         host_tables=storage._writeback_tables if cache.on_device else (),
         defer_host_writeback=writebacks is not None,
         pdl_sequence=pdl_sequence,
+        **({"prepare_sequence": prepare_sequence} if prepare_sequence is not None else {}),
+        **({"initialize_after_exchange_trigger": initialize_after_exchange_trigger}
+           if initialize_after_exchange_trigger is not None else {}),
         **({"region_bytes": region_bytes} if region_bytes is not None else {}),
     )
     if finish is not None:

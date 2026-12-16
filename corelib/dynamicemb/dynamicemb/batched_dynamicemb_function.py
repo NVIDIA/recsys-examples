@@ -200,9 +200,10 @@ def largest_score_per_unique_key(
 
 @dataclass
 class SequencePrefetch:
-    """Fill one output row per input key, gathering pinned cache hits during prefetch.
+    """Fill one output row per input key from cache slots during inline prefetch.
 
-    When prefetch handles hits, ``pending_rows`` gives forward the remaining slots.
+    After gathering hits or freshly initialized rows, ``pending_rows`` gives
+    forward the remaining slots.
     Negative entries mark completed rows. With ``None``, forward gathers every row.
     """
 
@@ -240,7 +241,7 @@ class PrefetchState:
     # prefetch may expand it before this batch's backward runs.
     key_map_generation: int = 0
     table_gate: Optional[Callable[[], ContextManager]] = None
-    # Optional output destination. Only inline prefetch can have already filled hits.
+    # Optional output destination. Only inline prefetch can have filled rows.
     # With no pending-row mask, forward reads every value from its current slot.
     sequence_output: Optional[torch.Tensor] = None
     sequence_pending_rows: Optional[torch.Tensor] = None

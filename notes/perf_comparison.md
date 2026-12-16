@@ -1253,3 +1253,204 @@ On the same H100 we exercised two batches sharing a cache hit. Batch B also cont
 An early explicit `prefetch(B, sequence_output=buf)` followed by `backward(A)` and then `forward(B)` returned the old hit for PDL, the side stream and the single kernel at `852207a5`. For SGD the output was 3.0 and the live value was 2.75. For Adam the output was 3.0 and the live value was 2.900003. The second batch consumed the hit copied before the optimizer update. Slot pinning preserves its address across eviction; the optimizer can still change its contents. The default pipelined prefetch leaves hit values to forward. The benchmark uses inline prefetch. The reproduction and the observations for all three schedules are in `audit.py` and `out/audit.*.log` in the EOS experiment directory.
 
 The subsequent freshness fix enables hit prefill only for a forward that invokes its own prefetch. Queued prefetch retains any supplied sequence output as a destination. Forward reads all its values after the preceding optimizer update. The H100 regression run passed 149 tests. The separate audit checked eight optimizer/schedule combinations each with PDL and with the side stream, including reuse of the caller's output buffer, and observed zero stale values. Logs are under `/lustre/fsw/coreai_devtech_all/jiashuy/sequence-prefetch-freshness-20261216a/out/`.
+
+## Initializing fresh cache rows during exchange
+
+EOS H100 80 GB, `eos0449`, job `6891847`, compared with `106977e8`. The caching workload used ten FP32 D128 tables, sequence output, 1,048,570 inputs per step and a cache footprint ratio of 0.8. GPU 4 measured forward and training with CUDA events. GPU 0 collected separate Nsight Systems traces. Each process used eight OpenMP threads on its GPU's local NUMA node.
+
+The producer snapshots dirty victims and submits exchange. The reader initializes fresh embeddings, resets their optimizer state and stores the complete rows in the cache. The side-stream schedule then gathers hits and fresh rows together with at most 264 blocks. The split PDL schedule gathers old hits alongside exchange and gathers fresh rows on the reader after their store, also with at most 264 blocks. The two gathers own disjoint sequence positions. Forward reads the remaining backing fills after exchange. Explicit queued prefetch leaves sequence reads to its consuming forward.
+
+| Optimizer | Schedule | Table growth, forward / train (ms) | Standard steady replay, forward / train (ms) | Steady with 1% new inputs, forward / train (ms) |
+|---|---|---:|---:|---:|
+| SGD | Side stream | 4.494 / 5.183 → 3.406 / 4.102 | 4.303 / 5.043 → 4.187 / 4.885 | 4.286 / 5.021 → 4.294 / 5.033 |
+| SGD | PDL | 3.262 / 3.951 → 3.253 / 3.949 | 4.304 / 4.995 → 4.088 / 4.797 | 4.224 / 4.959 → 4.342 / 5.082 |
+| Adam | Side stream | 6.015 / 7.007 → 4.453 / 5.443 | 8.527 / 9.519 → 8.520 / 9.513 | 9.356 / 10.359 → 9.573 / 10.576 |
+| Adam | PDL | 4.366 / 5.359 → 4.273 / 5.263 | 8.329 / 9.317 → 8.369 / 9.360 | 9.222 / 10.225 → 9.289 / 10.292 |
+
+Arrows give the committed schedule followed by the new schedule. Growth used reset cache and storage indices with existing value buffers. The seven schedules rotated across seven passes so that each saw each batch once. The growth mean covers steps 1–99, with 193,421 fresh keys per step on average. Step 0 is excluded. For steady churn, each step replaced every hundredth input with a previously unseen key, producing 10,486 fresh keys per batch. Input preparation preceded timing. Standard steady results are the means of three 100-step replays in separate processes on the original batches. Those replays initialized zero rows with both optimizers.
+
+### Device overlap during table growth
+
+Times below are microseconds per step over steps 1–99. Fresh work sums the kernels for row indexing, initialization, optimizer reset and cache store. Overlap sums each kernel's intersection with `exchange_flat_rows_kernel` on the GPU. The exchange column gives the bulk kernel duration on its own timeline.
+
+| Optimizer | Schedule | Fresh work (µs) | Overlapped (µs) | Fraction | Exchange (µs) |
+|---|---|---:|---:|---:|---:|
+| SGD | Submit fresh work first | 330.0 | 0.0 | 0.0% | 565.8 |
+| SGD | PDL graph with fresh-ready event | 330.1 | 0.0 | 0.0% | 474.3 |
+| SGD | Submit exchange first, 264-block gather | 361.4 | 359.0 | 99.3% | 640.9 |
+| SGD | Submit exchange first, split PDL gather | 430.5 | 429.4 | 99.7% | 725.9 |
+| Adam | Submit fresh work first | 587.8 | 0.1 | 0.0% | 1721.0 |
+| Adam | PDL graph with fresh-ready event | 588.0 | 0.2 | 0.0% | 1654.6 |
+| Adam | Submit exchange first, 264-block gather | 926.4 | 907.5 | 98.0% | 1863.4 |
+| Adam | Submit exchange first, split PDL gather | 1041.5 | 1027.1 | 98.6% | 1950.2 |
+
+The early side-stream schedule finished most fresh work before bulk exchange. The explicit three-node PDL graph also separated bulk exchange and the sequence gather on the captured timeline. Submitting bulk first allowed fresh work to overlap. Concurrent work lengthened individual GPU operations. For example, on Adam the split PDL exchange grew from 1.740 to 1.950 ms per warm step, and the initializer kernel grew from 0.222 to 0.420 ms. The overlap percentage alone overstates the forward time saved.
+
+### Isolating the gather block count
+
+This four-schedule crossover used 264 blocks for the old side-stream hit gather and the new side-stream hit-plus-fresh gather on batches with fresh keys. PDL used its existing 264-block hit gather, with the additional fresh-only gather in the new version. Values are mean forward milliseconds. Each schedule saw every batch once.
+
+| Optimizer | Schedule | Table growth, old → new (ms) | Steady with 1% new inputs, old → new (ms) |
+|---|---|---:|---:|
+| SGD | Side stream | 3.520 → 3.411 | 4.207 → 4.291 |
+| SGD | PDL | 3.270 → 3.250 | 4.147 → 4.241 |
+| Adam | Side stream | 4.761 → 4.433 | 9.999 → 9.503 |
+| Adam | PDL | 4.353 → 4.258 | 9.215 → 9.174 |
+
+With the same gather cap, moving fresh initialization and including its rows in sequence reduced the side-stream growth mean by 0.109 ms for SGD and 0.328 ms for Adam. The larger improvement against the committed side-stream schedule includes changing the gather cap. During steady churn, SGD slowed with either cap comparison. Adam improved against the fixed-cap control and slowed against the committed side-stream control. These measurements support the warmup gain more consistently than a steady-state gain.
+
+### First pass through an empty table in separate processes
+
+The first use of a model includes cold host writeback allocations. Both mean and median cover steps 1–99. The first call (step 0) is excluded. The matched table-growth measurements above reuse the same buffers to reduce the effect of process startup.
+
+| Optimizer | Schedule | Old → new mean forward (ms) | Old → new median forward (ms) |
+|---|---|---:|---:|
+| SGD | Side stream | 8.721 → 4.428 | 4.320 → 2.772 |
+| SGD | PDL | 4.231 → 5.922 | 2.575 → 2.553 |
+| Adam | Side stream | 6.418 → 4.775 | 4.612 → 3.067 |
+| Adam | PDL | 4.594 → 4.568 | 2.853 → 2.849 |
+
+The placement, cache, buffer and admission suites passed all 162 cases under each scheduling mode. Regressions include delayed initialization with duplicate output positions, queued prefetch across backward, and reuse of dirty Adam slots with exact verification of the evicted embedding and optimizer moments.
+
+The run scripts, per-batch samples, benchmark JSON and Nsight Systems captures are under `/lustre/fsw/coreai_devtech_all/jiashuy/sequence-fresh-overlap-20261216a/` on EOS.
+
+### Single PDL gather for hits and fresh rows
+
+On EOS H100 `eos0449`, the split control is the staged implementation. The combined gather uses the existing 264-block PDL kernel and skips all slots that exchange must fill. On fresh batches the reader first completes the victim-snapshot dependency, initializes the new rows and stores their embeddings and optimizer state. All three single-gather schedules enforce fresh visibility.
+
+* **Event after bulk launch.** The producer submits bulk exchange, the reader initializes, and the producer queues a wait on the reader event followed by one PDL gather.
+* **Host wait after bulk launch.** The host synchronizes the reader event before submitting the combined gather directly after exchange on the producer stream. Under stream capture this variant uses the device event wait.
+* **Initialize before the PDL pair.** The producer waits on the reader before submitting exchange and the combined gather consecutively. Fresh initialization precedes bulk exchange.
+
+Mean forward / train milliseconds for the same 10-table D128 cache-ratio-0.8 benchmark. The first experiment rotated the split, event and host schedules across three passes in one process per optimizer with timing separate from profiling. The second compared initialization before the PDL pair with a new split control in two passes under Nsight Systems with timing outside the capture window. Growth used reset table indices, original input batches 1–99 and warm value buffers. Steady replay used all 100 original batches. Churn replaced every hundredth input with a previously unseen key (10,486 per step).
+
+| Comparison | Optimizer | Schedule | Table growth | Steady replay | Steady with 1% new inputs |
+|---|---|---|---:|---:|---:|
+| Three-way | SGD | split | 3.254 / 3.949 | 3.847 / 4.574 | 4.311 / 5.059 |
+| Three-way | SGD | event | 3.555 / 4.250 | 3.844 / 4.571 | 4.654 / 5.336 |
+| Three-way | SGD | host | 3.490 / 4.186 | 3.845 / 4.573 | 4.290 / 5.038 |
+| Three-way | Adam | split | 4.260 / 5.248 | 8.800 / 9.791 | 9.207 / 10.208 |
+| Three-way | Adam | event | 4.732 / 5.721 | 8.781 / 9.772 | 10.058 / 11.060 |
+| Three-way | Adam | host | 4.477 / 5.466 | 8.754 / 9.745 | 9.150 / 10.151 |
+| Two-way | SGD | split | 3.259 / 3.956 | 3.816 / 4.535 | 4.269 / 5.003 |
+| Two-way | SGD | before | 3.406 / 4.102 | 3.818 / 4.535 | 4.188 / 4.920 |
+| Two-way | Adam | split | 4.274 / 5.263 | 8.821 / 9.813 | 9.089 / 10.091 |
+| Two-way | Adam | before | 4.523 / 5.512 | 8.808 / 9.800 | 9.246 / 10.248 |
+
+Nsight Systems confirmed that in both optimizers the event inserted between the two producer launches yielded zero gather/exchange overlap on all 99 growth steps. The host-wait gather overlapped exchange on 96/99 SGD steps and 65/99 Adam steps. The host spent 0.285 ms per SGD step and 0.908 ms per Adam step in the fresh-ready synchronization on average. The split control launched its hit gather 1.2 µs after exchange began on both optimizers. Kernel intervals include any time spent at the PDL dependency synchronization.
+
+On Adam growth batch 85, the event-wait version finished its fresh store at 1.824 ms, finished exchange at 5.153 ms, and started the combined gather at 5.156 ms. With host synchronization, fresh storage finished at 2.198 ms and the gather began at 2.231 ms, overlapping the bulk until 5.184 ms. Times are relative to each schedule's bulk exchange start.
+
+Initializing before the PDL pair let the combined gather start 1.2 µs after exchange began on both optimizers in all 99 growth steps. End-to-end growth forward still increased by 0.147 ms for SGD and 0.249 ms for Adam versus the paired split control. At 1% new inputs this ordering saved 0.080 ms for SGD and cost 0.157 ms for Adam. The measured tradeoff supports retaining split PDL for batches rich in fresh keys.
+
+All three variants passed the same 128 H100 placement, cache and buffer tests, including delayed initialization and dirty Adam slot recycling. The split schedule remains the default. The experimental schedules can be selected with `DYNAMICEMB_SEQUENCE_PDL=1` and `DYNAMICEMB_PDL_COMBINED_WAIT=event|host|before`. Raw timings, traces and the test harness are in `/lustre/fsw/coreai_devtech_all/jiashuy/pdl-combined-20261216a/` on EOS.
+
+### In-place fresh initialization and exchange overlap
+
+![Bulk exchange, fresh initialization and sequence gather on H100, batch 85](inplace_sequence_overlap.png)
+
+Each row shows one schedule. The auxiliary stream gathers hits and fresh rows together after initialization. Combined PDL gathers the same rows on the producer once the host observes initialization completion. Split PDL launches a hit-only gather on the producer and a fresh-only gather after initialization on the auxiliary stream. The horizontal axis starts at bulk exchange launch on the GPU. The victim snapshot precedes this interval and the gather of backing-filled rows follows it.
+
+**Three schedules with in-place initialization.** Each cell gives mean forward / forward+backward time in milliseconds from the same unprofiled crossover run. Growth uses batches 1–99, steady replay and 1% new inputs each use 100 batches.
+
+| Optimizer | Schedule | Table growth | Steady replay | 1% new inputs |
+|---|---|---:|---:|---:|
+| SGD | Auxiliary stream | 3.556 / 4.251 | 3.906 / 4.630 | 4.488 / 5.279 |
+| SGD | Combined PDL (host wait) | 3.663 / 4.358 | 3.802 / 4.520 | 4.480 / 5.272 |
+| SGD | Split PDL | 3.598 / 4.291 | 3.800 / 4.518 | 4.688 / 5.403 |
+| Adam | Auxiliary stream | 4.599 / 5.589 | 9.272 / 10.265 | 9.428 / 10.431 |
+| Adam | Combined PDL (host wait) | 4.609 / 5.598 | 8.781 / 9.772 | 9.164 / 10.166 |
+| Adam | Split PDL | 4.621 / 5.611 | 8.793 / 9.785 | 9.235 / 10.238 |
+
+On EOS H100 `eos0357`, the FP32 NORMAL fast path initializes the final cache slot directly and zeros both Adam moments in the same kernel. The victim's embedding and optimizer state are snapshotted on the producer before the auxiliary stream can overwrite its slot. The hit+fresh gather runs after the initializer. A separate gather reads the rows filled from backing after exchange. `DYNAMICEMB_INPLACE_FRESH=1` enables this experiment for SGD and Adam.
+
+Ten crossover cases used the same D128, ten-table, cache-footprint-0.8 workload. Growth covers batches 1–99 after resetting the indices. Churn replaces 10,486 input positions per batch (1%). Timings are uninstrumented forward means. Init/gather percentages use summed GPU interval intersections with bulk exchange divided by each operation's summed time. For the host-wait PDL path, an independently instrumented build also measured how much of the gather's pre-fence warp-time fell inside bulk exchange.
+
+| Phase | Optimizer | Combined gather | Init overlap | Gather overlap | Gather pre-fence overlap | Forward padded → direct, ms |
+|---|---|---|---:|---:|---:|---:|
+| growth | SGD | auxiliary stream | 80.9% | 2.6% | ordinary gather | 3.393 → 3.556 |
+| growth | SGD | PDL, host wait | 82.4% | 2.4% | 2.6% | 3.463 → 3.663 |
+| growth | Adam | auxiliary stream | 88.9% | 51.7% | ordinary gather | 4.440 → 4.523 |
+| growth | Adam | PDL, host wait | 89.4% | 51.4% | 64.2% | 4.544 → 4.609 |
+| churn | SGD | auxiliary stream | 100.0% | 100.0% | ordinary gather | 4.561 → 4.488 |
+| churn | SGD | PDL, host wait | 100.0% | 100.0% | 100.0% | 4.547 → 4.480 |
+| churn | Adam | auxiliary stream | 98.0% | 100.0% | ordinary gather | 9.380 → 9.458 |
+| churn | Adam | PDL, host wait | 92.1% | 100.0% | 100.0% | 9.176 → 9.164 |
+
+On growth batches 1–60, direct initialization consumed the exchange window on both optimizers, with zero combined gather overlap on both the ordinary auxiliary and host-wait PDL paths. On Adam growth batch 85, bulk exchange lasted 5.227 ms, initialization ran from +0.012 to +2.095 ms, and the combined PDL gather ran from +2.126 to +5.477 ms. In churn, the marked combined PDL gather spent 67.1% of SGD and 76.2% of Adam warp-time at its final fence. The entire pre-fence loop overlapped exchange in both cases.
+
+The Adam auxiliary-stream forward numbers use a separate two-way crossover with a full warm pass and two measurements per batch per initializer. The ten-way run recorded a 495.086 ms padded sample on growth step 73. Its all-step means were 9.457 / 4.599 ms (padded / direct). Excluding step 73 from both cases gives 4.502 / 4.578 ms.
+
+With the split PDL schedule, growth forward changed from 3.232 to 3.598 ms on SGD and from 4.334 to 4.621 ms on Adam. The direct initializer uses 1,024 threads per block and 52 registers per thread for this benchmark. On SGD growth batch 85 the host submitted it at +0.037 ms relative to bulk exchange start. It started at +0.593 ms, bulk ended at +0.650 ms, and the fresh-only gather started at +1.036 ms. Padded NORMAL used 43 registers per thread. Initialization before the exchange/PDL pair reduced growth forward from 3.392 to 3.342 ms on SGD and from 4.602 to 4.320 ms on Adam. Replay has zero fresh rows and no initialization kernel.
+
+All four PDL schedule settings passed the same 133 H100 tests. These included delayed direct initialization, full-value dirty-victim preservation, mixed-width per-table normal parameters and RNG progression. The harness, traces and raw samples are in `/lustre/fsw/coreai_devtech_all/jiashuy/cache-inplace-20261216a` on EOS.
+
+### Chaining exchange, in-place initialization and sequence gather through PDL
+
+On EOS H100 `eos0357`, `DYNAMICEMB_PDL_COMBINED_WAIT=chain` with `DYNAMICEMB_INPLACE_FRESH=1` and `DYNAMICEMB_SEQUENCE_PDL=1` places the three kernels consecutively on the producer stream. The victim snapshot precedes exchange. Exchange triggers initialization at entry. After writing fresh slots and Adam moments, every init thread fences its global stores, the CTA rendezvous completes, and the CTA triggers the combined hit+fresh gather. Init waits for exchange and gather waits for init at their respective tails. Backing-filled rows are gathered later. Replay without fresh rows takes the existing two-kernel PDL path.
+
+Ten FP32 tables, D128, cache footprint ratio 0.8, 1,048,570 input positions per step. Each optimizer used the same four in-place schedules in a rotating crossover after a full warm pass. Each mean uses two measurements per batch from timing runs without profiling (198 growth or 200 replay/churn measurements per schedule). Growth resets both indices and excludes step 0. Replay uses the original 100 batches. Churn replaces 10,486 input positions per batch with new keys.
+
+Mean forward / forward+backward latency in milliseconds per step.
+
+| Optimizer | Schedule | Growth | Steady replay | 1% new inputs |
+| --- | --- | ---: | ---: | ---: |
+| SGD | Auxiliary stream | 3.523 / 4.221 | 3.860 / 4.605 | 4.091 / 4.846 |
+| SGD | Split PDL | 3.731 / 4.431 | 3.794 / 4.535 | 4.689 / 5.382 |
+| SGD | Combined PDL, host wait | 3.659 / 4.358 | 3.803 / 4.545 | 4.131 / 4.895 |
+| SGD | Chained PDL | 4.219 / 4.915 | 3.797 / 4.533 | 4.730 / 5.411 |
+| Adam | Auxiliary stream | 4.527 / 5.515 | 9.519 / 10.509 | 9.476 / 10.483 |
+| Adam | Split PDL | 4.556 / 5.543 | 8.720 / 9.714 | 9.204 / 10.204 |
+| Adam | Combined PDL, host wait | 4.416 / 5.404 | 8.777 / 9.767 | 9.163 / 10.164 |
+| Adam | Chained PDL | 4.787 / 5.775 | 8.757 / 9.751 | 10.118 / 11.119 |
+
+The four-schedule SGD growth mean includes a 124.24 ms forward at batch 1 on the first chained pass. In the second rotation the means were 3.660 ms host and 3.625 ms chain. A fresh two-schedule run exercised both kernels on growing tables before timing four measurements per input batch. Its growth forward / train means were 3.649 / 4.346 ms for host and 3.609 / 4.303 ms for chain.
+
+A separate Nsight Systems run checked kernel placement and launch order. Intervals below are from the GPU timeline, in milliseconds relative to bulk exchange start. Overlap is the sum of gather interval intersections with exchange divided by summed gather duration. The PDL gather interval includes its tail wait.
+
+| Optimizer | Phase | Schedule | Exchange duration | Init start | Gather start | Gather overlap | Steps with overlap |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| SGD | growth | host | 0.535 | 0.024 | 0.631 | 2.3% | 17/99 |
+| SGD | growth | chain | 0.499 | 0.009 | 0.798 | 0.0% | 0/99 |
+| SGD | churn | host | 2.203 | 0.026 | 0.106 | 100.0% | 100/100 |
+| SGD | churn | chain | 2.133 | 0.001 | 2.161 | 0.0% | 0/100 |
+| Adam | growth | host | 1.724 | 0.009 | 1.043 | 53.6% | 28/99 |
+| Adam | growth | chain | 1.699 | 0.008 | 2.023 | 0.0% | 0/99 |
+| Adam | churn | host | 7.443 | -0.015 | 0.114 | 100.0% | 100/100 |
+| Adam | churn | chain | 7.666 | 0.001 | 7.698 | 0.0% | 0/100 |
+
+In a separate instrumented build, the device global timer recorded init block entry, publication immediately before trigger, exchange warp entry/exit and gather warp entry, copy-loop end and exit. Arrival of the first gather warp was checked against publication by the last init block on every sampled fresh batch. Percentages of pre-wait gather time weight each warp by time in its copy loop.
+
+| Optimizer | Phase | Schedule | Init blocks per step | Init blocks published before exchange ended | Gather copy loop overlapping exchange | Gather tail wait share |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| SGD | growth | host | 264 | 80.6% | 2.6% | 0.0% |
+| SGD | growth | chain | 264 | 26.7% | 0.0% | 0.0% |
+| SGD | churn | host | 264 | 100.0% | 100.0% | 69.1% |
+| SGD | churn | chain | 264 | 32.5% | 0.0% | 0.0% |
+| Adam | growth | host | 264 | 82.4% | 65.7% | 13.2% |
+| Adam | growth | chain | 264 | 28.6% | 0.0% | 0.0% |
+| Adam | churn | host | 264 | 100.0% | 100.0% | 76.7% |
+| Adam | churn | chain | 264 | 47.8% | 0.0% | 0.0% |
+
+Each init launch had 264 blocks with 1,024 threads and 52 registers per thread. The H100 trace reports 132 SMs with 65,536 registers each. Two init blocks would require at least 106,496 registers per SM, so at most one can reside on each SM. The first wave of blocks publishes its own rows and then remains resident in the dependency wait. More init blocks still need to run. The gather becomes eligible only after the final init block publishes. On both optimizers, none of the 99 growth or 100 churn chain gathers overlapped bulk exchange. The host-wait control runs init independently on an auxiliary stream, where finished blocks retire and make room for the rest. With 1% new inputs, the chain increased mean forward latency by 0.598 ms on SGD and 0.955 ms on Adam. The chained schedule remains opt-in. [PTX grid dependency control](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#parallel-synchronization-and-communication-instructions-griddepcontrol)
+
+![Initialization publication and gather, measured on the GPU](pdl_chain_gather.png)
+
+### Overlap inside the row exchange
+
+The victim snapshot captures embedding and optimizer state before slot reuse. The GPU prepares addresses, sorts address regions and launches bulk exchange. With uniform FP32 D128 rows, SGD carries 512 bytes per row. At or above the 8 MiB victim-payload threshold in this benchmark, it copies victim row indices, table IDs and contiguous value chunks on a dedicated D2H stream. Eight CPU workers scatter each completed chunk into backing while the copy engine transfers subsequent chunks. The GPU bulk kernel reads backing into cache over the host mapping concurrently. Of the 99 SGD growth steps, 62 had no victims to write, 8 used GPU writeback, and 29 used the D2H stream and CPU. All replay and churn steps used the D2H stream and CPU. Adam carries 1,536 bytes per row including both moments. The automatic width policy selects GPU reads and GPU writes in the bulk kernel. Address sorting groups rows by region and direction. Each warp stages up to four valid rows before issuing their stores, subject to the row width fitting the register staging area.
+
+![Exchange across GPU, D2H copy engine and CPU, including per-chunk SGD pipeline](pdl_chain_exchange.png)
+
+The following means use a third profiling run with CPU scatter boundaries and CUDA memcpy call sites annotated in NVTX. D2H counts victim **payload** only, with index traffic identified separately. Scatter measures wall time in the parallel CPU call. The three-way intersection measures time with GPU bulk, a D2H payload copy and a CPU scatter simultaneously active. Per-stage durations overlap, so their sum exceeds the elapsed interval in overlapping cases. Adam's two directions share one GPU kernel interval; useful row byte counts distinguish their volumes.
+
+| Optimizer | Phase | Host writeback steps | Bulk ms | D2H ms | CPU scatter ms | Bulk ∩ D2H ms | Bulk ∩ CPU ms | D2H ∩ CPU ms | All three ms | Backing read / victim write, MB per step |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| SGD | growth | 29/99 | 0.500 | 0.412 | 0.648 | 0.122 | 0.074 | 0.354 | 0.072 | 0.9 / 21.1 |
+| SGD | steady | 100/100 | 2.384 | 1.953 | 2.395 | 1.952 | 1.973 | 1.709 | 1.709 | 83.2 / 83.2 |
+| SGD | churn | 100/100 | 2.415 | 2.079 | 2.455 | 2.032 | 1.765 | 1.670 | 1.628 | 83.3 / 88.7 |
+| Adam | growth | 0/99 | 1.698 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 | 2.6 / 63.4 |
+| Adam | steady | 0/100 | 7.171 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 | 249.7 / 249.7 |
+| Adam | churn | 0/100 | 7.685 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 | 249.9 / 266.0 |
+
+H100 correctness tests passed all 153 cases, including dirty victim writeback, synchronization with backpropagation, scalar and vec4 sequence gather, reused fresh slots with Adam moments and the no-bulk fallback. The production extension contains the opt-in chain. GPU clock probes and CPU NVTX probes were added only to isolated profiling copies. Raw traces and runs are in `/lustre/fsw/coreai_devtech_all/jiashuy/cache-chain-20261216a` on EOS.

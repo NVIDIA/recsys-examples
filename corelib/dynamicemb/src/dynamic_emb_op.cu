@@ -512,7 +512,7 @@ __global__ void load_from_flat_table_kernel_vec4(
     }
   }
 #if CUDART_VERSION >= 12000 && __CUDA_ARCH__ >= 900
-  // Only pinned hits were gathered. Their contents predate the exchange.
+  // Gather reads only ready slots disjoint from the exchange destinations.
   if constexpr (PDL)
     cudaGridDependencySynchronize();
 #endif
@@ -566,7 +566,7 @@ __global__ void load_from_flat_table_kernel(
     }
   }
 #if CUDART_VERSION >= 12000 && __CUDA_ARCH__ >= 900
-  // Only pinned hits were gathered. Their contents predate the exchange.
+  // Gather reads only ready slots disjoint from the exchange destinations.
   if constexpr (PDL)
     cudaGridDependencySynchronize();
 #endif
@@ -1057,7 +1057,8 @@ std::function<void()> exchange_flat_table_rows(
     c10::optional<at::Tensor> seq_slots, c10::optional<at::Tensor> seq_tids,
     c10::optional<at::Tensor> seq_reverse, c10::optional<at::Tensor> seq_out,
     const std::vector<at::Tensor> &host_tables, int64_t region_bytes,
-    bool defer_host_writeback, bool pdl_sequence) {
+    bool defer_host_writeback, bool pdl_sequence, std::function<void()> prepare_sequence,
+    std::function<void()> initialize_after_exchange_trigger) {
   int64_t n_read = read_rows.size(0);
   int64_t n_write = write_rows.size(0);
   TORCH_CHECK(region_bytes > 0 && (region_bytes & (region_bytes - 1)) == 0,
@@ -1100,9 +1101,11 @@ std::function<void()> exchange_flat_table_rows(
     TORCH_CHECK(seq_slots->is_contiguous() && seq_tids->is_contiguous() &&
                     seq_slots->numel() == seq_tids->numel(),
                 "sequence slots and table IDs must have matching lengths");
-    if (!pdl || (n_read == 0 && n_write == 0))
+    if (!pdl || (n_read == 0 && n_write == 0)) {
+      if (prepare_sequence) prepare_sequence();
       load_from_flat_table_emb(cache_view, *seq_slots, *seq_tids, *seq_out,
                                seq_reverse, c10::nullopt, pdl ? kPdlGatherBlocks : 2 * num_sms);
+    }
   }
   if (n_read == 0 && n_write == 0)
     return {};
@@ -1131,9 +1134,11 @@ std::function<void()> exchange_flat_table_rows(
   if (!destinations.empty()) {
     ready.record(producer); // victim values and indices precede the D2H copies
     if (total == 0) {
-      if (pdl)
+      if (pdl) {
+        if (prepare_sequence) prepare_sequence();
         load_from_flat_table_emb(cache_view, *seq_slots, *seq_tids, *seq_out,
                                  seq_reverse, c10::nullopt, kPdlGatherBlocks);
+      }
       return finish_writeback();
     }
   }
@@ -1185,6 +1190,10 @@ std::function<void()> exchange_flat_table_rows(
   });
   DEMB_CUDA_KERNEL_LAUNCH_CHECK();
   if (pdl) {
+    if (initialize_after_exchange_trigger)
+      initialize_after_exchange_trigger();
+    else if (prepare_sequence)
+      prepare_sequence();
     load_from_flat_table_impl<1, true>(cache_view, *seq_slots, seq_tids->data_ptr<int64_t>(),
                                        0, *seq_out, seq_reverse, c10::nullopt, kPdlGatherBlocks);
   }
@@ -1424,7 +1433,9 @@ void bind_dyn_emb_op(py::module &m) {
         py::arg("seq_reverse") = py::none(), py::arg("seq_out") = py::none(),
         py::arg("host_tables") = std::vector<at::Tensor>{},
         py::arg("region_bytes") = kDefaultExchangeRegionBytes,
-        py::arg("defer_host_writeback") = false, py::arg("pdl_sequence") = false);
+        py::arg("defer_host_writeback") = false, py::arg("pdl_sequence") = false,
+        py::arg("prepare_sequence") = py::none(),
+        py::arg("initialize_after_exchange_trigger") = py::none());
 
   m.def("select_insert_failed_values", &select_insert_failed_values,
         "select_insert_failed_values", py::arg("indices"),

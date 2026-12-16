@@ -26,6 +26,8 @@ import sys
 import pytest
 import torch
 from dynamicemb import (
+    DynamicEmbInitializerArgs,
+    DynamicEmbInitializerMode,
     DynamicEmbPoolingMode,
     DynamicEmbScoreStrategy,
     DynamicEmbTableOptions,
@@ -144,7 +146,7 @@ def test_same_batch_storage_and_cache_victims_retained_once(monkeypatch):
     assert recorded.numel() == recorded.unique().numel()
 
 
-def _make_backfill_model(admit_strategy=None, cache_rows=CACHE_ROWS):
+def _make_backfill_model(admit_strategy=None, cache_rows=CACHE_ROWS, initializer_args=None):
     options = DynamicEmbTableOptions(
         dim=DIM,
         max_capacity=STORAGE_ROWS,
@@ -157,6 +159,7 @@ def _make_backfill_model(admit_strategy=None, cache_rows=CACHE_ROWS):
         caching=True,
         local_hbm_for_values=cache_rows * 3 * DIM * 4,
         admit_strategy=admit_strategy,
+        initializer_args=initializer_args or DynamicEmbInitializerArgs(),
     )
     return BatchedDynamicEmbeddingTablesV2(
         table_options=[options],
@@ -166,6 +169,63 @@ def _make_backfill_model(admit_strategy=None, cache_rows=CACHE_ROWS):
         optimizer=EmbOptimType.ADAM,
         learning_rate=0.1,
     )
+
+
+@pytest.mark.parametrize("pdl", ["0", "1"])
+@pytest.mark.parametrize("inplace", [False, True])
+def test_fresh_adam_rows_preserve_dirty_victims(monkeypatch, pdl, inplace):
+    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
+    monkeypatch.setenv("DYNAMICEMB_SEQUENCE_PDL", pdl)
+    monkeypatch.setenv("DYNAMICEMB_INPLACE_FRESH", str(int(inplace)))
+    args = DynamicEmbInitializerArgs(mode=DynamicEmbInitializerMode.NORMAL, mean=3, std_dev=0)
+    model = _make_backfill_model(cache_rows=2 * BUCKET, initializer_args=args)
+    if inplace:
+        from dynamicemb.initializer import NormalInitializer
+        from dynamicemb.lookup import inclusive_placement
+
+        direct = NormalInitializer.initialize_cache_rows
+
+        def delayed_direct(*args):
+            torch.cuda._sleep(2_000_000)
+            return direct(*args)
+
+        monkeypatch.setattr(NormalInitializer, "initialize_cache_rows", delayed_direct)
+
+        def unexpected_padded(*args):
+            pytest.fail("padded initialization on the direct path")
+
+        monkeypatch.setattr(inclusive_placement, "_initialize_rows", unexpected_padded)
+    cache = model._cache
+    old = torch.arange(8 * BUCKET, device="cuda")
+    offsets = torch.arange(BUCKET + 1, device="cuda")
+    for batch in old.split(BUCKET):
+        model(batch, offsets).sum().backward()
+
+    tids = torch.zeros_like(old)
+    _, resident, slots = cache.lookup(old, tids)
+    keys = old[resident]
+    before = cache._state.buffers.load_to_padded(slots[resident], tids[resident], CopyMode.VALUE)
+    assert (before[:, DIM:] != 0).any()
+
+    fresh = old[-BUCKET:] + BUCKET
+    with torch.no_grad():
+        out = model(fresh, offsets)
+    _, found, new_slots = cache.lookup(fresh, tids[:BUCKET])
+    assert found.all()
+    new = cache._state.buffers.load_to_padded(new_slots, tids[:BUCKET], CopyMode.VALUE)
+    torch.testing.assert_close(out, new[:, :DIM], rtol=0, atol=0)
+    assert torch.count_nonzero(new[:, DIM:]) == 0
+    torch.testing.assert_close(out, torch.full_like(out, 3.0), rtol=0, atol=0)
+
+    evicted = ~cache.lookup(keys, torch.zeros_like(keys))[1]
+    assert evicted.any()
+    victims = keys[evicted]
+    victim_tids = torch.zeros_like(victims)
+    backing = model._storage._state
+    result = _find_keys(backing, victims, victim_tids, const_lookup=True)
+    assert result[5].all()
+    restored = backing.buffers.load_to_padded(result[7], victim_tids, CopyMode.VALUE)
+    torch.testing.assert_close(restored, before[evicted], rtol=0, atol=0)
 
 
 def test_adam_preserves_storage_hit_and_its_optimizer_state(monkeypatch):
