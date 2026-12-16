@@ -1373,9 +1373,11 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                     dtype=self.output_dtype,
                     device=indices.device,
                 )
-            self.prefetch(
+            self._prefetch(
                 indices,
                 offsets,
+                forward_stream=None,
+                prefill_sequence_hits=True,
                 frequency_counters=frequency_counters,
                 scores=scores,
                 sequence_output=sequence_output,
@@ -1466,6 +1468,38 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         scores: Optional[Tensor] = None,
         sequence_output: Optional[Tensor] = None,
     ) -> None:
+        """Queue placements for forward. A supplied sequence buffer is filled by forward."""
+        if (
+            sequence_output is not None
+            and self.training
+            and self.pooling_mode == DynamicEmbPoolingMode.NONE
+        ):
+            if (
+                sequence_output.device != indices.device
+                or sequence_output.shape != (indices.numel(), self.common_D)
+                or sequence_output.stride(1) != 1
+                or (indices.numel() > 1 and sequence_output.stride(0) < self.common_D)
+            ):
+                raise ValueError(
+                    "sequence_output must have one non-overlapping embedding row "
+                    "per input on the indices device, with unit column stride"
+                )
+        self._prefetch(
+            indices, offsets, forward_stream, frequency_counters, scores, sequence_output,
+            prefill_sequence_hits=False,
+        )
+
+    def _prefetch(
+        self,
+        indices: Tensor,
+        offsets: Tensor,
+        forward_stream: Optional[torch.cuda.Stream],
+        frequency_counters: Optional[Tensor],
+        scores: Optional[Tensor],
+        sequence_output: Optional[Tensor],
+        *,
+        prefill_sequence_hits: bool,
+    ) -> None:
         self._check_scores(scores, indices)
         if not self.training:
             return
@@ -1513,6 +1547,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                 scores=scores,
                 table_gate=self._table_gate,
                 sequence_output=sequence_output,
+                prefill_sequence_hits=prefill_sequence_hits,
             )
         )
         self._update_score()

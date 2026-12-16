@@ -31,8 +31,10 @@ The buffers themselves know nothing of optimizers.
 """
 
 import os
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import List, Optional, Sequence, Tuple
+from functools import partial
+from typing import Callable, List, Optional, Sequence, Tuple
 
 import torch
 from dynamicemb.state.extendable_buffer import (
@@ -141,6 +143,8 @@ class MixedDimBuffers:
             raise ValueError(f"kind is 'device', 'host' or 'fixed', not {kind!r}")
         self.dtype = dtype
         self.device = device
+        self._sequence_pdl = os.getenv("DYNAMICEMB_SEQUENCE_PDL") == "1"
+        self._sequence_stream = None
         self.kind = kind
         self.num_tables = len(emb_dims)
 
@@ -363,6 +367,55 @@ class MixedDimBuffers:
             encode_table_values(values, self.dtype),
         )
 
+    @contextmanager
+    def sequence_exchange(self, sequence):
+        """Schedule the exchange with the gather of already-pinned sequence hits."""
+        if sequence is not None and self._sequence_pdl:
+            yield partial(exchange_rows, sequence=sequence, pdl_sequence=True)
+        elif sequence is not None:
+            with self.gather_sequence_hits(sequence) as writebacks:
+                yield partial(exchange_rows, writebacks=writebacks)
+        else:
+            yield exchange_rows
+
+    @contextmanager
+    def gather_sequence_hits(self, sequence):
+        """Let the producer submit its exchange, then gather pinned hits on the side stream.
+
+        The exchange can append a host writeback callback. It runs after the gather
+        launch, before the caller releases the table gate.
+        """
+        if sequence is None:
+            yield
+            return
+        slots, tids, reverse, output = sequence
+        producer = torch.cuda.current_stream(self.device)
+        if self._sequence_stream is None:
+            self._sequence_stream = torch.cuda.Stream(device=self.device)
+            props = torch.cuda.get_device_properties(self.device)
+            self._sequence_sms = props.multi_processor_count
+        reader = self._sequence_stream
+        reader.wait_stream(producer)
+        writebacks = []
+        try:
+            yield writebacks
+            # The bulk exchange is queued. GPU read/write exchange needs fewer
+            # competing warps than a backing read with CPU victim writeback.
+            sms = self._sequence_sms
+            max_blocks = 4 * sms if writebacks else max(1, sms // 2)
+            with torch.cuda.stream(reader):
+                _load_emb(
+                    self.flat_tables_view(), slots, tids, output, reverse, None,
+                    max_blocks,
+                )
+        finally:
+            try:
+                for finish in writebacks:
+                    finish()
+            finally:
+                # Both streams must finish with these slots before the table gate opens.
+                producer.wait_stream(reader)
+
     def gather_emb_by_entry(
         self,
         rows: torch.Tensor,
@@ -403,6 +456,8 @@ def exchange_rows(
     sequence: Optional[Tuple[torch.Tensor, ...]] = None,
     *,
     region_bytes: Optional[int] = None,
+    pdl_sequence: bool = False,
+    writebacks: Optional[List[Callable[[], None]]] = None,
 ) -> None:
     """Copy ``storage`` rows ``read_rows`` into ``cache`` rows
     ``cache_rows``, and write the padded rows ``write_values`` to ``storage`` rows
@@ -411,12 +466,16 @@ def exchange_rows(
     must be unique and disjoint from the rows being read. Omit ``region_bytes``
     to use the native 4 KiB sort region.
 
-    ``sequence`` is ``(slots, table_ids, reverse_indices, out)``: extra blocks of the
-    kernel copy, into row ``i`` of ``out``, the embedding at cache slot
-    ``slots[reverse_indices[i]]`` of table ``table_ids[reverse_indices[i]]``, for
-    every slot that is not negative -- the forward's output for the keys the cache
-    already had, while the link is the limit of the rest."""
-    _exchange_rows(
+    Passing ``writebacks`` defers CPU-assisted victim writeback. The caller runs
+    the appended callback before reusing the backing rows.
+
+    Direct callers can also gather pinned sequence hits on the current stream by
+    passing ``(slots, table_ids, reverse_indices, out)``. Negative slots skip a row.
+    With ``pdl_sequence=True`` the gather can overlap the exchange on SM90+.
+    Every nonnegative sequence slot must then be disjoint from the cache fill
+    destinations, and its value must already be ready on the current stream.
+    """
+    finish = _exchange_rows(
         storage.flat_tables_view(),
         cache.flat_tables_view(),
         storage._on_device_rows(read_rows),
@@ -427,5 +486,9 @@ def exchange_rows(
         write_values,
         *(sequence or ()),
         host_tables=storage._writeback_tables if cache.on_device else (),
+        defer_host_writeback=writebacks is not None,
+        pdl_sequence=pdl_sequence,
         **({"region_bytes": region_bytes} if region_bytes is not None else {}),
     )
+    if finish is not None:
+        writebacks.append(finish)

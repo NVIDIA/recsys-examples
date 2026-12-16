@@ -310,3 +310,34 @@ def test_early_storage_eviction_propagates_placement_failure(monkeypatch, cache_
     assert not model._prefetch_states
     pins = model._cache._state.key_index_map._ref_counter
     assert pins.sum().item() == (0 if cache_refuses else count)
+
+
+@pytest.mark.parametrize("pdl", ["0", "1"])
+@pytest.mark.parametrize("supply_buffer", [False, True])
+def test_queued_prefetch_reads_hits_after_previous_backward(monkeypatch, pdl, supply_buffer):
+    monkeypatch.setenv("DYNAMICEMB_SEQUENCE_PDL", pdl)
+    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
+    model = make_model()
+    device = torch.device("cuda", torch.cuda.current_device())
+    a = torch.tensor([37], device=device)
+    b = torch.tensor([37, 53, 37], device=device)
+    offsets = torch.arange(4, device=device)
+    output = torch.full((3, DIM), -71.0, device=device) if supply_buffer else None
+    previous = model(a, offsets[:2])
+
+    reader = torch.cuda.Stream()
+    producer = torch.cuda.current_stream()
+    reader.wait_stream(producer)
+    with torch.cuda.stream(reader):
+        model.prefetch(b, offsets, sequence_output=output)
+    producer.wait_stream(reader)
+    if supply_buffer:
+        assert (output == -71.0).all()
+
+    previous.backward(torch.ones_like(previous))
+    with torch.no_grad():
+        actual = model(b, offsets)
+    if supply_buffer:
+        assert actual.data_ptr() == output.data_ptr()
+    expected = torch.tensor([36.75, 53.0, 36.75], device=device)
+    torch.testing.assert_close(actual, expected[:, None].expand(-1, DIM), rtol=0, atol=0)

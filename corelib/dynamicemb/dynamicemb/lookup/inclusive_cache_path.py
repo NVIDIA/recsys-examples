@@ -551,18 +551,19 @@ def prefetch_inclusive_cache_path(
                     (num_miss,), -1, dtype=torch.int64, device=device
                 )
                 miss_slot_of[into_cache] = cache_slots
-            _exchange_with_storage(
-                storage,
-                None,
-                state.buffers,
-                miss_slots,
-                miss_slot_of,
-                miss_tids,
-                evicted_keys[:num_evicted],
-                evicted_tids[:num_evicted],
-                evicted_values[:num_evicted],
-                sequence=sequence_args,
-            )
+            with state.buffers.sequence_exchange(sequence_args) as exchange:
+                _exchange_with_storage(
+                    storage,
+                    None,
+                    state.buffers,
+                    miss_slots,
+                    miss_slot_of,
+                    miss_tids,
+                    evicted_keys[:num_evicted],
+                    evicted_tids[:num_evicted],
+                    evicted_values[:num_evicted],
+                    exchange=exchange,
+                )
             insert_new_into_storage()
             if compact_values:
                 if num_st > 0:
