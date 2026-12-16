@@ -291,15 +291,15 @@ def test_early_storage_eviction_propagates_placement_failure(monkeypatch, cache_
         )
 
     def fail_before_write(*args):
-        raise MemoryError("injected backing value allocation failure")
+        raise MemoryError("injected cache value write failure")
 
     monkeypatch.setattr(placement, "cache_lookup_insert_evict", check_replaced)
-    monkeypatch.setattr(backing.buffers, "store_from_padded", fail_before_write)
+    monkeypatch.setattr(model._cache._state.buffers, "store_from_padded", fail_before_write)
     if cache_refuses:
         failure = pytest.raises(RuntimeError, match="could not place")
         count = CACHE_SLOTS + 1
     else:
-        failure = pytest.raises(MemoryError, match="backing value allocation")
+        failure = pytest.raises(MemoryError, match="cache value write")
         count = 128
     keys = torch.arange(count, device="cuda") + len(residents)
     with failure:

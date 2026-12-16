@@ -30,6 +30,7 @@ from dynamicemb.async_erase import (
     TableAccessGate,
     check_erase_arguments,
     check_table_names,
+    table_section,
 )
 from dynamicemb.batched_dynamicemb_function import (
     DynamicEmbeddingFunction,
@@ -1162,18 +1163,32 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             )
         return splits
 
+    def _flush_cache(self) -> None:
+        flush_cache(
+            self._cache,
+            self._storage,
+            self._external_storage,
+            cache_owns_scores=self._storage_layout.cache_policy == CachePolicy.NINE,
+        )
+
     def flush(self) -> None:
         if self._caching and self._cache is not None:
-            flush_cache(
-                self._cache,
-                self._storage,
-                self._external_storage,
-                cache_owns_scores=self._storage_layout.cache_policy == CachePolicy.NINE,
-            )
+            with self._table_gate(), table_section(self._cache.value_gate):
+                self._flush_cache()
 
     def reset_cache_states(self) -> None:
+        """Clear cache slots after outstanding batches have released their pins."""
         if self._caching and self._cache is not None:
-            self._cache.reset()
+            if (
+                self._storage_layout.cache_policy == CachePolicy.INCLUSIVE
+                and self._external_storage is None
+            ):
+                # Placement can leave the only valid value in the cache.
+                with self._table_gate(), table_section(self._cache.value_gate):
+                    self._flush_cache()
+                    self._cache.reset()
+            else:
+                self._cache.reset()
 
     @property
     def table_names(self) -> List[str]:
@@ -1194,6 +1209,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
 
     @property
     def tables(self) -> Storage:
+        """Physical storage. Flush before reading cache-resident values directly."""
         return self._storage
 
     @property
@@ -1978,6 +1994,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         world_size = self._num_shards
 
         storage = self._storage
+        cache = self._cache if isinstance(self._cache, DynamicEmbCache) else None
         counter_table = self._admission_counter
         # get_loading_files raises the missing-directory error itself.
         sorted_file_names = (
@@ -2020,7 +2037,17 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             ts = device_timestamp()
             # _checkpoint_layout_matches has already said once, on shard 0, when
             # the layout differs; the storage would otherwise repeat it per file.
-            with suppress_layout_warnings():
+            with self._table_gate(), table_section(
+                cache.value_gate if cache is not None else None
+            ), suppress_layout_warnings():
+                load_options = {}
+                if (
+                    isinstance(storage, DynamicEmbStorage)
+                    and cache is not None
+                    and self._external_storage is None
+                    and cache.key_index_map.size(table_id)
+                ):
+                    load_options["resident_cache"] = cache
                 for i in range(num_key_files):
                     loaded_score = storage.load(
                         table_id,
@@ -2033,6 +2060,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                         timestamp=ts,
                         shard_index=rank,
                         num_shards=world_size,
+                        **load_options,
                     )
                     if loaded_score is not None and table_name in self._scores:
                         self._scores[table_name] = loaded_score
@@ -2206,7 +2234,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                 f"got {type(storage).__name__}"
             )
         if self._cache is not None and isinstance(storage, DynamicEmbStorage):
-            flush_cache(self._cache, storage, self._external_storage)
+            self.flush()
         res = DeltaDumpResult()
         # One reference timestamp for the whole call: the age baseline for the
         # dumped timestamp score columns, and the returned current_score.
@@ -2473,7 +2501,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             # After planning, so a rejected delta leaves the model exactly as it
             # was. Pushing dirty cache entries down first makes the storage copy
             # this replay is about to overwrite the authoritative one.
-            flush_cache(self._cache, storage, self._external_storage)
+            self.flush()
             # Flushing writes values only, but revalidate the source slots anyway
             # before any replay writes use the original plan.
             plan = self._plan_replay(delta, content, storage)

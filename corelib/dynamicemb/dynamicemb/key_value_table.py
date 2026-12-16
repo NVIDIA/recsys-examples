@@ -650,6 +650,8 @@ class DynamicEmbStorage:
         timestamp: int = 0,
         shard_index: Optional[int] = None,
         num_shards: Optional[int] = None,
+        *,
+        resident_cache: Optional[DynamicEmbCache] = None,
     ) -> Optional[int]:
         params = _validate_load_meta(
             self._state,
@@ -719,9 +721,20 @@ class DynamicEmbStorage:
                 scores = scores[:, load_perm].contiguous()
             if scores is not None and self._state.evict_strategy == EvictStrategy.KLru:
                 scores = torch.clamp(timestamp - scores, min=0)
-            _load_key_values(
+            values = _load_key_values(
                 self._state, keys, embeddings, scores, opt_states, table_id=table_id
             )
+            if resident_cache is not None:
+                # A later cache eviction or flush must publish the loaded row.
+                cache_state = resident_cache._state
+                tids = torch.full_like(keys, table_id, dtype=torch.int64)
+                score = get_find_score_arg(
+                    cache_state, keys.numel(), keys.device, const_lookup=True
+                )
+                _, _, slots = cache_state.key_index_map.lookup_with_overflow(
+                    keys, tids, score
+                )
+                cache_state.buffers.store(table_id, slots, values)
         return params.meta_data.get("step_score", None)
 
     def incremental_dump(
