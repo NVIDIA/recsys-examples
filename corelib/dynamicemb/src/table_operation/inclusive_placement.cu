@@ -962,12 +962,12 @@ CacheArgs cache_args(const CacheLayout &layout, const Tensor &sizes,
               .data_ptr<int>()};
 }
 
-auto cache_lookup_and_insert_and_evict(const CacheLayout &layout,
-                                       const Tensor &sizes,
-                                       const Tensor &ov_sizes,
-                                       const Tensor &keys, const Tensor &tids,
-                                       const Tensor &status,
-                                       bool prefer_sorted) {
+auto cache_lookup_insert_evict(const CacheLayout &layout,
+                               const Tensor &sizes,
+                               const Tensor &ov_sizes,
+                               const Tensor &keys, const Tensor &tids,
+                               const Tensor &status,
+                               bool prefer_sorted) {
   const auto *k = key_vector(keys);
   auto dev = keys.device();
   c10::cuda::CUDAGuard guard(dev);
@@ -1167,8 +1167,8 @@ void bind_inclusive_placement(pybind11::module &m) {
         arg("row_counts"), arg("row_limits"), arg("insert_policy"),
         arg("insert_scores"), arg("use_totals"), arg("work_counts"),
         arg("retry_offsets") = std::nullopt, arg("retained") = std::nullopt);
-  m.def("cache_lookup_and_insert_and_evict",
-        &cache_lookup_and_insert_and_evict,
+  m.def("cache_lookup_insert_evict",
+        &cache_lookup_insert_evict,
         "Publish and pin placements, or release the batch's reservations on refusal. "
         "The caller must order later lookups after filling the reserved value rows.");
   m.def(
