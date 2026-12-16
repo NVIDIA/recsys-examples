@@ -234,7 +234,7 @@ def test_storage_insertion_is_visible_before_cache_lookup(monkeypatch):
     monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
     model = make_model()
     table = model._storage._state.key_index_map
-    cache_op = placement.cache_lookup_and_insert_and_evict
+    cache_op = placement.cache_lookup_insert_evict
     checked = []
 
     def check_storage(
@@ -249,7 +249,7 @@ def test_storage_insertion_is_visible_before_cache_lookup(monkeypatch):
             layout, sizes, overflow_sizes, keys, tids, status, sorted_lookup
         )
 
-    monkeypatch.setattr(placement, "cache_lookup_and_insert_and_evict", check_storage)
+    monkeypatch.setattr(placement, "cache_lookup_insert_evict", check_storage)
     prefetch(model, torch.arange(128, device="cuda"))
     assert checked == [128]
 
@@ -270,7 +270,7 @@ def test_early_storage_eviction_propagates_placement_failure(monkeypatch, cache_
             batch.float()[:, None].expand(-1, DIM).contiguous(),
         )
     observed = []
-    cache_op = placement.cache_lookup_and_insert_and_evict
+    cache_op = placement.cache_lookup_insert_evict
 
     def check_replaced(
         layout, sizes, overflow, keys, tids, status, sorted_lookup
@@ -293,7 +293,7 @@ def test_early_storage_eviction_propagates_placement_failure(monkeypatch, cache_
     def fail_before_write(*args):
         raise MemoryError("injected backing value allocation failure")
 
-    monkeypatch.setattr(placement, "cache_lookup_and_insert_and_evict", check_replaced)
+    monkeypatch.setattr(placement, "cache_lookup_insert_evict", check_replaced)
     monkeypatch.setattr(backing.buffers, "store_from_padded", fail_before_write)
     if cache_refuses:
         failure = pytest.raises(RuntimeError, match="could not place")

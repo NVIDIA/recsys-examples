@@ -22,7 +22,7 @@ from dynamicemb.state.mixed_dim_buffers import can_exchange_rows
 from dynamicemb.types import CopyMode
 from dynamicemb_extensions import (
     EvictStrategy,
-    cache_lookup_and_insert_and_evict,
+    cache_lookup_insert_evict,
     compact_placement,
     gather_cache_miss_rows,
     new_placement_counts,
@@ -167,8 +167,8 @@ def prefetch_with_placement(
         )
         del slot_indices
 
-    with torch.cuda.nvtx.range("op:cache_lookup_and_insert_and_evict"):
-        hits, slots, old, refused = cache_lookup_and_insert_and_evict(
+    with torch.cuda.nvtx.range("op:cache_lookup_insert_evict"):
+        hits, slots, old, refused = cache_lookup_insert_evict(
             cache_layout,
             cmap.bucket_sizes,
             cmap.overflow_bucket_sizes,
