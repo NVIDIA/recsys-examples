@@ -1954,7 +1954,8 @@ def _exchange_with_storage(
     keys: torch.Tensor,
     table_ids: torch.Tensor,
     values: torch.Tensor,
-    sequence=None,
+    *,
+    exchange=exchange_rows,
 ) -> None:
     """Read backing rows directly into cache slots while writing victims back.
 
@@ -1980,7 +1981,7 @@ def _exchange_with_storage(
         in_storage = torch.empty(0, dtype=torch.bool, device=keys.device)
         write_rows = torch.empty(0, dtype=torch.int64, device=keys.device)
     with torch.cuda.nvtx.range("op:exchange_rows"):
-        exchange_rows(
+        exchange(
             st.buffers,
             cache_buffers,
             read_rows,
@@ -1989,7 +1990,6 @@ def _exchange_with_storage(
             write_rows,
             table_ids,
             values,
-            sequence,
         )
     if wants_gone and num_evicted > 0 and not bool(in_storage.all()):
         num_present = int(in_storage.sum())

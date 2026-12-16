@@ -1224,3 +1224,32 @@ A separate run on EOS H100 node `eos0072` timed the host calls inside each of th
 | **Total** | **48.186** | **24.640** | **23.546** |
 
 Both policies wrote one byte at the same 4 KiB stride. During that loop the allocating thread recorded 33,554,560 minor faults with base pages and 69,752 with THP, with zero major faults in either case. Registered THP coverage was 99.987%. First touch and Linux page locking account for the time saved. CUDA registration was slightly slower with THP. Per-process and per-table timings are under `/lustre/fsw/coreai_devtech_all/jiashuy/exchange-init-20261215b/out/`.
+
+## Sequence hit gather with 264 PDL blocks
+
+EOS H100 80 GB, `eos0449`, job `6891847`. The single-kernel control at `852207a5` assigns its first blocks to exchange and the remaining 264 to sequence hits. With `DYNAMICEMB_SEQUENCE_PDL=1`, the placement path launches exchange and hit gather as separate kernels on the same stream. The new cap is 264 gather blocks for both optimizers. Both schedules use CPU victim writeback for SGD and GPU bidirectional exchange for Adam.
+
+The caching benchmark used 10 FP32 D128 tables, sequence output, cache footprint ratio 0.8 and 1,048,570 inputs per step. GPU 4 measured four warmed runs of 100 training steps for each version. Nsight Systems measured a separate 100 steady steps on GPU 0. Each GPU process used eight OpenMP threads on its local NUMA node. The GPU interval begins when exchange starts on device and ends when both tasks finish.
+
+| Optimizer | Schedule | Exchange / gather blocks | GPU interval (ms) | Forward (ms) | Backward (ms) | Train (ms) |
+|---|---|---:|---:|---:|---:|---:|
+| SGD | Single kernel | 48 / 264 | 2.3005 | 3.988 | 0.718 | 4.706 |
+| SGD | PDL, original cap | 48 / 528 | 2.3428 | 3.993 | 0.691 | 4.684 |
+| SGD | PDL, fixed cap | 48 / 264 | 2.3496 | 3.963 | 0.683 | 4.645 |
+| Adam | Single kernel | 66 / 264 | 6.7729 | 8.386 | 0.990 | 9.376 |
+| Adam | PDL, original cap | 66 / 66 | 6.6719 | 8.280 | 0.991 | 9.271 |
+| Adam | PDL, fixed cap | 66 / 264 | 6.6470 | 8.279 | 0.990 | 9.269 |
+
+At the fixed cap, both PDL kernels overlapped on all 100 sampled steps for each optimizer. The gather started 0.97 µs after exchange for SGD and 0.96 µs after exchange for Adam. The interval between exchange completion and gather completion averaged 0.80 and 0.81 µs. With block counts matched, the SGD GPU interval remained 49 µs longer than the single kernel and the Adam interval was 126 µs shorter. SGD backward also differed by 35 µs across the benchmark processes, which limits attribution of its end-to-end difference to gather scheduling.
+
+Changing only the PDL cap from 528 to 264 on SGD increased the measured GPU interval by 7 µs. On Adam, increasing the cap from 66 to 264 shortened this interval by 25 µs while the train means differed by 2 µs.
+
+The placement, cache and mixed-dimension buffer suites passed all 136 tests. The raw benchmark JSON, logs and Nsight Systems captures are under `/lustre/fsw/coreai_devtech_all/jiashuy/sequence-pdl264-20261216a/out/`.
+
+### Visibility of sequence-hit values
+
+On the same H100 we exercised two batches sharing a cache hit. Batch B also contained a storage hit that needed a cache fill and a duplicate of the shared key. The test ordered its two CUDA streams with waits and delayed batch A's backward. Forward that invoked its own prefetch after A's update, explicit output prefetch after the update, and early prefetch with the default arguments all returned the updated hit. A separate PDL test alternated table, slot, reverse indices and data written by the preceding stream over 80 rounds each at widths 7 and 128. All hit outputs, skipped positions and backing fills matched.
+
+An early explicit `prefetch(B, sequence_output=buf)` followed by `backward(A)` and then `forward(B)` returned the old hit for PDL, the side stream and the single kernel at `852207a5`. For SGD the output was 3.0 and the live value was 2.75. For Adam the output was 3.0 and the live value was 2.900003. The second batch consumed the hit copied before the optimizer update. Slot pinning preserves its address across eviction; the optimizer can still change its contents. The default pipelined prefetch leaves hit values to forward. The benchmark uses inline prefetch. The reproduction and the observations for all three schedules are in `audit.py` and `out/audit.*.log` in the EOS experiment directory.
+
+The subsequent freshness fix enables hit prefill only for a forward that invokes its own prefetch. Queued prefetch retains any supplied sequence output as a destination. Forward reads all its values after the preceding optimizer update. The H100 regression run passed 149 tests. The separate audit checked eight optimizer/schedule combinations each with PDL and with the side stream, including reuse of the caller's output buffer, and observed zero stale values. Logs are under `/lustre/fsw/coreai_devtech_all/jiashuy/sequence-prefetch-freshness-20261216a/out/`.

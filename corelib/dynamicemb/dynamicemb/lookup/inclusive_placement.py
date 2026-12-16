@@ -214,18 +214,19 @@ def prefetch_with_placement(
                 sequence.reverse_indices,
                 sequence.output,
             )
-        _exchange_with_storage(
-            storage,
-            None,
-            buffers,
-            read_rows,
-            miss_slots,
-            miss_tids,
-            victims,
-            writeback_tids,
-            writeback_values,
-            sequence=sequence_args,
-        )
+        with buffers.sequence_exchange(sequence_args) as exchange:
+            _exchange_with_storage(
+                storage,
+                None,
+                buffers,
+                read_rows,
+                miss_slots,
+                miss_tids,
+                victims,
+                writeback_tids,
+                writeback_values,
+                exchange=exchange,
+            )
         if sequence_args is not None:
             sequence.pending_rows = slots.masked_fill(hits, -1)
         if fresh is not None:
