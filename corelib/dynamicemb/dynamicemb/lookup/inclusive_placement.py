@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Inclusive prefetch with storage lookup, admission, insertion and cache placement."""
 
+from functools import partial
+
 import torch
 from dynamicemb.batched_dynamicemb_function import _initialize_rows
 from dynamicemb.dynamicemb_config import EvictedItemMode
@@ -10,6 +12,8 @@ from dynamicemb.embedding_admission import (
     MultiTableKVCounter,
     MultiTableProbabilisticAdmitter,
 )
+from dynamicemb.initializer import NormalInitializer
+from dynamicemb.optimizer import AdamDynamicEmbeddingOptimizer, SGDDynamicEmbeddingOptimizer
 from dynamicemb.lookup.inclusive_cache_path import _table_layout
 from dynamicemb.key_value_table import _exchange_with_storage
 from dynamicemb.score.args import get_find_score_arg, get_insert_score_arg, score_source
@@ -179,17 +183,6 @@ def prefetch_with_placement(
         )
     nv = victim_pos.numel()
     buffers = cache._state.buffers
-    fresh = None
-    if init_pos.numel():
-        init_tids = tids[init_pos]
-        fresh = _initialize_rows(
-            cache._state,
-            initializer,
-            _take(keys, init_pos),
-            init_tids,
-            padded_view,
-            emb_dtype,
-        ).values
     if miss_pos.numel():
         miss_slots, miss_tids, read_rows = gather_cache_miss_rows(
             miss_pos, slots, tids, rows, status
@@ -202,19 +195,55 @@ def prefetch_with_placement(
         writeback_values = buffers.load_to_padded(
             victim_slots, writeback_tids, copy_mode=CopyMode.VALUE
         )
+        initialize = None
+        initialize_pdl = None
+        if init_pos.numel():
+            inplace = (
+                buffers._inplace_fresh
+                and buffers.dtype == emb_dtype == torch.float32
+                and type(initializer) is NormalInitializer
+                and type(cache._state.optimizer) in (
+                    SGDDynamicEmbeddingOptimizer, AdamDynamicEmbeddingOptimizer
+                )
+            )
+
+            def initialize(pdl=False):
+                with torch.cuda.nvtx.range("op:initialize_cache_rows"):
+                    if inplace:
+                        initializer.initialize_cache_rows(buffers, init_pos, slots, tids, pdl)
+                        return
+                    init_tids = tids[init_pos]
+                    fresh = _initialize_rows(
+                        cache._state,
+                        initializer,
+                        _take(keys, init_pos),
+                        init_tids,
+                        padded_view,
+                        emb_dtype,
+                    )
+                    buffers.store_from_padded(slots[init_pos], init_tids, fresh.values)
+
+            if inplace and buffers._combined_wait == "chain":
+                initialize_pdl = partial(initialize, True)
+
         sequence_args = None
         if (
             sequence is not None
             and admitter is None
             and sequence.output.dtype == buffers.dtype
         ):
+            ready_rows = hits
+            if initialize is not None:
+                ready_rows = hits.index_fill(0, init_pos, True)
             sequence_args = (
-                slots.masked_fill(~hits, -1),
+                slots.masked_fill(~ready_rows, -1),
                 tids,
                 sequence.reverse_indices,
                 sequence.output,
             )
-        with buffers.sequence_exchange(sequence_args) as exchange:
+        with buffers.sequence_exchange(
+            sequence_args, initialize=initialize, initialize_pdl=initialize_pdl
+        ) as exchange:
             _exchange_with_storage(
                 storage,
                 None,
@@ -228,9 +257,7 @@ def prefetch_with_placement(
                 exchange=exchange,
             )
         if sequence_args is not None:
-            sequence.pending_rows = slots.masked_fill(hits, -1)
-        if fresh is not None:
-            buffers.store_from_padded(slots[init_pos], init_tids, fresh)
+            sequence.pending_rows = slots.masked_fill(ready_rows, -1)
 
     # Cache owns the full value until eviction or flush. A readmitted cache
     # hit already has its trained embedding and optimizer state in its slot.

@@ -341,3 +341,45 @@ def test_queued_prefetch_reads_hits_after_previous_backward(monkeypatch, pdl, su
         assert actual.data_ptr() == output.data_ptr()
     expected = torch.tensor([36.75, 53.0, 36.75], device=device)
     torch.testing.assert_close(actual, expected[:, None].expand(-1, DIM), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("pdl", ["0", "1"])
+def test_inline_sequence_reads_fresh_rows_after_initialization(monkeypatch, pdl):
+    from dynamicemb.lookup import inclusive_placement as placement
+
+    monkeypatch.setenv("DYNAMICEMB_SEQUENCE_PDL", pdl)
+    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
+    model = make_model()
+    known = torch.tensor([11], device="cuda")
+    offsets = torch.arange(6, device="cuda")
+    model(known, offsets[:2]).sum().backward()
+    backing = torch.tensor([31], device="cuda")
+    model._storage.insert(backing, torch.zeros_like(backing),
+                          torch.full((1, DIM), -31.0, device="cuda"))
+    initialize = placement._initialize_rows
+    producer = torch.cuda.current_stream()
+
+    def delayed_initialize(*args):
+        assert torch.cuda.current_stream() != producer
+        torch.cuda._sleep(20_000_000)
+        return initialize(*args)
+
+    monkeypatch.setattr(placement, "_initialize_rows", delayed_initialize)
+    buffers = model._cache._state.buffers
+    gather = buffers.gather_emb_by_entry
+    pending = []
+
+    def finish(rows, tids, reverse, output, out_rows=None):
+        pending.append((rows[reverse] >= 0).tolist())
+        # Inspect prefilled rows before forward handles the backing read.
+        expected = torch.tensor([47., 10.75, 47.], device="cuda")
+        torch.testing.assert_close(output[[0, 1, 3]], expected[:, None].expand(-1, DIM))
+        gather(rows, tids, reverse, output, out_rows)
+
+    monkeypatch.setattr(buffers, "gather_emb_by_entry", finish)
+    keys = torch.tensor([47, 11, 31, 47, 31], device="cuda")
+    with torch.no_grad():
+        output = model(keys, offsets)
+    assert pending == [[False, False, True, False, True]]
+    expected = torch.tensor([47., 10.75, -31., 47., -31.], device="cuda")
+    torch.testing.assert_close(output, expected[:, None].expand(-1, DIM))

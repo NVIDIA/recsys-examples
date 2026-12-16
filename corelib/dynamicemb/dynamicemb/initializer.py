@@ -13,6 +13,7 @@ from dynamicemb_extensions import (
     const_init_table_params,
     debug_init,
     normal_init,
+    normal_init_cache_rows,
     normal_init_table_params,
     truncated_normal_init,
     truncated_normal_init_table_params,
@@ -202,6 +203,12 @@ class NormalInitializer(_CurandInitializer):
     @staticmethod
     def table_param_rows(args_list):
         return [[args.mean, args.std_dev] for args in args_list]
+
+    def initialize_cache_rows(self, buffers, positions, slots, table_ids, pdl=False):
+        normal_init_cache_rows(
+            buffers.flat_tables_view(), positions, slots, table_ids, self._curand_state,
+            self._args.mean, self._args.std_dev, self._table_params, pdl,
+        )
 
     def __call__(self, buffer, keys, table_ids, indices) -> None:
         if self._table_params is None:
