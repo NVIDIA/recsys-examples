@@ -48,26 +48,6 @@ def _retained_victims(buffers, key_dtype, n_full, n_failed):
     return keys.view(key_dtype), tids
 
 
-def _exclude_storage_victims(keys, tids, values, gone, gone_tids):
-    """A key evicted by both tiers is retained once, by storage at commit."""
-    if not keys.numel() or not gone.numel():
-        return keys, tids, values
-    pairs = torch.stack(
-        (
-            torch.cat((gone_tids, tids)),
-            torch.cat((gone.view(torch.int64), keys.view(torch.int64))),
-        ),
-        dim=1,
-    )
-    unique, inverse = torch.unique(pairs, dim=0, return_inverse=True)
-    replaced = torch.zeros(len(unique), dtype=torch.bool, device=keys.device)
-    replaced.index_fill_(0, inverse[: len(gone)], True)
-    keep = torch.nonzero(~replaced[inverse[len(gone) :]]).flatten()
-    if keep.numel() == keys.numel():
-        return keys, tids, values
-    return _take(keys, keep), tids[keep], values[keep]
-
-
 def supports_placement(cache, storage, admitter):
     backing = storage._state.key_index_map
     return (
@@ -201,11 +181,6 @@ def prefetch_with_placement(
             f"The cache could not place {n_refused} keys of this batch. All candidate slots "
             "are pinned or reserved. Training must stop because storage placement has already run."
         )
-    gone = gone_tids = None
-    if retain and n_full > n_failed:
-        gone, gone_tids = _retained_victims(
-            retained, keys.dtype, n_full, n_failed
-        )
     nv = victim_pos.numel()
     buffers = cache._state.buffers
     fresh = None
@@ -231,10 +206,6 @@ def prefetch_with_placement(
         writeback_values = buffers.load_to_padded(
             victim_slots, writeback_tids, copy_mode=CopyMode.VALUE
         )
-        if gone is not None and nv:
-            victims, writeback_tids, writeback_values = _exclude_storage_victims(
-                victims, writeback_tids, writeback_values, gone, gone_tids
-            )
         if can_exchange_rows(backing.buffers, cache._state.buffers):
             sequence_args = None
             if (
@@ -279,7 +250,10 @@ def prefetch_with_placement(
     if init_pos.numel() or backfill.numel():
         table._occupied = None
         table._storage_load_dirty = True
-    if gone is not None and gone.numel():
+    if retain and n_full > n_failed:
+        # Cache writeback may report the same victim. pop_evicted_keys
+        # deduplicates the retained keys for each table.
+        gone, gone_tids = _retained_victims(retained, keys.dtype, n_full, n_failed)
         _append_evicted(backing, gone, gone_tids, torch.tensor(gone.numel()))
     if cache._record_cache_metrics:
         cache._cache_metrics[0] = keys.numel()
