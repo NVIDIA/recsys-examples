@@ -22,6 +22,12 @@ The project is organized into three parts:
 - [Talos](./corelib/talos/README.md) for end-to-end automated optimization of a PyTorch model: it profiles the real workload, rewrites the hotspots it finds, verifies every change for numerical correctness and measured speedup, and iterates until the gains run out — driven entirely by a coding agent (Claude Code, Codex and others), with no human in the loop
 
 # What's New
+- **[2026/12/15]** 🎉v26.11 released!
+  - Extends DynamicEmb's [hierarchical communication](./corelib/dynamicemb/DynamicEmb_APIs.md#choosing-communication-for-pooled-embeddings) to row-wise `EmbeddingBagCollection` training. With `use_index_dedup=True`, each requesting rank fetches unique rows and pools its bags locally. In the [SUM and MEAN benchmarks](./corelib/dynamicemb/benchmark/README.md#pooled-communication-sweep), switching from TorchRec all-to-all to hierarchical communication with the same deduplication gave median training step speedups of 2.74×–2.79× on H100 and GB300.
+  - Adds [`DynamicEmbReplicaSync`](./corelib/dynamicemb/DynamicEmb_APIs.md#dynamicembreplicasync) for TorchRec 2D sparse parallelism. It synchronizes embeddings and optimizer state by key so replicas can store the same key in different hash slots.
+  - Adds [`dist_type="hash_bucket"`](./corelib/dynamicemb/docs/global_bucket_layout_design.md) to keep bucket assignments stable when the GPU count changes. With the same full-size layout, HBM-only and host-only tables can restore checkpoints at a different world size without losing rows to bucket overflow.
+  - Restores DynamicEmb [caching with an external parameter server](./corelib/dynamicemb/DynamicEmb_APIs.md#external-storage), extends [background erase by score](./corelib/dynamicemb/DynamicEmb_APIs.md#erase_by_score_async) to host-only tables, and saves 8 bytes per slot in fixed-capacity storage groups that allow eviction.
+  - Enables concurrent requests across model instances in the [native KV-cache runtime](./corelib/recsys_kvcache_manager/README.md#native-kv-cache-runtime). The [HSTU AOTInductor example](./examples/hstu/inference_aoti/README.md#kv-cache-runtime-and-request-lifetime) demonstrates multi-instance C++ replay and tests CPU cache hits with Triton and FlexKV.
 - **[2026/11/16]** 🎉v26.10 released!
   - Adds a hierarchical input and output dist to DynamicEmb for row-wise sharded `EmbeddingCollection`s (`output_dist="hierarchical"`): keys and rows move over NVLink inside a node and over GPU-initiated InfiniBand (NCCL GIN) between nodes, with each key deduplicated per node. It shortens the DynamicEmb `EmbeddingCollection` benchmark's training step by about 50%–80% against TorchRec's dists, on up to 32 H100 GPUs and on GB300 NVL72. See the [design doc](./corelib/dynamicemb/docs/hier_output_dist.md) and the [benchmark](./corelib/dynamicemb/benchmark/README.md).
   - Extends [DynamicEmb](./corelib/dynamicemb/README.md) with table-row-wise sharding, the FTRL optimizer (with group lasso), FP8 (`float8_e4m3fn`) table storage for row-wise Adagrad, probabilistic admission, per-key scores (`PRECISE_CUSTOMIZED`), and a background erase by score (`erase_by_score_async`) for time-to-live policies. See the [DynamicEmb APIs](./corelib/dynamicemb/DynamicEmb_APIs.md).
@@ -36,14 +42,14 @@ The project is organized into three parts:
   - Adds weighted-SUM support for DynamicEmb-backed TorchRec `EmbeddingBagCollection` in training and evaluation, including mixed-dimension tables and fused forward/backward kernels. See [Weighted EmbeddingBagCollection](./corelib/dynamicemb/DynamicEmb_APIs.md#weighted-embeddingbagcollection).
   - Stores DynamicEmb checkpoints in each table's native `float32`, `float16`, or `bfloat16` precision, reducing checkpoint size for lower-precision tables while preserving compatibility with older float32 checkpoints.
   - Upgrades NV-Embedding-Cache and extends the [HSTU AOTInductor workflow](./examples/hstu/inference_aoti/README.md) with version-aware Python export and native C++ loading.
+<details>
+<summary>More</summary>
+
 - **[2026/8/10]** 🎉v26.07 released!
   - Adds a `torch.export`-compatible RecSys KVCache backend and an end-to-end [HSTU AOTInductor inference workflow](./examples/hstu/inference_aoti/README.md) with packaged models, native C++ replay, a FlexKV-backed runtime, and Triton Server deployment; also publishes refreshed [AOTI and KV-cache benchmarks](./examples/hstu/inference_aoti/benchmark/README.md).
   - Improves [SID-GR inference](./examples/sid-gr-inference/README.md) with shared decode CUDA-graph memory pools and logits buffers, and adds opt-in, SGLang-compatible weight hot updates from disk or colocated CUDA IPC for slime-style RL workflows. See the [weight hot-update guide](./examples/sid-gr-inference/docs/weight_hot_update.md).
   - Extends [DynamicEmb](./corelib/dynamicemb/README.md) with compound `(TIMESTAMP, LFU)` eviction and optional JIT-compiled custom score functions, enabling policies such as time-decayed LFU.
   - Adds opt-in retention and readback of keys evicted from DynamicEmb's last storage tier through `EvictedItemMode.RETAIN_KEY` and `pop_evicted_keys()`, and upgrades `incremental_dump()` to return structured `DeltaDumpResult` records with keys, values, evicted keys, slot indices, and metadata. See the [DynamicEmb APIs](./corelib/dynamicemb/DynamicEmb_APIs.md).
-<details>
-<summary>More</summary>
-
 - **[2026/7/14]** 🎉v26.06 released!
   - Optimizes the RecSys-FlexKV inference path (bulk `slot_mapping` device-to-host copy, vectorized slot expansion, batched onboarding, and SSD tier) and adds a FlexKV inference benchmark covering the three cache-tier hit paths (GPU-hit, host/CPU-hit, and SSD-hit). See [RecSys KVCache Manager](./corelib/recsys_kvcache_manager/README.md) and the [FlexKV CPU breakdown](./corelib/recsys_kvcache_manager/test/FLEXKV_CPU_BREAKDOWN.md).
   - Adds DynamicEmb incremental dump for LFU tables via a compound `LruLfu` score policy, and fixes the padded-buffer optimizer for mixed embedding dimensions and host VMM tensor sizing to avoid virtual-address-space exhaustion. See [DynamicEmb](./corelib/dynamicemb/README.md).
