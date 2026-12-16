@@ -339,7 +339,7 @@ def _load_key_values(
     scores: Optional[torch.Tensor] = None,
     opt_states: Optional[torch.Tensor] = None,
     table_id: int = 0,
-) -> None:
+) -> torch.Tensor:
     dim = embeddings.size(1)
     emb_dim_cfg = state.buffers.emb_dims_list[table_id]
     runtime_optstate_dim = state.optimizer.get_state_dim(emb_dim_cfg)
@@ -427,7 +427,7 @@ def _load_key_values(
             scores.to(SCORE_TYPE).contiguous(),
         )
         state.buffers.store(table_id, indices, values)
-        return
+        return values
 
     policy = ScorePolicy.ASSIGN
     tid_tensor = torch.full(
@@ -454,3 +454,4 @@ def _load_key_values(
 
     indices = state.key_index_map.insert(keys, tid_tensor, score_arg_insert)
     state.buffers.store(table_id, indices, values)
+    return values

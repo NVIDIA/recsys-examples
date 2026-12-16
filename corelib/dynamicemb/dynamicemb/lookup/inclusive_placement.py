@@ -3,7 +3,6 @@
 """Inclusive prefetch with storage lookup, admission, insertion and cache placement."""
 
 import torch
-from dynamicemb.async_erase import table_section
 from dynamicemb.batched_dynamicemb_function import (
     _initialize_rows,
     _load_storage_values,
@@ -209,7 +208,7 @@ def prefetch_with_placement(
         )
     nv = victim_pos.numel()
     buffers = cache._state.buffers
-    fresh = cached = None
+    fresh = None
     if init_pos.numel():
         init_tids = tids[init_pos]
         fresh = _initialize_rows(
@@ -220,12 +219,6 @@ def prefetch_with_placement(
             padded_view,
             emb_dtype,
         ).values
-    if backfill.numel():
-        with table_section(cache.value_gate):
-            cached = buffers.load_to_padded(
-                slots[backfill], tids[backfill], copy_mode=CopyMode.VALUE
-            )
-
     if miss_pos.numel():
         miss_slots, miss_tids, read_rows = gather_cache_miss_rows(
             miss_pos, slots, tids, rows, status
@@ -281,26 +274,13 @@ def prefetch_with_placement(
         if fresh is not None:
             buffers.store_from_padded(slots[init_pos], init_tids, fresh)
 
-    if fresh is not None or cached is not None:
-        if cached is None:
-            new_pos, new_values = init_pos, fresh
-        elif fresh is None:
-            new_pos, new_values = backfill, cached
-        else:
-            new_pos = torch.cat((init_pos, backfill))
-            new_values = torch.cat((fresh, cached))
-        new_tids = tids[new_pos]
+    # Cache owns the full value until eviction or flush. A readmitted cache
+    # hit already has its trained embedding and optimizer state in its slot.
+    if init_pos.numel() or backfill.numel():
         table._occupied = None
         table._storage_load_dirty = True
-
-        # Storage has already replaced the keys. Exchange has now consumed
-        # their old values, so the new owners may overwrite those rows.
-        with torch.cuda.nvtx.range("op:write_storage_values"):
-            backing.buffers.store_from_padded(
-                rows[new_pos], new_tids, new_values
-            )
-        if gone is not None and gone.numel():
-            _append_evicted(backing, gone, gone_tids, torch.tensor(gone.numel()))
+    if gone is not None and gone.numel():
+        _append_evicted(backing, gone, gone_tids, torch.tensor(gone.numel()))
     if cache._record_cache_metrics:
         cache._cache_metrics[0] = keys.numel()
         cache._cache_metrics[1] = keys.numel() - miss_pos.numel() - rejected.numel()

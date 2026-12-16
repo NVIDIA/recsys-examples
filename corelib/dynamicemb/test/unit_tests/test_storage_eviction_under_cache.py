@@ -179,6 +179,7 @@ def test_adam_preserves_storage_hit_and_its_optimizer_state(monkeypatch):
     width = backing.buffers.value_dim(0)
     values = torch.arange(BUCKET * width, device=keys.device).float().reshape(BUCKET, width)
     storage.insert(keys, tids, values, scores=scores)
+    before = backing.buffers.tensor(0).clone()
     original_row = _find_keys(backing, keys[:1], tids[:1], const_lookup=True)[7]
 
     batch = colliding[[0, BUCKET]]
@@ -193,12 +194,16 @@ def test_adam_preserves_storage_hit_and_its_optimizer_state(monkeypatch):
     cached = module._cache._state.buffers.load_to_padded(slots, tids[:2], CopyMode.VALUE)
     torch.testing.assert_close(cached[0], values[0], rtol=0, atol=0)
     replacement = backing.buffers.load_to_padded(rows[1:], tids[:1], CopyMode.VALUE)
+    torch.testing.assert_close(replacement, before[rows[1:]], rtol=0, atol=0)
+    module.flush()
+    replacement = backing.buffers.load_to_padded(rows[1:], tids[:1], CopyMode.VALUE)
     torch.testing.assert_close(replacement, cached[1:], rtol=0, atol=0)
     assert not torch.equal(cached[0, DIM:], cached[1, DIM:])
 
 
 @pytest.mark.parametrize("admission", ["none", "frequency", "probability"])
-def test_cache_only_hit_backfills_its_trained_value(admission):
+def test_readmitted_cache_hit_preserves_value_through_reset(admission, monkeypatch):
+    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
     strategy = None
     if admission == "frequency":
         strategy = FrequencyAdmissionStrategy(
@@ -219,6 +224,7 @@ def test_cache_only_hit_backfills_its_trained_value(admission):
     )
     assert torch.count_nonzero(cached[:, DIM:]) > 0
     assert module._storage.erase_keys(0, keys) == 2
+    module._storage._state.buffers.tensor(0).fill_(-1234)
 
     with torch.no_grad():
         if admission == "frequency":
@@ -235,10 +241,43 @@ def test_cache_only_hit_backfills_its_trained_value(admission):
     assert result[5].all()
     if admission == "frequency":
         assert result[6].tolist() == [3, 3]
+    pending = module._storage._state.buffers.load_to_padded(
+        result[7], table_ids, CopyMode.VALUE
+    )
+    assert (pending == -1234).all()
+    module.eval()
+    torch.testing.assert_close(module(keys, offsets), cached[:, :DIM])
+    module.reset_cache_states()
+    assert not module._cache.lookup(keys, table_ids)[1].any()
+    torch.testing.assert_close(module(keys, offsets), cached[:, :DIM])
     restored = module._storage._state.buffers.load_to_padded(
         result[7], table_ids, CopyMode.VALUE
     )
     torch.testing.assert_close(restored, cached, rtol=0, atol=0)
+
+
+def test_load_refreshes_resident_cache_rows_before_reset(tmp_path, monkeypatch):
+    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
+    module = _make_backfill_model()
+    # More than one main cache bucket's capacity also exercises overflow slots.
+    keys = torch.arange(CACHE_ROWS + 1, device="cuda")
+    tids = torch.zeros_like(keys)
+    offsets = torch.arange(keys.numel() + 1, device="cuda")
+    module(keys, offsets).sum().backward()
+    module.dump(str(tmp_path), optim=True)
+    row = _find_keys(module._storage._state, keys, tids, const_lookup=True)[7]
+    buffers = module._storage._state.buffers
+    saved = buffers.load_to_padded(row, tids, CopyMode.VALUE)
+    module(keys, offsets).sum().backward()
+    _, hits, slots = module._cache.lookup(keys, tids)
+    assert hits.all()
+    cache = module._cache._state.buffers
+    assert not torch.equal(cache.load_to_padded(slots, tids, CopyMode.VALUE), saved)
+    module.load(str(tmp_path), optim=True)
+    torch.testing.assert_close(cache.load_to_padded(slots, tids, CopyMode.VALUE), saved)
+    module.reset_cache_states()
+    row = _find_keys(module._storage._state, keys, tids, const_lookup=True)[7]
+    torch.testing.assert_close(buffers.load_to_padded(row, tids, CopyMode.VALUE), saved)
 
 
 @pytest.mark.parametrize("impl", ["reserve", "separate", "fused", "prefetch", "deterministic"])
@@ -271,7 +310,8 @@ def test_lfu_insert_inherits_admission_total_without_explicit_frequencies(monkey
             assert result[5].item() and result[6].item() == expected_score
 
 
-def test_backfill_waits_for_cache_optimizer_update_on_another_stream():
+def test_flush_after_readmission_waits_for_optimizer_update(monkeypatch):
+    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
     module = _make_backfill_model()
     keys = torch.tensor([7], dtype=torch.int64, device="cuda")
     offsets = torch.arange(2, dtype=torch.int64, device=keys.device)
@@ -283,12 +323,12 @@ def test_backfill_waits_for_cache_optimizer_update_on_another_stream():
     forward = torch.cuda.current_stream()
     prefetch = torch.cuda.Stream()
     prefetch.wait_stream(forward)
-    # Give the prefetch stream time to get to the backfill while the already
-    # launched optimizer update on the forward stream is still pending.
+    # Let readmission and flush start while the optimizer update is pending.
     torch.cuda._sleep(80_000_000)
     loss.backward()
     with torch.cuda.stream(prefetch):
         module.prefetch(keys, offsets, forward_stream=forward)
+        module.flush()
     forward.wait_stream(prefetch)
     with torch.no_grad():
         actual = module(keys, offsets)
