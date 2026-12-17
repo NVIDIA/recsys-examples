@@ -22,7 +22,7 @@ import nvtx
 import torch
 from commons.utils.clear_tensor_data import clear_tensor_data
 from configs import KernelBackend
-from configs.hstu_config import validate_hopper_attention_quant_mode
+from configs.hstu_config import HOPPER_ATTENTION_QUANT_MODES
 from modules.hstu_attention import (
     hopper_hstu_attn_fwd,
     prepare_hopper_fp8_attention_metadata,
@@ -1144,7 +1144,13 @@ def fused_hstu_op(
     linear_fp8_backward: bool = False,
 ):
     """Apply the fused HSTU layer with optional Hopper FP8 kernels."""
-    validate_hopper_attention_quant_mode(attention_quant_mode)
+    if (
+        type(attention_quant_mode) is not int
+        or attention_quant_mode not in HOPPER_ATTENTION_QUANT_MODES
+    ):
+        raise ValueError(
+            "Hopper attention quantization mode must be an integer from -1 to 5"
+        )
     projection_fp8 = up_projection_fp8 or down_projection_fp8
     if (attention_quant_mode != -1 or projection_fp8) and (
         input.dtype != torch.bfloat16

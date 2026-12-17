@@ -32,24 +32,7 @@ except:
 HSTUProjectionPrecision = Literal["fp8"] | None
 
 
-def validate_hopper_attention_quant_mode(quant_mode: int) -> None:
-    """Reject IDs that the Hopper wrapper would silently run unquantized."""
-    if type(quant_mode) is not int or not -1 <= quant_mode <= 5:
-        raise ValueError(
-            "Hopper attention quantization mode must be an integer from -1 to 5"
-        )
-
-
-def validate_hstu_precision(
-    up_projection_precision: HSTUProjectionPrecision,
-    down_projection_precision: HSTUProjectionPrecision,
-    attention_quant_mode: int,
-) -> None:
-    """Validate HSTU precision settings before selecting kernels."""
-    for precision in (up_projection_precision, down_projection_precision):
-        if precision not in (None, "fp8"):
-            raise ValueError(f"Unsupported HSTU projection precision: {precision!r}")
-    validate_hopper_attention_quant_mode(attention_quant_mode)
+HOPPER_ATTENTION_QUANT_MODES = range(-1, 6)
 
 
 @unique
@@ -169,11 +152,17 @@ class HSTUConfig(TransformerConfig):
 
     def __post_init__(self):
         super().__post_init__()
-        validate_hstu_precision(
-            self.up_projection_precision,
-            self.down_projection_precision,
-            self.attention_quant_mode,
-        )
+        # FBGEMM checks the ID only after the input was converted to FP8.
+        if (
+            type(self.attention_quant_mode) is not int
+            or self.attention_quant_mode not in HOPPER_ATTENTION_QUANT_MODES
+        ):
+            raise ValueError(
+                "Hopper attention quantization mode must be an integer from -1 to 5"
+            )
+        for precision in (self.up_projection_precision, self.down_projection_precision):
+            if precision not in (None, "fp8"):
+                raise ValueError(f"Unsupported HSTU projection precision: {precision!r}")
         if (
             self.up_projection_precision == "fp8"
             or self.down_projection_precision == "fp8"
