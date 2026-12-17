@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import abc
-from typing import Optional
+from typing import Optional, Union
 
 import torch
 from commons.utils.nvtx_op import output_nvtx_hook
@@ -21,18 +21,19 @@ from configs import KernelBackend
 from hstu import hstu_attn_varlen_func
 
 
-def prepare_hopper_fp8_attention_metadata(
-    quant_mode: int,
+def prepare_fp8_attention_metadata_cc90(
+    quant_mode: int,  # follows quant_mode defined in fbgemm_gpu/experimental/hstu
     offsets: torch.Tensor,
-    num_contexts: Optional[torch.Tensor],
-    num_targets: Optional[torch.Tensor],
+    num_contexts: torch.Tensor | None,
+    num_targets: torch.Tensor | None,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
     """Check sequence alignment and drop empty spans for FP8 attention."""
     # Mode 1 uses packed sequence offsets as byte coordinates for TMA.
     if quant_mode == 1 and torch.any(offsets % 16):
         raise ValueError(
-            "Hopper FP8 attention mode 1 requires sequence lengths that are multiples of 16"
+            "[FBGEMM]: Hopper FP8 attention mode 1 requires sequence lengths that are multiples of 16"
         )
+    # checks if any sequences are zero-length
     if quant_mode in (1, 3, 4):
         nonempty = offsets[1:] != offsets[:-1]
         offsets = torch.cat((offsets[:1], offsets[1:][nonempty]))
@@ -60,7 +61,7 @@ class HSTUAttention(torch.nn.Module):
         scaling_seqlen: int,
         target_group_size: int = 1,  # target <=> candidates
         num_candidates: Optional[torch.Tensor] = None,
-        num_contextuals: Optional[int | torch.Tensor] = None,
+        num_contextuals: Optional[Union[int, torch.Tensor]] = None,
     ) -> torch.Tensor:  # T, d
         """
         Abstract method for the forward pass of HSTUAttention.
@@ -113,7 +114,7 @@ class TorchHSTUAttention(HSTUAttention):
         scaling_seqlen: int = -1,
         target_group_size: int = 1,  # target == candidates
         num_candidates: Optional[torch.Tensor] = None,
-        num_contextuals: Optional[int | torch.Tensor] = None,
+        num_contextuals: Optional[Union[int, torch.Tensor]] = None,
     ) -> torch.Tensor:  # T, d
         """
         Forward pass of the TorchHSTUAttention module.

@@ -14,16 +14,16 @@
 # limitations under the License.
 
 from collections import OrderedDict
-from typing import Optional, Tuple, Union
+from typing import Optional
 
-import hstu  # noqa: F401 – registers torch.ops.fbgemm.*
+import hstu
 import hstu.hstu_ops_gpu  # noqa: F401 – registers fake impls for torch.export
 import nvtx
 import torch
 import torch.nn.functional as F
 from commons.utils.clear_tensor_data import clear_tensor_data
 from configs import KernelBackend
-from modules.hstu_attention import prepare_hopper_fp8_attention_metadata
+from modules.hstu_attention import prepare_fp8_attention_metadata_cc90
 from ops.pt_ops.te_addmm import TEProjection
 from ops.pt_ops.torch_addmm import torch_addmm_silu_fwd
 from ops.triton_ops.triton_addmm import triton_addmm_silu_bwd, triton_addmm_silu_fwd
@@ -62,7 +62,7 @@ def _import_sm100_hstu_ops():
 
 
 def _blackwell_num_contexts_or_none(
-    num_contexts: Optional[Union[int, torch.Tensor]],
+    num_contexts: Optional[int | torch.Tensor],
 ) -> None:
     if num_contexts is None:
         return None
@@ -113,7 +113,7 @@ class FusedHSTULayerFunction(torch.autograd.Function):
         # attn related
         attn_backend: KernelBackend = KernelBackend.CUTLASS,
         num_targets: Optional[torch.Tensor] = None,
-        num_contextuals: Union[int, Optional[torch.Tensor]] = None,
+        num_contextuals: int | Optional[torch.Tensor] = None,
         target_group_size: int = 1,
         alpha: float = 1.0,
         causal: bool = True,
@@ -168,9 +168,6 @@ class FusedHSTULayerFunction(torch.autograd.Function):
             torch.Tensor: Output tensor of shape [T, hidden_size]
         """
         ctx.attn_backend = attn_backend
-        # A data-parallel rank can have no valid tokens in a jagged batch.
-        if input.shape[0] == 0:
-            attention_quant_mode = -1
         ctx.learnable_input_norm = input_norm_weight is not None
         ctx.learnable_output_norm = output_norm_weight is not None
         ctx.eps = ln_eps
@@ -207,13 +204,29 @@ class FusedHSTULayerFunction(torch.autograd.Function):
         ctx.split_arg_list = _split_arg_list
         addmm_silu_fwd = _get_addmm_silu_fwd_impl(input.device)
 
-        def _projection_fwd(projection, name, x, w, y, silu, recompute_input=False):
+        def _projection_fwd(
+            projection,
+            name,
+            x,
+            w,
+            y,
+            silu,
+            recompute_input=False,
+        ):
             if projection is None:
-                z, activation = addmm_silu_fwd(x=x, w=w, y=y, silu=silu)
+                z, activation = addmm_silu_fwd(
+                    x=x,
+                    w=w,
+                    y=y,
+                    silu=silu,
+                )
                 gradient_graph = None
             else:
                 z, gradient_graph = projection(
-                    x, w, y, record_backward=record_projection_backward
+                    x,
+                    w,
+                    y,
+                    record_backward=record_projection_backward,
                 )
                 activation = F.silu(z) if silu else None
             if gradient_graph is None:
@@ -357,12 +370,16 @@ class FusedHSTULayerFunction(torch.autograd.Function):
                     None,
                     None,  # rab, func
                 )
-            elif sm_major_version == 9 and attention_quant_mode != -1:
+            elif (
+                sm_major_version == 9
+                and attention_quant_mode != -1
+                and q.shape[0] > 0  # FP8 scaling needs a nonempty tensor.
+            ):
                 (
                     fp8_offsets,
                     fp8_contexts,
                     fp8_targets,
-                ) = prepare_hopper_fp8_attention_metadata(
+                ) = prepare_fp8_attention_metadata_cc90(
                     attention_quant_mode, seq_offsets_q, num_contexts, num_targets
                 )
                 with torch.cuda.device(q.device):
@@ -603,7 +620,7 @@ class FusedHSTULayerFunction(torch.autograd.Function):
     def backward(
         ctx,
         grad_output,
-    ) -> Tuple[Optional[torch.Tensor], ...]:
+    ) -> tuple[Optional[torch.Tensor], ...]:
         """Compute input and parameter gradients for the fused HSTU layer."""
 
         def _norm_mul_dropout_bwd(
@@ -1103,7 +1120,7 @@ def fused_hstu_op(
     # attn related
     attn_backend: KernelBackend = KernelBackend.CUTLASS,
     num_targets: Optional[torch.Tensor] = None,
-    num_contextuals: Union[int, Optional[torch.Tensor]] = None,
+    num_contextuals: int | Optional[torch.Tensor] = None,
     target_group_size: int = 1,
     alpha: float = 1.0,
     causal: bool = True,
@@ -1122,7 +1139,7 @@ def fused_hstu_op(
     """Apply the fused HSTU layer with optional Hopper FP8 kernels."""
     if not (type(attention_quant_mode) is int and attention_quant_mode in range(-1, 6)):
         raise ValueError(
-            "Hopper attention quantization mode must be an integer from -1 to 5"
+            "[FBGEMM:] Hopper attention quantization mode must be an integer from -1 to 5"
         )
     if (
         attention_quant_mode != -1
@@ -1130,12 +1147,12 @@ def fused_hstu_op(
         or down_projection is not None
     ):
         if input.dtype != torch.bfloat16 or input.device.type != "cuda":
-            raise ValueError("Quantized HSTU requires CUDA and BF16 inputs")
+            raise ValueError("Quantized HSTU requires CUDA and BF16 base dtype")
         if (
             attention_quant_mode != -1
             and torch.cuda.get_device_capability(input.device)[0] != 9
         ):
-            raise ValueError("FP8 HSTU attention requires Hopper")
+            raise ValueError("FP8 HSTU attention requires Hopper for now")
     if attention_quant_mode != -1 and (
         attn_backend != KernelBackend.CUTLASS
         or linear_dim_per_head != attention_dim_per_head

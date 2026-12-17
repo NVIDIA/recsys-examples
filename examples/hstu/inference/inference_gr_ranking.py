@@ -446,7 +446,7 @@ def run_ranking_gr_evaluate(
 
         eval_metric_dict = eval_module.compute()
         print(
-            "[eval]:\n    "
+            f"[eval]:\n    "
             + stringify_dict(eval_metric_dict, prefix="Metrics", sep="\n    ")
         )
 

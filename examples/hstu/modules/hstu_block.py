@@ -1,5 +1,6 @@
 # Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
 
+from typing import Dict, Tuple
 
 import torch
 from commons.datasets.hstu_batch import HSTUBatch
@@ -55,9 +56,9 @@ class HSTUBlock(MegatronModule):
     @output_nvtx_hook(nvtx_tag="HSTUBlock", hook_key_or_attr_name="values")
     def forward(
         self,
-        embeddings: dict[str, JaggedTensor],
+        embeddings: Dict[str, JaggedTensor],
         batch: HSTUBatch,
-    ) -> tuple[JaggedData, tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    ) -> Tuple[JaggedData, Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
         """
         Forward pass of the HSTUBlock.
 
