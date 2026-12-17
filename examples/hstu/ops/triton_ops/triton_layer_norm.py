@@ -15,12 +15,12 @@
 #!/usr/bin/env python3
 
 
-from typing import List, Optional, Tuple
+from typing import Optional
 
 import torch
 
 # torch 26.04 circular-import workaround for wrap_triton — do not remove
-import torch._inductor.dependencies  # noqa: F401
+import torch._inductor.dependencies
 
 # @manual=//triton:triton
 import triton
@@ -321,7 +321,7 @@ def _weighted_layer_norm_bwd_dx(
         row += tile_num
 
 
-def _get_bwd_dwdb_configs() -> List[triton.Config]:
+def _get_bwd_dwdb_configs() -> list[triton.Config]:
     configs = []
     for BLOCK_N in [32, 64, 128, 256]:
         for num_warps in [8, 16] + ([] if torch.ops.hip else [32]):
@@ -378,7 +378,7 @@ def triton_weighted_layer_norm_fwd(
     *,
     fp8_output: Optional[torch.Tensor] = None,
     fp8_scale: Optional[torch.Tensor] = None,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
     """Normalize rows and optionally write E4M3 values with one scale per row.
 
     Pass both buffers from `allocate_fp8_activation(x)` to enable FP8 output.
@@ -393,6 +393,7 @@ def triton_weighted_layer_norm_fwd(
         assert bias.dim() == 1
         assert weight.numel() == D
         assert bias.numel() == D
+    kernel = _weighted_layer_norm_fwd if learnable else _layer_norm_fwd
 
     y = torch.empty_like(x)
     compute_mean_and_rstd = mean is None or rstd is None
@@ -410,7 +411,6 @@ def triton_weighted_layer_norm_fwd(
     num_warps: int = min(max(BLOCK_D // 256, 1), 8)
     if N == 0:
         return y, mean, rstd, BLOCK_D, num_warps
-    kernel = _weighted_layer_norm_fwd if learnable else _layer_norm_fwd
     if fp8_output is None:
         kernel = torch.library.wrap_triton(kernel)
     if learnable:
@@ -472,7 +472,7 @@ def triton_weighted_layer_norm_bwd(
     num_warps: int,
     dx_accumulate: Optional[torch.Tensor] = None,
     wait_event: Optional[torch.cuda.Event] = None,
-) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
     if learnable:
         assert weight is not None and bias is not None
         N, D = x.shape
@@ -593,7 +593,7 @@ class LayerNormFunction(torch.autograd.Function):
     # pyre-ignore[14]
     def backward(
         ctx, dy: torch.Tensor
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], None]:
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], None]:
         if ctx.learnable:
             x, weight, bias, mean, rstd = ctx.saved_tensors
         else:
@@ -788,7 +788,7 @@ class RMSNormFunction(torch.autograd.Function):
     # pyre-ignore[14]
     def backward(
         ctx, dy: torch.Tensor
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], None]:
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor], None]:
         x, weight, rstd = ctx.saved_tensors
         N, D = x.shape
         dx = torch.empty_like(x)
@@ -800,7 +800,7 @@ class RMSNormFunction(torch.autograd.Function):
             GROUP_N = 96 * 8
         else:
             GROUP_N = 64 * 8
-        GROUP_N = N if GROUP_N > N else GROUP_N
+        GROUP_N = min(GROUP_N, N)
         locks = torch.zeros(2 * GROUP_N, dtype=torch.int32, device=x.device)
         _dweight = torch.empty((GROUP_N, D), dtype=torch.float32, device=x.device)
         dweight = torch.empty((D,), dtype=weight.dtype, device=x.device)
@@ -900,7 +900,7 @@ class SwishLayerNormFunction(torch.autograd.Function):
     # pyre-ignore[14]
     def backward(
         ctx, dy: torch.Tensor
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], None]:
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], None]:
         x, weight, bias, mean, rstd = ctx.saved_tensors
         N, D = x.shape
         dx = torch.empty_like(x)
