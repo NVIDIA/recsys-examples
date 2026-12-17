@@ -98,28 +98,22 @@ class InBatchNegativesSampler(NegativesSampler):
             sampled_candiate_ids = valid_ids
         return sampled_candiate_ids, sampled_candiate_embeddings
 
-    def forward(
+    def sample_indices(
         self,
         positive_ids: torch.Tensor,
         num_to_sample: int,
         sampled_candidate_ids: torch.Tensor,
-        sampled_candidate_embeddings: torch.Tensor,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """
-        Returns:
-            A tuple of (sampled_ids, sampled_negative_embeddings,).
-        """
+    ) -> torch.Tensor:
+        """Sample offsets into the candidate table for each positive item."""
         X = sampled_candidate_ids.size(0)
         if X == 0:
-            empty_indices = torch.empty(
+            return torch.empty(
                 size=positive_ids.size() + (num_to_sample,),
                 dtype=positive_ids.dtype,
                 device=positive_ids.device,
             )
-            empty_embeddings = sampled_candidate_embeddings[empty_indices]
-            return empty_indices, empty_embeddings
 
-        sampled_indices = torch.randint(
+        return torch.randint(
             low=0,
             high=X,
             size=positive_ids.size() + (num_to_sample,),
@@ -127,6 +121,19 @@ class InBatchNegativesSampler(NegativesSampler):
             device=positive_ids.device,
         )
 
+    def forward(
+        self,
+        positive_ids: torch.Tensor,
+        num_to_sample: int,
+        sampled_candidate_ids: torch.Tensor,
+        sampled_candidate_embeddings: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Return the sampled item IDs and embeddings."""
+        sampled_indices = self.sample_indices(
+            positive_ids, num_to_sample, sampled_candidate_ids
+        )
+        if sampled_candidate_ids.numel() == 0:
+            return sampled_indices, sampled_candidate_embeddings[sampled_indices]
         return (
             sampled_candidate_ids[sampled_indices],
             sampled_candidate_embeddings[sampled_indices],
