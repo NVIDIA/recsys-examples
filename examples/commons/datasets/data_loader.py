@@ -2,10 +2,6 @@ import torch
 from torch.utils.data import DataLoader
 
 
-def _identity(batch):
-    return batch
-
-
 def get_data_loader(
     dataset: torch.utils.data.Dataset,
     pin_memory: bool = False,
@@ -19,7 +15,6 @@ def get_data_loader(
         batch_size=None,
         batch_sampler=None,
         pin_memory=pin_memory,
-        collate_fn=_identity,
         num_workers=num_workers,
         prefetch_factor=prefetch_factor,
     )
