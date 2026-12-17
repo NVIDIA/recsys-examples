@@ -339,16 +339,6 @@ class InferenceDenseModule(torch.nn.Module):
             )
 
         unloaded_modules = super().load_state_dict(new_state_dict, *args, **kwargs)
-        if hstu_layout:
-            with torch.no_grad():
-                for hstu_layer in self._hstu_block._attention_layers:
-                    hstu_layer._linear_uvqk_weight.copy_(
-                        hstu_layer._linear_uvqk.weight.T
-                    )
-                    hstu_layer._linear_proj_weight.copy_(
-                        hstu_layer._linear_proj.weight.T
-                    )
-
         if unloaded_modules.missing_keys or unloaded_modules.unexpected_keys:
             raise RuntimeError(
                 f"Checkpoint does not match {self._backbone} backbone: "

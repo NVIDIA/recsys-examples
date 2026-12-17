@@ -25,6 +25,16 @@ def allocate_fp8_activation(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor
     )
 
 
+def validate_fp8_projection_shape(w: torch.Tensor) -> None:
+    """Require positive input and output widths divisible by 16 for FP8 GEMMs."""
+    k, n = w.shape
+    if k == 0 or n == 0 or k % 16 or n % 16:
+        raise ValueError(
+            "FP8 projection requires K and N to be positive multiples of 16, "
+            f"got K={k}, N={n}"
+        )
+
+
 @torch.no_grad()
 def rowwise_fp8_projection(
     x: torch.Tensor,
@@ -32,21 +42,24 @@ def rowwise_fp8_projection(
     y: torch.Tensor | None,
     *,
     quantized_input: tuple[torch.Tensor, torch.Tensor] | None = None,
+    quantized_weight: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
-    """Apply an FP8 projection to packed rows with an optional bias or residual."""
-    k, n = w.shape
-    if k == 0 or n == 0 or k % 16 or n % 16:
-        raise ValueError(
-            "FP8 projection requires K and N to be positive multiples of 16, "
-            f"got K={k}, N={n}"
-        )
+    """Apply an FP8 projection to packed rows with an optional bias or residual.
+
+    Inference can reuse the (E4M3 values, FP32 scales) pair returned by
+    triton_quantize_fp8_weight. Training quantizes its updated weight each step.
+    """
+    validate_fp8_projection_shape(w)
+    n = w.size(1)
     if x.size(0) == 0:
         return x.new_empty((0, n))
 
     if quantized_input is None:
         quantized_input = _quantize_fp8_per_row(x)
     x_fp8, x_scale = quantized_input
-    w_fp8, w_scale = triton_quantize_fp8_weight(w)
+    if quantized_weight is None:
+        quantized_weight = triton_quantize_fp8_weight(w)
+    w_fp8, w_scale = quantized_weight
     bias = y.contiguous() if y is not None and y.ndim == 1 else None
     residual = y if y is not None and y.ndim == 2 else None
     # [M, K] @ [K, N] -> [M, N], with M packed tokens, K input features,

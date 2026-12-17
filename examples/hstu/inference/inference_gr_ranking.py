@@ -453,6 +453,7 @@ def run_ranking_gr_evaluate(
 
 
 def main(argv=None):
+    """Run ranking inference with the supplied arguments or the command line."""
     parser = argparse.ArgumentParser(description="Inference End-to-end Example")
     parser.add_argument("--gin_config_file", type=str, required=True)
     parser.add_argument("--checkpoint_dir", type=str, required=True)

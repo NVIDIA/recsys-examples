@@ -229,6 +229,9 @@ def get_inference_hstu_config(
         hstu_preprocessing_config (Optional[HSTUPreprocessingConfig], optional): HSTU preprocessing config. Defaults to None.
         transformer_fp8_linear (bool, optional): Run the Transformer projections as FP8 DeepGEMM GEMMs; needs bf16 and cannot be exported. Defaults to False.
         transformer_attention (str, optional): Transformer attention, sdpa (padded reference) or fa4 (FlashAttention 4; needs bf16 or fp16 and cannot be exported). Defaults to sdpa.
+        up_projection_precision (str, optional): Set to "fp8" for the UVQK projection or None for the model dtype.
+        down_projection_precision (str, optional): Set to "fp8" for the output projection or None for the model dtype.
+        attention_quant_mode (int, optional): Use -1 for the model dtype or 0 through 5 for uncached, eager FP8 attention on Hopper.
     Returns:
         HSTUConfig: The HSTU configuration object.
     """
