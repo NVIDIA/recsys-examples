@@ -86,12 +86,6 @@ NveLoaderPlugin::NveLoaderPlugin(std::string package_dir)
       required_symbol(handle, "recsys_nve_loader_destroy_state"));
 }
 
-NveLoaderPlugin::~NveLoaderPlugin() {
-  if (state_ != nullptr) {
-    destroy_state_fn_(state_);
-  }
-}
-
 const char* NveLoaderPlugin::selected_version() const noexcept {
   return version_ == NveVersion::kNve2605 ? "26.05" : "default";
 }
@@ -103,16 +97,18 @@ bool NveLoaderPlugin::requires_aoti_loader() const noexcept {
 void NveLoaderPlugin::create_state(
     void* aoti_loader_or_null, int device_index) {
   std::array<char, 1024> error{};
-  state_ = create_state_fn_(
+  auto* state = create_state_fn_(
       package_dir_.c_str(),
       aoti_loader_or_null,
       device_index,
       error.data(),
       error.size());
-  if (state_ == nullptr) {
+  if (state == nullptr) {
     throw std::runtime_error(
         error[0] == '\0' ? "NVE loader state creation failed" : error.data());
   }
+  states_.push_back(
+      std::unique_ptr<void, DestroyStateFn>(state, destroy_state_fn_));
 }
 
 }  // namespace recsys::nve_loader

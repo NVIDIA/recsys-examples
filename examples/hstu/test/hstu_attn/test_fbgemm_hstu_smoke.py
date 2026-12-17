@@ -57,16 +57,6 @@ def test_fbgemm_hstu_fwd_bwd(
     major = get_arch_major()
     if major not in (8, 9, 10):
         pytest.skip(f"Unsupported SM major version: {arch_sm}")
-    # Blackwell (sm10x) hstu_blackwell currently only supports a subset of
-    # the kernel's input space. The asserts that fire are in
-    # hstu/hstu_blackwell/hstu_ops_gpu.py.
-    if major == 10:
-        if head_dim not in (64, 128):
-            pytest.skip(
-                f"sm{arch_sm} hstu_blackwell does not support head_dim={head_dim}"
-            )
-        if max_num_contextuals > 0:
-            pytest.skip(f"sm{arch_sm} hstu_blackwell does not support context mask")
 
     from commons.utils.hstu_assert_close import assert_hstu_close
     from ops.pt_ops.pt_hstu_attention import pytorch_hstu_mha
@@ -132,9 +122,8 @@ def test_fbgemm_hstu_fwd_bwd(
     nk = tk.view(-1, num_heads, head_dim).detach().clone().requires_grad_(True)
     nv = tv.view(-1, num_heads, head_dim).detach().clone().requires_grad_(True)
 
-    # Blackwell asserts num_contexts is None — pass None when there are no
-    # contextuals (semantically equivalent to all-zero tensor for sm8x/sm9x).
-    num_contextuals_arg = None if major == 10 else num_contextuals
+    # Exercise both the SM10x CuTe path and the contextual CUTLASS path.
+    num_contextuals_arg = num_contextuals if max_num_contextuals else None
     new_out = new_hstu_attn_func(
         nq,
         nk,
@@ -208,7 +197,8 @@ def test_fbgemm_hstu_fwd_bwd(
     print(f"[BWD] sm{arch_sm} head_dim={head_dim} ctx={max_num_contextuals} PASS")
 
 
-def test_fused_hstu_op_b200_smoke():
+@pytest.mark.parametrize("contexts", [None, 2, [0, 4]])
+def test_fused_hstu_op_b200_smoke(contexts):
     """Run a small fused_hstu_op fwd+bwd case on Blackwell."""
     arch_sm = get_arch_sm()
     if get_arch_major() != 10:
@@ -226,13 +216,9 @@ def test_fused_hstu_op_b200_smoke():
     dim_per_head = 128
     hidden_size = num_heads * dim_per_head
 
-    lengths = torch.randint(
-        low=2,
-        high=max_seqlen + 1,
-        size=(batchsize,),
-        device=device,
-        dtype=torch.int32,
-    )
+    lengths = torch.tensor([32, max_seqlen], device=device, dtype=torch.int32)
+    if isinstance(contexts, list):
+        contexts = torch.tensor(contexts, device=device, dtype=torch.int32)
     seq_offsets = torch.ops.fbgemm.asynchronous_complete_cumsum(lengths).to(torch.int32)
     total_length = int(seq_offsets[-1].item())
 
@@ -298,7 +284,7 @@ def test_fused_hstu_op_b200_smoke():
         output_norm_bias=output_norm_bias,
         attn_backend=KernelBackend.CUTLASS,
         num_targets=num_targets,
-        num_contextuals=None,
+        num_contextuals=contexts,
         target_group_size=1,
         alpha=1.0 / (dim_per_head**0.5),
         causal=True,
@@ -323,4 +309,137 @@ def test_fused_hstu_op_b200_smoke():
         linear_proj_weight.grad,
     ]
     assert all(g is not None and torch.isfinite(g.float()).all() for g in grads)
-    print(f"[FUSED_OP] sm{arch_sm} head_dim={dim_per_head} ctx=0 PASS")
+    print(f"[FUSED_OP] sm{arch_sm} head_dim={dim_per_head} ctx={contexts} PASS")
+
+
+@pytest.mark.parametrize("paged", [False, True], ids=["dense", "paged"])
+def test_blackwell_hstu_aoti(tmp_path, paged):
+    """Compile both attention entry points and replay on a new token count."""
+    if get_arch_major() != 10:
+        pytest.skip("Requires Blackwell SM10x")
+
+    from commons.utils.hstu_assert_close import assert_hstu_close
+    from ops.pt_ops.pt_hstu_attention import pytorch_hstu_mha
+
+    class Attention(torch.nn.Module):
+        def forward(self, q, k, v, offsets, targets):
+            return new_hstu_attn_func(
+                q,
+                k,
+                v,
+                offsets,
+                offsets,
+                None,
+                None,
+                64,
+                64,
+                64,
+                None,
+                targets,
+                window_size=(-1, 0),
+                alpha=128**-0.5,
+            )
+
+    if paged:
+        from types import SimpleNamespace
+
+        from configs import InferenceHSTUConfig
+        from modules.paged_hstu_infer_layer import PagedHSTUInferLayer
+
+        class PagedAttention(PagedHSTUInferLayer):
+            def forward(self, q, k, v, offsets, targets, cache, indptr, indices, last):
+                batch = SimpleNamespace(
+                    seqlen_offsets=offsets,
+                    num_candidates=targets,
+                    max_seqlen=64,
+                    scaling_seqlen=64,
+                )
+                metadata = SimpleNamespace(
+                    kv_seqlen_offsets=offsets,
+                    kv_indptr=indptr,
+                    kv_indices=indices,
+                    kv_last_page_len=last,
+                )
+                return self.hstu_attn_export_impl(
+                    q, k, v, batch, metadata, cache, batch_size=2
+                )
+
+        model = PagedAttention(
+            InferenceHSTUConfig(
+                hidden_size=256,
+                num_layers=1,
+                num_heads=2,
+                head_dim=128,
+                max_batch_size=2,
+                max_seq_len=64,
+                export_mode=True,
+            ),
+            layer_idx=0,
+        )
+    else:
+        model = Attention()
+
+    def make_inputs(tokens):
+        q, k, v = torch.randn(
+            3, tokens, 2, 128, device="cuda", dtype=torch.bfloat16
+        ).unbind()
+        offsets = torch.tensor([0, 32, tokens], device="cuda", dtype=torch.int32)
+        targets = torch.tensor([3, 5], device="cuda", dtype=torch.int32)
+        return q, k, v, offsets, targets
+
+    def model_args(q, k, v, offsets, targets):
+        if not paged:
+            return q, k, v, offsets, targets
+
+        # Only candidates remain in the input K/V. Store each user's history
+        # in the cache, with the second user spanning two noncontiguous pages.
+        cache = k.new_zeros((3, 2, 32, 2, 128))
+        kv = torch.stack((k, v))
+        cache[1, :, :29] = kv[:, :29]
+        cache[2] = kv[:, 32:64]
+        cache[0, :, : q.shape[0] - 69] = kv[:, 64:-5]
+        kv[:, :29] = 0
+        kv[:, 32:-5] = 0
+        return (
+            q,
+            kv[0],
+            kv[1],
+            offsets,
+            targets,
+            cache,
+            offsets.new_tensor([0, 1, 3]),
+            offsets.new_tensor([1, 2, 0]),
+            offsets.new_tensor([29, q.shape[0] - 69]),
+        )
+
+    torch.manual_seed(1234)
+    tokens = torch.export.Dim("tokens", min=70, max=96)
+    inputs = model_args(*make_inputs(80))
+    program = torch.export.export(
+        model.eval(),
+        inputs,
+        dynamic_shapes=({0: tokens},) * 3 + (None,) * (len(inputs) - 3),
+    )
+    assert any(
+        node.target == torch.ops.fbgemm.hstu_varlen_fwd_80.default
+        for node in program.graph.nodes
+    )
+    package = torch._inductor.aoti_compile_and_package(
+        program, package_path=str(tmp_path / "attention.pt2")
+    )
+    run = torch._inductor.aoti_load_package(package)
+    q, k, v, offsets, targets = make_inputs(95)
+    actual = run(*model_args(q, k, v, offsets, targets))
+
+    def reference(dtype):
+        return pytorch_hstu_mha(
+            max_seq_len=64,
+            alpha=128**-0.5,
+            q=q.to(dtype),
+            k=k.to(dtype),
+            v=v.to(dtype),
+            seq_offsets=offsets,
+            num_targets=targets,
+        )
+
+    assert_hstu_close(actual, reference(torch.bfloat16), reference(torch.float32))

@@ -39,10 +39,8 @@ instance_group [
   }
 ]
 
-# Generic model-init hook (upstream pytorch_backend): at model load the backend
-# dlopen()s this .so and calls triton_pytorch_model_init(model_dir, device) to
-# load the NVE embedding weights (which live outside model.pt2) into the
-# process-global registry. Replaces the old LD_PRELOAD nve_load_shim.so.
+# The repository's PyTorch backend calls the NVE hook before AOTI load
+# and binds default NVE marker tensors to each newly constructed loader.
 parameters {
   key: "MODEL_INIT_LIBRARY"
   value: { string_value: "/workspace/recsys-examples/examples/hstu/inference_aoti/nve_init_hook/build/libnve_init_hook.so" }

@@ -2,10 +2,9 @@
 
 This guide expands the quick workflow in [README.md](./README.md). It follows the current repo layout for exporting `hstu_gr_ranking_kvcache_model`, replaying `export_test_dump`, and serving the exported package with Triton Server.
 
-This end-to-end Triton workflow selects NVE 26.05 because the current model-init
-hook supports only its legacy artifact contract. Standalone Python export and
-native replay also support the submodule-backed default NVE as described in the
-[README NVE section](./README.md#nve-support).
+The default workflow uses the repository's NVE 26.10. To run the legacy
+workflow, set `NVE_VERSION=26.05` before export and pass it to the native replay
+and Triton processes. See [NVE support](./README.md#nve-support).
 
 ## Build
 
@@ -51,8 +50,9 @@ set -euo pipefail
 cd "${HSTU_DIR}"
 
 export NVE_INSTALL_ROOT=/opt/nve
-export NVE_VERSION=26.05
-export PYTHONPATH="${NVE_INSTALL_ROOT}/${NVE_VERSION}/python:${REPO}/examples:${HSTU_DIR}"
+nve_family=default
+if [[ "${NVE_VERSION:-}" == 26.05 ]]; then nve_family=26.05; fi
+export PYTHONPATH="${NVE_INSTALL_ROOT}/${nve_family}/python:${REPO}/examples:${HSTU_DIR}"
 export DYNAMICEMB_OPS_LIB_DIR="${REPO}/corelib/dynamicemb/torch_binding_build"
 export KVCACHE_MANAGER_CONFIG_FILE="${KVCACHE_CONFIG}"
 
@@ -117,16 +117,15 @@ python3 inference_aoti/start_flexkv_server_for_kvcache_cpp.py --config_file ${KV
 Run the replay executable against the exported package and dumped tensors:
 
 ```bash
-NVE_VERSION=26.05 \
-  ${HSTU_DIR}/inference_aoti/cpp_inference/build/inference_hstu_gr_ranking_kvcache_exported_model \
+${HSTU_DIR}/inference_aoti/cpp_inference/build/inference_hstu_gr_ranking_kvcache_exported_model \
   ${HSTU_DIR}/inference_aoti/hstu_gr_ranking_kvcache_model \
   ${HSTU_DIR}/inference_aoti/export_test_dump
 ```
 
 The executable will:
 
-1. Load NVE metadata and weights
-2. Load the packaged AOTI model
+1. Register the selected NVE operators and load legacy layers for 26.05
+2. Load the AOTI package and bind its marker tensors for default NVE
 3. Replay each dumped batch
 4. Compare C++ outputs against exported reference tensors
 5. Report `max_abs_diff` for each batch
@@ -143,13 +142,14 @@ This section shows how to deploy the exported AOTI model with Triton Server. It 
 3. Stage the exported AOTI model.
 4. Launch Triton with the exported model, custom operator libraries, and FlexKV runtime.
 
-The Triton image, staged NVE libraries, and model-init hook in this section are
-all fixed to NVE 26.05.
+Use one NVE family per server process. The same image supports both families.
 
 
 #### Step 5.1: Build the Modified Triton PyTorch Backend
 
-If your environment requires the modified backend described in the local guidebook, build it first.
+The development image builds the patched backend automatically. For a manual
+build, apply the same [loader callback patch](../../../docker/triton-pytorch-loader-hook.patch)
+to r26.07 so the hook can bind default NVE markers to each new AOTI loader.
 
 In the nvidia pytorch container:
 
@@ -158,8 +158,9 @@ In the nvidia pytorch container:
 python3 -m pip install --upgrade "cmake>=3.31.8"
 cp /usr/local/lib/libjpeg.so.62 /usr/local/lib/python3.12/dist-packages/torch/lib/libjpeg.so.62
 
-git clone git@github.com:triton-inference-server/pytorch_backend.git
-cd pytorch_backend && git checkout ceeecb7
+git clone --branch r26.07 https://github.com/triton-inference-server/pytorch_backend.git
+cd pytorch_backend
+git apply "${REPO}/docker/triton-pytorch-loader-hook.patch"
 mkdir -p build && cd build
 cmake \
   -DCMAKE_BUILD_TYPE=Release \
@@ -167,18 +168,17 @@ cmake \
   -DTRITON_PYTORCH_INCLUDE_PATHS="/usr/local/lib/python3.12/dist-packages/torch/include;/usr/local/lib/python3.12/dist-packages/torch/include/torch/csrc/api/include;/opt/pytorch/vision/torchvision/csrc" \
   -DTRITON_PYTORCH_LIB_PATHS="/usr/local/lib/python3.12/dist-packages/torch/lib" \
   -DTRITON_PYTORCH_ENABLE_TORCHVISION=OFF \
-  -DTRITON_BACKEND_REPO_TAG=r26.06 \
-  -DTRITON_CORE_REPO_TAG=r26.06 \
-  -DTRITON_COMMON_REPO_TAG=r26.06 \
+  -DTRITON_PYTORCH_NVSHMEM=OFF \
+  -DTRITON_BACKEND_REPO_TAG=r26.07 \
+  -DTRITON_CORE_REPO_TAG=r26.07 \
+  -DTRITON_COMMON_REPO_TAG=r26.07 \
   ..
 cmake --build . -j"$(nproc)" --target install
 
 
 ## nve init hook (nve layer loader) used by HSTU aoti model ##
 cd ${HSTU_DIR}/inference_aoti/nve_init_hook
-cmake -S . -B build \
-  -DNVE_ROOT=/workspace/deps/nve-26.05 \
-  -DNVE_LIB_DIR=/opt/nve/26.05/python/pynve
+cmake -S . -B build -DNVE_INSTALL_ROOT="${NVE_INSTALL_ROOT}"
 cmake --build build -j 8
 ```
 
@@ -191,7 +191,9 @@ ${HSTU_DIR}/inference_aoti/nve_init_hook/build/libnve_init_hook.so
 
 #### Step 5.2: Setup the Triton Server Container
 
-Copy the previously built `libtriton_pytorch.so` into the container, or mount the PyTorch backend install directory into the container.
+Use `docker/Dockerfile.tritonserver` to copy the patched backend and the
+`/opt/nve` tree from step 3. For manual deployment, preserve the same
+directory layout for both replay plugins and their matching libraries.
 
 On the host:
 
@@ -204,7 +206,8 @@ docker run --rm -it \
   -p 8000:8000 -p 8001:8001 -p 8002:8002 \
   --tmpfs /tmp:exec \
   --name triton_hstu \
-  nvcr.io/nvidia/tritonserver:26.06-py3
+  --env NVE_VERSION \
+  nvcr.io/nvidia/tritonserver:26.07-py3
 ```
 
 Inside the triton server runtime container:
@@ -214,14 +217,16 @@ cp ${PYTORCH_BACKEND}/build/install/backends/pytorch/libtriton_pytorch.so \
   /opt/tritonserver/backends/pytorch/libtriton_pytorch.so
 ```
 
-Install runtime dependencies expected by the HSTU KV-cache demo path. PyTorch is required by FlexKV.
+Install the runtime dependencies for the KV-cache demo. Use the exact
+PyTorch installation from the development image for FlexKV, the backend
+and the NVE plugins. The [runtime Dockerfile](../../../docker/Dockerfile.tritonserver)
+shows which files to copy.
 
 ```bash
 apt-get update -y --fix-missing
-apt-get install -y libzmq3-dev liburing-dev libxxhash-dev libssl-dev
+apt-get install -y libhwloc15 libnuma1 libzmq3-dev liburing-dev libxxhash-dev libssl-dev
 apt-get install -y cmake patchelf
 pip3 install pandas rich cloudpickle psutil cython
-pip3 install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu130
 pip3 install 'tritonclient[all]'
 ```
 
@@ -257,9 +262,6 @@ ${HSTU_DIR}/triton_libs
 │    ├─── fbgemm_gpu_py.so
 │    ├─── fbgemm_gpu_sparse_async_cumsum.so
 │    └─── ...
-├─── pynve
-│    ├─── libnve-common.so
-│    └─── libnve-torch-ops.so
 ├─── lib/...
 └─── ...
 ```
@@ -268,7 +270,7 @@ Example LD_PRELOAD value:
 
 ```bash
 TRITON_LIBS=${HSTU_DIR}/triton_libs
-LD_PRELOAD="$TRITON_LIBS/pynve/libnve-common.so:$TRITON_LIBS/pynve/libnve-torch-ops.so:$TRITON_LIBS/emb/inference_emb_ops.so:$TRITON_LIBS/recsys_kvcache_manager/kvcache_manager_ops.so:$TRITON_LIBS/libhstu_cuda_ops_runtime.so:$TRITON_LIBS/libpaged_kvcache_ops_runtime.so:$TRITON_LIBS/hstu_attn/fbgemm_gpu_experimental_hstu.so:$TRITON_LIBS/fbgemm_gpu/fbgemm_gpu_py.so:$TRITON_LIBS/fbgemm_gpu/fbgemm_gpu_sparse_async_cumsum.so"
+LD_PRELOAD="$TRITON_LIBS/emb/inference_emb_ops.so:$TRITON_LIBS/recsys_kvcache_manager/kvcache_manager_ops.so:$TRITON_LIBS/libhstu_cuda_ops_runtime.so:$TRITON_LIBS/libpaged_kvcache_ops_runtime.so:$TRITON_LIBS/hstu_attn/fbgemm_gpu_experimental_hstu.so:$TRITON_LIBS/fbgemm_gpu/fbgemm_gpu_py.so:$TRITON_LIBS/fbgemm_gpu/fbgemm_gpu_sparse_async_cumsum.so"
 ```
 
 The libraries are gathered from the NVIDIA PyTorch container used in steps 1-4:
@@ -277,7 +279,7 @@ The libraries are gathered from the NVIDIA PyTorch container used in steps 1-4:
 2. `recsys_kvcache_manager/kvcache_manager_ops.so`: from `${REPO}/corelib/recsys_kvcache_manager/build` or the installed `recsys_kvcache_manager` package
 3. `fbgemm_gpu/`: from `/usr/local/lib/python3.12/dist-packages/fbgemm_gpu/`
 4. `hstu_attn/`: from `/usr/local/lib/python3.12/dist-packages/hstu/`
-5. `pynve/`: from `/opt/nve/26.05/python/pynve/`
+5. `/opt/nve/` holds both isolated NVE installations and their replay plugins. The hook selects one at startup.
 6. `libhstu_cuda_ops_runtime.so`: from `${HSTU_DIR}/inference_aoti/cpp_inference/build`
 7. `libpaged_kvcache_ops_runtime.so`: from `${HSTU_DIR}/inference_aoti/cpp_inference/build`
 8. `libpng16.so.16`: from `/usr/lib/x86_64-linux-gnu/`
@@ -295,8 +297,11 @@ test -f ${TRITON_LIBS}/libpaged_kvcache_ops_runtime.so
 test -f ${TRITON_LIBS}/hstu_attn/fbgemm_gpu_experimental_hstu.so
 test -f ${TRITON_LIBS}/fbgemm_gpu/fbgemm_gpu_py.so
 test -f ${TRITON_LIBS}/fbgemm_gpu/fbgemm_gpu_sparse_async_cumsum.so
-test -f ${TRITON_LIBS}/pynve/libnve-common.so
-test -f ${TRITON_LIBS}/pynve/libnve-torch-ops.so
+for family in default 26.05; do
+  test -f "/opt/nve/${family}/replay/librecsys_nve_loader.so"
+  test -f "/opt/nve/${family}/python/pynve/libnve-common.so"
+  test -f "/opt/nve/${family}/python/pynve/libnve-torch-ops.so"
+done
 ```
 
 ### Step 5.4: Triton Server AOTI Model Test
@@ -321,7 +326,7 @@ cd ${HSTU_DIR}
 rm -f triton_server.log
 export TRITON_LIBS=${HSTU_DIR}/triton_libs
 
-LD_PRELOAD="$TRITON_LIBS/pynve/libnve-common.so:$TRITON_LIBS/pynve/libnve-torch-ops.so:$TRITON_LIBS/emb/inference_emb_ops.so:$TRITON_LIBS/recsys_kvcache_manager/kvcache_manager_ops.so:$TRITON_LIBS/libhstu_cuda_ops_runtime.so:$TRITON_LIBS/libpaged_kvcache_ops_runtime.so:$TRITON_LIBS/hstu_attn/fbgemm_gpu_experimental_hstu.so:$TRITON_LIBS/fbgemm_gpu/fbgemm_gpu_py.so:$TRITON_LIBS/fbgemm_gpu/fbgemm_gpu_sparse_async_cumsum.so" \
+LD_PRELOAD="$TRITON_LIBS/emb/inference_emb_ops.so:$TRITON_LIBS/recsys_kvcache_manager/kvcache_manager_ops.so:$TRITON_LIBS/libhstu_cuda_ops_runtime.so:$TRITON_LIBS/libpaged_kvcache_ops_runtime.so:$TRITON_LIBS/hstu_attn/fbgemm_gpu_experimental_hstu.so:$TRITON_LIBS/fbgemm_gpu/fbgemm_gpu_py.so:$TRITON_LIBS/fbgemm_gpu/fbgemm_gpu_sparse_async_cumsum.so" \
 LD_LIBRARY_PATH="/usr/local/cuda/compat/lib.real:/opt/hpcx/ucc/lib/:/opt/hpcx/ucx/lib/:/usr/local/cuda/compat/lib:/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/local/lib/python3.12/dist-packages/torch/lib/:$TRITON_LIBS/fbgemm_gpu/:$TRITON_LIBS/lib:$TRITON_LIBS" \
 tritonserver --model-repository=${HSTU_DIR}/inference_aoti/triton_aoti/ > triton_server.log 2>&1 &
 ```

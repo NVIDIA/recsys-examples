@@ -1,0 +1,102 @@
+--- a/setup.py
++++ b/setup.py
+@@ -200,6 +200,8 @@
+         raise ValueError("At least one of 8.0, 9.0, 10.0, or 12.0 must be in arch_list")
+
+-    # sm100 (Blackwell) is pure Python/Triton, only sm80/sm90/sm120 need CUDA compilation
+-    if "8.0" in arch_list or "9.0" in arch_list or "12.0" in arch_list:
++    # Compile the portable CUTLASS kernels for Blackwell as well as the CuTe DSL
++    # package. SM 10.0 cubins also run on SM 10.3, unlike SM 10.0a cubins.
++    build_portable = any(arch in arch_list for arch in ("8.0", "10.0", "12.0"))
++    if build_portable or "9.0" in arch_list:
+         cc_flag = []
+         if "9.0" in arch_list:
+@@ -209,4 +211,7 @@
+             cc_flag.append("-gencode")
+             cc_flag.append("arch=compute_80,code=sm_80")
++        if "10.0" in arch_list:
++            cc_flag.append("-gencode")
++            cc_flag.append("arch=compute_100,code=sm_100")
+         if "12.0" in arch_list:
+             cc_flag.append("-gencode")
+@@ -267,5 +272,5 @@
+         subprocess.run(["rm", "-rf", "src/hstu_ampere/instantiations/*"])
+         subprocess.run(["rm", "-rf", "src/hstu_hopper/instantiations/*"])
+-        if "8.0" in arch_list or "12.0" in arch_list:
++        if build_portable:
+             torch_cpp_sources.append("src/hstu_ampere/hstu_ops_gpu.cpp")
+             generate_kernels_ampere("src/hstu_ampere/instantiations")
+@@ -277,5 +282,5 @@
+             generate_kernels_blackwell("src/hstu_blackwell_rtx/instantiations")
+         cuda_sources = (
+-            (glob.glob("src/hstu_ampere/instantiations/*.cu") if ("8.0" in arch_list or "12.0" in arch_list) else [])
++            (glob.glob("src/hstu_ampere/instantiations/*.cu") if build_portable else [])
+             + (glob.glob("src/hstu_hopper/instantiations/*.cu") if "9.0" in arch_list else [])
+             + (glob.glob("src/hstu_blackwell_rtx/instantiations/hstu_fwd_hdim*_e4m3*_sm120*.cu") if blackwell_rtx_enabled else [])
+@@ -310,5 +315,5 @@
+             cutlass_dir / "include",
+         ]
+-        if "8.0" in arch_list or "12.0" in arch_list:
++        if build_portable:
+             include_dirs.append(Path(this_dir) / "src" / "hstu_ampere")
+         if "9.0" in arch_list:
+--- a/hstu/cuda_hstu_attention.py
++++ b/hstu/cuda_hstu_attention.py
+@@ -378,4 +378,18 @@
+         major_version = torch.cuda.get_device_capability()[0]
+         assert major_version in (8, 9, 10, 12), "Only support sm80, sm90, sm100, and sm120"
++        # CuTe launches require real data pointers and cannot trace FakeTensors.
++        # Use the native dispatcher op for export, contextual masking and page
++        # sizes unsupported by the SM100 DSL. Remember the choice for backward.
++        ctx.use_portable = major_version in (8, 12) or (
++            major_version == 10 and (
++                torch.compiler.is_compiling()
++                or num_contexts is not None
++                or (kv_cache is None and q.shape[-1] not in (64, 128))
++                or (kv_cache is None and scaling_seqlen not in (-1, max_seqlen_q))
++                or (kv_cache is not None and kv_cache.shape[2] != 128)
++            )
++        )
++        if major_version == 10 and ctx.use_portable and kv_cache is not None and kv_cache.shape[2] not in (32, 64):
++            raise ValueError("Native paged HSTU attention requires 32 or 64 tokens per page")
+         if major_version == 12 and quant_mode == 2:
+             out, rab_padded = run_blackwell_rtx_fp8_varlen_fwd(
+@@ -404,5 +418,5 @@
+                 quantize_for_block_scale,
+             )
+-        elif major_version == 8 or major_version == 12:
++        elif ctx.use_portable:
+             out, rab_padded = torch.ops.fbgemm.hstu_varlen_fwd_80(
+                 q,
+@@ -626,5 +640,5 @@
+         quant_mode = ctx.quant_mode
+
+-        if ctx.major_version == 8 or ctx.major_version == 12:
++        if ctx.use_portable:
+             dq, dk, dv, dRab = torch.ops.fbgemm.hstu_varlen_bwd_80(
+                 dout,
+--- a/hstu/hstu_ops_gpu.py
++++ b/hstu/hstu_ops_gpu.py
+@@ -25,5 +25,4 @@
+
+
+-@torch.library.register_fake("fbgemm::hstu_varlen_fwd_90")
+ def _hstu_varlen_fwd_90_fake(
+     q, k, v,
+@@ -50,2 +49,7 @@
+         out_dtype = v.dtype
+     return v.new_empty(v.shape, dtype=out_dtype), torch.empty(0, device=q.device, dtype=torch.float32)
++
++
++# The Blackwell-only build has no Hopper kernels.
++if hasattr(torch.ops.fbgemm, "hstu_varlen_fwd_90"):
++    torch.library.register_fake("fbgemm::hstu_varlen_fwd_90")(_hstu_varlen_fwd_90_fake)
+--- a/hstu/library.py
++++ b/hstu/library.py
+@@ -44,4 +44,6 @@
+             torch.ops.load_library(so_path)
+             torch.classes.load_library(so_path)
++            if hasattr(torch.ops.fbgemm, "hstu_varlen_fwd_80"):
++                from . import hstu_ops_gpu  # noqa: F401 - register fake kernels
+         else:
+             logging.warning(

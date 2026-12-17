@@ -1,0 +1,35 @@
+diff --git a/src/pt2/model_state.cc b/src/pt2/model_state.cc
+index efce815..7a1650d 100644
+--- a/src/pt2/model_state.cc
++++ b/src/pt2/model_state.cc
+@@ -410,6 +410,20 @@ ModelState::LoadModel(
+
+   model_loader_.reset(model_loader);
+
++  // Optional second phase for hooks that bind external resources to AOTI
++  // constants. Run once for each new loader, never on weight-sharing reuse.
++  if (model_init_dl_handle_ != nullptr) {
++    using InitLoaderFn = int (*)(void*, void*, int);
++    auto* bind = reinterpret_cast<InitLoaderFn>(
++        dlsym(model_init_dl_handle_, "triton_pytorch_model_init_loader"));
++    if (bind && bind(model_init_state_, model_loader, device.index()) != 0) {
++      model_loader_.reset();
++      THROW_TRITON_EXCEPTION(
++          TRITONSERVER_ERROR_INTERNAL,
++          "Model-init hook failed to bind AOTI loader for " << Name());
++    }
++  }
++
+   if (weight_sharing_enabled_) {
+     if (!model_package_loaders_.emplace(device_pair, model_loader_).second) {
+       TRITON_LOG_WARN(
+@@ -804,6 +818,9 @@ ModelState::MaybeRunModelInitHook(
+ ModelState::~ModelState()
+ {
+   if (model_init_dl_handle_ != nullptr) {
++    // Loaders can hold non-owning references to hook-managed constants.
++    model_loader_.reset();
++    model_package_loaders_.clear();
+     using ModelFiniFn = void (*)(void*);
+     auto* fini_fn = reinterpret_cast<ModelFiniFn>(
+         dlsym(model_init_dl_handle_, "triton_pytorch_model_fini"));

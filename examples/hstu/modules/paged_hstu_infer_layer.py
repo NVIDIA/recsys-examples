@@ -272,10 +272,16 @@ class PagedHSTUInferLayer(torch.nn.Module):
         kv_cache_table,
         batch_size: int,
     ):
-        sm_major_version = torch.cuda.get_device_properties(0).major
-        if sm_major_version not in (8, 12):
+        sm_major_version = torch.cuda.get_device_properties(query.device).major
+        if sm_major_version not in (8, 10, 12):
             raise RuntimeError(
-                "Export-mode paged-KV HSTU attention currently supports sm80 and sm120 GPUs only."
+                "Export-mode paged-KV HSTU attention requires SM8x, SM10x or SM120."
+            )
+        # The native kernel specializes 32- and 64-token pages. Other sizes
+        # select its dense specialization, which would ignore the cache.
+        if kv_cache_table.shape[2] not in (32, 64):
+            raise ValueError(
+                "Exported HSTU attention requires 32 or 64 tokens per page."
             )
         jagged_attn_output, _ = torch.ops.fbgemm.hstu_varlen_fwd_80(
             query,

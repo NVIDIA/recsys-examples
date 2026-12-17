@@ -16,7 +16,6 @@ RUN mkdir -p /opt/recsys-python-dist-info && \
     test "${fbgemm_metadata_found}" -eq 1 && \
     cp -a \
       /usr/local/lib/python3.12/dist-packages/flexkv-*.egg-info \
-      /opt/nve/26.05/python/pynve-*.dist-info \
       /usr/local/lib/python3.12/dist-packages/torch-*.dist-info \
       /usr/local/lib/python3.12/dist-packages/torchrec-*.dist-info \
       /opt/recsys-python-dist-info/
@@ -27,23 +26,22 @@ WORKDIR /workspace
 
 RUN ln -sf /bin/python3 /bin/python && \
     apt-get update -y --fix-missing && \
-    apt-get install -y libssl-dev liburing-dev libxxhash-dev libzmq3-dev && \
+    apt-get install -y libhwloc15 libnuma1 libssl-dev liburing-dev libxxhash-dev libzmq3-dev && \
     pip3 install expiring_dict psutil sympy zmq PyYAML requests redis && \
-    if [ ${ARCH} = "aarch64" ]; then \
-      rm -rf /usr/lib/aarch64-linux-gnu/libnvidia-ml.so.1 && \
-      ln -s /usr/local/cuda-13/targets/sbsa-linux/lib/stubs/libnvidia-ml.so  /usr/lib/aarch64-linux-gnu/libnvidia-ml.so.1; \
-    else \
-      rm -rf /usr/lib/$(uname -m)-linux-gnu/libnvidia-ml.so.1 && \
-      ln -s /usr/local/cuda-13/targets/$(uname -m)-linux/lib/stubs/libnvidia-ml.so  /usr/lib/$(uname -m)-linux-gnu/libnvidia-ml.so.1; \
-    fi && \
-    rm -f /usr/lib/$(uname -m)-linux-gnu/libcuda.so.1 && \
+    arch="$(uname -m)" && \
+    cuda_target="${arch}" && \
+    if [ "${arch}" = aarch64 ]; then cuda_target=sbsa; fi && \
+    ln -sf "/usr/local/cuda-13/targets/${cuda_target}-linux/lib/stubs/libnvidia-ml.so" \
+      "/usr/lib/${arch}-linux-gnu/libnvidia-ml.so.1" && \
     test -e /usr/local/cuda-13/compat/lib.real/libcuda.so.1 && \
-    ln -s /usr/local/cuda-13/compat/lib.real/libcuda.so.1  /usr/lib/$(uname -m)-linux-gnu/libcuda.so.1 && \
+    ln -sf /usr/local/cuda-13/compat/lib.real/libcuda.so.1 "/usr/lib/${arch}-linux-gnu/libcuda.so.1" && \
     pip3 install --no-cache-dir 'tritonclient[all]==2.71.0' && \
     apt-get autoremove -y && apt-get clean && rm -rf /var/lib/apt/lists/*
 
 COPY --from=pytorch_aoti /workspace/deps/FlexKV /workspace/deps/FlexKV
-COPY --from=pytorch_aoti /workspace/deps/nve-26.05 /workspace/deps/nve-26.05
+# Use the backend built against the export image's libtorch and retain plugin RPATHs.
+COPY --from=pytorch_aoti /opt/tritonserver/backends/pytorch/libtriton_pytorch.so /opt/tritonserver/backends/pytorch/
+COPY --from=pytorch_aoti /opt/nve/ /opt/nve/
 COPY --from=pytorch_aoti /workspace/recsys-examples /workspace/recsys-examples
 COPY --from=pytorch_aoti /usr/local/lib/python3.12/dist-packages/flexkv /usr/local/lib/python3.12/dist-packages/flexkv
 COPY --from=pytorch_aoti /usr/local/lib/python3.12/dist-packages/torchrec /usr/local/lib/python3.12/dist-packages/torchrec
@@ -55,9 +53,7 @@ COPY --from=pytorch_aoti /opt/recsys-python-dist-info/ /usr/local/lib/python3.12
 # Triton preloads these libraries from triton_libs. Point their Python package
 # paths at the same files so importing a package cannot dlopen a second copy
 # and register its PyTorch custom operators twice.
-RUN ln -s /workspace/recsys-examples/examples/hstu/triton_libs/pynve \
-      /usr/local/lib/python3.12/dist-packages/pynve && \
-    ln -s /workspace/recsys-examples/examples/hstu/triton_libs/hstu_attn \
+RUN ln -s /workspace/recsys-examples/examples/hstu/triton_libs/hstu_attn \
       /usr/local/lib/python3.12/dist-packages/hstu && \
     ln -s /workspace/recsys-examples/examples/hstu/triton_libs/fbgemm_gpu \
       /usr/local/lib/python3.12/dist-packages/fbgemm_gpu
@@ -88,14 +84,27 @@ RUN rm -rf \
     test -f "/workspace/recsys-examples/examples/hstu/triton_libs/hstu_attn/fbgemm_gpu_experimental_hstu.so" && \
     test -f "/workspace/recsys-examples/examples/hstu/triton_libs/fbgemm_gpu/fbgemm_gpu_py.so" && \
     test -f "/workspace/recsys-examples/examples/hstu/triton_libs/fbgemm_gpu/fbgemm_gpu_sparse_async_cumsum.so" && \
-    test -f "/workspace/recsys-examples/examples/hstu/triton_libs/pynve/libnve-common.so" && \
-    test -f "/workspace/recsys-examples/examples/hstu/triton_libs/pynve/libnve-torch-ops.so" && \
     test -f "/workspace/recsys-examples/examples/hstu/inference_aoti/nve_init_hook/build/libnve_init_hook.so" && \
     sed -i 's#string_value: ".*libnve_init_hook.so"#string_value: "/workspace/recsys-examples/examples/hstu/inference_aoti/nve_init_hook/build/libnve_init_hook.so"#' \
       inference_aoti/triton_aoti/hstu_gr_ranking_kvcache/config.pbtxt
 
 ENV LD_LIBRARY_PATH=/opt/tritonserver/lib:/usr/local/cuda/lib64:/usr/local/lib/python3.12/dist-packages/torch/lib:/opt/tritonserver/backends/pytorch:/workspace/recsys-examples/examples/hstu/triton_libs/fbgemm_gpu:/workspace/recsys-examples/examples/hstu/triton_libs/lib:/workspace/recsys-examples/examples/hstu/triton_libs:${LD_LIBRARY_PATH}
 
-ENV LD_PRELOAD=/workspace/recsys-examples/examples/hstu/triton_libs/pynve/libnve-common.so:/workspace/recsys-examples/examples/hstu/triton_libs/pynve/libnve-torch-ops.so:/workspace/recsys-examples/examples/hstu/triton_libs/emb/inference_emb_ops.so:/workspace/recsys-examples/examples/hstu/triton_libs/recsys_kvcache_manager/kvcache_manager_ops.so:/workspace/recsys-examples/examples/hstu/triton_libs/libhstu_cuda_ops_runtime.so:/workspace/recsys-examples/examples/hstu/triton_libs/libpaged_kvcache_ops_runtime.so:/workspace/recsys-examples/examples/hstu/triton_libs/hstu_attn/fbgemm_gpu_experimental_hstu.so:/workspace/recsys-examples/examples/hstu/triton_libs/fbgemm_gpu/fbgemm_gpu_py.so:/workspace/recsys-examples/examples/hstu/triton_libs/fbgemm_gpu/fbgemm_gpu_sparse_async_cumsum.so
+# The hook loads one NVE plugin and its libraries, selected by NVE_VERSION.
+# Preloading either family here would register the wrong operators for the other.
+RUN set -eu; \
+    backend=/opt/tritonserver/backends/pytorch/libtriton_pytorch.so; \
+    grep -aq triton_pytorch_model_init_loader "${backend}" || \
+      { echo "Missing AOTI loader callback. Rebuild base_triton and devel with docker/Dockerfile." >&2; exit 1; }; \
+    if ldd "${backend}" | grep -q 'not found'; then ldd "${backend}"; exit 1; fi; \
+    for version in default 26.05; do \
+      plugin="/opt/nve/${version}/replay/librecsys_nve_loader.so"; \
+      test -f "${plugin}"; \
+      test -f "/opt/nve/${version}/python/pynve/libnve-common.so"; \
+      test -f "/opt/nve/${version}/python/pynve/libnve-torch-ops.so"; \
+      if ldd "${plugin}" | grep -q 'not found'; then ldd "${plugin}"; exit 1; fi; \
+    done
+
+ENV LD_PRELOAD=/workspace/recsys-examples/examples/hstu/triton_libs/emb/inference_emb_ops.so:/workspace/recsys-examples/examples/hstu/triton_libs/recsys_kvcache_manager/kvcache_manager_ops.so:/workspace/recsys-examples/examples/hstu/triton_libs/libhstu_cuda_ops_runtime.so:/workspace/recsys-examples/examples/hstu/triton_libs/libpaged_kvcache_ops_runtime.so:/workspace/recsys-examples/examples/hstu/triton_libs/hstu_attn/fbgemm_gpu_experimental_hstu.so:/workspace/recsys-examples/examples/hstu/triton_libs/fbgemm_gpu/fbgemm_gpu_py.so:/workspace/recsys-examples/examples/hstu/triton_libs/fbgemm_gpu/fbgemm_gpu_sparse_async_cumsum.so
 
 WORKDIR /workspace/recsys-examples/examples/hstu

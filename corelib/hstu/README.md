@@ -6,16 +6,17 @@
 > [`fbgemm_gpu/experimental/hstu`](../../third_party/FBGEMM/fbgemm_gpu/experimental/hstu)
 > package under FBGEMM. The new package (`fbgemm_gpu_hstu`, import name: `hstu`)
 > provides a single build for both Ampere and Hopper, with additional features
-> such as `seqused_q`/`seqused_k`, FP8 block-scale quantization, and Blackwell (sm100) support.
+> such as `seqused_q`/`seqused_k`, FP8 block-scale quantization, and Blackwell (SM100 and SM103) support.
 >
-> **Please install the new package instead.** The source is included as a git
-> submodule at `third_party/FBGEMM`:
+> Use the [project wheels or image](../../docker/fbgemm_wheels.md) for Blackwell
+> export and contextual attention. To build HSTU in a compatible environment,
+> run the project script so the same changes are applied to the pinned submodule.
 >
 > ```bash
 > # from the repo root
 > git submodule update --init --recursive
-> cd third_party/FBGEMM/fbgemm_gpu/experimental/hstu
-> pip install .
+> bash docker/build_hstu_wheel.sh wheelhouse
+> python3 -m pip install --no-deps --force-reinstall wheelhouse/fbgemm_gpu_hstu-*.whl
 > ```
 >
 > After installation, use `from hstu import hstu_attn_varlen_func` in Python.

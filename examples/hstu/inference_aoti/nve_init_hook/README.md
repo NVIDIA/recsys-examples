@@ -1,58 +1,48 @@
-# NVE model-init hook for the Triton PyTorch (AOTI) backend
+# NVE model-init hook for the Triton PyTorch AOTI backend
 
-`libnve_init_hook.so` loads an HSTU model's NVE embedding weights into the
-process-global `NVELayerRegistry` at model load, so `nve_ops::embedding_lookup`
-resolves at inference time. Those weights live **outside** `model.pt2`
-(`<model_dir>/metadata.json` + `<model_dir>/weights/*.nve`), so loading the
-package alone does not load them. The HSTU indexer state is embedded in
-`model.pt2` for this NVE 26.05 Triton workflow.
+The HSTU package stores NVE layer definitions in `metadata.json` and embedding
+weights in `weights/*.nve` next to `model.pt2`. The hook uses the same
+[loader plugins](../cpp_inference/nve_loader_plugin_impl.cu) as native replay.
+Choose the same NVE family at export and server startup.
 
-This is the **plug-in** for the generic `MODEL_INIT_LIBRARY` hook in the Triton
-PyTorch backend: the backend `dlopen()`s this `.so` and calls its
-`triton_pytorch_model_init(model_dir, device_index)` once at model load. The
-backend itself links nothing NVE-specific — only this library does.
+| Server environment | When the hook loads the layers |
+| --- | --- |
+| `NVE_VERSION` unset or `26.10` | The default plugin registers operators before package load. After load it binds marker tensors to each actual AOTI loader. |
+| `NVE_VERSION=26.05` | The legacy plugin registers layer IDs before package load. |
 
-```
-Triton PyTorch backend (generic)          this repo (NVE-specific)
-  reads MODEL_INIT_LIBRARY param   ──►   libnve_init_hook.so
-  dlopen + call the entry point          └─ nve::LayerDirectory(model_dir, dev)
-```
+Run one family per process. The plugin locates its own libraries under
+`/opt/nve/{default,26.05}/python/pynve`. Keep both directories out of
+`LD_LIBRARY_PATH` and remove NVE libraries from `LD_PRELOAD`.
 
-## Build
+## Build and deploy
 
-Build in the same `nvcr.io/nvidia/pytorch:XX.YY-py3` image whose libtorch
-matches the `tritonserver:XX.YY-py3` you deploy on, with NVE 26.05 available
-(`pip install` nv-embedding-cache → libs at `.../dist-packages/pynve`, headers
-under `/workspace/deps/nve-26.05`):
+Follow the [HSTU AOTI workflow](../README.md#environment) to build both
+images. Stock Triton r26.07 invokes `triton_pytorch_model_init` before
+constructing the AOTI loader. The repository image applies a
+[backend patch](../../../../docker/triton-pytorch-loader-hook.patch) that
+also calls `triton_pytorch_model_init_loader` once per new loader. This lets
+NVE update the marker constants used by the running graph. A binding failure
+fails model load. The backend destroys the loaders before calling
+`triton_pytorch_model_fini`, which releases all layer directories and markers.
+
+For a manual build, first install the native replay plugins and build the
+patched backend as described in the [setup guide](../guide_to_hstu_aoti_inference_setup.md).
+Run these commands from the repository root.
 
 ```bash
-cd nve_init_hook && mkdir build && cd build
-cmake .. -DNVE_ROOT=/workspace/deps/nve-26.05 \
-         -DNVE_LIB_DIR=/usr/local/lib/python3.12/dist-packages/pynve
-make -j
-# -> libnve_init_hook.so
+hook=examples/hstu/inference_aoti/nve_init_hook
+cmake -S "$hook" -B "$hook/build" -DNVE_INSTALL_ROOT=/opt/nve
+cmake --build "$hook/build" -j 2
 ```
 
-## Deploy
+Set `MODEL_INIT_LIBRARY` in `config.pbtxt` to the absolute path to
+`libnve_init_hook.so` as in the [KV-cache model](../triton_aoti/hstu_gr_ranking_kvcache/config.pbtxt).
 
-In the model's `config.pbtxt`:
+## Test
 
-```
-parameters {
-  key: "MODEL_INIT_LIBRARY"
-  value: { string_value: "/abs/path/to/libnve_init_hook.so" }
-}
-```
-
-At startup the NVE runtime libraries must still be discoverable
-(`LD_LIBRARY_PATH` → `.../pynve`) and the HSTU custom ops registered, exactly as
-for native inference. On model load you should see:
-
-```
-[nve-init-hook] loaded N NVE layer(s) into the registry
-Ran model-init hook ".../libnve_init_hook.so" for model "hstu_gr_ranking" ...
-```
-
-> **Requires** the `MODEL_INIT_LIBRARY` hook in the Triton PyTorch backend.
-> Until that lands upstream, mount a backend `.so` built with the patch over the
-> stock backend in the official image.
+`bash examples/hstu/inference_aoti/nve_init_hook/test_hook.sh` builds the hook
+and uses test plugins to check both callback orders, per-loader lifetime,
+device propagation and error handling on a CPU. For GPU validation, run
+[steps 3–5](../README.md#3-export-and-validate-the-kv-cache-aoti-model)
+with the default selection, then repeat with `NVE_VERSION=26.05` and fresh
+export directories. Check that the replay client verifies the exported logits.

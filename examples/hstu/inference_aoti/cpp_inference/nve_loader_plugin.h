@@ -6,7 +6,9 @@
 #pragma once
 
 #include <cstddef>
+#include <memory>
 #include <string>
+#include <vector>
 
 #if defined(__GNUC__) || defined(__clang__)
 #define RECSYS_NVE_EXPORT __attribute__((visibility("default")))
@@ -32,7 +34,6 @@ namespace recsys::nve_loader {
 class NveLoaderPlugin {
  public:
   explicit NveLoaderPlugin(std::string package_dir);
-  ~NveLoaderPlugin();
 
   NveLoaderPlugin(const NveLoaderPlugin&) = delete;
   NveLoaderPlugin& operator=(const NveLoaderPlugin&) = delete;
@@ -54,7 +55,8 @@ class NveLoaderPlugin {
   NveVersion version_ = NveVersion::kDefault;
   CreateStateFn create_state_fn_ = nullptr;
   DestroyStateFn destroy_state_fn_ = nullptr;
-  void* state_ = nullptr;
+  // A model can have multiple AOTI loaders, each borrowing its own markers.
+  std::vector<std::unique_ptr<void, DestroyStateFn>> states_;
 };
 
 }  // namespace recsys::nve_loader
