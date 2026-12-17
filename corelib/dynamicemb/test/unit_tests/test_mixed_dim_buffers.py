@@ -521,6 +521,77 @@ def test_host_writeback_across_chunks_after_growth(value_dim, schedule, monkeypa
     assert (output[1] == -7).all()
 
 
+@pytest.mark.parametrize("next_access", ["exchange", "grow", "export"])
+def test_background_writeback_is_visible_to_next_backing_access(monkeypatch, next_access):
+    from threading import Event
+
+    monkeypatch.setenv("DYNAMICEMB_BACKGROUND_WRITEBACK", "1")
+    monkeypatch.setenv("DYNAMICEMB_HOST_WRITEBACK", "1")
+    if torch.get_num_threads() < 4:
+        pytest.skip("host writeback requires four scatter workers")
+    n = (8 << 20) // 512 + 1
+    storage = make("host", (n,), (128,), (128,))
+    cache = make("fixed", (2,), (128,), (128,))
+    rows = torch.arange(n, device="cuda")
+    tids = torch.zeros_like(rows)
+    values = torch.randn(n, 128, device="cuda")
+    started, release = Event(), Event()
+    run = storage._run_writeback
+
+    def delayed(finish):
+        started.set()
+        assert release.wait(20)
+        run(finish)
+
+    monkeypatch.setattr(storage, "_run_writeback", delayed)
+    consumer = torch.cuda.Stream()
+    try:
+        exchange_rows(
+            storage, cache, rows[:0], tids[:0], rows[:0], rows, tids, values,
+            background_writeback=True,
+        )
+        assert started.wait(5)
+        assert not storage._pending_writeback.done()
+        consumer.wait_stream(torch.cuda.current_stream())
+    finally:
+        release.set()
+    with torch.cuda.stream(consumer):
+        if next_access == "grow":
+            assert storage.grow_to(0, n + 3)
+        elif next_access == "export":
+            exported = storage.tensor(0)
+            assert not storage._background_writeback
+            torch.testing.assert_close(exported, values, rtol=0, atol=0)
+        # The just-evicted last row is immediately requested on another stream.
+        exchange_rows(
+            storage, cache, rows[-1:], tids[:1], rows[:1], rows[:0], tids[:0],
+            values[:0], background_writeback=True,
+        )
+        torch.testing.assert_close(cache.load(0, rows[:1]), values[-1:], rtol=0, atol=0)
+    torch.cuda.current_stream().wait_stream(consumer)
+
+
+def test_background_writeback_failure_surfaces_before_backing_read(monkeypatch):
+    monkeypatch.setenv("DYNAMICEMB_BACKGROUND_WRITEBACK", "1")
+    monkeypatch.setenv("DYNAMICEMB_HOST_WRITEBACK", "1")
+    if torch.get_num_threads() < 4:
+        pytest.skip("host writeback requires four scatter workers")
+    n = (8 << 20) // 512
+    storage = make("host", (n,), (128,), (128,))
+    cache = make("fixed", (2,), (128,), (128,))
+    rows = torch.arange(n, device="cuda")
+    tids = torch.zeros_like(rows)
+    values = torch.zeros(n, 128, device="cuda")
+    rows[-1] = n
+    exchange_rows(
+        storage, cache, rows[:0], tids[:0], rows[:0], rows, tids, values,
+        background_writeback=True,
+    )
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="outside its table"):
+            storage.load(0, tids[:1])
+
+
 def test_host_writeback_auto_selects_narrow_rows(monkeypatch):
     monkeypatch.delenv("DYNAMICEMB_HOST_WRITEBACK", raising=False)
     storage = make("host", (8,), (128,), (128,))

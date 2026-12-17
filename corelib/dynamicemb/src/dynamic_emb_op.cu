@@ -1127,6 +1127,7 @@ std::function<void()> exchange_flat_table_rows(
     // Preserve mapped tables as well as GPU source tensors until scatter finishes.
     return [destinations, host_tables, write_rows, write_tids, write_values,
             event = std::make_shared<at::cuda::CUDAEvent>(std::move(ready))] {
+      py::gil_scoped_release release;
       const c10::cuda::CUDAGuard guard(write_values.device());
       writeback_host_rows(destinations, write_rows, write_tids, write_values, *event);
     };
