@@ -2038,6 +2038,8 @@ def flush_cache(
     NINE path (``cache_owns_scores``): ``storage`` is the external store itself, and
     the cache owns the scores, so each entry goes down with its score.
     """
+    if isinstance(storage, DynamicEmbStorage):
+        storage._state.buffers._await_writeback()
     state = cache._state
     batch_size = state.threads_in_wave
 

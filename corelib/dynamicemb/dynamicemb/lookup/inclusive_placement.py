@@ -244,6 +244,8 @@ def prefetch_with_placement(
         with buffers.sequence_exchange(
             sequence_args, initialize=initialize, initialize_pdl=initialize_pdl
         ) as exchange:
+            if backing.buffers._background_writeback:
+                exchange = partial(exchange, background_writeback=True)
             _exchange_with_storage(
                 storage,
                 None,
