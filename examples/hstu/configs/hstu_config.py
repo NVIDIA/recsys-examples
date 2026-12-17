@@ -177,7 +177,13 @@ class HSTUConfig(TransformerConfig):
             if fwd_proj_precision is not None:
                 from ops.pt_ops.te_addmm import get_projection_recipe
 
-                get_projection_recipe(fwd_proj_precision, self.projection_scaling_mode)
+                recipe = get_projection_recipe(
+                    fwd_proj_precision, self.projection_scaling_mode
+                )
+                if recipe.rowwise and bwd_proj_precision is not None:
+                    raise ValueError(
+                        "HSTU rowwise FP8 projections support forward only"
+                    )
         if (
             self.up_projection_precision is not None
             or self.down_projection_precision is not None

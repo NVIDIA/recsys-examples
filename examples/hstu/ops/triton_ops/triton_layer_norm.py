@@ -34,6 +34,49 @@ from commons.ops.triton_ops.common import (
 
 
 @triton.jit
+def _maximum_with_nan(a, b):
+    return tl.maximum(a, b, propagate_nan=tl.PropagateNan.ALL)
+
+
+@triton.jit
+def _store_rowwise_fp8(values, fp8_output, fp8_scale, cols, mask):
+    values = values.to(tl.float32)
+    amax = tl.reduce(tl.where(mask, tl.abs(values), 0.0), 0, _maximum_with_nan)
+    # Match PyTorch's FP32 division by a scalar, which multiplies by the reciprocal.
+    scale = amax * (1.0 / 448.0)
+    scale = tl.where(scale == 0.0, 1.0, scale)
+    scaled_values = tl.clamp(
+        tl.div_rn(values, scale), -448.0, 448.0, propagate_nan=tl.PropagateNan.ALL
+    )
+    tl.store(fp8_output + cols, scaled_values.to(tl.float8e4nv), mask=mask)
+    tl.store(fp8_scale, scale)
+
+
+def _check_rowwise_fp8_outputs(
+    x: torch.Tensor,
+    output_rows: int,
+    fp8_output: Optional[torch.Tensor],
+    fp8_scale: Optional[torch.Tensor],
+) -> None:
+    if (
+        fp8_output is None
+        or fp8_output.shape != (output_rows, x.size(1))
+        or fp8_output.dtype != torch.float8_e4m3fn
+        or fp8_output.device != x.device
+        or not fp8_output.is_contiguous()
+    ):
+        raise ValueError("fp8_output must be contiguous E4M3 with shape [rows, D]")
+    if (
+        fp8_scale is None
+        or fp8_scale.shape != (output_rows, 1)
+        or fp8_scale.dtype != torch.float32
+        or fp8_scale.device != x.device
+        or not fp8_scale.is_contiguous()
+    ):
+        raise ValueError("fp8_scale must be contiguous FP32 with shape [rows, 1]")
+
+
+@triton.jit
 def _layer_norm_fwd(
     X,
     Y,
@@ -48,13 +91,22 @@ def _layer_norm_fwd(
     BLOCK_D: tl.constexpr,
     COMPUTE_MEAN_AND_RSTD: tl.constexpr,
     PAD_OUTPUT: tl.constexpr = False,
+    FP8_OUTPUT=None,
+    FP8_SCALE=None,
+    WRITE_FP8: tl.constexpr = False,
 ):
     row = tl.program_id(0)
     Y += row.to(tl.int64) * stride_y
+    if WRITE_FP8:
+        FP8_OUTPUT += row.to(tl.int64) * D
+        FP8_SCALE += row
     cols = tl.arange(0, BLOCK_D)
     if PAD_OUTPUT:
         if row >= N:
             tl.store(Y + cols, 0.0, mask=cols < D)
+            if WRITE_FP8:
+                tl.store(FP8_OUTPUT + cols, 0.0, mask=cols < D)
+                tl.store(FP8_SCALE, 1.0)
             return
     X += row.to(tl.int64) * stride_x
     x = tl.load(X + cols, mask=cols < D, other=0.0).to(tl.float32)
@@ -77,9 +129,10 @@ def _layer_norm_fwd(
 
     # Normalize and apply linear transformation
     mask = cols < D
-    y = x_mean * rstd
-    # Write output
-    tl.store(Y + cols, y.to(Y.dtype.element_ty), mask=mask)
+    y = (x_mean * rstd).to(Y.dtype.element_ty)
+    tl.store(Y + cols, y, mask=mask)
+    if WRITE_FP8:
+        _store_rowwise_fp8(y, FP8_OUTPUT, FP8_SCALE, cols, mask)
 
 
 @triton.jit
@@ -100,13 +153,22 @@ def _weighted_layer_norm_fwd(
     BLOCK_D: tl.constexpr,
     COMPUTE_MEAN_AND_RSTD: tl.constexpr,
     PAD_OUTPUT: tl.constexpr = False,
+    FP8_OUTPUT=None,
+    FP8_SCALE=None,
+    WRITE_FP8: tl.constexpr = False,
 ):
     row = tl.program_id(0)
     Y += row.to(tl.int64) * stride_y
+    if WRITE_FP8:
+        FP8_OUTPUT += row.to(tl.int64) * D
+        FP8_SCALE += row
     cols = tl.arange(0, BLOCK_D)
     if PAD_OUTPUT:
         if row >= N:
             tl.store(Y + cols, 0.0, mask=cols < D)
+            if WRITE_FP8:
+                tl.store(FP8_OUTPUT + cols, 0.0, mask=cols < D)
+                tl.store(FP8_SCALE, 1.0)
             return
     X += row.to(tl.int64) * stride_x
     x = tl.load(X + cols, mask=cols < D, other=0.0).to(tl.float32)
@@ -136,8 +198,10 @@ def _weighted_layer_norm_fwd(
     y = y * w + b
     if IS_SWISH:
         y = tl.sigmoid(y) * x
-    # Write output
-    tl.store(Y + cols, y.to(Y.dtype.element_ty), mask=mask)
+    y = y.to(Y.dtype.element_ty)
+    tl.store(Y + cols, y, mask=mask)
+    if WRITE_FP8:
+        _store_rowwise_fp8(y, FP8_OUTPUT, FP8_SCALE, cols, mask)
 
 
 # each CTA calculates one row of dx
@@ -339,7 +403,11 @@ def triton_weighted_layer_norm_fwd(
     mean: Optional[torch.Tensor] = None,
     rstd: Optional[torch.Tensor] = None,
     row_alignment: int = 1,
+    *,
+    fp8_output: Optional[torch.Tensor] = None,
+    fp8_scale: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
+    """Normalize rows and optionally write E4M3 values with one scale per row."""
     assert x.dim() == 2, f"x.dim() == {x.dim()}, expected 2"
     x = switch_to_contiguous_if_needed(x)
     N, D = x.shape
@@ -352,6 +420,8 @@ def triton_weighted_layer_norm_fwd(
         assert bias.numel() == D
 
     output_rows = triton.cdiv(N, row_alignment) * row_alignment
+    if fp8_output is not None or fp8_scale is not None:
+        _check_rowwise_fp8_outputs(x, output_rows, fp8_output, fp8_scale)
     y = torch.empty_like(x) if output_rows == N else x.new_empty((output_rows, D))
     compute_mean_and_rstd = mean is None or rstd is None
     if mean is None:
@@ -368,9 +438,12 @@ def triton_weighted_layer_norm_fwd(
     num_warps: int = min(max(BLOCK_D // 256, 1), 8)
     if N == 0:
         return y, mean, rstd, BLOCK_D, num_warps
+    kernel = _weighted_layer_norm_fwd if learnable else _layer_norm_fwd
+    if fp8_output is None:
+        kernel = torch.library.wrap_triton(kernel)
     if learnable:
         # pyre-ignore[28]
-        torch.library.wrap_triton(_weighted_layer_norm_fwd)[(output_rows,)](
+        kernel[(output_rows,)](
             x,
             y,
             weight,
@@ -387,11 +460,14 @@ def triton_weighted_layer_norm_fwd(
             BLOCK_D=BLOCK_D,
             COMPUTE_MEAN_AND_RSTD=compute_mean_and_rstd,
             PAD_OUTPUT=output_rows != N,
+            FP8_OUTPUT=fp8_output,
+            FP8_SCALE=fp8_scale,
+            WRITE_FP8=fp8_output is not None,
             num_warps=num_warps,
         )
     else:
         # pyre-ignore[28]
-        torch.library.wrap_triton(_layer_norm_fwd)[(output_rows,)](
+        kernel[(output_rows,)](
             x,
             y,
             mean,
@@ -405,6 +481,9 @@ def triton_weighted_layer_norm_fwd(
             BLOCK_D=BLOCK_D,
             COMPUTE_MEAN_AND_RSTD=compute_mean_and_rstd,
             PAD_OUTPUT=output_rows != N,
+            FP8_OUTPUT=fp8_output,
+            FP8_SCALE=fp8_scale,
+            WRITE_FP8=fp8_output is not None,
             num_warps=num_warps,
         )
     return y, mean, rstd, BLOCK_D, num_warps

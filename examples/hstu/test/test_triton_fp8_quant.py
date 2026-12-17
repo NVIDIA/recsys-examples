@@ -114,6 +114,36 @@ def test_bias_gelu_quant_matches_reference(m, k, ue8m0):
     assert_matches_reference(q, scale, expected, ue8m0)
 
 
+@pytest.mark.parametrize(
+    "k,n,strided", [(512, 2048, False), (512, 512, False), (80, 37, True)]
+)
+def test_weight_quant_matches_reference(k, n, strided):
+    from ops.pt_ops.te_addmm import _quantize_fp8_per_row
+    from ops.triton_ops.triton_fp8_weight import triton_quantize_fp8_weight
+
+    generator = torch.Generator(device="cuda").manual_seed(1234)
+    weight = torch.randn(
+        k,
+        n * 2 if strided else n,
+        device="cuda",
+        dtype=torch.bfloat16,
+        generator=generator,
+    )
+    if strided:
+        weight = weight[:, ::2]
+    weight[:, 0] = 0
+    expected_q, expected_scale = _quantize_fp8_per_row(weight.t())
+    q, scale = triton_quantize_fp8_weight(weight)
+    assert q.shape == (n, k) and q.is_contiguous() and q.dtype == torch.float8_e4m3fn
+    assert (
+        scale.shape == (n, 1) and scale.is_contiguous() and scale.dtype == torch.float32
+    )
+    torch.testing.assert_close(
+        q.view(torch.uint8), expected_q.view(torch.uint8), rtol=0, atol=0
+    )
+    torch.testing.assert_close(scale, expected_scale, rtol=0, atol=0)
+
+
 def test_empty_input():
     x = torch.empty(0, 256, device="cuda", dtype=torch.bfloat16)
     bias = torch.zeros(256, device="cuda", dtype=torch.bfloat16)
