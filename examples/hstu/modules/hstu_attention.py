@@ -199,7 +199,7 @@ class TritonHSTUAttention(HSTUAttention):
         scaling_seqlen: int = -1,
         target_group_size: int = 1,  # target == candidates
         num_candidates: Optional[torch.Tensor] = None,
-        num_contextuals: Optional[int | torch.Tensor] = None,
+        num_contextuals: Optional[Union[int, torch.Tensor]] = None,
     ) -> torch.Tensor:  # T, d
         """
         Forward pass of the TritonHSTUAttention module.
@@ -283,7 +283,7 @@ class FusedHSTUAttention(HSTUAttention):
         scaling_seqlen: int = -1,
         target_group_size: int = 1,  # target == candidates
         num_candidates: Optional[torch.Tensor] = None,
-        num_contextuals: Optional[int | torch.Tensor] = None,
+        num_contextuals: Optional[Union[int, torch.Tensor]] = None,
     ) -> torch.Tensor:
         """
         Forward pass of the FusedHSTUAttention module.
