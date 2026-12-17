@@ -85,10 +85,8 @@ mkdir -p ./tmp_data && python3 ./hstu_data_preprocessor.py --dataset_name <"ml-1
 ### Start training
 
 For fused HSTU training on Hopper with tensor parallel size 1, these Gin
-bindings give the UVQK and output projection GEMMs row-wise E4M3 scaling.
-Attention, normalization, SiLU, gating, residuals, and backward use the BF16
-path. The HSTU implementation uses standalone casts and a separate BF16
-residual add. [ULTRA-HSTU §4.2.2](https://arxiv.org/html/2602.16986v2#S4.SS2.SSS2.Px1)
+bindings run both projections in row-wise E4M3 FP8, with BF16 attention and
+backward.
 
 ```gin
 NetworkArgs.dtype_str = "bfloat16"
@@ -98,20 +96,23 @@ MixedPrecisionArgs.down_projection_precision = "fp8"
 MixedPrecisionArgs.linear_fp8_scaling = "rowwise"
 ```
 
-Each projection defaults to `None`, which uses the network dtype. Set
-`linear_fp8_scaling` to `"per-tensor"` (the default) for Transformer
-Engine current scaling. Set `linear_fp8_backward = True` to use FP8 backward
-GEMMs for the selected per-tensor projections. This requires synchronous
-weight gradients and uses E5M2 output gradients. The per-tensor path uses
-Transformer Engine's `Float8CurrentScalingQuantizer` (tested with 2.17).
-Projection scaling and token padding are local to the GEMMs, and the HSTU
-checkpoint format is shared across precision settings.
+Set either projection's precision to `"fp8"` independently. The default
+`None` uses the model dtype. `MixedPrecisionArgs.linear_fp8_scaling` selects
+the recipe for enabled FP8 projections.
 
-Set `MixedPrecisionArgs.attention_quant_mode` independently to a native
-Hopper FBGEMM mode. The default `-1` uses unquantized attention. For example,
-`5` applies per-tensor FP8 scaling in both forward and backward. FP8
-attention requires CUTLASS and equal Q/K/V head dimensions of 64, 128, or 256.
-Mode `1` requires packed sequence lengths that are multiples of 16.
+- `"per-tensor"` (default) uses Transformer Engine current scaling.
+  Set `MixedPrecisionArgs.linear_fp8_backward = True` to enable FP8 backward
+  with synchronous weight gradients.
+- `"rowwise"` uses one scale per activation row and weight output channel,
+  with BF16 backward.
+
+Both recipes use the same checkpoint format.
+
+`MixedPrecisionArgs.attention_quant_mode` selects the native Hopper FBGEMM
+mode independently. The default `-1` uses the model dtype. Mode `5` uses
+per-tensor FP8 scaling in forward and backward. FP8 attention requires
+CUTLASS and matching Q/K/V head dimensions of 64, 128, or 256. Mode `1`
+requires packed sequence lengths that are multiples of 16.
 [FBGEMM Hopper quantization modes](https://github.com/jiayus-nvidia/FBGEMM/blob/d6249db5f885da62ef43d9d0b31e14e72972f264/fbgemm_gpu/experimental/hstu/hstu/cuda_hstu_attention.py#L460-L485)
 
 The entrypoint for training are `pretrain_gr_retrieval.py` or `pretrain_gr_ranking.py`. We use gin-config to specify the model structure, training arguments, hyper-params etc.
