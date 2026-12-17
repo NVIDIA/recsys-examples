@@ -28,12 +28,21 @@ You can also set your own base image with `--build-arg BASE_IMAGE=<image>`.
 Before running examples, build and install libs following the instructions below:
 - [DynamicEmb documentation](../../../corelib/dynamicemb/README.md)
 
-**HSTU attention kernels** are provided by the `fbgemm_gpu_hstu` package (import name: `hstu`),
-included as a git submodule at `third_party/FBGEMM`. Install it from source:
+For GB300 (SM103), install the [matching FBGEMM and HSTU wheels](../../../docker/fbgemm_wheels.md)
+for your CPU architecture. The repository image already includes both. The
+generic SM100 kernels in these builds also run on SM103. With the BF16
+CUTLASS backend, set `NetworkArgs.disable_contextual_mask = False` to train
+with contextual masking. The KuaiRand-1K ranking example explicitly disables
+it to match its inference configuration.
+
+To build only `fbgemm_gpu_hstu` (import name `hstu`) in an existing compatible
+environment, run the shared build script from the repository root. It applies
+the native Blackwell attention changes to a temporary copy of the submodule.
 
 ```bash
-git submodule update --init --recursive
-cd third_party/FBGEMM/fbgemm_gpu/experimental/hstu && pip install .
+git submodule update --init --recursive third_party/FBGEMM
+bash docker/build_hstu_wheel.sh wheelhouse
+python3 -m pip install --no-deps --force-reinstall wheelhouse/fbgemm_gpu_hstu-*.whl
 ```
 
 On top of those core libraries, Megatron-Core and other Python dependencies are required. The Docker image installs Megatron-Core from `core_v0.13.1`. For a source environment, install the Python dependencies and then install the matching Megatron-Core source:
@@ -48,7 +57,7 @@ We provide custom CUDA operators used by the HSTU examples under `examples/commo
 
 ```bash
 cd /workspace/recsys-examples/examples/commons
-TORCH_CUDA_ARCH_LIST="7.5 8.0 8.6 9.0" python3 setup.py install
+TORCH_CUDA_ARCH_LIST="7.5 8.0 8.6 9.0 10.0" python3 setup.py install
 ```
 ### Dataset Introduction
 

@@ -14,39 +14,47 @@ ARG UPSTREAM_PYTORCH_CONTAINER_VERSION=
 ARG DEFAULT_UPSTREAM_PYTORCH_CONTAINER_VERSION=26.07
 ARG TRITON_BUILD_JOBS=8
 
+# Build wheels in isolated stages. CI exports the same artifacts that the image
+# installs with --target fbgemm_wheel or --target hstu_wheel and a local output.
+# Keep this tag marker for the distributed-recommender CI image-tag parser:
+# git clone --recursive -b v1.8.0 https://github.com/pytorch/FBGEMM.git
+FROM ${BASE_IMAGE} AS fbgemm_builder
+ARG FBGEMM_BUILD_JOBS=12
+WORKDIR /workspace/deps
+COPY docker/build_fbgemm_gpu.sh ./
+RUN bash build_fbgemm_gpu.sh /wheelhouse
+COPY docker/check_fbgemm_wheel.py ./
+RUN python3 check_fbgemm_wheel.py /wheelhouse/fbgemm_gpu-*.whl
+
+FROM scratch AS fbgemm_wheel
+COPY --from=fbgemm_builder /wheelhouse/ /
+
+FROM ${BASE_IMAGE} AS hstu_builder
+ARG HSTU_BUILD_JOBS=4
+WORKDIR /workspace/deps
+COPY docker/build_hstu_wheel.sh docker/hstu-blackwell.patch docker/check_fbgemm_wheel.py docker/
+COPY third_party/FBGEMM/fbgemm_gpu/experimental/hstu third_party/FBGEMM/fbgemm_gpu/experimental/hstu
+COPY third_party/FBGEMM/external/cutlass/include third_party/FBGEMM/external/cutlass/include
+# Supply CUDA's CCCL headers and driver stub on builders without a GPU.
+RUN CPLUS_INCLUDE_PATH="/usr/local/cuda/include/cccl${CPLUS_INCLUDE_PATH:+:${CPLUS_INCLUDE_PATH}}" \
+    LIBRARY_PATH="/usr/local/cuda/lib64/stubs${LIBRARY_PATH:+:${LIBRARY_PATH}}" \
+    bash docker/build_hstu_wheel.sh /wheelhouse
+
+FROM scratch AS hstu_wheel
+COPY --from=hstu_builder /wheelhouse/ /
+
 # ============================================================================
 # Stage 1: base_fbgemm — FBGEMM GPU + TorchRec (version-coupled with FBGEMM).
 # Override BASE_FBGEMM_IMAGE to consume a pre-built image and skip the build.
 # ============================================================================
 FROM ${BASE_IMAGE} AS base_fbgemm
-
-ARG TARGETPLATFORM
-
 WORKDIR /workspace/deps
 
-# Keep this tag marker for the distributed-recommender CI image-tag parser:
-# git clone --recursive -b v1.8.0 https://github.com/pytorch/FBGEMM.git
-COPY docker/install_fbgemm_gpu_arm64.sh /usr/local/bin/install_fbgemm_gpu_arm64.sh
-
-# Layer 0a: FBGEMM GPU. The official CUDA 13.0 wheel is version-matched to
-# PyTorch 2.13 and includes the SM80, SM90a, and SM100a targets needed here.
-# Using the wheel also avoids CUDA 13.3 source-compiler issues in this image.
-# The CUDA wheel is not published for aarch64, so retain the source build there.
-RUN set -eux; \
-    case "${TARGETPLATFORM}" in \
-      linux/amd64) \
-        pip install --no-cache-dir --no-deps \
-          'https://download.pytorch.org/whl/cu130/fbgemm_gpu-1.8.0%2Bcu130-cp312-cp312-manylinux_2_28_x86_64.whl#sha256=b5a98aad7c662c84e04a005d0656a7da99da15bd70c7aa1cb04bfc1e868a0b48'; \
-        ;; \
-      linux/arm64) \
-        bash /usr/local/bin/install_fbgemm_gpu_arm64.sh; \
-        ;; \
-      *) \
-        echo "Unsupported TARGETPLATFORM=${TARGETPLATFORM}" >&2; \
-        exit 1; \
-        ;; \
-    esac; \
-    python3 -c 'import importlib.metadata as m; assert m.version("fbgemm-gpu").startswith("1.8.0")'
+# The stock x86_64 cu130 wheel targets sm_100a. Use the generic sm_100 build
+# on both platforms so that GB300 can also run TorchRec's CUDA operators.
+RUN --mount=type=bind,from=fbgemm_wheel,target=/wheels \
+    python3 -m pip install --no-cache-dir --no-deps /wheels/fbgemm_gpu-*.whl && \
+    python3 -c 'import importlib.metadata as m; assert m.version("fbgemm-gpu") == "1.8.0"'
 
 # Layer 0b: TorchRec (tightly coupled with FBGEMM C++ ops version).
 RUN pip install --no-deps tensordict orjson && \
@@ -106,6 +114,9 @@ RUN wget -O /tmp/boost.tar.gz \
     rm -rf /tmp/boost.tar.gz /tmp/boost_1_80_0 && \
     grep BOOST_LIB_VERSION /usr/include/boost/version.hpp
 
+# r26.07 calls model init before AOTI load. Add the optional callback for
+# binding external marker tensors to the loader that will run the package.
+COPY docker/triton-pytorch-loader-hook.patch /workspace/deps/
 # Build Triton directly against the PyTorch installation in this image.
 # Torch-TensorRT, TorchVision custom operators, and NVSHMEM are deliberately
 # disabled so their additional libraries and headers do not have to be staged.
@@ -124,6 +135,9 @@ RUN set -eux; \
     echo "Effective upstream PyTorch container version: ${effective_upstream}"; \
     git clone --depth 1 --branch "r${TRITON_SERVER_VERSION}" \
       https://github.com/triton-inference-server/server.git /workspace/deps/triton-server-src; \
+    git clone --recursive --depth 1 --branch "r${TRITON_SERVER_VERSION}" \
+      https://github.com/triton-inference-server/pytorch_backend.git /workspace/triton-build/pytorch; \
+    git -C /workspace/triton-build/pytorch apply /workspace/deps/triton-pytorch-loader-hook.patch; \
     mkdir -p /opt/triton-pytorch-libs; \
     cp -a "${pytorch_site}/lib/." /opt/triton-pytorch-libs/; \
     cp -aL /usr/local/lib/libjpeg.so.62 /opt/triton-pytorch-libs/; \
@@ -132,7 +146,7 @@ RUN set -eux; \
       && test -e /opt/triton-pytorch-libs/libjpeg.so.62; \
     cd /workspace/deps/triton-server-src; \
     python3 build.py -v \
-      --no-container-build --build-dir=/workspace/triton-build --install-dir=/opt/tritonserver \
+      --no-container-build --no-force-clone --build-dir=/workspace/triton-build --install-dir=/opt/tritonserver \
       --container-version="${TRITON_SERVER_VERSION}" \
       --upstream-container-version="${effective_upstream}" \
       --build-parallel="${TRITON_BUILD_JOBS}" \
@@ -189,7 +203,6 @@ RUN set -eux; \
 # ============================================================================
 FROM ${BASE_TRITON_IMAGE} AS devel
 ARG TARGETPLATFORM
-ARG HSTU_BUILD_JOBS=4
 
 WORKDIR /workspace/deps
 
@@ -287,25 +300,9 @@ RUN set -eux; \
 # of the HSTU path so sibling examples resolve their own local modules.
 ENV PYTHONPATH=/opt/nve/default/python:.:/workspace/recsys-examples/examples:/workspace/recsys-examples/examples/hstu
 
-# Install fbgemm_gpu_hstu (package: fbgemm_gpu_hstu, import: hstu) from submodule.
-# Each HSTU CUDA compile job can peak at 8-9 GiB of host memory, so use a
-# conservative default that also fits the 128 GiB A100 CI builders.
-COPY third_party/FBGEMM /workspace/deps/fbgemm_hstu
-RUN cd /workspace/deps/fbgemm_hstu/fbgemm_gpu/experimental/hstu && \
-    export HSTU_ARCH_LIST="8.0 9.0 10.0" && \
-    if [ "${TARGETPLATFORM}" = "linux/amd64" ]; then \
-      export HSTU_DISABLE_120=TRUE; \
-      export HSTU_ARCH_LIST="8.0 9.0 10.0 12.0"; \
-    fi && \
-    HSTU_DISABLE_86OR89=FALSE \
-    HSTU_DISABLE_ARBITRARY=TRUE \
-    HSTU_DISABLE_LOCAL=TRUE \
-    HSTU_DISABLE_RAB=TRUE \
-    HSTU_DISABLE_DRAB=TRUE \
-    HSTU_DISABLE_FP16=TRUE \
-    MAX_JOBS="${HSTU_BUILD_JOBS}" \
-    pip install --no-build-isolation . && \
-    rm -rf /workspace/deps/fbgemm_hstu
+# Install the patched FBGEMM HSTU package (import name: hstu).
+RUN --mount=type=bind,from=hstu_wheel,target=/wheels \
+    python3 -m pip install --no-cache-dir --no-deps /wheels/fbgemm_gpu_hstu-*.whl
 
 # Install DeepGEMM (FP8 projections of the Transformer inference backbone) from
 # submodule. Only the host extension is compiled here; it needs the libdw-dev
@@ -400,7 +397,7 @@ RUN export CMAKE_PREFIX_PATH="$(python3 -c 'import torch; print(torch.utils.cmak
 
 # ============================================================================
 # AOTI additions: version-independent C++ replay, two NVE loader
-# plugins, the 26.05 Triton init hook, and existing runtime-library staging.
+# plugins, the matching Triton init hook, and existing runtime-library staging.
 # ============================================================================
 RUN cd /workspace/recsys-examples/corelib/recsys_kvcache_manager && \
     mkdir -p build && cd build && \
@@ -417,19 +414,9 @@ RUN export CMAKE_PREFIX_PATH="$(python3 -c 'import os, torch; print(os.path.join
     cmake --build "./examples/hstu/inference_aoti/cpp_inference/build" -j 8 && \
     cmake --install "./examples/hstu/inference_aoti/cpp_inference/build"
 
-RUN set -eux; \
-    torch_root="$(python3 -c 'import pathlib, torch; print(pathlib.Path(torch.__file__).parent)')"; \
-    export CPLUS_INCLUDE_PATH="/workspace/deps/NVTX/c/include:${torch_root}/include:${torch_root}/include/torch/csrc/api/include${CPLUS_INCLUDE_PATH:+:${CPLUS_INCLUDE_PATH}}"; \
-    cmake -S ./examples/hstu/inference_aoti/nve_init_hook \
-      -B ./examples/hstu/inference_aoti/nve_init_hook/build \
-      -DNVE_ROOT=/workspace/deps/nve-26.05 \
-      -DNVE_LIB_DIR=/opt/nve/26.05/python/pynve; \
-    cmake --build ./examples/hstu/inference_aoti/nve_init_hook/build -j 8; \
-    test -f ./examples/hstu/inference_aoti/nve_init_hook/build/libnve_init_hook.so; \
-    if ldd ./examples/hstu/inference_aoti/nve_init_hook/build/libnve_init_hook.so | grep -q 'not found'; then \
-      ldd ./examples/hstu/inference_aoti/nve_init_hook/build/libnve_init_hook.so | grep 'not found'; \
-      exit 1; \
-    fi
+RUN cmake -S ./examples/hstu/inference_aoti/nve_init_hook \
+      -B ./examples/hstu/inference_aoti/nve_init_hook/build && \
+    cmake --build ./examples/hstu/inference_aoti/nve_init_hook/build -j 2
 
 RUN cd ./examples/hstu && \
     mkdir -p \
@@ -437,7 +424,6 @@ RUN cd ./examples/hstu && \
       triton_libs/recsys_kvcache_manager \
       triton_libs/hstu_attn \
       triton_libs/fbgemm_gpu \
-      triton_libs/pynve \
       triton_libs/lib \
       triton_libs/system && \
     cp -P /workspace/recsys-examples/corelib/dynamicemb/torch_binding_build/inference_emb_ops.so triton_libs/emb/ && \
@@ -446,7 +432,6 @@ RUN cd ./examples/hstu && \
     cp -P /workspace/recsys-examples/examples/hstu/inference_aoti/cpp_inference/build/libpaged_kvcache_ops_runtime.so triton_libs/ && \
     cp -a /usr/local/lib/python3.12/dist-packages/hstu/. triton_libs/hstu_attn/ && \
     cp -a /usr/local/lib/python3.12/dist-packages/fbgemm_gpu/. triton_libs/fbgemm_gpu/ && \
-    cp -a /opt/nve/26.05/python/pynve/. triton_libs/pynve/ && \
     find /usr/local/lib -maxdepth 1 \( -type f -o -type l \) \( -name '*.so' -o -name '*.so.*' \) -exec cp -P {} triton_libs/lib/ \; && \
     cp -P /usr/lib/$(uname -m)-linux-gnu/libpng16.so.16* triton_libs/system/
 

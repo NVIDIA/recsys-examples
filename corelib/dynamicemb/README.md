@@ -42,19 +42,22 @@ The lookup kernel algorithms implemented in DynamicEmb primarily leverage portio
 
 DynamicEmb builds on PyTorch, FBGEMM_GPU, and TorchRec. The project Docker image installs the validated dependency set from `docker/Dockerfile`:
 
-- FBGEMM_GPU `v1.8.0` (the CUDA 13.0 wheel on x86_64)
+- FBGEMM_GPU `v1.8.0` ([project wheel for x86_64 and aarch64](../../docker/fbgemm_wheels.md))
 - TorchRec `v1.8.0-rc1`
 
 For source installs outside the Docker image, make sure a CUDA-enabled PyTorch environment is already installed (refer to [PyTorch documentation](https://pytorch.org/get-started/locally/)), then install compatible FBGEMM_GPU and TorchRec packages.
 
 1. **FBGEMM_GPU**
 
-Please follow the instructions below to build FBGEMM_GPU from source. It may take several minutes.
+For GB300, use the [project wheel or image](../../docker/fbgemm_wheels.md).
+The upstream x86_64 cu130 wheel uses architecture-specific `sm_100a` kernels that
+cannot run on `sm_103`. The following commands build FBGEMM_GPU from source in
+another environment.
 
 ```bash
 # install setup tools
-pip install --no-cache setuptools-git-versioning scikit-build
-git clone --recursive -b v1.8.0 https://github.com/pytorch/FBGEMM.git fbgemm
+pip install --no-cache setuptools-git-versioning==3.2.2 scikit-build==0.19.1
+git clone --recursive --no-tags --depth 1 -b v1.8.0 https://github.com/pytorch/FBGEMM.git fbgemm
 cd fbgemm/fbgemm_gpu
 # please specify the proper TORCH_CUDA_ARCH_LIST for your ENV
 python setup.py install --build-target=default --build-variant=cuda -DTORCH_CUDA_ARCH_LIST="7.5 8.0 9.0"

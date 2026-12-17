@@ -58,20 +58,6 @@ def _import_sm100_hstu_ops():
     return hstu_ops_gpu
 
 
-def _blackwell_num_contexts_or_none(
-    num_contexts: Optional[Union[int, torch.Tensor]],
-) -> None:
-    if num_contexts is None:
-        return None
-    if isinstance(num_contexts, int):
-        if num_contexts == 0:
-            return None
-        raise ValueError("Blackwell fused_hstu_op does not support contextual tokens")
-    if torch.count_nonzero(num_contexts).item() == 0:
-        return None
-    raise ValueError("Blackwell fused_hstu_op does not support contextual tokens")
-
-
 class FusedHSTULayerFunction(torch.autograd.Function):
     """
     This function has better precision performance than the native HSTULayer.
@@ -304,18 +290,42 @@ class FusedHSTULayerFunction(torch.autograd.Function):
             target_group_size,
             alpha,
         ):
-            sm_major_version = torch.cuda.get_device_properties(0).major
+            sm_major_version = torch.cuda.get_device_properties(q.device).major
             assert q.dim() == 3, "q shape should be (L, num_heads, head_dim)"
             assert k.dim() == 3, "k shape should be (L, num_heads, head_dim)"
             assert v.dim() == 3, "v shape should be (L, num_heads, hidden_dim)"
             seq_offsets_q = seq_offsets_q.to(torch.int32)
-            num_contexts = (
-                num_contexts.to(torch.int32) if num_contexts is not None else None
-            )
+            if isinstance(num_contexts, int):
+                num_contexts = (
+                    torch.full(
+                        (seq_offsets_q.size(0) - 1,),
+                        num_contexts,
+                        dtype=torch.int32,
+                        device=q.device,
+                    )
+                    if num_contexts
+                    else None
+                )
+            elif num_contexts is not None:
+                num_contexts = num_contexts.to(
+                    dtype=torch.int32, device=q.device
+                ).contiguous()
             num_targets = (
                 num_targets.to(torch.int32) if num_targets is not None else None
             )
-            if sm_major_version in (8, 12):
+            # The SM100 CuTe kernels require real tensors and do not implement
+            # context masks. Use the native CUTLASS op built for SM10x instead.
+            # Route on tensor presence so no mask values need a host sync.
+            ctx.use_portable_attention = sm_major_version in (8, 12) or (
+                sm_major_version == 10
+                and (
+                    torch.compiler.is_compiling()
+                    or num_contexts is not None
+                    or q.shape[-1] not in (64, 128)
+                    or scaling_seqlen not in (-1, max_seqlen_q)
+                )
+            )
+            if ctx.use_portable_attention:
                 jagged_attn_output, _ = torch.ops.fbgemm.hstu_varlen_fwd_80(
                     q,
                     k,
@@ -369,12 +379,6 @@ class FusedHSTULayerFunction(torch.autograd.Function):
                     torch.bfloat16,
                     torch.float16,
                 ), f"Blackwell fwd expects bfloat16 or float16, got {q.dtype}"
-                if q.shape[-1] not in (64, 128):
-                    raise ValueError(
-                        "Blackwell fwd only supports head_dim in (64, 128), "
-                        f"got {q.shape[-1]}"
-                    )
-                num_contexts = _blackwell_num_contexts_or_none(num_contexts)
                 jagged_attn_output = hstu.hstu_attn_varlen_func(
                     q,
                     k,
@@ -677,9 +681,9 @@ class FusedHSTULayerFunction(torch.autograd.Function):
             dk: Optional[torch.Tensor] = None,
             dv: Optional[torch.Tensor] = None,
         ):
-            sm_major_version = torch.cuda.get_device_properties(0).major
+            sm_major_version = torch.cuda.get_device_properties(q.device).major
             assert dout.dim() == 3
-            if sm_major_version in (8, 12):
+            if ctx.use_portable_attention:
                 dq, dk, dv, _ = torch.ops.fbgemm.hstu_varlen_bwd_80(
                     dout,
                     q,
@@ -759,69 +763,30 @@ class FusedHSTULayerFunction(torch.autograd.Function):
                     torch.bfloat16,
                     torch.float16,
                 ), f"Blackwell bwd expects bfloat16 or float16, got {dout.dtype}"
-                num_contexts = _blackwell_num_contexts_or_none(num_contexts)
-                if q.shape[-1] in (64, 128):
-                    sm100_ops = _import_sm100_hstu_ops()
-                    dq, dk, dv, _ = sm100_ops.hstu_varlen_bwd_100(
-                        dout,
-                        q,
-                        k,
-                        v,
-                        seq_offsets_q,
-                        seq_offsets_q,
-                        max_seqlen_q,
-                        max_seqlen_q,
-                        dq,
-                        dk,
-                        dv,
-                        num_contexts,
-                        num_targets,
-                        target_group_size,
-                        window_size_left,
-                        window_size_right,
-                        alpha,
-                        None,
-                        False,
-                        None,
-                        False,  # rab, has_drab, func, deterministic
-                    )
-                else:
-                    from ops.pt_ops.pt_hstu_attention import pytorch_hstu_mha
-
-                    with torch.enable_grad():
-                        q_ref = q.detach().requires_grad_(True)
-                        k_ref = k.detach().requires_grad_(True)
-                        v_ref = v.detach().requires_grad_(True)
-                        ref_out = pytorch_hstu_mha(
-                            max_seq_len=max_seqlen_q,
-                            alpha=alpha,
-                            q=q_ref,
-                            k=k_ref,
-                            v=v_ref,
-                            seq_offsets=seq_offsets_q,
-                            causal=ctx.causal,
-                            dropout_pr=0.0,
-                            training=True,
-                            num_targets=num_targets,
-                            num_contextuals=num_contexts,
-                            target_group_size=target_group_size,
-                            scaling_seqlen=scaling_seqlen,
-                        )
-                        grad_q, grad_k, grad_v = torch.autograd.grad(
-                            ref_out, (q_ref, k_ref, v_ref), dout
-                        )
-                    if dq is None:
-                        dq = grad_q
-                    else:
-                        dq.copy_(grad_q)
-                    if dk is None:
-                        dk = grad_k
-                    else:
-                        dk.copy_(grad_k)
-                    if dv is None:
-                        dv = grad_v
-                    else:
-                        dv.copy_(grad_v)
+                sm100_ops = _import_sm100_hstu_ops()
+                dq, dk, dv, _ = sm100_ops.hstu_varlen_bwd_100(
+                    dout,
+                    q,
+                    k,
+                    v,
+                    seq_offsets_q,
+                    seq_offsets_q,
+                    max_seqlen_q,
+                    max_seqlen_q,
+                    dq,
+                    dk,
+                    dv,
+                    num_contexts,
+                    num_targets,
+                    target_group_size,
+                    window_size_left,
+                    window_size_right,
+                    alpha,
+                    None,
+                    False,
+                    None,
+                    False,  # rab, has_drab, func, deterministic
+                )
             else:
                 raise ValueError(f"Unsupported SM major version: {sm_major_version}")
 

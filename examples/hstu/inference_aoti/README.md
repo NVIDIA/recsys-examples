@@ -122,28 +122,30 @@ contract family.
    the HSTU example [README](../README.md) for broader context.
 
 2. Triton Server testing uses `docker/Dockerfile.tritonserver`, based on NVIDIA
-   Triton Server 26.07 (`nvcr.io/nvidia/tritonserver:26.07-py3`) and its
-   PyTorch backend. It copies the PyTorch installation, FlexKV, NVE 26.05, HSTU,
-   FBGEMM, custom-operator libraries, and Triton client dependencies from the
-   AOTI development image.
+   Triton Server 26.07 (`nvcr.io/nvidia/tritonserver:26.07-py3`). It copies the
+   patched PyTorch backend, both NVE installations and their loader plugins,
+   PyTorch, FlexKV, HSTU, FBGEMM and custom operators from the development image.
 
 3. KV-cache AOTI support depends on the FlexKV source under
    `third_party/FlexKV`, which `docker/Dockerfile` copies into the image.
 
 ### NVE support
 
-Python export/reload and native C++ replay support NVE 26.05 and the
-submodule-backed default (26.06 or later). A compatible newer submodule uses the
+Python export/reload, native C++ replay and Triton support NVE 26.05 and the
+submodule-backed default (currently 26.10). A compatible newer submodule uses the
 same modern path; rebuild NVE, the native adapters, and replay plugins with
 matching headers/libraries. DynamicEmb pooled collections require 26.07+ (or
 legacy 26.05), and Host collections require 26.09+; see the
 [collection compatibility table](../../../corelib/dynamicemb/docs/nve_tier_updates.md).
-The Triton model-init hook and its runtime image support only 26.05.
+The [Triton hook](./nve_init_hook/README.md) uses the same loader plugins as
+native replay. Rebuild the `base_triton` and `devel` stages if you have cached
+images from before the [backend patch](../../../docker/triton-pytorch-loader-hook.patch).
+Select one NVE family per server process and match the family used for export.
 
 The default needs no `NVE_VERSION`. This variable selects the `26.05` or
 `default` installation family; it does not install or select an arbitrary
 release. Use two components (for example, `26.10`) when setting it for C++
-replay; that parser rejects patch-level strings such as `26.10.0`.
+replay or Triton; that parser rejects patch-level strings such as `26.10.0`.
 To select 26.05 before starting Python:
 
 ```bash
@@ -186,7 +188,10 @@ and replay requests through Triton Server.
 The first build creates the reusable FBGEMM base image. The second reuses that
 image and builds the remaining dependencies, in-tree custom operators, C++
 replay executable, NVE initialization hook, PyTorch backend, and staged Triton
-runtime libraries.
+runtime libraries. Run these commands on the target CPU architecture. Docker
+uses Linux arm64 on GB300 and Linux amd64 on x86_64 hosts. Rebuild the base
+images when upgrading from v26.11 so that both the new attention kernels and
+Triton backend are present.
 
 ```bash
 git submodule sync --recursive
@@ -194,14 +199,12 @@ git submodule update --init --recursive
 
 # Build the reusable FBGEMM base image.
 DOCKER_BUILDKIT=1 docker build --progress=plain \
-  --platform linux/amd64 \
   --target base_fbgemm \
   -t "recsys-fbgemm-base" \
   -f "docker/Dockerfile" .
 
 # Build the recsys-examples development image from that base.
 DOCKER_BUILDKIT=1 docker build --progress=plain \
-  --platform linux/amd64 \
   --build-arg BASE_FBGEMM_IMAGE=recsys-fbgemm-base \
   -t "recsys-examples-dev" \
   -f "docker/Dockerfile" .
@@ -213,7 +216,9 @@ This step preprocesses the `kuairand-1k` dataset, runs single-GPU training with
 `./training/configs/kuairand_1k_ranking.gin`, and saves the final checkpoint in
 the `model_ckpt` volume for step 3.
 
-Training is supported on Ampere, Hopper, and Blackwell SM100 GPUs.
+Training is supported on Ampere, Hopper and Blackwell SM100 and SM103 GPUs.
+The example keeps the same mask settings as inference. For BF16 training with
+contextual masks, see the [training guide](../training/README.md#start-from-source-file).
 
 ```bash
 docker volume create recsys-data
@@ -259,8 +264,17 @@ docker run \
 
 ### 3. Export and validate the KV-cache AOTI model
 
-AOTI export and inference are supported on Ampere, Ada, and Blackwell SM120
-GPUs.
+The paged KV-cache export supports Ampere, Ada and Blackwell SM100, SM103
+and SM120 GPUs. During export, SM10x uses the native CUTLASS operator
+`fbgemm::hstu_varlen_fwd_80`. Its name refers to the kernel implementation.
+The wheel also compiles it for SM10x. PyTorch can trace its output shapes
+without accessing tensor data, and C++ replay loads the same operator.
+Use 32 or 64 tokens per page for this operator. The [example configuration](./kvcache_cpp_runtime.yaml)
+sets `tokens_per_page: 32`.
+
+Run steps 3 and 5 in the same shell. Leave `NVE_VERSION` unset for the
+repository default or run `export NVE_VERSION=26.05` before step 3 for the
+legacy workflow. Use a fresh export volume for each run.
 
 ```bash
 docker volume create exported_hstu_model
@@ -269,15 +283,17 @@ docker run \
   --volume recsys-data:/workspace/recsys-examples/examples/hstu/tmp_data \
   --volume model_ckpt:/workspace/recsys-examples/examples/hstu/ckpt \
   --volume exported_hstu_model:/exported_hstu_model \
+  --env NVE_VERSION \
   --hostname $(hostname) --name recsys-dev-inference \
   --tmpfs /tmp:exec \
   recsys-examples-dev \
   bash -lecx "
     export FLEXKV_LOG_LEVEL=WARNING
     export NVE_INSTALL_ROOT=/opt/nve
-    export NVE_VERSION=26.05
+    nve_family=default
+    if [ \"\${NVE_VERSION:-}\" = 26.05 ]; then nve_family=26.05; fi
     export DYNAMICEMB_OPS_LIB_DIR=/workspace/recsys-examples/corelib/dynamicemb/torch_binding_build/
-    export PYTHONPATH=\${NVE_INSTALL_ROOT}/\${NVE_VERSION}/python:/workspace/recsys-examples/examples:/workspace/recsys-examples/examples/hstu
+    export PYTHONPATH=\${NVE_INSTALL_ROOT}/\${nve_family}/python:/workspace/recsys-examples/examples:/workspace/recsys-examples/examples/hstu
 
     cd /workspace/recsys-examples/examples/hstu
     export KVCACHE_MANAGER_CONFIG_FILE=./inference_aoti/kvcache_cpp_runtime.yaml
@@ -291,7 +307,6 @@ docker run \
     kvserver_pid=\$!
     sleep 10
     kill -0 \${kvserver_pid}
-    NVE_VERSION=26.05 \
     ./inference_aoti/cpp_inference/build/inference_hstu_gr_ranking_kvcache_exported_model \
       ./inference_aoti/hstu_gr_ranking_kvcache_model \
       ./inference_aoti/export_test_dump
@@ -304,7 +319,8 @@ docker run \
 
 ### 4. Package the Triton Server runtime image
 
-This runtime image intentionally packages NVE 26.05 only.
+The same runtime image serves either NVE family. The hook loads the selected
+libraries at model initialization. Keep both NVE versions out of `LD_PRELOAD`.
 
 ```bash
 DOCKER_BUILDKIT=1 docker build --progress=plain \
@@ -319,6 +335,7 @@ DOCKER_BUILDKIT=1 docker build --progress=plain \
 docker run \
   --rm --ipc=host --ulimit memlock=-1 --ulimit stack=67108864 --gpus 1 \
   --volume exported_hstu_model:/exported_hstu_model \
+  --env NVE_VERSION \
   --hostname $(hostname) --name recsys-dev-tritonserver \
   --tmpfs /tmp:exec \
   recsys-examples-tritonserver \
