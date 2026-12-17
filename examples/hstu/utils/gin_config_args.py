@@ -248,6 +248,10 @@ class DatasetArgs:
         dataset_path (Optional[str]): Path to dataset. Default: None.
         max_num_candidates (int): Maximum number of candidates. Default: 0.
         shuffle (bool): Whether to shuffle data. Default: False.
+        train_num_workers (int): CPU workers for the training DataLoader, 0 or 1.
+            Default: 0.
+        prefetch_factor (Optional[int]): Batches to prefetch with one worker.
+            None uses the PyTorch default.
 
     Note:
         dataset_path could be None if your dataset is preprocessed and moved under
@@ -260,6 +264,21 @@ class DatasetArgs:
     dataset_path: Optional[str] = None
     max_num_candidates: int = 0
     shuffle: bool = False
+    train_num_workers: Literal[0, 1] = 0
+    prefetch_factor: Optional[int] = None
+
+    def __post_init__(self):
+        workers = self.train_num_workers
+        if type(workers) is not int or workers not in (0, 1):
+            raise ValueError("train_num_workers must be 0 or 1")
+        if self.prefetch_factor is not None and (
+            workers == 0
+            or type(self.prefetch_factor) is not int
+            or self.prefetch_factor <= 0
+        ):
+            raise ValueError(
+                "prefetch_factor requires one worker and a positive integer"
+            )
 
 
 @gin.configurable
