@@ -85,15 +85,17 @@ mkdir -p ./tmp_data && python3 ./hstu_data_preprocessor.py --dataset_name <"ml-1
 ### Start training
 
 For fused HSTU training on Hopper with tensor parallel size 1, these Gin
-bindings run both projections in row-wise E4M3 FP8, with BF16 attention and
-backward.
+bindings use Transformer Engine autocast for FP8 projection forward GEMMs.
+Attention and backward run in BF16.
 
 ```gin
 NetworkArgs.dtype_str = "bfloat16"
 NetworkArgs.kernel_backend = "cutlass"
 MixedPrecisionArgs.up_projection_precision = "fp8"
 MixedPrecisionArgs.down_projection_precision = "fp8"
-MixedPrecisionArgs.projection_scaling = "rowwise"
+MixedPrecisionArgs.projection_scaling = "per-tensor"
+MixedPrecisionArgs.up_projection_precision_backward = None
+MixedPrecisionArgs.down_projection_precision_backward = None
 ```
 
 Set either projection's precision to `"fp8"` independently. The default
@@ -101,15 +103,17 @@ Set either projection's precision to `"fp8"` independently. The default
 the recipe for enabled FP8 projections.
 
 - `"per-tensor"` (default) uses Transformer Engine current scaling.
-  Set `MixedPrecisionArgs.linear_fp8_backward = True` to enable FP8 backward
-  with synchronous weight gradients.
-- `"rowwise"` uses one scale per activation row and weight output channel.
 - `"block-1x128-1x128"`, `"block-1x128-128x128"`, and
   `"block-128x128-1x128"` use FP32 block scales. The first block size applies
   to activations and the second to weights.
 
-Row-wise and block recipes use BF16 projection backward. The recipes share
-the same checkpoint format.
+Set `MixedPrecisionArgs.up_projection_precision_backward` or
+`MixedPrecisionArgs.down_projection_precision_backward` to `"fp8"` to
+enable FP8 input- and weight-gradient GEMMs for the corresponding FP8
+forward projection. Each backward setting defaults to `None` and uses
+the model dtype. FP8 backward uses the forward Transformer Engine recipe,
+with `1x128` scaling for output gradients in the block recipes. It requires
+synchronous weight gradients. The recipes share the same checkpoint format.
 
 `MixedPrecisionArgs.attention_quant_mode` selects the native Hopper FBGEMM
 mode independently. The default `-1` uses the model dtype. Mode `5` uses

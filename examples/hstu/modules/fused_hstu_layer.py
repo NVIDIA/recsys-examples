@@ -19,6 +19,7 @@ from configs.hstu_config import HSTULayerType
 from megatron.core.transformer.module import MegatronModule
 from modules.jagged_data import JaggedData
 from ops.fused_hstu_op import fused_hstu_op
+from ops.pt_ops.te_addmm import get_projection_recipe
 
 
 class FusedHSTULayer(MegatronModule):
@@ -115,6 +116,30 @@ class FusedHSTULayer(MegatronModule):
         self._recompute_input_layernorm = config.recompute_input_layernorm
         self._recompute_input_silu = config.recompute_input_silu
         torch.nn.init.xavier_uniform_(self._linear_proj_weight)
+        self._up_projection = (
+            get_projection_recipe(
+                config.up_projection_precision, config.projection_scaling
+            ).build(
+                self._linear_uvqk_weight,
+                bias=True,
+                fp8_backward=config.up_projection_precision_backward == "fp8",
+                training=self.training,
+            )
+            if config.up_projection_precision is not None
+            else None
+        )
+        self._down_projection = (
+            get_projection_recipe(
+                config.down_projection_precision, config.projection_scaling
+            ).build(
+                self._linear_proj_weight,
+                bias=False,
+                fp8_backward=config.down_projection_precision_backward == "fp8",
+                training=self.training,
+            )
+            if config.down_projection_precision is not None
+            else None
+        )
         # nvtx setting
         register_setter_and_getter_for_nvtx(
             FusedHSTULayer.forward, key_or_attr_name="values"
@@ -162,9 +187,7 @@ class FusedHSTULayer(MegatronModule):
             recompute_input_layernorm=self._recompute_input_layernorm,
             recompute_input_silu=self._recompute_input_silu,
             attention_quant_mode=self.config.attention_quant_mode,
-            up_projection_precision=self.config.up_projection_precision,
-            down_projection_precision=self.config.down_projection_precision,
-            projection_scaling=self.config.projection_scaling,
-            linear_fp8_backward=self.config.linear_fp8_backward,
+            up_projection=self._up_projection,
+            down_projection=self._down_projection,
         )
         return jd.copy_others_but_set_values(values=output)

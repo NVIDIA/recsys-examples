@@ -100,21 +100,6 @@ class PagedHSTUInferLayer(torch.nn.Module):
             raise ValueError(
                 "Hopper FP8 HSTU attention requires head_dim 64, 128, or 256"
             )
-        self._up_projection = (
-            get_projection_recipe(
-                config.up_projection_precision, config.projection_scaling, sm
-            ).forward
-            if config.up_projection_precision is not None
-            else None
-        )
-        self._down_projection = (
-            get_projection_recipe(
-                config.down_projection_precision, config.projection_scaling, sm
-            ).forward
-            if config.down_projection_precision is not None
-            else None
-        )
-
         # linear_uvqk
         self._linear_uvqk = torch.nn.Linear(
             self._embedding_dim,
@@ -128,6 +113,13 @@ class PagedHSTUInferLayer(torch.nn.Module):
             param.requires_grad = False
             param.copy_(torch.empty_like(param).uniform_(-0.5, 0.5))
         self._linear_uvqk_weight = self._linear_uvqk.weight.T.contiguous()
+        self._up_projection = (
+            get_projection_recipe(
+                config.up_projection_precision, config.projection_scaling, sm
+            ).build(self._linear_uvqk.weight.T, bias=True)
+            if config.up_projection_precision is not None
+            else None
+        )
 
         # input norm
         if config.learnable_input_layernorm:
@@ -170,6 +162,13 @@ class PagedHSTUInferLayer(torch.nn.Module):
             param.requires_grad = False
             param.copy_(torch.randn_like(param))
         self._linear_proj_weight = self._linear_proj.weight.T.contiguous()
+        self._down_projection = (
+            get_projection_recipe(
+                config.down_projection_precision, config.projection_scaling, sm
+            ).build(self._linear_proj.weight.T, bias=False)
+            if config.down_projection_precision is not None
+            else None
+        )
 
         # output buffer
         max_num_tokens = config.max_batch_size * config.max_seq_len
@@ -203,12 +202,10 @@ class PagedHSTUInferLayer(torch.nn.Module):
 
     def uvqk_addmm_impl(self, input_data, num_tokens):
         if self._up_projection is not None:
-            _, silu_output_data = self._up_projection(
-                input_data,
-                self._linear_uvqk.weight.T,
-                self._linear_uvqk.bias,
-                silu=True,
+            output_data, _ = self._up_projection(
+                input_data, self._linear_uvqk.weight.T, self._linear_uvqk.bias
             )
+            silu_output_data = F.silu(output_data)
         elif not self._export_mode and num_tokens >= 2048:  # fusion impl
             _, silu_output_data = self.addmm_silu_impl(
                 x=input_data,

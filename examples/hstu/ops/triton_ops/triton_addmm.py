@@ -28,7 +28,6 @@ import triton
 # @manual=//triton:triton
 import triton.language as tl
 from commons.ops.triton_ops.common import triton_autotune
-from ops.pt_ops.te_addmm import te_fp8_linear_bwd
 
 ENABLE_FULL_TURNING_SPACE = False
 
@@ -285,7 +284,9 @@ def triton_addmm_silu_bwd(
     silu: bool = False,
     wgrad_stream: Optional[torch.cuda.Stream] = None,
     wgrad_event: Optional[torch.cuda.Event] = None,
-    linear_fp8: bool = False,
+    projection_grad_graph: Optional[
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    ] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Return the input, weight, and addend gradients for addmm and optional SiLU."""
     if silu:
@@ -297,8 +298,9 @@ def triton_addmm_silu_bwd(
         dy = torch.sum(dz, dim=0)
     else:
         dy = dz
-    if linear_fp8:
-        dx, dw = te_fp8_linear_bwd(x, w, dz)
+    if projection_grad_graph is not None:
+        output, input_leaf, weight_leaf = projection_grad_graph
+        dx, dw = torch.autograd.grad(output, (input_leaf, weight_leaf), dz)
         return dx, dw, dy
     if wgrad_stream is not None:
         wgrad_event.record(torch.cuda.current_stream())

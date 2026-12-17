@@ -149,18 +149,17 @@ bash ./inference/launch_and_test_triton_python_backend.sh --help
 ## FP8 HSTU inference on Hopper
 
 With the BF16 HSTU backbone, add these bindings to the inference Gin config
-to run the UVQK and output projection GEMMs with row-wise E4M3 scaling.
+to run the UVQK and output projections with Transformer Engine FP8 autocast.
 
 ```gin
 MixedPrecisionArgs.up_projection_precision = "fp8"
 MixedPrecisionArgs.down_projection_precision = "fp8"
-MixedPrecisionArgs.projection_scaling = "rowwise"
+MixedPrecisionArgs.projection_scaling = "per-tensor"
 ```
 
 Each projection defaults to `None`, which uses the network dtype. All Hopper
 projection recipes support BF16 attention with or without the KV cache.
-CUDA graphs require independent scales for each activation row, as in
-`"rowwise"` and block recipes with `1x128` activations.
+CUDA graphs require a block recipe with `1x128` activation blocks.
 [Projection recipes](../training/README.md#start-training)
 
 To use FP8 attention, set
