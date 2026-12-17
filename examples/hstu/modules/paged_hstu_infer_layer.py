@@ -17,8 +17,6 @@ import paged_kvcache_ops  # noqa: F401
 import commons.ops.cuda_ops.fake_paged_kvcache_ops  # noqa: F401
 
 # isort: on
-from contextlib import nullcontext
-
 import torch
 import torch.nn.functional as F
 from configs import InferenceHSTUConfig
@@ -311,7 +309,7 @@ class PagedHSTUInferLayer(torch.nn.Module):
                 quantized_input=quantized_input,
                 quantized_weight=self._proj_fp8,
             )
-        elif residual is not None and not self._export_mode and num_tokens >= 2048:
+        elif not self._export_mode and num_tokens >= 2048:  # fusion impl
             output_data, _ = self.addmm_silu_impl(
                 x=input_data,
                 w=self._linear_proj_weight,  # transposed
@@ -320,8 +318,7 @@ class PagedHSTUInferLayer(torch.nn.Module):
             )
         else:  # non fusion impl
             output_data = self._linear_proj(input_data)
-            if residual is not None:
-                torch.add(output_data, residual, out=output_data)
+            torch.add(output_data, residual, out=output_data)
 
             # output_data = torch.addmm(residual, input_data, self._linear_proj_weight)
 
@@ -334,7 +331,7 @@ class PagedHSTUInferLayer(torch.nn.Module):
             output_data.copy_(
                 self.proj_addmm_impl(input_data, residual, num_tokens, quantized_input)
             )
-        elif residual is not None and num_tokens >= 1024:  # fusion impl
+        elif num_tokens >= 1024:  # fusion impl
             self.addmm_silu_impl(
                 x=input_data,
                 w=self._linear_proj_weight,  # transposed
@@ -343,11 +340,7 @@ class PagedHSTUInferLayer(torch.nn.Module):
                 out=output_data,
             )
         else:  # non fusion impl
-            projected = self._linear_proj(input_data)
-            if residual is None:
-                output_data.copy_(projected)
-            else:
-                torch.add(projected, residual, out=output_data)
+            torch.add(self._linear_proj(input_data), residual, out=output_data)
 
             # output_data = torch.addmm(residual, input_data, self._linear_proj_weight)
 
@@ -383,49 +376,26 @@ class PagedHSTUInferLayer(torch.nn.Module):
 
         return parallel_input, quantized
 
-    def _attention_fwd(
-        self,
-        query,
-        key,
-        value,
-        jd,
-        batch_size,
-        num_tokens,
-        *,
-        max_seqlen,
-        scaling_seqlen,
-        target_group_size,
-        kv_cache_metadata,
-        kv_cache_table,
+    def _fp8_attention(
+        self, query, key, value, jd, batch_size, max_seqlen, scaling_seqlen
     ):
-        """Run attention for eager or split execution."""
-        offsets = jd.seqlen_offsets[: batch_size + 1]
-        num_targets = jd.num_candidates[:batch_size]
-        use_kvcache = kv_cache_metadata is not None
-        if self._attention_quant_mode != -1 and use_kvcache:
-            raise ValueError("HSTU attention does not yet support FP8 KV-cache")
-        quant_mode = self._attention_quant_mode if num_tokens else -1
-        if quant_mode != -1:
-            if torch.cuda.is_current_stream_capturing():
-                raise ValueError(
-                    "FP8 HSTU attention requires inference without CUDA graphs"
-                )
-            offsets, _, num_targets = prepare_fp8_attention_metadata_cc90(
-                quant_mode,
-                offsets,
-                None,
-                num_targets,
+        if torch.cuda.is_current_stream_capturing():
+            raise ValueError(
+                "FP8 HSTU attention requires inference without CUDA graphs"
             )
-
-        with torch.cuda.device(query.device) if quant_mode != -1 else nullcontext():
+        offsets, _, num_targets = prepare_fp8_attention_metadata_cc90(
+            self._attention_quant_mode,
+            jd.seqlen_offsets[: batch_size + 1],
+            None,
+            jd.num_candidates[:batch_size],
+        )
+        with torch.cuda.device(query.device):
             return hstu_attn_varlen_func(
                 q=query,
                 k=key,
                 v=value,
                 cu_seqlens_q=offsets,
-                cu_seqlens_k=kv_cache_metadata.kv_seqlen_offsets[: batch_size + 1]
-                if use_kvcache
-                else offsets,
+                cu_seqlens_k=offsets,
                 seqused_q=None,
                 seqused_k=None,
                 max_seqlen_q=max_seqlen,
@@ -433,16 +403,11 @@ class PagedHSTUInferLayer(torch.nn.Module):
                 scaling_seqlen=scaling_seqlen,
                 num_contexts=None,
                 num_targets=num_targets,
-                target_group_size=target_group_size,
+                target_group_size=1,
                 window_size=(-1, 0),
                 alpha=self._alpha,
-                quant_mode=quant_mode,
-                kv_cache=kv_cache_table,
-                page_offsets=kv_cache_metadata.kv_indptr if use_kvcache else None,
-                page_ids=kv_cache_metadata.kv_indices if use_kvcache else None,
-                last_page_lens=kv_cache_metadata.kv_last_page_len
-                if use_kvcache
-                else None,
+                quant_mode=self._attention_quant_mode,
+                kv_cache=None,
             )
 
     def hstu_attn_export_impl(
@@ -528,7 +493,6 @@ class PagedHSTUInferLayer(torch.nn.Module):
             if kv_cache_metadata is None:
                 raise RuntimeError("kv_cache_metadata must not be None in export mode")
 
-        kv_cache_table = None
         if kv_cache_metadata is not None:
             kv_cache_table = kv_cache_metadata.kv_cache_table[self.layer_idx]
             kv_cache_table = torch.ops.paged_kvcache_ops.append_kvcache(
@@ -555,31 +519,61 @@ class PagedHSTUInferLayer(torch.nn.Module):
                         handle.wait_layer(self.layer_idx)
                 else:
                     handle.stream_wait_layer(self.layer_idx)
-        if self._export_mode:
-            jagged_attn_output = self.hstu_attn_export_impl(
-                query,
-                key,
-                value,
-                jd,
-                kv_cache_metadata,
-                kv_cache_table,
-                batch_size,
+            if self._export_mode:
+                jagged_attn_output = self.hstu_attn_export_impl(
+                    query,
+                    key,
+                    value,
+                    jd,
+                    kv_cache_metadata,
+                    kv_cache_table,
+                    batch_size,
+                )
+            else:
+                jagged_attn_output = hstu_attn_varlen_func(
+                    query,
+                    key,
+                    value,
+                    jd.seqlen_offsets[: batch_size + 1],
+                    kv_cache_metadata.kv_seqlen_offsets[: batch_size + 1],
+                    None,
+                    None,  # seqused_q, seqused_k
+                    jd.max_seqlen,
+                    jd.max_seqlen,
+                    jd.scaling_seqlen,
+                    None,  # num_contexts
+                    jd.num_candidates[:batch_size],
+                    self._target_group_size,
+                    (-1, 0),
+                    self._alpha,
+                    None,
+                    None,  # rab, func
+                    kv_cache_table,
+                    kv_cache_metadata.kv_indptr,
+                    kv_cache_metadata.kv_indices,
+                    kv_cache_metadata.kv_last_page_len,
+                )
+        elif self._attention_quant_mode != -1 and num_tokens:
+            jagged_attn_output = self._fp8_attention(
+                query, key, value, jd, batch_size, jd.max_seqlen, jd.scaling_seqlen
             )
         else:
-            jagged_attn_output = self._attention_fwd(
+            jagged_attn_output = hstu_attn_varlen_func(
                 query,
                 key,
                 value,
-                jd,
-                batch_size,
-                num_tokens,
-                max_seqlen=jd.max_seqlen,
-                scaling_seqlen=jd.scaling_seqlen,
-                target_group_size=self._target_group_size
-                if kv_cache_metadata is not None
-                else 1,
-                kv_cache_metadata=kv_cache_metadata,
-                kv_cache_table=kv_cache_table,
+                jd.seqlen_offsets[: batch_size + 1],
+                jd.seqlen_offsets[: batch_size + 1],
+                None,
+                None,  # seqused_q, seqused_k
+                jd.max_seqlen,
+                jd.max_seqlen,
+                jd.scaling_seqlen,
+                None,  # num_contexts
+                jd.num_candidates[:batch_size],
+                target_group_size=1,
+                window_size=(-1, 0),
+                alpha=self._alpha,
             )
 
         jagged_attn_output = jagged_attn_output.view(
@@ -590,12 +584,16 @@ class PagedHSTUInferLayer(torch.nn.Module):
             jagged_attn_output, user, num_tokens >= 2048
         )
 
-        return self.proj_addmm_impl(
-            parallel_input,
-            layer_input if self._residual else None,
-            num_tokens,
-            quantized,
-        )
+        if self._residual or self._down_projection_fp8:
+            layer_output = self.proj_addmm_impl(
+                parallel_input,
+                layer_input if self._residual else None,
+                num_tokens,
+                quantized,
+            )
+        else:
+            layer_output = self._linear_proj(parallel_input)
+        return layer_output
 
     @torch.inference_mode()
     def forward_input(
@@ -670,36 +668,57 @@ class PagedHSTUInferLayer(torch.nn.Module):
             if kv_cache_metadata is None:
                 raise RuntimeError("kv_cache_metadata must not be None in export mode")
 
+        use_kvcache = True if self._export_mode else kv_cache_metadata is not None
         kv_cache_table = (
-            kv_cache_metadata.kv_cache_table[self.layer_idx]
-            if kv_cache_metadata is not None
-            else None
+            kv_cache_metadata.kv_cache_table[self.layer_idx] if use_kvcache else None
         )
-        jagged_attn_output = self._attention_fwd(
-            query,
-            key,
-            value,
-            jd,
-            batch_size,
-            num_tokens,
-            max_seqlen=self._max_seqlen,
-            scaling_seqlen=self._max_seqlen,
-            target_group_size=1,
-            kv_cache_metadata=kv_cache_metadata,
-            kv_cache_table=kv_cache_table,
-        )
+        if self._attention_quant_mode != -1 and use_kvcache:
+            raise ValueError("HSTU attention does not yet support FP8 KV-cache")
+        if self._attention_quant_mode != -1 and num_tokens:
+            jagged_attn_output = self._fp8_attention(
+                query, key, value, jd, batch_size, self._max_seqlen, self._max_seqlen
+            )
+        else:
+            jagged_attn_output = hstu_attn_varlen_func(
+                query,
+                key,
+                value,
+                jd.seqlen_offsets[: batch_size + 1],
+                kv_cache_metadata.kv_seqlen_offsets[: batch_size + 1]
+                if use_kvcache
+                else jd.seqlen_offsets[: batch_size + 1],
+                None,
+                None,  # seqused_q, seqused_k
+                self._max_seqlen,
+                self._max_seqlen,
+                self._max_seqlen,  # scaling_seqlen
+                None,  # num_contexts
+                jd.num_candidates[:batch_size],
+                target_group_size=1,
+                window_size=(-1, 0),
+                alpha=self._alpha,
+                kv_cache=kv_cache_table,
+                page_offsets=kv_cache_metadata.kv_indptr if use_kvcache else None,
+                page_ids=kv_cache_metadata.kv_indices if use_kvcache else None,
+                last_page_lens=kv_cache_metadata.kv_last_page_len
+                if use_kvcache
+                else None,
+            )
 
         jagged_attn_output = jagged_attn_output.view(
             -1, self._num_heads * self._linear_dim_per_head
         )
         parallel_input, quantized = self.norm_mul_impl(jagged_attn_output, user, True)
 
-        self.proj_addmm_inplace_impl(
-            parallel_input,
-            input_buffer[:num_tokens, ...] if self._residual else None,
-            self.output_buffer_[:num_tokens, ...],
-            num_tokens,
-            quantized,
-        )
+        if self._residual or self._down_projection_fp8:
+            self.proj_addmm_inplace_impl(
+                parallel_input,
+                input_buffer[:num_tokens, ...] if self._residual else None,
+                self.output_buffer_[:num_tokens, ...],
+                num_tokens,
+                quantized,
+            )
+        else:
+            self.output_buffer_[:num_tokens, ...] = self._linear_proj(parallel_input)
 
         return self.output_buffer_[:num_tokens, ...]

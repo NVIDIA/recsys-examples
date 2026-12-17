@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Hopper HSTU inference through the ranking CLI and paged attention layer."""
 
+import runpy
+import sys
 from pathlib import Path
 from textwrap import dedent
 from unittest.mock import Mock
@@ -25,7 +27,6 @@ def hstu_imports(monkeypatch):
 def test_ranking_fp8_attention(tmp_path, monkeypatch):
     import gin
     import inference_ranking_gr
-    from inference import inference_gr_ranking as entry
     from modules import paged_hstu_infer_layer as paged
     from torchrec.sparse.jagged_tensor import KeyedJaggedTensor
 
@@ -58,7 +59,9 @@ def test_ranking_fp8_attention(tmp_path, monkeypatch):
             """
         )
     )
+    script = str(HSTU_ROOT / "inference/inference_gr_ranking.py")
     argv = [
+        script,
         "--gin_config_file",
         str(config),
         "--checkpoint_dir",
@@ -93,12 +96,14 @@ def test_ranking_fp8_attention(tmp_path, monkeypatch):
     attention = Mock(wraps=paged.hstu_attn_varlen_func)
     monkeypatch.setattr(paged, "hstu_attn_varlen_func", attention)
 
+    monkeypatch.setattr(sys, "argv", argv)
     previous = gin.config_str()
     gin.clear_config()
     try:
         with pytest.raises(ValueError, match="without a KV cache"):
-            entry.main(argv)
-        entry.main([*argv, "--disable_kvcache"])
+            runpy.run_path(script, run_name="__main__")
+        argv.append("--disable_kvcache")
+        runpy.run_path(script, run_name="__main__")
     finally:
         gin.clear_config()
         gin.parse_config(previous)

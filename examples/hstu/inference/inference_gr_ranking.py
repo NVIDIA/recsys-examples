@@ -452,8 +452,7 @@ def run_ranking_gr_evaluate(
         )
 
 
-def main(argv=None):
-    """Run ranking inference with the supplied arguments or the command line."""
+if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Inference End-to-end Example")
     parser.add_argument("--gin_config_file", type=str, required=True)
     parser.add_argument("--checkpoint_dir", type=str, required=True)
@@ -465,7 +464,7 @@ def main(argv=None):
     parser.add_argument("--disable_kvcache", action="store_true")
     parser.add_argument("--max_bs", type=int, default=1)
 
-    args = parser.parse_args(argv)
+    args = parser.parse_args()
     gin.parse_config_file(args.gin_config_file)
 
     if args.mode == RunningMode.EVAL:
@@ -485,7 +484,3 @@ def main(argv=None):
             max_bs=args.max_bs,
         )
     print("Finished.")
-
-
-if __name__ == "__main__":
-    main()
