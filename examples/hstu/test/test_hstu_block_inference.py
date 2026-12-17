@@ -187,7 +187,7 @@ def test_hstu_fp8_config_guards(monkeypatch, training):
         _precision_config(training, attention_quant_mode=True)
     with pytest.raises(ValueError, match="Unsupported.*projection scaling"):
         _precision_config(
-            training, up_projection_precision="fp8", projection_scaling="delayed"
+            training, up_projection_precision="fp8", projection_scaling_mode="delayed"
         )
     if training:
         with pytest.raises(ValueError, match="FP8 forward"):
@@ -234,7 +234,7 @@ def test_hstu_fp8_inference(monkeypatch):
             _precision_config(
                 up_projection_precision="fp8",
                 down_projection_precision="fp8",
-                projection_scaling="block-1x128-128x128",
+                projection_scaling_mode="block-1x128-128x128",
                 attention_quant_mode=4,
                 residual=False,
             )

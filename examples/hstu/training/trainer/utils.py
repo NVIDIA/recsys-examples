@@ -13,12 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import sys
-from dataclasses import asdict
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Optional
 
-import commons.datasets as datasets
 import torch  # pylint: disable-unused-import
 import torch.distributed as dist
+from commons import datasets
 from commons.modules.embedding import ShardedEmbeddingConfig
 from commons.optimizer import OptimizerParam
 from configs import (
@@ -94,6 +93,16 @@ def create_hstu_config(
         )
     else:
         hstu_preprocessing_config = None
+    if mixed_precision_args is None:
+        # Export callers that omit precision args use defaults regardless of Gin bindings.
+        mixed_precision_args = MixedPrecisionArgs(
+            up_projection_precision=None,
+            down_projection_precision=None,
+            up_projection_precision_backward=None,
+            down_projection_precision_backward=None,
+            projection_scaling_mode="per-tensor",
+            attention_quant_mode=-1,
+        )
     return get_hstu_config(
         hidden_size=network_args.hidden_size,
         kv_channels=network_args.kv_channels,
@@ -112,13 +121,18 @@ def create_hstu_config(
         recompute_input_silu=network_args.recompute_input_silu,
         scaling_seqlen=network_args.scaling_seqlen,
         disable_contextual_mask=network_args.disable_contextual_mask,
-        **(asdict(mixed_precision_args) if mixed_precision_args is not None else {}),
+        attention_quant_mode=mixed_precision_args.attention_quant_mode,
+        up_projection_precision=mixed_precision_args.up_projection_precision,
+        down_projection_precision=mixed_precision_args.down_projection_precision,
+        up_projection_precision_backward=mixed_precision_args.up_projection_precision_backward,
+        down_projection_precision_backward=mixed_precision_args.down_projection_precision_backward,
+        projection_scaling_mode=mixed_precision_args.projection_scaling_mode,
     )
 
 
 def get_data_loader(
     task_type: str,
-    dataset_args: Union[DatasetArgs, BenchmarkDatasetArgs],
+    dataset_args: DatasetArgs | BenchmarkDatasetArgs,
     trainer_args: TrainerArgs,
     num_tasks: int,
 ):
@@ -189,12 +203,14 @@ def get_data_loader(
             random_seed=trainer_args.seed,
             eval_batch_size=trainer_args.eval_batch_size,
         )
-    return datasets.get_data_loader(train_dataset), datasets.get_data_loader(test_dataset)  # type: ignore[attr-defined]
+    return datasets.get_data_loader(train_dataset), datasets.get_data_loader(
+        test_dataset
+    )  # type: ignore[attr-defined]
 
 
 def get_feature_to_max_seqlen(
-    dataset_args: Union[DatasetArgs, BenchmarkDatasetArgs],
-) -> Dict[str, int]:
+    dataset_args: DatasetArgs | BenchmarkDatasetArgs,
+) -> dict[str, int]:
     """The most keys a sample of the dataset has of each feature, candidates
     included: the ``feature_to_max_seqlen`` of the dataset's batches."""
     if isinstance(dataset_args, BenchmarkDatasetArgs):
@@ -249,10 +265,10 @@ def create_embedding_config(
 
 
 def create_embedding_configs(
-    dataset_args: Union[DatasetArgs, BenchmarkDatasetArgs],
+    dataset_args: DatasetArgs | BenchmarkDatasetArgs,
     network_args: NetworkArgs,
-    embedding_args: List[EmbeddingArgs],
-) -> List[ShardedEmbeddingConfig]:
+    embedding_args: list[EmbeddingArgs],
+) -> list[ShardedEmbeddingConfig]:
     if (
         network_args.item_embedding_dim <= 0
         or network_args.contextual_embedding_dim <= 0
@@ -298,11 +314,11 @@ def create_embedding_configs(
 
 
 def get_output_dist_and_capacity(
-    dynamic_embedding_args: List[DynamicEmbeddingArgs],
+    dynamic_embedding_args: list[DynamicEmbeddingArgs],
     world_size: int,
     batch_size: int,
-    feature_to_max_seqlen: Dict[str, int],
-) -> Tuple[str, Optional[Union[int, Dict[str, int]]]]:
+    feature_to_max_seqlen: dict[str, int],
+) -> tuple[str, Optional[int | dict[str, int]]]:
     """The output dist of the DynamicEmb tables, and its capacity.
 
     The DynamicEmb tables are one row-wise sharding, so they must all set the
@@ -334,15 +350,15 @@ def get_output_dist_and_capacity(
 
 
 def create_dynamic_optitons_dict(
-    embedding_args_list: List[Union[EmbeddingArgs, DynamicEmbeddingArgs]],
+    embedding_args_list: list[EmbeddingArgs | DynamicEmbeddingArgs],
     hidden_size: int,
     training: bool = True,
     embedding_dim_multiplier: int = 1,  # for training, we store the optimizer states together with original embedding vectors.
     *,
     world_size: int,
     batch_size: int,
-    feature_to_max_seqlen: Dict[str, int],
-) -> Dict[str, DynamicEmbTableOptions]:
+    feature_to_max_seqlen: dict[str, int],
+) -> dict[str, DynamicEmbTableOptions]:
     """The DynamicEmbTableOptions of each DynamicEmb table, by table name.
 
     ``world_size``, ``batch_size`` (the local training batch size) and
@@ -360,7 +376,7 @@ def create_dynamic_optitons_dict(
     )
     from dynamicemb import DynamicEmbCheckMode, DynamicEmbEvictStrategy
 
-    dynamic_options_dict: Dict[str, DynamicEmbTableOptions] = {}
+    dynamic_options_dict: dict[str, DynamicEmbTableOptions] = {}
     for embedding_args in dynamic_embedding_args:
         embedding_args.calculate_and_reset_global_hbm_for_values(
             hidden_size, embedding_dim_multiplier
@@ -383,9 +399,9 @@ def create_dynamic_optitons_dict(
 
 def get_dataset_and_embedding_args(
     caching: bool = False,
-) -> Tuple[
-    Union[DatasetArgs, BenchmarkDatasetArgs],
-    List[Union[DynamicEmbeddingArgs, EmbeddingArgs]],
+) -> tuple[
+    DatasetArgs | BenchmarkDatasetArgs,
+    list[DynamicEmbeddingArgs | EmbeddingArgs],
 ]:
     try:
         dataset_args = DatasetArgs()  # type: ignore[call-arg]

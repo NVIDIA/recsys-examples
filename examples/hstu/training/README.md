@@ -91,17 +91,17 @@ size 1. This example uses BF16 attention and backward.
 NetworkArgs.dtype_str = "bfloat16"
 MixedPrecisionArgs.up_projection_precision = "fp8"
 MixedPrecisionArgs.down_projection_precision = "fp8"
-MixedPrecisionArgs.projection_scaling = "per-tensor"
+MixedPrecisionArgs.projection_scaling_mode = "per-tensor"
 ```
-
-`projection_scaling` selects TE current scaling (`"per-tensor"`, the default)
-or a block recipe (`"block-1x128-1x128"`, `"block-1x128-128x128"`, or
-`"block-128x128-1x128"`). Block sizes are listed in activation, weight order.
 
 Set `MixedPrecisionArgs.up_projection_precision_backward` or
 `MixedPrecisionArgs.down_projection_precision_backward` to `"fp8"` to use TE
 backward for that FP8 projection. The default `None` uses the model dtype.
 FP8 backward requires synchronous weight gradients.
+
+`projection_scaling_mode` selects TE current scaling (`"per-tensor"`, the
+default) or a block recipe (`"block-1x128-1x128"`, `"block-1x128-128x128"`, or
+`"block-128x128-1x128"`). Block sizes are listed in activation, weight order.
 
 `MixedPrecisionArgs.attention_quant_mode` defaults to `-1` (model dtype).
 Modes `0`–`5` enable FP8 attention forward on Hopper. Attention backward uses
