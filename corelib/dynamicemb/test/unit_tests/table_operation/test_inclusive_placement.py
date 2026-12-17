@@ -502,3 +502,79 @@ def test_eviction_count_and_launch_for_full_mixed_and_reserved_batches(
     )
     assert int((~kept).sum()) == n_full
     torch.testing.assert_close(kept_scores.long()[kept], residents[kept])
+
+
+@pytest.mark.parametrize(
+    "n,inplace,sequence",
+    [(0, True, True), (129, False, False), (33027, False, True), (33027, True, True)],
+)
+def test_compacted_exchange_rows_stay_in_input_order(n, inplace, sequence):
+    from dynamicemb_extensions import cache_place_and_prepare_rows
+
+    table = get_scored_table(
+        capacity=[65536, 65536],
+        bucket_capacity=128,
+        key_type=torch.uint64,
+        enable_overflow=True,
+    )
+    layout = (
+        _table_layout(table),
+        table.overflow_table_storage_,
+        table.overflow_bucket_capacity_,
+        table.overflow_output_offsets_,
+        table._ref_counter,
+    )
+    indices = torch.arange(n, device="cuda")
+    keys = ((indices // 2) ^ -(1 << 63)).view(torch.uint64)
+    tids = indices % 2
+    rows = indices + 17
+    hit = indices % 7 == 0
+
+    def place(k, t, state, storage_rows):
+        return cache_place_and_prepare_rows(
+            layout,
+            table.bucket_sizes,
+            table.overflow_bucket_sizes,
+            k,
+            t,
+            state,
+            storage_rows,
+            False,
+            new_placement_counts(t, False),
+            True,
+            inplace,
+            sequence,
+        )
+
+    warm_keys = keys.view(torch.int64)[hit].view(torch.uint64)
+    place(
+        warm_keys, tids[hit], torch.ones_like(tids[hit], dtype=torch.uint8), rows[hit]
+    )
+    status = (indices % 6).byte()
+    slots, miss, victims, init, rejected, split, backfill, *counts = place(
+        keys, tids, status, rows
+    )
+    assert counts == [0, 0, 0]
+    assert backfill == bool((hit & (status >= 2)).any())
+    assert all(x.numel() == 0 for x in victims)
+    missing, fresh = ~hit & (status != 0), ~hit & (status >= 2)
+    for actual, expected in zip(
+        miss,
+        (torch.where(status == 1, rows, -1)[missing], slots[missing], tids[missing]),
+    ):
+        torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(rejected, indices[~hit & (status == 0)])
+    torch.testing.assert_close(init[0], indices[fresh] if inplace else slots[fresh])
+    if inplace:
+        assert init[1].numel() == init[2].numel() == 0
+    else:
+        torch.testing.assert_close(
+            init[1].view(torch.int64), keys.view(torch.int64)[fresh]
+        )
+        torch.testing.assert_close(init[2], tids[fresh])
+    if sequence and n:
+        ready = hit | fresh
+        torch.testing.assert_close(split[0], torch.where(ready, slots, -1))
+        torch.testing.assert_close(split[1], torch.where(ready, -1, slots))
+    else:
+        assert split[0].numel() == split[1].numel() == 0

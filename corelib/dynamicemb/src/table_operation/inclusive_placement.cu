@@ -5,6 +5,8 @@
 #include "inclusive_table_view.cuh"
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <cub/block/block_reduce.cuh>
+#include <cub/block/block_scan.cuh>
 #include <thrust/iterator/transform_iterator.h>
 
 #ifdef DEMB_USE_PYBIND11
@@ -901,15 +903,30 @@ reserve_cache_misses(CacheView c, const int *sizes, const Key *keys,
   slots[i] = slot;
 }
 
+// One byte per work list. A block of at most 255 inputs can sum all five
+// predicates in one integer reduction/scan without a carry between lists.
+static_assert(kBlock <= 255 && kLists <= 8);
+__device__ constexpr int field(WorkList list) {
+  return 8 * static_cast<int>(list);
+}
+__device__ uint64_t placement_flags(bool hit, uint8_t status, Key old) {
+  const bool skipped = status == ProbeStatus::Skipped;
+  const bool fresh = is_admitted(status);
+  return (uint64_t(!hit && !skipped) << field(WorkList::Miss)) |
+         (uint64_t(!hit && fresh) << field(WorkList::Initialize)) |
+         (uint64_t(hit && fresh) << field(WorkList::Backfill)) |
+         (uint64_t(!hit && skipped) << field(WorkList::Rejected)) |
+         (uint64_t(Bucket::is_valid(old)) << field(WorkList::Victim));
+}
+
 // No value has been overwritten during reservation. If any input was refused,
 // restore *all* reservations and release this call's hit pins, including on a
 // different bucket. Older batches retain their own pins.
-__global__ void finish_cache_plan(CacheView c, int *sizes, int *overflow_sizes,
-                                  const int64_t *tids, int64_t n,
-                                  const bool *hits, const int64_t *slots,
-                                  const Key *keys, const Key *old,
-                                  const int64_t *refused) {
-  int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+__device__ void finish_cache_slot(int64_t i, CacheView c, int *sizes,
+                                  int *overflow_sizes, const int64_t *tids,
+                                  int64_t n, const bool *hits,
+                                  const int64_t *slots, const Key *keys,
+                                  const Key *old, const int64_t *refused) {
   if (i >= n || slots[i] < 0)
     return;
   const auto tid = tids[i], slot = slots[i];
@@ -937,6 +954,27 @@ __global__ void finish_cache_plan(CacheView c, int *sizes, int *overflow_sizes,
   b.unlock(s, keys[i]);
 }
 
+template <bool CountWork>
+__global__ void
+finish_cache_plan(CacheView cache, int *sizes, int *overflow_sizes,
+                  const int64_t *tids, int64_t n, const bool *hits,
+                  const int64_t *slots, const Key *keys, const Key *old,
+                  const int64_t *refused, const uint8_t *status,
+                  uint64_t *block_counts) {
+  const int64_t i = int64_t(blockIdx.x) * kBlock + threadIdx.x;
+  finish_cache_slot(i, cache, sizes, overflow_sizes, tids, n, hits, slots, keys,
+                    old, refused);
+  if constexpr (CountWork) {
+    // Hits, refusals and the partial final block all participate in the reduction.
+    using Reduce = cub::BlockReduce<uint64_t, kBlock>;
+    __shared__ typename Reduce::TempStorage scratch;
+    const auto flags = i < n ? placement_flags(hits[i], status[i], old[i]) : 0;
+    const auto counts = Reduce(scratch).Sum(flags);
+    if (threadIdx.x == 0)
+      block_counts[blockIdx.x] = counts;
+  }
+}
+
 struct CacheArgs {
   CacheView cache;
   int *sizes, *overflow_sizes;
@@ -962,12 +1000,11 @@ CacheArgs cache_args(const CacheLayout &layout, const Tensor &sizes,
               .data_ptr<int>()};
 }
 
-auto cache_lookup_insert_evict(const CacheLayout &layout,
-                               const Tensor &sizes,
-                               const Tensor &ov_sizes,
-                               const Tensor &keys, const Tensor &tids,
-                               const Tensor &status,
-                               bool prefer_sorted) {
+auto cache_lookup_impl(const CacheLayout &layout, const Tensor &sizes,
+                       const Tensor &ov_sizes, const Tensor &keys,
+                       const Tensor &tids, const Tensor &status,
+                       bool prefer_sorted, const Tensor &refused,
+                       uint64_t *block_counts) {
   const auto *k = key_vector(keys);
   auto dev = keys.device();
   c10::cuda::CUDAGuard guard(dev);
@@ -979,7 +1016,6 @@ auto cache_lookup_insert_evict(const CacheLayout &layout,
   auto [c, sz, osz] = cache_args(layout, sizes, ov_sizes, dev);
   auto hits = at::empty_like(status, at::kBool), slots = at::empty_like(tids),
        old = at::empty_like(keys);
-  auto refused = at::zeros({1}, tids.options());
   if (n) {
     const auto blocks = (n + kBlock - 1) / kBlock;
     auto stream = at::cuda::getCurrentCUDAStream().stream();
@@ -1032,11 +1068,189 @@ auto cache_lookup_insert_evict(const CacheLayout &layout,
     }
     // All reservations and the batch refusal count are ready on this stream.
     // The table gate orders later lookups after the caller has filled the values.
-    finish_cache_plan<<<blocks, kBlock, 0, stream>>>(
-        c, sz, osz, ids, n, found, dest, k, old_data, failures);
+    auto finish =
+        block_counts ? finish_cache_plan<true> : finish_cache_plan<false>;
+    finish<<<blocks, kBlock, 0, stream>>>(c, sz, osz, ids, n, found, dest, k,
+                                          old_data, failures, st, block_counts);
     DEMB_CUDA_KERNEL_LAUNCH_CHECK();
   }
   return std::make_tuple(hits, slots, old, refused);
+}
+
+auto cache_lookup_insert_evict(const CacheLayout &layout, const Tensor &sizes,
+                               const Tensor &ov_sizes, const Tensor &keys,
+                               const Tensor &tids, const Tensor &status,
+                               bool prefer_sorted) {
+  return cache_lookup_impl(layout, sizes, ov_sizes, keys, tids, status,
+                           prefer_sorted, at::zeros({1}, tids.options()),
+                           nullptr);
+}
+
+// One CTA per list scans the much smaller array of block histograms. The
+// final totals share the storage op's refusal and eviction count readback.
+constexpr int kScanThreads = 256;
+__global__ void placement_block_offsets(const uint64_t *packed, int64_t blocks,
+                                        int64_t *offsets, int64_t *totals) {
+  const int list = blockIdx.x;
+  using Scan = cub::BlockScan<int64_t, kScanThreads>;
+  __shared__ typename Scan::TempStorage scratch;
+  int64_t base = 0;
+  for (int64_t tile = 0; tile < blocks; tile += kScanThreads) {
+    const auto i = tile + threadIdx.x;
+    int64_t count = i < blocks ? (packed[i] >> (8 * list)) & 255 : 0;
+    int64_t prefix, sum;
+    Scan(scratch).ExclusiveSum(count, prefix, sum);
+    if (i < blocks)
+      offsets[list * blocks + i] = base + prefix;
+    base += sum;
+    __syncthreads();
+  }
+  if (threadIdx.x == 0)
+    totals[list] = base;
+}
+
+struct PlacementOutputs {
+  int64_t *read_rows, *miss_slots, *miss_tids;
+  Key *victims;
+  int64_t *victim_slots, *victim_tids;
+  int64_t *init_entries, *init_tids;
+  Key *init_keys;
+  int64_t *rejected, *ready, *pending;
+};
+
+__device__ int64_t work_index(WorkList list, const int64_t *offsets,
+                              uint64_t local) {
+  return offsets[int64_t(list) * gridDim.x + blockIdx.x] +
+         ((local >> field(list)) & 255);
+}
+
+__global__ void prepare_placement_rows(const bool *hits, const uint8_t *status,
+                                       const Key *old, const int64_t *slots,
+                                       const int64_t *rows, const int64_t *tids,
+                                       const Key *keys, int64_t n,
+                                       const int64_t *offsets,
+                                       PlacementOutputs out) {
+  const auto i = int64_t(blockIdx.x) * kBlock + threadIdx.x;
+  const bool valid = i < n;
+  const bool hit = valid && hits[i];
+  const auto state = valid ? status[i] : uint8_t(ProbeStatus::Skipped);
+  const auto previous = valid ? old[i] : Bucket::EmptyKey;
+  const auto flags = valid ? placement_flags(hit, state, previous) : 0;
+  using Scan = cub::BlockScan<uint64_t, kBlock>;
+  __shared__ typename Scan::TempStorage scratch;
+  uint64_t local;
+  Scan(scratch).ExclusiveSum(flags, local);
+  if (!valid)
+    return;
+  const auto slot = slots[i];
+  if (!hit && state != ProbeStatus::Skipped) {
+    const auto j = work_index(WorkList::Miss, offsets, local);
+    out.read_rows[j] = state == ProbeStatus::Hit ? rows[i] : -1;
+    out.miss_slots[j] = slot;
+    out.miss_tids[j] = tids[i];
+  }
+  if (!hit && is_admitted(state)) {
+    const auto j = work_index(WorkList::Initialize, offsets, local);
+    if (out.init_keys) {
+      out.init_entries[j] = slot;
+      out.init_tids[j] = tids[i];
+      out.init_keys[j] = keys[i];
+    } else {
+      out.init_entries[j] = i;
+    }
+  }
+  if (Bucket::is_valid(previous)) {
+    const auto j = work_index(WorkList::Victim, offsets, local);
+    out.victims[j] = previous;
+    out.victim_slots[j] = slot;
+    out.victim_tids[j] = tids[i];
+  }
+  if (out.rejected && !hit && state == ProbeStatus::Skipped)
+    out.rejected[work_index(WorkList::Rejected, offsets, local)] = i;
+  if (out.ready) {
+    const bool ready = hit || is_admitted(state);
+    out.ready[i] = ready ? slot : -1;
+    out.pending[i] = ready ? -1 : slot;
+  }
+}
+
+auto cache_place_and_prepare_rows(const CacheLayout &layout,
+                                  const Tensor &sizes, const Tensor &ov_sizes,
+                                  const Tensor &keys, const Tensor &tids,
+                                  const Tensor &status, const Tensor &rows,
+                                  bool prefer_sorted, const Tensor &work_counts,
+                                  bool can_reject, bool inplace,
+                                  bool sequence) {
+  const auto dev = keys.device();
+  c10::cuda::CUDAGuard guard(dev);
+  const int64_t n = keys.numel(), blocks = (n + kBlock - 1) / kBlock;
+  vector_on(rows, dev, at::kLong, n, "storage rows");
+  vector_on(work_counts, dev, at::kLong, -1, "placement counts");
+  const bool retain = work_counts.numel() == kCountWords + 1;
+  TORCH_CHECK(work_counts.numel() == kCountWords + retain,
+              "invalid placement counts");
+  auto longs = [&](int64_t count) {
+    return at::empty({count}, tids.options());
+  };
+  auto packed = longs(blocks);
+  auto packed_ptr = reinterpret_cast<uint64_t *>(packed.data_ptr<int64_t>());
+  auto [hits, slots, old, refused] = cache_lookup_impl(
+      layout, sizes, ov_sizes, keys, tids, status, prefer_sorted,
+      work_counts.narrow(0, kRefusedCount, 1), packed_ptr);
+  auto stream = at::cuda::getCurrentCUDAStream().stream();
+  auto offsets = longs(kLists * blocks);
+  placement_block_offsets<<<kLists, kScanThreads, 0, stream>>>(
+      packed_ptr, blocks, offsets.data_ptr<int64_t>(),
+      work_counts.data_ptr<int64_t>());
+  DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+
+  // One readback supplies the exact output shapes and all placement failures.
+  auto host = work_counts.cpu();
+  const auto *counts = host.data_ptr<int64_t>();
+  // On refusal finish_cache_plan has released reservations. Do not read values.
+  auto length = [&](WorkList list) {
+    return counts[kRefusedCount] ? int64_t(0) : counts[int(list)];
+  };
+  const auto misses = length(WorkList::Miss),
+             victims = length(WorkList::Victim);
+  const auto fresh = length(WorkList::Initialize);
+  auto read_rows = longs(misses), miss_slots = longs(misses),
+       miss_tids = longs(misses);
+  auto victim_keys = at::empty({victims}, keys.options());
+  auto victim_slots = longs(victims), victim_tids = longs(victims);
+  auto init_entries = longs(fresh), init_tids = longs(inplace ? 0 : fresh);
+  auto init_keys = at::empty({inplace ? 0 : fresh}, keys.options());
+  auto rejected = longs(can_reject ? length(WorkList::Rejected) : 0);
+  auto ready = longs(sequence && misses ? n : 0),
+       pending = at::empty_like(ready);
+  if (misses || rejected.numel() || victims) {
+    PlacementOutputs outputs{
+        read_rows.data_ptr<int64_t>(),
+        miss_slots.data_ptr<int64_t>(),
+        miss_tids.data_ptr<int64_t>(),
+        reinterpret_cast<Key *>(victim_keys.data_ptr()),
+        victim_slots.data_ptr<int64_t>(),
+        victim_tids.data_ptr<int64_t>(),
+        init_entries.data_ptr<int64_t>(),
+        init_tids.data_ptr<int64_t>(),
+        inplace ? nullptr : reinterpret_cast<Key *>(init_keys.data_ptr()),
+        can_reject ? rejected.data_ptr<int64_t>() : nullptr,
+        ready.numel() ? ready.data_ptr<int64_t>() : nullptr,
+        pending.data_ptr<int64_t>()};
+    prepare_placement_rows<<<blocks, kBlock, 0, stream>>>(
+        hits.data_ptr<bool>(), status.data_ptr<uint8_t>(), key_vector(old),
+        slots.data_ptr<int64_t>(), rows.data_ptr<int64_t>(),
+        tids.data_ptr<int64_t>(), key_vector(keys), n,
+        offsets.data_ptr<int64_t>(), outputs);
+    DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+  }
+  return std::make_tuple(
+      slots, std::make_tuple(read_rows, miss_slots, miss_tids),
+      std::make_tuple(victim_keys, victim_slots, victim_tids),
+      std::make_tuple(init_entries, init_keys, init_tids), rejected,
+      std::make_tuple(ready, pending), counts[int(WorkList::Backfill)] != 0,
+      counts[kRefusedCount], counts[kFullCount],
+      retain ? counts[kCountWords] : int64_t(0));
 }
 
 struct NeedsWork {
@@ -1167,6 +1381,7 @@ void bind_inclusive_placement(pybind11::module &m) {
         arg("row_counts"), arg("row_limits"), arg("insert_policy"),
         arg("insert_scores"), arg("use_totals"), arg("work_counts"),
         arg("retry_offsets") = std::nullopt, arg("retained") = std::nullopt);
+  m.def("cache_place_and_prepare_rows", &cache_place_and_prepare_rows);
   m.def("cache_lookup_insert_evict",
         &cache_lookup_insert_evict,
         "Publish and pin placements, or release the batch's reservations on refusal. "
