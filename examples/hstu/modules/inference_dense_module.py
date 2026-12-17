@@ -145,13 +145,11 @@ class InferenceDenseModule(torch.nn.Module):
         self._use_exportable = use_exportable
         self._backbone = getattr(hstu_config, "backbone", "hstu")
         if (
-            isinstance(hstu_config, InferenceHSTUConfig)
-            and hstu_config.attention_quant_mode != -1
+            not use_exportable
             and kvcache_config is not None
+            and hstu_config.attention_quant_mode != -1
         ):
-            raise ValueError(
-                "[FBGEMM]: HSTU attention does not yet support FP8 KV-cache"
-            )
+            raise ValueError("FP8 HSTU attention requires inference without a KV cache")
         if self._use_exportable:
             assert isinstance(
                 hstu_config, HSTUConfig
