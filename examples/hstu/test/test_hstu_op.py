@@ -755,6 +755,44 @@ def test_rowwise_fp8_projection_rejects_unsupported_weight_shape(monkeypatch, k,
 
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
+    reason="FP8 HSTU projections require Hopper",
+)
+def test_rowwise_fp8_projection_fp16_range():
+    from ops.pt_ops.fp8_projection import rowwise_fp8_projection
+
+    x = torch.zeros((7, 16), device="cuda", dtype=torch.float16)
+    w = x.new_zeros((16, 16))
+    bias = x.new_zeros(16)
+    limits = torch.finfo(x.dtype)
+    min_subnormal = limits.tiny * limits.eps
+    # One nonzero per row and column avoids loss from sharing an FP8 scale.
+    x.diagonal().copy_(
+        x.new_tensor(
+            [256, min_subnormal, min_subnormal, limits.max, -256, 1, 1 + 2**-10]
+        )
+    )
+    w.diagonal()[:7].copy_(
+        x.new_tensor([256, 1, 0.25, 1, 256, min_subnormal, 1 - 2**-10])
+    )
+    bias[0], bias[6] = -32768, -1
+    residual = x.new_zeros(x.shape)
+    residual.diagonal().copy_(bias[:7])
+    expected = x.new_tensor(
+        [32768, min_subnormal, 0, limits.max, -torch.inf, min_subnormal, -(2**-20)]
+    )
+
+    # The transposed storage forces the residual fallback even with scaled_addmm.
+    for addend in (bias, residual, residual.T.contiguous().T):
+        result = rowwise_fp8_projection(x, w, addend).diagonal()
+        torch.testing.assert_close(result[:-1], expected[:-1], rtol=0, atol=0)
+        # Cancellation exposes small differences from computing the FP32 scales.
+        torch.testing.assert_close(
+            result[-1], expected[-1], rtol=0, atol=3 * min_subnormal
+        )
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
     reason="FP8 fused HSTU training requires Hopper",
 )
 @pytest.mark.parametrize("mode", [-1, 1])

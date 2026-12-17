@@ -77,6 +77,11 @@ def rowwise_fp8_projection(
                 # Some builds route row-wise scaled_mm through CUTLASS.
                 pass
 
+    if residual is not None and residual.dtype == x.dtype == torch.float16:
+        # Add the residual before rounding to FP16, as in the fused epilogue.
+        value = F.scaled_mm(*gemm_args, output_dtype=torch.float32, use_fast_accum=True)
+        return value.add_(residual).to(x.dtype)
+
     value = F.scaled_mm(
         *gemm_args, bias=bias, output_dtype=x.dtype, use_fast_accum=True
     )
