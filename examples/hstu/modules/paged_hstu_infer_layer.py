@@ -93,10 +93,10 @@ class PagedHSTUInferLayer(torch.nn.Module):
             else torch.float32
         )
         device = torch.cuda.current_device()
+        up_projection_fp8 = config.up_projection_precision == "fp8"
+        down_projection_fp8 = config.down_projection_precision == "fp8"
         if (
-            config.up_projection_fp8
-            or config.down_projection_fp8
-            or self._attention_quant_mode != -1
+            up_projection_fp8 or down_projection_fp8 or self._attention_quant_mode != -1
         ) and torch.cuda.get_device_capability(device)[0] != 9:
             raise ValueError("HSTU FP8 inference requires Hopper")
         if self._attention_quant_mode != -1 and config.head_dim not in (64, 128, 256):
@@ -105,13 +105,11 @@ class PagedHSTUInferLayer(torch.nn.Module):
             )
         fp8_projection = (
             get_fp8_addmm_silu_fwd(config.linear_fp8_scaling)
-            if config.up_projection_fp8 or config.down_projection_fp8
+            if up_projection_fp8 or down_projection_fp8
             else None
         )
-        self._up_projection_fp8 = fp8_projection if config.up_projection_fp8 else None
-        self._down_projection_fp8 = (
-            fp8_projection if config.down_projection_fp8 else None
-        )
+        self._up_projection_fp8 = fp8_projection if up_projection_fp8 else None
+        self._down_projection_fp8 = fp8_projection if down_projection_fp8 else None
 
         # linear_uvqk
         self._linear_uvqk = torch.nn.Linear(

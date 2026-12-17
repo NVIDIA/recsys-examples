@@ -416,7 +416,8 @@ class HSTUBlockInference(torch.nn.Module):
                 "FP8 HSTU attention requires inference without CUDA graphs"
             )
         if self.config.linear_fp8_scaling == "per-tensor" and (
-            self.config.up_projection_fp8 or self.config.down_projection_fp8
+            self.config.up_projection_precision == "fp8"
+            or self.config.down_projection_precision == "fp8"
         ):
             # Replay can round up the token count. Padding may change a tensor-wide amax.
             raise ValueError(

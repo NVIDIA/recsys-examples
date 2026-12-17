@@ -93,13 +93,13 @@ residual add. [ULTRA-HSTU §4.2.2](https://arxiv.org/html/2602.16986v2#S4.SS2.SS
 ```gin
 NetworkArgs.dtype_str = "bfloat16"
 NetworkArgs.kernel_backend = "cutlass"
-MixedPrecisionArgs.up_projection_fp8 = True
-MixedPrecisionArgs.down_projection_fp8 = True
+MixedPrecisionArgs.up_projection_precision = "fp8"
+MixedPrecisionArgs.down_projection_precision = "fp8"
 MixedPrecisionArgs.linear_fp8_scaling = "rowwise"
 ```
 
-The projections are independently configurable and default to the network
-dtype. Set `linear_fp8_scaling` to `"per-tensor"` (the default) for Transformer
+Each projection defaults to `None`, which uses the network dtype. Set
+`linear_fp8_scaling` to `"per-tensor"` (the default) for Transformer
 Engine current scaling. Set `linear_fp8_backward = True` to use FP8 backward
 GEMMs for the selected per-tensor projections. This requires synchronous
 weight gradients and uses E5M2 output gradients. The per-tensor path uses

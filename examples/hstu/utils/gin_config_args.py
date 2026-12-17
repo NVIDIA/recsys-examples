@@ -19,6 +19,7 @@ import gin
 from commons.datasets.hstu_batch import (  # noqa: F401 — registers @gin.configurable
     RandomDistribution,
 )
+from configs.hstu_config import HSTUProjectionPrecision
 
 
 @gin.configurable
@@ -451,8 +452,8 @@ class NetworkArgs:
 class MixedPrecisionArgs:
     """Optional Hopper FP8 settings for HSTU training and inference."""
 
-    up_projection_fp8: bool = False
-    down_projection_fp8: bool = False
+    up_projection_precision: HSTUProjectionPrecision = None
+    down_projection_precision: HSTUProjectionPrecision = None
     linear_fp8_scaling: str = "per-tensor"
     linear_fp8_backward: bool = False
     attention_quant_mode: int = -1

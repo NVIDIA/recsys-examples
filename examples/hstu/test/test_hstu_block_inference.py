@@ -170,6 +170,8 @@ def test_hstu_process_inference(backbone):
 @pytest.mark.parametrize(
     "overrides,error",
     [
+        ({"up_projection_precision": "nvfp4"}, "Unsupported HSTU projection precision"),
+        ({"down_projection_precision": True}, "Unsupported HSTU projection precision"),
         ({"attention_quant_mode": 6}, "Hopper attention quantization mode"),
         ({"attention_quant_mode": True}, "Hopper attention quantization mode"),
     ],
@@ -198,7 +200,7 @@ def test_hstu_rejects_invalid_precision_config(config_kind, overrides, error):
 @pytest.mark.parametrize(
     "precision,error",
     [
-        ({"up_projection_fp8": True}, "require rowwise scaling"),
+        ({"up_projection_precision": "fp8"}, "require rowwise scaling"),
         ({"attention_quant_mode": 5}, "without CUDA graphs"),
     ],
 )
@@ -206,8 +208,8 @@ def test_hstu_rejects_unsupported_fp8_cuda_graphs(precision, error):
     from modules.hstu_block_inference import HSTUBlockInference
 
     options = dict(
-        up_projection_fp8=False,
-        down_projection_fp8=False,
+        up_projection_precision=None,
+        down_projection_precision=None,
         linear_fp8_scaling="per-tensor",
         attention_quant_mode=-1,
     )
@@ -225,12 +227,12 @@ def test_hstu_rejects_unsupported_fp8_cuda_graphs(precision, error):
     reason="FP8 HSTU inference requires Hopper",
 )
 @pytest.mark.parametrize(
-    "fp8_projections, attention_quant_mode",
-    [(True, -1), (False, 4)],
+    "projection_precision, attention_quant_mode",
+    [("fp8", -1), (None, 4)],
     ids=["rowwise-projections", "fp8-attention"],
 )
 @torch.inference_mode()
-def test_hstu_fp8_inference(monkeypatch, fp8_projections, attention_quant_mode):
+def test_hstu_fp8_inference(monkeypatch, projection_precision, attention_quant_mode):
     from configs import get_inference_hstu_config
     from modules.hstu_block_inference import HSTUBlockInference
     from modules.jagged_data import JaggedData
@@ -256,8 +258,8 @@ def test_hstu_fp8_inference(monkeypatch, fp8_projections, attention_quant_mode):
         block = HSTUBlockInference(
             get_inference_hstu_config(
                 **config_args,
-                up_projection_fp8=fp8_projections,
-                down_projection_fp8=fp8_projections,
+                up_projection_precision=projection_precision,
+                down_projection_precision=projection_precision,
                 linear_fp8_scaling="rowwise",
                 attention_quant_mode=attention_quant_mode,
             )
@@ -292,7 +294,9 @@ def test_hstu_fp8_inference(monkeypatch, fp8_projections, attention_quant_mode):
 
     monkeypatch.setattr(torch.ops.fbgemm, "hstu_varlen_fwd_90", capture_attention)
     actual = block.predict(2, jd.values.size(0), jd.values, jd, None)
-    assert projection_widths == ([4 * hidden, hidden] if fp8_projections else [])
+    assert projection_widths == (
+        [4 * hidden, hidden] if projection_precision == "fp8" else []
+    )
     assert attention_modes == (
         [attention_quant_mode] if attention_quant_mode >= 0 else []
     )
