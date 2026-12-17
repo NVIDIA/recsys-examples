@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
-import torch.nn.functional as F
 
 if TYPE_CHECKING:
     from transformer_engine.common.recipe import Recipe
@@ -39,11 +38,11 @@ class TEProjection:
         w: torch.Tensor,
         y: torch.Tensor | None,
         *,
+        num_tokens: int,
         record_backward: bool = False,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None]:
-        """Return the projection and optional TE autograd state for its GEMM."""
-        rows = x.size(0)
-        if rows == 0:
+        """Project the valid rows of an activation with an optional zero tail."""
+        if num_tokens == 0:
             return x.new_empty((0, w.size(1))), None
 
         from transformer_engine.pytorch import autocast
@@ -52,14 +51,12 @@ class TEProjection:
         x_leaf = x.detach().requires_grad_(record_backward)
         w_leaf = w.detach().requires_grad_(record_backward)
         with torch.set_grad_enabled(record_backward), autocast(recipe=self._recipe):
-            padding = (-rows) % 16
-            padded_x = F.pad(x_leaf, (0, 0, 0, padding)) if padding else x_leaf
             parameters = {"weight": w_leaf.t().contiguous()}
             if y is not None and y.ndim == 1:
                 parameters["bias"] = y.detach()
 
-            out = torch.func.functional_call(self._linear, parameters, (padded_x,))[
-                :rows
+            out = torch.func.functional_call(self._linear, parameters, (x_leaf,))[
+                :num_tokens
             ]
 
         value = out.detach()
