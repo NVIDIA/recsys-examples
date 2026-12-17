@@ -27,7 +27,6 @@
 # limitations under the License.
 
 import torch
-from torch.autograd.function import once_differentiable
 
 
 class _BatchedDotProduct(torch.autograd.Function):
@@ -61,64 +60,10 @@ class _BatchedDotProduct(torch.autograd.Function):
         return grad_item_embeddings, grad_input_embeddings
 
 
-class _IndexedBatchedDotProduct(torch.autograd.Function):
-    """Gather sampled items and accumulate their FP32 gradient in feature tiles."""
-
-    @staticmethod
-    @torch.amp.custom_fwd(device_type="cuda")
-    def forward(
-        ctx,
-        candidate_embeddings: torch.Tensor,
-        input_embeddings: torch.Tensor,
-        indices: torch.Tensor,
-    ) -> torch.Tensor:
-        # Casting before the gather gives bmm the same values as autocast.
-        items = candidate_embeddings.to(torch.get_autocast_dtype("cuda"))[indices]
-        ctx.save_for_backward(candidate_embeddings, input_embeddings, indices, items)
-        return torch.bmm(items, input_embeddings.unsqueeze(2)).squeeze(2)
-
-    @staticmethod
-    @torch.amp.custom_bwd(device_type="cuda")
-    @once_differentiable
-    def backward(
-        ctx, grad_output: torch.Tensor
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None, None]:
-        candidate_embeddings, input_embeddings, indices, items = ctx.saved_tensors
-        grad_output = grad_output.unsqueeze(2)
-        grad_candidate_embeddings = grad_input = None
-        if ctx.needs_input_grad[0]:
-            grad_candidate_embeddings = torch.zeros_like(
-                candidate_embeddings, memory_format=torch.contiguous_format
-            )
-            # Each tile reduces every sampled index in the original order.
-            for start in range(0, candidate_embeddings.size(1), 128):
-                cols = slice(start, start + 128)
-                grad_candidate_embeddings[:, cols].index_put_(
-                    (indices,),
-                    grad_output * input_embeddings[:, None, cols],
-                    accumulate=True,
-                )
-        if ctx.needs_input_grad[1]:
-            grad_input = torch.bmm(items.transpose(1, 2), grad_output).squeeze(2)
-        return grad_candidate_embeddings, grad_input, None
-
-
 class DotProductSimilarity(torch.nn.Module):
     def __init__(self, dtype) -> None:
         super().__init__()
         self._dtype = dtype
-
-    def indexed(
-        self,
-        input_embeddings: torch.Tensor,
-        candidate_embeddings: torch.Tensor,
-        indices: torch.Tensor,
-    ) -> torch.Tensor:
-        """Score independently sampled item indices against each input."""
-        with torch.autocast(device_type="cuda", dtype=self._dtype):
-            return _IndexedBatchedDotProduct.apply(
-                candidate_embeddings, input_embeddings, indices
-            )
 
     def forward(
         self,
