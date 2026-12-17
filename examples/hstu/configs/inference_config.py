@@ -139,16 +139,15 @@ class InferenceHSTUConfig:
                     f"Unsupported HSTU projection precision: {precision!r}"
                 )
         fp8_projections = any(projections)
+        if fp8_projections or self.attention_quant_mode != -1:
+            if self.export_mode:
+                raise ValueError("FP8 HSTU inference does not support export mode")
+            if self.backbone != "hstu" or not (self.bf16 or self.fp16):
+                raise ValueError("HSTU FP8 requires a 16-bit HSTU backbone")
         if fp8_projections and (
             not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9
         ):
             raise ValueError("HSTU FP8 projections require CUDA compute capability 9.x")
-        if (fp8_projections or self.attention_quant_mode != -1) and (
-            self.backbone != "hstu" or not (self.bf16 or self.fp16) or self.export_mode
-        ):
-            raise ValueError(
-                "HSTU FP8 requires a 16-bit HSTU backbone in PyTorch inference"
-            )
         if self.transformer_fp8_linear and self.backbone != "transformer":
             raise ValueError("transformer_fp8_linear requires the transformer backbone")
         if self.transformer_fp8_linear and not self.bf16:

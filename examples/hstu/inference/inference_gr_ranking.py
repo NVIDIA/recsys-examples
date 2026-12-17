@@ -253,7 +253,9 @@ def run_ranking_gr_simulate(
     )
 
     max_batch_size = max_bs
-    total_max_seqlen = dataset_args.max_sequence_length * 2 + num_contextual_features
+    total_max_seqlen = (
+        dataset_args.max_num_candidates + dataset_args.max_history_seqlen
+    ) * 2 + num_contextual_features
     print("total_max_seqlen", total_max_seqlen)
 
     with torch.inference_mode():
@@ -450,7 +452,7 @@ def run_ranking_gr_evaluate(
         )
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser(description="Inference End-to-end Example")
     parser.add_argument("--gin_config_file", type=str, required=True)
     parser.add_argument("--checkpoint_dir", type=str, required=True)
@@ -462,7 +464,7 @@ if __name__ == "__main__":
     parser.add_argument("--disable_kvcache", action="store_true")
     parser.add_argument("--max_bs", type=int, default=1)
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     gin.parse_config_file(args.gin_config_file)
 
     if args.mode == RunningMode.EVAL:
@@ -482,3 +484,7 @@ if __name__ == "__main__":
             max_bs=args.max_bs,
         )
     print("Finished.")
+
+
+if __name__ == "__main__":
+    main()
