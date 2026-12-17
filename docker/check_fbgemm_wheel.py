@@ -21,6 +21,15 @@ def check_wheel(wheel: Path) -> None:
             raise ValueError(f"Unexpected wheel {wheel}")
 
         binary = archive.extract(library, work)
+        if wheel.name.startswith("fbgemm_gpu_hstu-"):
+            # Linking a shared library can succeed even if the host dispatcher
+            # refers to a kernel specialization omitted by the code generator.
+            undefined = subprocess.check_output(
+                ["nm", "-D", "-C", "--undefined-only", binary], text=True
+            )
+            for symbol in undefined.splitlines():
+                if "run_hstu_" in symbol:
+                    raise RuntimeError(f"Unresolved HSTU kernel in {library}: {symbol}")
         listing = subprocess.check_output(
             ["cuobjdump", "--list-elf", binary], text=True
         )

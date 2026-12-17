@@ -31,9 +31,11 @@ archs="8.0 9.0 10.0"
 if [[ "$(uname -m)" == x86_64 ]]; then
   archs+=" 12.0"
 fi
+# Keep the SM89 instantiations. The host dispatch references them even when
+# compiling only for SM100 with HSTU_DISABLE_120 enabled.
 # Each CUDA job can use 8-9 GiB of host memory.
 HSTU_ARCH_LIST="${HSTU_ARCH_LIST:-$archs}" \
-HSTU_DISABLE_86OR89="${HSTU_DISABLE_86OR89:-FALSE}" \
+HSTU_DISABLE_86OR89=FALSE \
 HSTU_DISABLE_120=TRUE \
 HSTU_DISABLE_ARBITRARY=TRUE \
 HSTU_DISABLE_LOCAL=TRUE \

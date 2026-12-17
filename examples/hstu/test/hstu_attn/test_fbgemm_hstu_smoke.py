@@ -199,13 +199,16 @@ def test_fbgemm_hstu_fwd_bwd(
 
 @pytest.mark.parametrize("contexts", [None, 2, [0, 4]])
 def test_fused_hstu_op_b200_smoke(contexts):
-    """Run a small fused_hstu_op fwd+bwd case on Blackwell."""
+    """Compare fused Blackwell outputs and gradients with unfused PyTorch."""
     arch_sm = get_arch_sm()
     if get_arch_major() != 10:
         pytest.skip(f"fused_hstu_op B200 smoke only runs on sm10x, got sm{arch_sm}")
 
+    import torch.nn.functional as F
+    from commons.utils.hstu_assert_close import assert_hstu_close
     from configs.hstu_config import KernelBackend
     from ops.fused_hstu_op import fused_hstu_op
+    from ops.pt_ops.pt_hstu_attention import pytorch_hstu_mha
 
     torch.manual_seed(1234)
     device = torch.device("cuda")
@@ -292,23 +295,43 @@ def test_fused_hstu_op_b200_smoke(contexts):
         recompute_input_layernorm=False,
         recompute_input_silu=False,
     )
-    assert torch.isfinite(out.float()).all()
-
     dout = torch.empty_like(out).uniform_(-0.1, 0.1)
-    out.backward(dout)
-    torch.cuda.synchronize()
+    inputs = (
+        input,
+        input_norm_weight,
+        input_norm_bias,
+        output_norm_weight,
+        output_norm_bias,
+        linear_uvqk_weight,
+        linear_uvqk_bias,
+        linear_proj_weight,
+    )
+    grads = torch.autograd.grad(out, inputs, dout)
 
-    grads = [
-        input.grad,
-        input_norm_weight.grad,
-        input_norm_bias.grad,
-        output_norm_weight.grad,
-        output_norm_bias.grad,
-        linear_uvqk_weight.grad,
-        linear_uvqk_bias.grad,
-        linear_proj_weight.grad,
-    ]
-    assert all(g is not None and torch.isfinite(g.float()).all() for g in grads)
+    def reference(ref_dtype):
+        params = tuple(t.detach().to(ref_dtype).requires_grad_() for t in inputs)
+        x, in_w, in_b, out_w, out_b, uvqk_w, uvqk_b, proj_w = params
+        normed = F.layer_norm(x, (hidden_size,), in_w, in_b)
+        u, v, q, k = F.silu(torch.addmm(uvqk_b, normed, uvqk_w)).chunk(4, dim=-1)
+        attn = pytorch_hstu_mha(
+            max_seq_len=max_seqlen,
+            alpha=dim_per_head**-0.5,
+            q=q.view(-1, num_heads, dim_per_head),
+            k=k.view(-1, num_heads, dim_per_head),
+            v=v.view(-1, num_heads, dim_per_head),
+            seq_offsets=seq_offsets,
+            num_contextuals=contexts,
+            num_targets=num_targets,
+        )
+        normed = F.layer_norm(attn.flatten(1), (hidden_size,), out_w, out_b)
+        result = (normed * u) @ proj_w
+        return result, torch.autograd.grad(result, params, dout.to(ref_dtype))
+
+    ref, ref_grads = reference(dtype)
+    fp32_ref, fp32_grads = reference(torch.float32)
+    assert_hstu_close(out, ref, fp32_ref)
+    for grad, ref_grad, fp32_grad in zip(grads, ref_grads, fp32_grads):
+        assert_hstu_close(grad, ref_grad, fp32_grad, fwd=False)
     print(f"[FUSED_OP] sm{arch_sm} head_dim={dim_per_head} ctx={contexts} PASS")
 
 
