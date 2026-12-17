@@ -29,6 +29,14 @@ except:
         pass
 
 
+def validate_hopper_attention_quant_mode(quant_mode: int) -> None:
+    """Reject IDs that the Hopper wrapper would silently run unquantized."""
+    if type(quant_mode) is not int or not -1 <= quant_mode <= 5:
+        raise ValueError(
+            "Hopper attention quantization mode must be an integer from -1 to 5"
+        )
+
+
 @unique
 class HSTULayerType(Enum):
     """
@@ -146,6 +154,7 @@ class HSTUConfig(TransformerConfig):
 
     def __post_init__(self):
         super().__post_init__()
+        validate_hopper_attention_quant_mode(self.attention_quant_mode)
         if (
             self.up_projection_fp8
             or self.down_projection_fp8

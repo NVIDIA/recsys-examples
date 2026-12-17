@@ -24,7 +24,6 @@ from hstu import hstu_attn_varlen_func
 from modules.hstu_attention import (
     hopper_hstu_attn_fwd,
     prepare_hopper_fp8_attention_metadata,
-    validate_hopper_attention_quant_mode,
 )
 from modules.jagged_data import JaggedData
 from ops.pt_ops.te_addmm import get_fp8_addmm_silu_fwd
@@ -85,7 +84,6 @@ class PagedHSTUInferLayer(torch.nn.Module):
         self._max_seqlen = config.max_seq_len
         self._export_mode = self._resolve_export_mode(config)
         self._attention_quant_mode = config.attention_quant_mode
-        validate_hopper_attention_quant_mode(self._attention_quant_mode)
 
         dtype = (
             torch.bfloat16
