@@ -449,7 +449,7 @@ class NetworkArgs:
 @gin.configurable
 @dataclass
 class MixedPrecisionArgs:
-    """Optional Hopper FP8 settings for HSTU training and inference."""
+    """Optional Hopper FP8 settings for HSTU training."""
 
     up_projection_precision: Literal["fp8"] | None = None
     down_projection_precision: Literal["fp8"] | None = None
