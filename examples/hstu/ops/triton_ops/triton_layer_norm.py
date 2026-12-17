@@ -32,6 +32,8 @@ from commons.ops.triton_ops.common import (
     triton_autotune,
 )
 
+_FP8_MAX = torch.finfo(torch.float8_e4m3fn).max
+
 
 @triton.jit
 def _maximum_with_nan(a, b):
@@ -39,14 +41,21 @@ def _maximum_with_nan(a, b):
 
 
 @triton.jit
-def _store_rowwise_fp8(values, fp8_output, fp8_scale, cols, mask):
+def _store_rowwise_fp8(
+    values,
+    fp8_output,
+    fp8_scale,
+    cols,
+    mask,
+    FP8_MAX: tl.constexpr,
+):
     values = values.to(tl.float32)
     amax = tl.reduce(tl.where(mask, tl.abs(values), 0.0), 0, _maximum_with_nan)
     # Match PyTorch's FP32 division by a scalar, which multiplies by the reciprocal.
-    scale = amax * (1.0 / 448.0)
+    scale = amax * (1.0 / FP8_MAX)
     scale = tl.where(scale == 0.0, 1.0, scale)
     scaled_values = tl.clamp(
-        tl.div_rn(values, scale), -448.0, 448.0, propagate_nan=tl.PropagateNan.ALL
+        tl.div_rn(values, scale), -FP8_MAX, FP8_MAX, propagate_nan=tl.PropagateNan.ALL
     )
     tl.store(fp8_output + cols, scaled_values.to(tl.float8e4nv), mask=mask)
     tl.store(fp8_scale, scale)
@@ -68,12 +77,10 @@ def _layer_norm_fwd(
     FP8_OUTPUT=None,
     FP8_SCALE=None,
     WRITE_FP8: tl.constexpr = False,
+    FP8_MAX: tl.constexpr = None,
 ):
     row = tl.program_id(0)
     Y += row.to(tl.int64) * stride_y
-    if WRITE_FP8:
-        FP8_OUTPUT += row.to(tl.int64) * D
-        FP8_SCALE += row
     cols = tl.arange(0, BLOCK_D)
     X += row.to(tl.int64) * stride_x
     x = tl.load(X + cols, mask=cols < D, other=0.0).to(tl.float32)
@@ -99,7 +106,14 @@ def _layer_norm_fwd(
     y = (x_mean * rstd).to(Y.dtype.element_ty)
     tl.store(Y + cols, y, mask=mask)
     if WRITE_FP8:
-        _store_rowwise_fp8(y, FP8_OUTPUT, FP8_SCALE, cols, mask)
+        _store_rowwise_fp8(
+            y,
+            FP8_OUTPUT + row.to(tl.int64) * D,
+            FP8_SCALE + row,
+            cols,
+            mask,
+            FP8_MAX,
+        )
 
 
 @triton.jit
@@ -121,6 +135,7 @@ def _weighted_layer_norm_fwd(
     FP8_OUTPUT=None,
     FP8_SCALE=None,
     WRITE_FP8: tl.constexpr = False,
+    FP8_MAX: tl.constexpr = None,
 ):
     row = tl.program_id(0)
     Y += row.to(tl.int64) * stride_y
@@ -159,7 +174,7 @@ def _weighted_layer_norm_fwd(
     y = y.to(Y.dtype.element_ty)
     tl.store(Y + cols, y, mask=mask)
     if WRITE_FP8:
-        _store_rowwise_fp8(y, FP8_OUTPUT, FP8_SCALE, cols, mask)
+        _store_rowwise_fp8(y, FP8_OUTPUT, FP8_SCALE, cols, mask, FP8_MAX)
 
 
 # each CTA calculates one row of dx
@@ -418,6 +433,7 @@ def triton_weighted_layer_norm_fwd(
             FP8_OUTPUT=fp8_output,
             FP8_SCALE=fp8_scale,
             WRITE_FP8=fp8_output is not None,
+            FP8_MAX=_FP8_MAX,
             num_warps=num_warps,
         )
     else:
@@ -437,6 +453,7 @@ def triton_weighted_layer_norm_fwd(
             FP8_OUTPUT=fp8_output,
             FP8_SCALE=fp8_scale,
             WRITE_FP8=fp8_output is not None,
+            FP8_MAX=_FP8_MAX,
             num_warps=num_warps,
         )
     return y, mean, rstd, BLOCK_D, num_warps
