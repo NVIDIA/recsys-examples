@@ -30,15 +30,14 @@ def test_ranking_fp8_attention(tmp_path, monkeypatch):
     from modules import paged_hstu_infer_layer as paged
     from torchrec.sparse.jagged_tensor import KeyedJaggedTensor
 
-    # One simulated KuaiRand request with four history items and six candidates.
+    # One KuaiRand evaluation request with four history items and six candidates.
     monkeypatch.chdir(tmp_path)
     data = tmp_path / "tmp_data/KuaiRand-1K/data"
     data.mkdir(parents=True)
-    (data / "processed_seqs_inference.csv").write_text(
-        'user_id,date,video_id,action_weights\n1,1,"[1,2,3,4]","[1,2,1,2]"\n'
-    )
-    (data / "processed_batches.csv").write_text(
-        "user_id,date,interval_end_ts,interval_indptr\n1,1,100,4\n"
+    (data / "processed_seqs.csv").write_text(
+        "user_id,user_active_degree,follow_user_num_range,fans_user_num_range,"
+        "friend_user_num_range,register_days_range,video_id,action_weights\n"
+        '1,1,1,1,1,1,"[1,2,3,4,5,6,7,8,9,10]","[1,2,1,2,0,1,0,1,0,1]"\n'
     )
 
     config = tmp_path / "ranking.gin"
@@ -67,9 +66,7 @@ def test_ranking_fp8_attention(tmp_path, monkeypatch):
         "--checkpoint_dir",
         str(tmp_path),
         "--mode",
-        "simulate",
-        "--disable_auc",
-        "--disable_context",
+        "eval",
     ]
 
     # Preserve the dataset's exact item and action lengths without a sparse checkpoint.
