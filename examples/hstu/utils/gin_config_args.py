@@ -472,10 +472,12 @@ class MixedPrecisionArgs:
 
     up_projection_precision: Literal["fp8"] | None = None
     down_projection_precision: Literal["fp8"] | None = None
-    up_projection_precision_backward: Literal["fp8"] | None = None
-    down_projection_precision_backward: Literal["fp8"] | None = None
-    projection_scaling_mode: str = "per-tensor"
+    projection_scaling_mode: Literal["row-wise"] = "row-wise"
     attention_quant_mode: int = -1
+
+    def __post_init__(self) -> None:
+        if self.projection_scaling_mode != "row-wise":
+            raise ValueError('projection_scaling_mode must be "row-wise"')
 
 
 @gin.configurable

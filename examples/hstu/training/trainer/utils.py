@@ -93,16 +93,15 @@ def create_hstu_config(
         )
     else:
         hstu_preprocessing_config = None
-    if mixed_precision_args is None:
-        # Export callers that omit precision args use defaults regardless of Gin bindings.
-        mixed_precision_args = MixedPrecisionArgs(
-            up_projection_precision=None,
-            down_projection_precision=None,
-            up_projection_precision_backward=None,
-            down_projection_precision_backward=None,
-            projection_scaling_mode="per-tensor",
-            attention_quant_mode=-1,
+    attention_quant_mode, up_projection_precision, down_projection_precision = (
+        (-1, None, None)
+        if mixed_precision_args is None
+        else (
+            mixed_precision_args.attention_quant_mode,
+            mixed_precision_args.up_projection_precision,
+            mixed_precision_args.down_projection_precision,
         )
+    )
     return get_hstu_config(
         hidden_size=network_args.hidden_size,
         kv_channels=network_args.kv_channels,
@@ -121,12 +120,9 @@ def create_hstu_config(
         recompute_input_silu=network_args.recompute_input_silu,
         scaling_seqlen=network_args.scaling_seqlen,
         disable_contextual_mask=network_args.disable_contextual_mask,
-        attention_quant_mode=mixed_precision_args.attention_quant_mode,
-        up_projection_precision=mixed_precision_args.up_projection_precision,
-        down_projection_precision=mixed_precision_args.down_projection_precision,
-        up_projection_precision_backward=mixed_precision_args.up_projection_precision_backward,
-        down_projection_precision_backward=mixed_precision_args.down_projection_precision_backward,
-        projection_scaling_mode=mixed_precision_args.projection_scaling_mode,
+        attention_quant_mode=attention_quant_mode,
+        up_projection_precision=up_projection_precision,
+        down_projection_precision=down_projection_precision,
     )
 
 

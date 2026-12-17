@@ -19,7 +19,6 @@ from configs.hstu_config import HSTULayerType
 from megatron.core.transformer.module import MegatronModule
 from modules.jagged_data import JaggedData
 from ops.fused_hstu_op import fused_hstu_op
-from ops.pt_ops.te_addmm import build_projection
 
 
 class FusedHSTULayer(MegatronModule):
@@ -116,22 +115,6 @@ class FusedHSTULayer(MegatronModule):
         self._recompute_input_layernorm = config.recompute_input_layernorm
         self._recompute_input_silu = config.recompute_input_silu
         torch.nn.init.xavier_uniform_(self._linear_proj_weight)
-        self._up_projection = build_projection(
-            config.up_projection_precision,
-            config.projection_scaling_mode,
-            self._linear_uvqk_weight,
-            bias=True,
-            fp8_backward=config.up_projection_precision_backward == "fp8",
-            training=self.training,
-        )
-        self._down_projection = build_projection(
-            config.down_projection_precision,
-            config.projection_scaling_mode,
-            self._linear_proj_weight,
-            bias=False,
-            fp8_backward=config.down_projection_precision_backward == "fp8",
-            training=self.training,
-        )
         # nvtx setting
         register_setter_and_getter_for_nvtx(
             FusedHSTULayer.forward, key_or_attr_name="values"
@@ -178,7 +161,7 @@ class FusedHSTULayer(MegatronModule):
             recompute_input_layernorm=self._recompute_input_layernorm,
             recompute_input_silu=self._recompute_input_silu,
             attention_quant_mode=self.config.attention_quant_mode,
-            up_projection=self._up_projection,
-            down_projection=self._down_projection,
+            up_projection_precision=self.config.up_projection_precision,
+            down_projection_precision=self.config.down_projection_precision,
         )
         return jd.copy_others_but_set_values(values=output)

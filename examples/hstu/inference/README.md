@@ -148,10 +148,12 @@ bash ./inference/launch_and_test_triton_python_backend.sh --help
 
 ## FP8 HSTU inference on Hopper
 
-FP8 can be used alongside base BF16 HSTU models to perform inference on Hopper (cc90).
-See [projection Gin settings](../training/README.md#start-training)
+Row-wise FP8 projections support paged BF16 HSTU inference on Hopper (cc90),
+including CUDA graphs with BF16 attention. See the
+[projection Gin settings](../training/README.md#start-training).
 
-For FP8 attention, set `MixedPrecisionArgs.attention_quant_mode` and pass `--disable_kvcache`.
+For eager FP8 attention, set `MixedPrecisionArgs.attention_quant_mode` and pass
+`--disable_kvcache`.
 
 **TODO** Support FP8 KV-cache. [Issue #457](https://github.com/NVIDIA/recsys-examples/issues/457)
 

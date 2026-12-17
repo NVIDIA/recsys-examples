@@ -185,33 +185,31 @@ def test_hstu_fp8_config_guards(monkeypatch, training):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (9, 0))
     with pytest.raises(ValueError, match="Hopper attention quantization mode"):
         _precision_config(training, attention_quant_mode=True)
-    with pytest.raises(ValueError, match="Unsupported.*projection scaling"):
-        _precision_config(
-            training, up_projection_precision="fp8", projection_scaling_mode="delayed"
-        )
-    if training:
-        with pytest.raises(ValueError, match="FP8 forward"):
-            _precision_config(training, down_projection_precision_backward="fp8")
+    with pytest.raises(ValueError, match="projection precision"):
+        _precision_config(training, up_projection_precision="int4")
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (8, 0))
-    with pytest.raises(ValueError, match="compute capability"):
+    with pytest.raises(ValueError, match="projections require"):
         _precision_config(training, up_projection_precision="fp8")
 
 
-@pytest.mark.parametrize(
-    "precision,error",
-    [
-        ({"up_projection_precision": "fp8"}, "CUDA graphs with FP8 HSTU projections"),
-        ({"attention_quant_mode": 5}, "without CUDA graphs"),
-    ],
-)
-def test_hstu_fp8_graph_guard(monkeypatch, precision, error):
+def test_hstu_projection_scaling_config():
+    from utils.gin_config_args import MixedPrecisionArgs
+
+    assert MixedPrecisionArgs().projection_scaling_mode == "row-wise"
+    with pytest.raises(ValueError, match="row-wise"):
+        MixedPrecisionArgs(projection_scaling_mode="per-tensor")
+
+
+def test_hstu_fp8_attention_graph_guard(monkeypatch):
     from modules.hstu_block_inference import HSTUBlockInference
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (9, 0))
-    block = SimpleNamespace(config=_precision_config(**precision), _hstu_graph=None)
+    block = SimpleNamespace(
+        config=_precision_config(attention_quant_mode=5), _hstu_graph=None
+    )
     block.capture_graph = partial(HSTUBlockInference.capture_graph, block)
-    with pytest.raises(ValueError, match=error):
+    with pytest.raises(ValueError, match="without CUDA graphs"):
         HSTUBlockInference.set_cudagraph(block, 1, 32, None, None, None)
     assert block._hstu_graph is None
 
@@ -222,10 +220,8 @@ def test_hstu_fp8_graph_guard(monkeypatch, precision, error):
 )
 @torch.inference_mode()
 def test_hstu_fp8_inference(monkeypatch):
-    te = pytest.importorskip("transformer_engine.pytorch")
     from modules.hstu_block_inference import HSTUBlockInference
     from modules.jagged_data import JaggedData
-    from transformer_engine.pytorch.module import linear as te_linear
 
     with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
         torch.manual_seed(1234)
@@ -234,7 +230,6 @@ def test_hstu_fp8_inference(monkeypatch):
             _precision_config(
                 up_projection_precision="fp8",
                 down_projection_precision="fp8",
-                projection_scaling_mode="block-1x128-128x128",
                 attention_quant_mode=4,
                 residual=False,
             )
@@ -250,14 +245,16 @@ def test_hstu_fp8_inference(monkeypatch):
     args = (2, jd.values.size(0), jd.values, jd, None)
     expected = baseline.predict(*args)
     gemms = []
-    general_gemm = te_linear.general_gemm
+    scaled_mm = F.scaled_mm
 
-    def capture_gemm(a, b, *args, **kwargs):
-        assert a._fp8_dtype == b._fp8_dtype == te.DType.kFloat8E4M3
-        gemms.append(a.size(0))
-        return general_gemm(a, b, *args, **kwargs)
+    def capture_scaled_mm(a, b, scale_a, recipe_a, scale_b, recipe_b, **kwargs):
+        assert a.dtype == b.dtype == torch.float8_e4m3fn
+        assert recipe_a == recipe_b == F.ScalingType.RowWise
+        assert a.size(0) == jd.values.size(0)
+        gemms.append(b.size(1))
+        return scaled_mm(a, b, scale_a, recipe_a, scale_b, recipe_b, **kwargs)
 
-    monkeypatch.setattr(te_linear, "general_gemm", capture_gemm)
+    monkeypatch.setattr(F, "scaled_mm", capture_scaled_mm)
     kernel = torch.ops.fbgemm.hstu_varlen_fwd_90
     attention = []
 
