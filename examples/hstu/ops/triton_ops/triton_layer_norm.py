@@ -15,12 +15,12 @@
 #!/usr/bin/env python3
 
 
-from typing import List, Optional, Tuple
+from typing import Optional
 
 import torch
 
 # torch 26.04 circular-import workaround for wrap_triton — do not remove
-import torch._inductor.dependencies  # noqa: F401
+import torch._inductor.dependencies
 
 # @manual=//triton:triton
 import triton
@@ -31,6 +31,34 @@ from commons.ops.triton_ops.common import (
     switch_to_contiguous_if_needed,
     triton_autotune,
 )
+
+_FP8_MAX = torch.finfo(torch.float8_e4m3fn).max
+
+
+@triton.jit
+def _maximum_with_nan(a, b):
+    return tl.maximum(a, b, propagate_nan=tl.PropagateNan.ALL)
+
+
+@triton.jit
+def _store_rowwise_fp8(
+    values,
+    fp8_output,
+    fp8_scale,
+    cols,
+    mask,
+    FP8_MAX: tl.constexpr,
+):
+    values = values.to(tl.float32)
+    amax = tl.reduce(tl.where(mask, tl.abs(values), 0.0), 0, _maximum_with_nan)
+    # Match PyTorch's FP32 division by a scalar, which multiplies by the reciprocal.
+    scale = amax * (1.0 / FP8_MAX)
+    scale = tl.where(scale == 0.0, 1.0, scale)
+    scaled_values = tl.clamp(
+        tl.div_rn(values, scale), -FP8_MAX, FP8_MAX, propagate_nan=tl.PropagateNan.ALL
+    )
+    tl.store(fp8_output + cols, scaled_values.to(tl.float8e4nv), mask=mask)
+    tl.store(fp8_scale, scale)
 
 
 @triton.jit
@@ -46,11 +74,15 @@ def _layer_norm_fwd(
     TRAINING: tl.constexpr,
     BLOCK_D: tl.constexpr,
     COMPUTE_MEAN_AND_RSTD: tl.constexpr,
+    FP8_OUTPUT=None,
+    FP8_SCALE=None,
+    WRITE_FP8: tl.constexpr = False,
+    FP8_MAX: tl.constexpr = None,
 ):
     row = tl.program_id(0)
-    X += row.to(tl.int64) * stride_x
     Y += row.to(tl.int64) * stride_y
     cols = tl.arange(0, BLOCK_D)
+    X += row.to(tl.int64) * stride_x
     x = tl.load(X + cols, mask=cols < D, other=0.0).to(tl.float32)
 
     if COMPUTE_MEAN_AND_RSTD:
@@ -71,9 +103,17 @@ def _layer_norm_fwd(
 
     # Normalize and apply linear transformation
     mask = cols < D
-    y = x_mean * rstd
-    # Write output
-    tl.store(Y + cols, y.to(Y.dtype.element_ty), mask=mask)
+    y = (x_mean * rstd).to(Y.dtype.element_ty)
+    tl.store(Y + cols, y, mask=mask)
+    if WRITE_FP8:
+        _store_rowwise_fp8(
+            y,
+            FP8_OUTPUT + row.to(tl.int64) * D,
+            FP8_SCALE + row,
+            cols,
+            mask,
+            FP8_MAX,
+        )
 
 
 @triton.jit
@@ -92,11 +132,18 @@ def _weighted_layer_norm_fwd(
     TRAINING: tl.constexpr,
     BLOCK_D: tl.constexpr,
     COMPUTE_MEAN_AND_RSTD: tl.constexpr,
+    FP8_OUTPUT=None,
+    FP8_SCALE=None,
+    WRITE_FP8: tl.constexpr = False,
+    FP8_MAX: tl.constexpr = None,
 ):
     row = tl.program_id(0)
-    X += row.to(tl.int64) * stride_x
     Y += row.to(tl.int64) * stride_y
+    if WRITE_FP8:
+        FP8_OUTPUT += row.to(tl.int64) * D
+        FP8_SCALE += row
     cols = tl.arange(0, BLOCK_D)
+    X += row.to(tl.int64) * stride_x
     x = tl.load(X + cols, mask=cols < D, other=0.0).to(tl.float32)
 
     if COMPUTE_MEAN_AND_RSTD:
@@ -124,8 +171,10 @@ def _weighted_layer_norm_fwd(
     y = y * w + b
     if IS_SWISH:
         y = tl.sigmoid(y) * x
-    # Write output
-    tl.store(Y + cols, y.to(Y.dtype.element_ty), mask=mask)
+    y = y.to(Y.dtype.element_ty)
+    tl.store(Y + cols, y, mask=mask)
+    if WRITE_FP8:
+        _store_rowwise_fp8(y, FP8_OUTPUT, FP8_SCALE, cols, mask, FP8_MAX)
 
 
 # each CTA calculates one row of dx
@@ -272,7 +321,7 @@ def _weighted_layer_norm_bwd_dx(
         row += tile_num
 
 
-def _get_bwd_dwdb_configs() -> List[triton.Config]:
+def _get_bwd_dwdb_configs() -> list[triton.Config]:
     configs = []
     for BLOCK_N in [32, 64, 128, 256]:
         for num_warps in [8, 16] + ([] if torch.ops.hip else [32]):
@@ -326,7 +375,14 @@ def triton_weighted_layer_norm_fwd(
     eps: float,
     mean: Optional[torch.Tensor] = None,
     rstd: Optional[torch.Tensor] = None,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
+    *,
+    fp8_output: Optional[torch.Tensor] = None,
+    fp8_scale: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
+    """Normalize rows and optionally write E4M3 values with one scale per row.
+
+    Pass both buffers from `allocate_fp8_activation(x)` to enable FP8 output.
+    """
     assert x.dim() == 2, f"x.dim() == {x.dim()}, expected 2"
     x = switch_to_contiguous_if_needed(x)
     N, D = x.shape
@@ -337,6 +393,7 @@ def triton_weighted_layer_norm_fwd(
         assert bias.dim() == 1
         assert weight.numel() == D
         assert bias.numel() == D
+    kernel = _weighted_layer_norm_fwd if learnable else _layer_norm_fwd
 
     y = torch.empty_like(x)
     compute_mean_and_rstd = mean is None or rstd is None
@@ -354,9 +411,11 @@ def triton_weighted_layer_norm_fwd(
     num_warps: int = min(max(BLOCK_D // 256, 1), 8)
     if N == 0:
         return y, mean, rstd, BLOCK_D, num_warps
+    if fp8_output is None:
+        kernel = torch.library.wrap_triton(kernel)
     if learnable:
         # pyre-ignore[28]
-        torch.library.wrap_triton(_weighted_layer_norm_fwd)[(N,)](
+        kernel[(N,)](
             x,
             y,
             weight,
@@ -371,11 +430,15 @@ def triton_weighted_layer_norm_fwd(
             TRAINING=True,
             BLOCK_D=BLOCK_D,
             COMPUTE_MEAN_AND_RSTD=compute_mean_and_rstd,
+            FP8_OUTPUT=fp8_output,
+            FP8_SCALE=fp8_scale,
+            WRITE_FP8=fp8_output is not None,
+            FP8_MAX=_FP8_MAX,
             num_warps=num_warps,
         )
     else:
         # pyre-ignore[28]
-        torch.library.wrap_triton(_layer_norm_fwd)[(N,)](
+        kernel[(N,)](
             x,
             y,
             mean,
@@ -387,6 +450,10 @@ def triton_weighted_layer_norm_fwd(
             TRAINING=True,
             BLOCK_D=BLOCK_D,
             COMPUTE_MEAN_AND_RSTD=compute_mean_and_rstd,
+            FP8_OUTPUT=fp8_output,
+            FP8_SCALE=fp8_scale,
+            WRITE_FP8=fp8_output is not None,
+            FP8_MAX=_FP8_MAX,
             num_warps=num_warps,
         )
     return y, mean, rstd, BLOCK_D, num_warps
@@ -405,7 +472,7 @@ def triton_weighted_layer_norm_bwd(
     num_warps: int,
     dx_accumulate: Optional[torch.Tensor] = None,
     wait_event: Optional[torch.cuda.Event] = None,
-) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
     if learnable:
         assert weight is not None and bias is not None
         N, D = x.shape
@@ -526,7 +593,7 @@ class LayerNormFunction(torch.autograd.Function):
     # pyre-ignore[14]
     def backward(
         ctx, dy: torch.Tensor
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], None]:
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], None]:
         if ctx.learnable:
             x, weight, bias, mean, rstd = ctx.saved_tensors
         else:
@@ -721,7 +788,7 @@ class RMSNormFunction(torch.autograd.Function):
     # pyre-ignore[14]
     def backward(
         ctx, dy: torch.Tensor
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], None]:
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor], None]:
         x, weight, rstd = ctx.saved_tensors
         N, D = x.shape
         dx = torch.empty_like(x)
@@ -733,7 +800,7 @@ class RMSNormFunction(torch.autograd.Function):
             GROUP_N = 96 * 8
         else:
             GROUP_N = 64 * 8
-        GROUP_N = N if GROUP_N > N else GROUP_N
+        GROUP_N = min(GROUP_N, N)
         locks = torch.zeros(2 * GROUP_N, dtype=torch.int32, device=x.device)
         _dweight = torch.empty((GROUP_N, D), dtype=torch.float32, device=x.device)
         dweight = torch.empty((D,), dtype=weight.dtype, device=x.device)
@@ -833,7 +900,7 @@ class SwishLayerNormFunction(torch.autograd.Function):
     # pyre-ignore[14]
     def backward(
         ctx, dy: torch.Tensor
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], None]:
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], None]:
         x, weight, bias, mean, rstd = ctx.saved_tensors
         N, D = x.shape
         dx = torch.empty_like(x)
