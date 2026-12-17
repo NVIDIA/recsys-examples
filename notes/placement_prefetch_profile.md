@@ -176,3 +176,60 @@ join 列是调用线程在 Future.result() 中的墙钟（含已完成任务的�
 ![连续两批的后台写回与 PDL 时间线](placement_background_pdl.png)
 
 EOS 作业 6898408，独立实验目录 /lustre/fsw/coreai_devtech_all/jiashuy/placement-writeback-20261217a。 [逐批采样与 Nsight 报告](../experiments/background_writeback/out/)。
+
+
+## 合并 placement 分类与 exchange 输入生成
+
+对照为 `8711530a` 的 placement 路径。新实现复用 cache 的发布 kernel，每个 128 线程 block 同时统计 miss、fresh、backfill、rejected、victim。随后一次前缀和给每个 block 分配各列表的写入位置。读取全批计数后，按实际长度分配输出，单个 kernel 按原输入顺序写出 exchange 和初始化所需的行号、key、table ID。forward 自己发起 prefetch 时，这个 kernel 同时写出可提前 gather 和仍需等待 backing 的两组 slot。显式 prefetch 将 embedding 读取留给 forward。backfill 仅返回是否存在。
+
+以约 43.3 万个 unique key、关闭准入和指标记录为例，旧 compact 为四组位置各预留整批长度，合计约 13.9 MB。新实现为每个 block 保存一个打包计数和五个偏移，约 0.16 MB，最终行数组按实际长度另外分配。这两个数按张量形状计算，仅比较列表构造的中间存储。
+
+### 连续训练实测
+
+EOS H100 SXM，10 张 FP32 D128 表，cache footprint ratio 0.8，每批 1,048,570 个 sequence 位置。选择 reserve placement、in-place fresh，开启后台写回，SGD 使用 host worker，Adam 在 GPU 写回。每种调度预热完整 100 批。旧、新 Python 路径在同一进程运行，各调用对应的原生 op。每个配置按 AB/BA 交替四轮，每轮 100 批，计时包含 embedding forward、backward、轮末 GPU 同步和后台写回完成。增长阶段每轮先清空两级索引。显式 prefetch 用独立 stream，当批 forward 等其就绪。下列为未开启 Nsight 时的算术平均，单位 ms/批。
+
+| 优化器 | 调度 | 稳态训练 旧 → 新 | 缩短 | 稳态 prefetch CPU 墙钟 旧 → 新 | 增长训练 旧 → 新 | 缩短 |
+|---|---|---:|---:|---:|---:|---:|
+| SGD | forward 双 stream | 4.671 → 4.527 | 3.08% | 1.330 → 1.153 | 4.022 → 3.875 | 3.65% |
+| SGD | forward 双 stream + PDL | 4.651 → 4.525 | 2.71% | 1.260 → 1.101 | 4.068 → 3.805 | 6.45% |
+| SGD | 显式 prefetch | 4.809 → 4.703 | 2.21% | 1.193 → 1.089 | 3.515 → 3.447 | 1.93% |
+| ADAM | forward 双 stream | 9.479 → 9.310 | 1.78% | 1.192 → 1.059 | 5.499 → 5.316 | 3.32% |
+| ADAM | forward 双 stream + PDL | 9.228 → 9.116 | 1.22% | 1.138 → 1.007 | 5.330 → 5.076 | 4.78% |
+| ADAM | 显式 prefetch | 9.394 → 9.272 | 1.30% | 1.124 → 1.005 | 4.946 → 4.881 | 1.32% |
+
+使用 placement 的默认初始化和写回设置复测，关闭 in-place fresh、PDL 和后台写回。forward 内发起 prefetch，仍按相同规则交替四轮，每轮 100 批。
+
+| 优化器 | 稳态整步 旧 → 新，ms/批 | 缩短 | 增长整步 旧 → 新，ms/批 | 缩短 |
+|---|---:|---:|---:|---:|
+| SGD | 4.688 → 4.579 | 2.33% | 3.964 → 3.791 | 4.36% |
+| ADAM | 9.416 → 9.249 | 1.78% | 5.369 → 5.235 | 2.50% |
+
+### 放在 dense 前反向旁边
+
+同一组输入，每个样本拼接十张表的 embedding，接 BF16 全连接 1280→512、ReLU、全连接 512→128。loss 的梯度实际传回 embedding，dense 参数也执行 SGD 更新。当前批 embedding forward 完成后，独立流可以开始下一批显式 prefetch。主流先排入当前批 dense 前反向，再提交下一批 prefetch 和当前批 embedding backward。最多提前一批。下表计入全部训练工作，表中优化器指 embedding 的优化器。
+
+| 优化器 | 含 dense 的整步墙钟 旧 → 新，ms/批 | 缩短 | 四轮配对各省多少 ms/批 |
+|---|---:|---:|---|
+| SGD | 6.782 → 6.623 | 2.35% | 0.178, 0.163, 0.144, 0.153 |
+| ADAM | 11.518 → 11.295 | 1.93% | 0.177, 0.215, 0.232, 0.267 |
+
+### Kernel 与 D2H
+
+Nsight Systems 独立采集稳态的 100 批。按 prefetch 函数范围内调用线程发射的 CUDA API 关联 GPU 活动，包含该线程向辅助流发射的 kernel。表中 kernel 数列为逐批范围。计数 D2H 的 host 时间包含等待上游 GPU 工作到达该拷贝的时间，按关联的 memcpy 与同范围显式同步 API 的墙钟之和统计。
+
+| 优化器 | 调度 | prefetch kernel/批 旧 → 新 | 分类计数 D2H/批 旧 → 新 | 计数 D2H 的 host 时间 旧 → 新，µs |
+|---|---|---:|---:|---:|
+| SGD | forward 双 stream | 53 → 39 | 1 → 1 | 633.6 → 550.8 |
+| SGD | forward 双 stream + PDL | 53 → 39 | 1 → 1 | 495.6 → 560.5 |
+| SGD | 显式 prefetch | 49 → 38 | 1 → 1 | 510.3 → 566.1 |
+| ADAM | forward 双 stream | 53 → 39 | 1 → 1 | 681.4 → 584.7 |
+| ADAM | forward 双 stream + PDL | 53 → 39 | 1 → 1 | 534.8 → 584.9 |
+| ADAM | 显式 prefetch | 49 → 38 | 1 → 1 | 540.6 → 586.6 |
+
+100 批中两种优化器的 kernel 数变化一致。forward 内两种调度每批的 D2D memcpy 由 3 次降到 0 次，共省去约 6.94 MB。显式 prefetch 由 1 次降到 0 次。新前缀和实测约 7.8–7.9 µs，生成行和序列索引的 kernel 为 13.1–14.7 µs。显式 prefetch 和 PDL 场景下，CPU 在计数拷贝处的等待反而有所增加，但整个 prefetch 的 CPU 墙钟下降。单个同步 API 的耗时取决于 host 何时发出它。
+
+普通批次保留一次 placement 控制计数的 D2H。host 用这些计数按实际长度分配后续 tensor，并在 cache 放不下整批时立即抛错。该统计范围排除 prefetch 之前的 segmented unique，也将 SGD 的 victim payload D2H 与控制计数分开。密集模型一节使用指定的 MLP 和单 GPU，生产模型的通信、算子组合和下一批就绪时间都会改变整步收益。
+
+对于启用 retain 或下一级存储的混合 victim 批次，单独构造一半 victim 仍在 storage 的输入，固定查找结果，核对输出 key、table ID 和送往下一级的 value 后，用 Nsight 重复采集八次。exchange 的去向判断和结果收集从 **3 次 D2H 减为 1 次**。storage 淘汰部分成功、部分失败时，已有的 `n_full - n_failed` 给出了准确长度，保留有效 victim 的额外 D2H 从 **1 次减为 0 次**。两个数字分别按各自代码范围统计。
+
+最终源码在 EOS 重新构建后，placement、跨 stream、拒绝与回写、admission、retain 相关测试共 178 项通过。跨 block 的回归覆盖空批、尾块、超过 256 个 block、uint64 高位 key，以及 padded 和 in-place 两种初始化输入。EOS 作业 `6898408`，实验目录 `/lustre/fsw/coreai_devtech_all/jiashuy/placement-compact-20261217a/out`。

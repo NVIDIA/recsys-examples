@@ -234,11 +234,11 @@ def test_storage_insertion_is_visible_before_cache_lookup(monkeypatch):
     monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
     model = make_model()
     table = model._storage._state.key_index_map
-    cache_op = placement.cache_lookup_insert_evict
+    cache_op = placement.cache_place_and_prepare_rows
     checked = []
 
     def check_storage(
-        layout, sizes, overflow_sizes, keys, tids, status, sorted_lookup
+        layout, sizes, overflow_sizes, keys, tids, status, *prepare_args
     ):
         assert (status >= 2).all()
         score = ScoreArg(name=table.score_names_[0], policy=ScorePolicy.CONST)
@@ -246,10 +246,10 @@ def test_storage_insertion_is_visible_before_cache_lookup(monkeypatch):
         assert present.all() and (rows >= 0).all()
         checked.append(len(keys))
         return cache_op(
-            layout, sizes, overflow_sizes, keys, tids, status, sorted_lookup
+            layout, sizes, overflow_sizes, keys, tids, status, *prepare_args
         )
 
-    monkeypatch.setattr(placement, "cache_lookup_insert_evict", check_storage)
+    monkeypatch.setattr(placement, "cache_place_and_prepare_rows", check_storage)
     prefetch(model, torch.arange(128, device="cuda"))
     assert checked == [128]
 
@@ -270,10 +270,10 @@ def test_early_storage_eviction_propagates_placement_failure(monkeypatch, cache_
             batch.float()[:, None].expand(-1, DIM).contiguous(),
         )
     observed = []
-    cache_op = placement.cache_lookup_insert_evict
+    cache_op = placement.cache_place_and_prepare_rows
 
     def check_replaced(
-        layout, sizes, overflow, keys, tids, status, sorted_lookup
+        layout, sizes, overflow, keys, tids, status, *prepare_args
     ):
         from dynamicemb.scored_hashtable import ScoreArg
         from dynamicemb_extensions import ScorePolicy
@@ -287,13 +287,13 @@ def test_early_storage_eviction_propagates_placement_failure(monkeypatch, cache_
         assert (values[:, 0] < len(residents)).all()
         observed.append(keys.numel())
         return cache_op(
-            layout, sizes, overflow, keys, tids, status, sorted_lookup
+            layout, sizes, overflow, keys, tids, status, *prepare_args
         )
 
     def fail_before_write(*args):
         raise MemoryError("injected cache value write failure")
 
-    monkeypatch.setattr(placement, "cache_lookup_insert_evict", check_replaced)
+    monkeypatch.setattr(placement, "cache_place_and_prepare_rows", check_replaced)
     monkeypatch.setattr(model._cache._state.buffers, "store_from_padded", fail_before_write)
     if cache_refuses:
         failure = pytest.raises(RuntimeError, match="could not place")

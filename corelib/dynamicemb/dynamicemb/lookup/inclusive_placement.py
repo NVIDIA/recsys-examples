@@ -21,9 +21,7 @@ from dynamicemb.state.evicted_items import _append_evicted
 from dynamicemb.types import CopyMode
 from dynamicemb_extensions import (
     EvictStrategy,
-    cache_lookup_insert_evict,
-    compact_placement,
-    gather_cache_miss_rows,
+    cache_place_and_prepare_rows,
     new_placement_counts,
     storage_lookup_admit_insert,
 )
@@ -34,16 +32,11 @@ from dynamicemb_extensions import (
 _FOUR_LANE_PLACEMENT_LOAD = 0.9999
 
 
-def _take(values, positions):
-    # CUDA gather supports signed 64-bit words for both index dtypes.
-    return values.view(torch.int64).index_select(0, positions).view(values.dtype)
-
-
 def _retained_victims(buffers, key_dtype, n_full, n_failed):
     keys, tids = (buf[:n_full] for buf in buffers)
     if n_failed:
         # Failed evictions have no victim and carry table ID -1.
-        placed = torch.nonzero(tids >= 0).flatten()
+        placed = torch.nonzero_static(tids >= 0, size=n_full - n_failed).flatten()
         keys, tids = keys[placed], tids[placed]
     return keys.view(key_dtype), tids
 
@@ -146,97 +139,82 @@ def prefetch_with_placement(
         )
         del slot_indices
 
-    with torch.cuda.nvtx.range("op:cache_lookup_insert_evict"):
-        hits, slots, old, refused = cache_lookup_insert_evict(
+    buffers = cache._state.buffers
+    inplace = (
+        buffers._inplace_fresh
+        and buffers.dtype == emb_dtype == torch.float32
+        and type(initializer) is NormalInitializer
+        and type(cache._state.optimizer) in (SGDDynamicEmbeddingOptimizer, AdamDynamicEmbeddingOptimizer)
+    )
+    gather_sequence = (
+        sequence is not None
+        and admitter is None
+        and sequence.output.dtype == buffers.dtype
+    )
+    with torch.cuda.nvtx.range("op:cache_place_and_prepare_rows"):
+        (
+            slots,
+            (read_rows, miss_slots, miss_tids),
+            (victims, victim_slots, writeback_tids),
+            (init_entries, init_keys, init_tids),
+            rejected,
+            (ready_slots, pending_slots),
+            has_backfill,
+            n_refused,
+            n_full,
+            n_failed,
+        ) = cache_place_and_prepare_rows(
             cache_layout,
             cmap.bucket_sizes,
             cmap.overflow_bucket_sizes,
             keys,
             tids,
             status,
+            rows,
             cmap.nearly_full(),
-        )
-    with torch.cuda.nvtx.range("op:compact_placement"):
-        (
-            (
-                miss_pos,
-                init_pos,
-                backfill,
-                rejected,
-                victim_pos,
-            ),
-            n_refused,
-            n_full,
-            n_failed,
-        ) = compact_placement(
-            hits,
-            status,
-            old,
-            refused,
-            admitter is not None or cache._record_cache_metrics,
             work_counts,
+            admitter is not None or cache._record_cache_metrics,
+            inplace,
+            gather_sequence,
         )
     if n_refused:
         raise RuntimeError(
             f"The cache could not place {n_refused} keys of this batch. All candidate slots "
             "are pinned or reserved. Training must stop because storage placement has already run."
         )
-    nv = victim_pos.numel()
-    buffers = cache._state.buffers
-    if miss_pos.numel():
-        miss_slots, miss_tids, read_rows = gather_cache_miss_rows(
-            miss_pos, slots, tids, rows, status
-        )
-        victims, writeback_tids, victim_slots = (
-            _take(old, victim_pos),
-            tids[victim_pos],
-            slots[victim_pos],
-        )
+    nv = victim_slots.numel()
+    if read_rows.numel():
         writeback_values = buffers.load_to_padded(
             victim_slots, writeback_tids, copy_mode=CopyMode.VALUE
         )
         initialize = None
         initialize_pdl = None
-        if init_pos.numel():
-            inplace = (
-                buffers._inplace_fresh
-                and buffers.dtype == emb_dtype == torch.float32
-                and type(initializer) is NormalInitializer
-                and type(cache._state.optimizer) in (
-                    SGDDynamicEmbeddingOptimizer, AdamDynamicEmbeddingOptimizer
-                )
-            )
+        if init_entries.numel():
 
             def initialize(pdl=False):
                 with torch.cuda.nvtx.range("op:initialize_cache_rows"):
+                    # In-place initialization indexes the unique inputs. Padded
+                    # initialization gets their keys, table IDs and cache slots.
                     if inplace:
-                        initializer.initialize_cache_rows(buffers, init_pos, slots, tids, pdl)
+                        initializer.initialize_cache_rows(buffers, init_entries, slots, tids, pdl)
                         return
-                    init_tids = tids[init_pos]
                     fresh = _initialize_rows(
                         cache._state,
                         initializer,
-                        _take(keys, init_pos),
+                        init_keys,
                         init_tids,
                         padded_view,
                         emb_dtype,
                     )
-                    buffers.store_from_padded(slots[init_pos], init_tids, fresh.values)
+                    buffers.store_from_padded(init_entries, init_tids, fresh.values)
 
             if inplace and buffers._combined_wait == "chain":
                 initialize_pdl = partial(initialize, True)
 
         sequence_args = None
-        if (
-            sequence is not None
-            and admitter is None
-            and sequence.output.dtype == buffers.dtype
-        ):
-            ready_rows = hits
-            if initialize is not None:
-                ready_rows = hits.index_fill(0, init_pos, True)
+        if gather_sequence:
             sequence_args = (
-                slots.masked_fill(~ready_rows, -1),
+                ready_slots,
                 tids,
                 sequence.reverse_indices,
                 sequence.output,
@@ -259,11 +237,11 @@ def prefetch_with_placement(
                 exchange=exchange,
             )
         if sequence_args is not None:
-            sequence.pending_rows = slots.masked_fill(ready_rows, -1)
+            sequence.pending_rows = pending_slots
 
     # Cache owns the full value until eviction or flush. A readmitted cache
     # hit already has its trained embedding and optimizer state in its slot.
-    if init_pos.numel() or backfill.numel():
+    if init_entries.numel() or has_backfill:
         table._occupied = None
         table._storage_load_dirty = True
     if retain and n_full > n_failed:
@@ -273,9 +251,9 @@ def prefetch_with_placement(
         _append_evicted(backing, gone, gone_tids, torch.tensor(gone.numel()))
     if cache._record_cache_metrics:
         cache._cache_metrics[0] = keys.numel()
-        cache._cache_metrics[1] = keys.numel() - miss_pos.numel() - rejected.numel()
-        cache._cache_metrics[2] = miss_pos.numel()
+        cache._cache_metrics[1] = keys.numel() - read_rows.numel() - rejected.numel()
+        cache._cache_metrics[2] = read_rows.numel()
         cache._cache_metrics[3] = nv
     if cmap._occupied is not None:
-        cmap._occupied = min(cmap.capacity_, cmap._occupied + miss_pos.numel() - nv)
+        cmap._occupied = min(cmap.capacity_, cmap._occupied + read_rows.numel() - nv)
     return slots, rejected if admitter is not None and rejected.numel() else None

@@ -1991,9 +1991,10 @@ def _exchange_with_storage(
             table_ids,
             values,
         )
-    if wants_gone and num_evicted > 0 and not bool(in_storage.all()):
+    if wants_gone and num_evicted:
         num_present = int(in_storage.sum())
-        _spill_gone(st, next_tier, keys, table_ids, values, in_storage, num_present)
+        if num_present < num_evicted:
+            _spill_gone(st, next_tier, keys, table_ids, values, in_storage, num_present)
 
 
 def _spill_gone(
@@ -2007,16 +2008,17 @@ def _spill_gone(
 ) -> None:
     """The evicted keys storage no longer has (``~in_storage``): to ``next_tier``, or
     dropped, kept as evicted keys when storage retains them."""
-    if num_present == 0:
-        gone_keys, gone_tids, gone_values = keys, table_ids, values
-    else:
-        with torch.cuda.nvtx.range("op:flagged_compact"):
-            _, gone, (gone_keys, gone_tids) = flagged_compact(
-                ~in_storage, [keys, table_ids]
-            )
-        gone_values = values[gone]
+    gone_keys, gone_tids = keys, table_ids
+    if num_present:
+        # The caller already knows the exact length. Dynamic compaction would
+        # read the same count back and wait for this stream a second time.
+        gone = torch.nonzero_static(~in_storage, size=keys.numel() - num_present).flatten()
+        gone_keys = keys.view(torch.int64).index_select(0, gone).view(keys.dtype)
+        gone_tids = table_ids.index_select(0, gone)
+        if next_tier is not None:
+            values = values.index_select(0, gone)
     if next_tier is not None:
-        next_tier.insert(gone_keys, gone_tids, gone_values)
+        next_tier.insert(gone_keys, gone_tids, values)
     elif EvictedItemMode.RETAIN_KEY in st.evicted_item_mode:
         _append_evicted(st, gone_keys, gone_tids, torch.tensor(gone_keys.numel()))
 
