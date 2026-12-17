@@ -15,9 +15,9 @@
 import sys
 from typing import Dict, List, Optional, Tuple, Union
 
+import commons.datasets as datasets
 import torch  # pylint: disable-unused-import
 import torch.distributed as dist
-from commons import datasets
 from commons.modules.embedding import ShardedEmbeddingConfig
 from commons.optimizer import OptimizerParam
 from configs import (
@@ -136,8 +136,6 @@ def get_data_loader(
         "ranking",
         "retrieval",
     ], f"task type should be ranking or retrieval not {task_type}"
-    train_num_workers = 0
-    prefetch_factor = None
     if isinstance(dataset_args, BenchmarkDatasetArgs):
         from commons.datasets.hstu_batch import FeatureConfig
 
@@ -185,8 +183,6 @@ def get_data_loader(
         )
     else:
         assert isinstance(dataset_args, DatasetArgs)
-        train_num_workers = dataset_args.train_num_workers
-        prefetch_factor = dataset_args.prefetch_factor
         (
             train_dataset,
             test_dataset,
@@ -203,11 +199,7 @@ def get_data_loader(
             random_seed=trainer_args.seed,
             eval_batch_size=trainer_args.eval_batch_size,
         )
-    return datasets.get_data_loader(
-        train_dataset,
-        num_workers=train_num_workers,
-        prefetch_factor=prefetch_factor,
-    ), datasets.get_data_loader(test_dataset)
+    return datasets.get_data_loader(train_dataset), datasets.get_data_loader(test_dataset)  # type: ignore[attr-defined]
 
 
 def get_feature_to_max_seqlen(
@@ -407,7 +399,7 @@ def get_dataset_and_embedding_args(
 ]:
     try:
         dataset_args = DatasetArgs()  # type: ignore[call-arg]
-    except TypeError:
+    except:
         benchmark_dataset_args = BenchmarkDatasetArgs()  # type: ignore[call-arg]
         return benchmark_dataset_args, benchmark_dataset_args.embedding_args
     assert isinstance(dataset_args, DatasetArgs)
