@@ -1454,3 +1454,74 @@ The following means use a third profiling run with CPU scatter boundaries and CU
 | Adam | churn | 0/100 | 7.685 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 | 249.9 / 266.0 |
 
 H100 correctness tests passed all 153 cases, including dirty victim writeback, synchronization with backpropagation, scalar and vec4 sequence gather, reused fresh slots with Adam moments and the no-bulk fallback. The production extension contains the opt-in chain. GPU clock probes and CPU NVTX probes were added only to isolated profiling copies. Raw traces and runs are in `/lustre/fsw/coreai_devtech_all/jiashuy/cache-chain-20261216a` on EOS.
+
+### Cache victim backing lookup during exchange
+
+The two retained-key producers have different inputs. Cache writeback probes the victims leaving the cache and reports those absent from backing at writeback time. With an external tier it spills the value there. Storage placement reports the old keys whose slots it actually reused in the current batch. Failed replacements have no victim. In the EOS same-batch regression, the cache path contributed 1,032 unique keys, storage contributed 2,048, and 873 occurred in both. The final pop for that table returned 2,207. Entries are deduplicated per table at pop time. Separate pops can report a key again if the corresponding evictions land in different windows.
+
+EOS H100 SXM, node `eos0177`, comparison with `18b9f7e3`. Ten FP32 D128 tables, cache ratio 0.8, 1,048,570 sequence entries per step. The early schedule enqueues a read-only lookup on the reader stream before submitting the victim snapshot. The consumer-timed schedule forks at the same metadata dependency, submits the snapshot on the producer, then submits lookup for GPU-only tables. With mapped writeback tables, the native exchange selects the consumer. CPU scatter submits lookup after launching the bulk backing read, and the D2H stream waits before copying victim row indices. GPU writeback submits any pending lookup and waits before computing write addresses. The ordinary dual-stream schedule initializes fresh slots then gathers hits and fresh rows on the reader. Combined PDL initializes on the reader, then submits the combined gather on the producer.
+
+Mean **forward / forward+backward milliseconds per batch**. Growth excludes step 0 after an index reset. Steady replays the original 100 batches. Churn uses 10,486 new inputs per batch. In each run the two gather schedules rotate across the same batches. The early comparison uses two process runs per implementation in reverse order, each with two observations per gather schedule per batch. The consumer-timed comparison uses fresh processes and two observations per gather schedule per batch, timed before enabling Nsight capture. Each comparison has its own committed control. Timing and profiling use separate iterations.
+
+The experiment enabled overlap with `DYNAMICEMB_OVERLAP_VICTIM_LOOKUP=1`. An unprofiled crossover isolated scheduling within one process per optimizer. The same binary, value buffers and GPU serve all four combinations of lookup timing and gather placement. Each of the 99 growth or 100 replay/churn input batches was measured twice per combination. The paired median uses the difference of the two per-batch means.
+
+| Optimizer | Gather | Workload | Serial forward / train (ms) | Overlap forward / train (ms) | Mean forward change | Median paired change (ms) |
+|---|---|---|---:|---:|---:|---:|
+| SGD | Side stream | growth | 3.584 / 4.278 | 7.320 / 8.017 | +104.2% | +0.006 |
+| SGD | Combined PDL | growth | 3.612 / 4.307 | 3.652 / 4.350 | +1.1% | +0.019 |
+| SGD | Side stream | steady | 3.788 / 4.504 | 3.809 / 4.540 | +0.5% | +0.018 |
+| SGD | Combined PDL | steady | 3.738 / 4.448 | 3.790 / 4.520 | +1.4% | +0.052 |
+| SGD | Side stream | churn | 4.000 / 4.731 | 4.030 / 4.781 | +0.8% | +0.031 |
+| SGD | Combined PDL | churn | 4.044 / 4.779 | 4.084 / 4.836 | +1.0% | +0.043 |
+| Adam | Side stream | growth | 4.552 / 5.543 | 4.503 / 5.494 | -1.1% | -0.005 |
+| Adam | Combined PDL | growth | 4.330 / 5.320 | 4.347 / 5.337 | +0.4% | +0.007 |
+| Adam | Side stream | steady | 9.271 / 10.265 | 9.104 / 10.097 | -1.8% | -0.149 |
+| Adam | Combined PDL | steady | 8.772 / 9.765 | 8.791 / 9.784 | +0.2% | +0.022 |
+| Adam | Side stream | churn | 10.040 / 11.044 | 9.708 / 10.711 | -3.3% | -0.338 |
+| Adam | Combined PDL | churn | 9.202 / 10.206 | 9.176 / 10.179 | -0.3% | -0.019 |
+
+The SGD growth mean in the crossover includes one 742.216 ms sample at batch 1 in the overlap/side case. The independent trace for this input had no victims and issued no victim lookup. A repeat prewarmed all four schedules on growing tables before taking two observations per batch. The resulting growth forward means were side 3.511 → 3.524 ms and host 3.567 → 3.586 ms.
+
+Separate-process comparison against the committed extension, forward / train in milliseconds.
+
+| Optimizer | Gather | Workload | Committed | Early lookup | Committed (second comparison) | Consumer-timed lookup | Change in forward |
+|---|---|---|---:|---:|---:|---:|---:|
+| SGD | Side stream | growth | 3.507 / 4.202 | 3.520 / 4.215 | 3.619 / 4.310 | 3.552 / 4.243 | -1.9% |
+| SGD | Side stream | steady | 3.801 / 4.507 | 3.871 / 4.586 | 4.093 / 4.810 | 3.832 / 4.538 | -6.4% |
+| SGD | Side stream | churn | 4.044 / 4.770 | 4.128 / 4.865 | 4.361 / 5.097 | 4.113 / 4.839 | -5.7% |
+| SGD | Combined PDL | growth | 3.547 / 4.242 | 3.541 / 4.237 | 3.758 / 4.450 | 3.702 / 4.394 | -1.5% |
+| SGD | Combined PDL | steady | 3.751 / 4.448 | 3.825 / 4.531 | 4.004 / 4.720 | 3.795 / 4.500 | -5.2% |
+| SGD | Combined PDL | churn | 4.065 / 4.795 | 4.136 / 4.878 | 4.403 / 5.138 | 4.146 / 4.874 | -5.8% |
+| Adam | Side stream | growth | 4.542 / 5.530 | 4.559 / 5.549 | 4.581 / 5.572 | 4.472 / 5.462 | -2.4% |
+| Adam | Side stream | steady | 9.420 / 10.411 | 9.241 / 10.234 | 9.088 / 10.082 | 8.986 / 9.979 | -1.1% |
+| Adam | Side stream | churn | 10.025 / 11.027 | 10.208 / 11.211 | 9.561 / 10.565 | 9.319 / 10.322 | -2.5% |
+| Adam | Combined PDL | growth | 4.390 / 5.378 | 4.357 / 5.346 | 4.474 / 5.464 | 4.485 / 5.474 | +0.2% |
+| Adam | Combined PDL | steady | 8.736 / 9.727 | 8.797 / 9.789 | 8.762 / 9.755 | 8.770 / 9.762 | +0.1% |
+| Adam | Combined PDL | churn | 9.140 / 10.141 | 9.376 / 10.378 | 9.126 / 10.129 | 9.172 / 10.174 | +0.5% |
+
+GPU timeline during 1% churn, microseconds per step.
+
+| Optimizer | Schedule | Version | Victim lookup | During snapshot | During sorting/preparation | During bulk | Bulk start | D2H start | Gather start |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| SGD | Side stream | Committed | 41.5 | 0.0 | 0.0 | 0.0 | 452.1 | 667.3 | 547.0 |
+| SGD | Side stream | Early | 39.8 | 0.9 | 0.0 | 0.0 | 504.2 | 708.7 | 585.2 |
+| SGD | Side stream | Consumer-timed | 67.7 | 0.0 | 0.0 | 67.7 | 366.4 | 719.5 | 604.7 |
+| SGD | Combined PDL | Committed | 41.4 | 0.0 | 0.0 | 0.0 | 457.5 | 702.5 | 560.3 |
+| SGD | Combined PDL | Early | 39.9 | 1.0 | 0.0 | 0.0 | 494.6 | 723.1 | 580.1 |
+| SGD | Combined PDL | Consumer-timed | 68.0 | 0.0 | 0.0 | 68.0 | 361.3 | 746.8 | 604.1 |
+| Adam | Side stream | Committed | 41.8 | 0.0 | 0.0 | 0.0 | 432.0 | — | 553.0 |
+| Adam | Side stream | Early | 39.8 | 0.0 | 0.0 | 0.0 | 728.2 | — | 531.2 |
+| Adam | Side stream | Consumer-timed | 69.5 | 53.3 | 0.0 | 0.0 | 474.0 | — | 679.4 |
+| Adam | Combined PDL | Committed | 41.8 | 0.0 | 0.0 | 0.0 | 439.1 | — | 536.9 |
+| Adam | Combined PDL | Early | 39.8 | 0.0 | 0.0 | 0.0 | 581.0 | — | 584.1 |
+| Adam | Combined PDL | Consumer-timed | 68.3 | 52.0 | 0.0 | 0.0 | 485.4 | — | 661.4 |
+
+GPU timeline means cover 100 batches per schedule with 1% new inputs. Lookup is the sum of kernel durations launched inside the victim lookup NVTX range, including row resolution and masking. Intersections count only simultaneous GPU execution. Start times use the start of `gather_miss_rows_kernel` as time zero. D2H start refers to the first full victim payload chunk, after the indices. Gather start refers to the first hit/fresh sequence load. Adam uses GPU writeback for these rows. The PDL gather bar in the figure includes its dependency wait at the tail.
+
+![Victim lookup, exchange and sequence gather in a matched churn batch](victim_lookup_exchange.png)
+
+Across all 100 steady and 100 churn steps, the combined PDL SGD lookup ran during bulk exchange. In churn, the average 68.0 µs of lookup was fully covered. Bulk started 96.2 µs earlier relative to miss-row preparation, while the first full D2H victim payload and hit/fresh gather each started about 44 µs later. On Adam, the lookup overlapped the snapshot on every steady and churn step. In churn, 52.0 µs of 68.3 µs overlapped the snapshot. GPU write address generation followed the lookup.
+
+The unprofiled crossover favors serial lookup on SGD. On Adam, overlapping the lookup improved the ordinary side-stream forward by 0.167 ms in replay and 0.332 ms in churn. Combined PDL changed by +0.019 ms and −0.026 ms in those phases. The branch kept serial victim lookup and dropped the experimental switch.
+
+During the experiment, the serial and overlap configurations each passed 174 H100 correctness cases, including GPU and CPU writers with delayed row production, writeback-only batches, cache slot reuse, Adam moments, retained keys and queued prefetch across backward. Raw runs and Nsight reports are under `/lustre/fsw/coreai_devtech_all/jiashuy/victim-overlap-20261216b` on EOS, with the consumer-timed variant under `late/`.
