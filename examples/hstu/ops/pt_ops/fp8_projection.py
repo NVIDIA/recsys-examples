@@ -32,6 +32,12 @@ def rowwise_fp8_projection(
     quantized_input: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Apply an FP8 projection to packed rows with an optional bias or residual."""
+    k, n = w.shape
+    if k == 0 or n == 0 or k % 16 or n % 16:
+        raise ValueError(
+            "FP8 projection requires K and N to be positive multiples of 16, "
+            f"got K={k}, N={n}"
+        )
     if x.size(0) == 0:
         return x.new_empty((0, w.size(1)))
 

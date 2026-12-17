@@ -1146,6 +1146,17 @@ def fused_hstu_op(
         or up_projection_precision is not None
         or down_projection_precision is not None
     ):
+        for precision, weight in (
+            (up_projection_precision, linear_uvqk_weight),
+            (down_projection_precision, linear_proj_weight),
+        ):
+            if precision == "fp8":
+                k, n = weight.shape
+                if k == 0 or n == 0 or k % 16 or n % 16:
+                    raise ValueError(
+                        "FP8 projection requires K and N to be positive multiples of 16, "
+                        f"got K={k}, N={n}"
+                    )
         if input.dtype != torch.bfloat16 or input.device.type != "cuda":
             raise ValueError("Quantized HSTU requires CUDA and BF16 base dtype")
         if torch.cuda.get_device_capability(input.device)[0] != 9:
