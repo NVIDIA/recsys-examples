@@ -197,7 +197,7 @@ def get_hstu_config(
     down_projection_precision: Literal["fp8"] | None = None,
 ) -> HSTUConfig:
     """
-    Create the HSTU configuration. See HSTUConfig for precision options.
+    Create the HSTU configuration.
 
     Args:
         hidden_size (int): The hidden dimension size. (TransformerConfig)
