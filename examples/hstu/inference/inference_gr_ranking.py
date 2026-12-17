@@ -166,7 +166,7 @@ def get_inference_hstu_model(
         transformer_attention=network_args.transformer_attention,
         up_projection_precision=mixed_precision_args.up_projection_precision,
         down_projection_precision=mixed_precision_args.down_projection_precision,
-        linear_fp8_scaling=mixed_precision_args.linear_fp8_scaling,
+        projection_scaling=mixed_precision_args.projection_scaling,
         attention_quant_mode=mixed_precision_args.attention_quant_mode,
     )
 

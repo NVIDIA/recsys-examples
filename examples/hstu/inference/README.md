@@ -154,13 +154,16 @@ to run the UVQK and output projection GEMMs with row-wise E4M3 scaling.
 ```gin
 MixedPrecisionArgs.up_projection_precision = "fp8"
 MixedPrecisionArgs.down_projection_precision = "fp8"
-MixedPrecisionArgs.linear_fp8_scaling = "rowwise"
+MixedPrecisionArgs.projection_scaling = "rowwise"
 ```
 
-Each projection defaults to `None`, which uses the network dtype. Select
-`"per-tensor"` for Transformer Engine current scaling. The projections support
-BF16 attention with or without the KV cache. CUDA graphs with FP8 projections
-require row-wise scaling. To use FP8 attention, set
+Each projection defaults to `None`, which uses the network dtype. All Hopper
+projection recipes support BF16 attention with or without the KV cache.
+CUDA graphs require independent scales for each activation row, as in
+`"rowwise"` and block recipes with `1x128` activations.
+[Projection recipes](../training/README.md#start-training)
+
+To use FP8 attention, set
 `MixedPrecisionArgs.attention_quant_mode` to a Hopper FBGEMM mode (for
 example, `5` for per-tensor) and run with `--disable_kvcache`. FP8 attention
 requires eager execution, and HSTU FP8 is available in the PyTorch path.

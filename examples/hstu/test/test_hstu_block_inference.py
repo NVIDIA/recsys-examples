@@ -166,6 +166,25 @@ def test_hstu_process_inference(backbone):
         dense.load_state_dict({"_hstu_block.unknown": torch.zeros(1)}, strict=False)
 
 
+def _make_precision_config(config_kind, **overrides):
+    from configs import get_hstu_config, get_inference_hstu_config
+
+    config_args = dict(
+        hidden_size=128, num_layers=1, num_attention_heads=2, dtype=torch.bfloat16
+    )
+    if config_kind == "training":
+        return get_hstu_config(
+            **config_args, kv_channels=64, is_inference=True, **overrides
+        )
+    return get_inference_hstu_config(
+        **config_args,
+        head_dim=64,
+        max_batch_size=2,
+        max_seq_len=32,
+        **overrides,
+    )
+
+
 @pytest.mark.parametrize("config_kind", ["training", "inference"])
 @pytest.mark.parametrize(
     "overrides,error",
@@ -174,33 +193,55 @@ def test_hstu_process_inference(backbone):
         ({"down_projection_precision": True}, "Unsupported HSTU projection precision"),
         ({"attention_quant_mode": 6}, "Hopper attention quantization mode"),
         ({"attention_quant_mode": True}, "Hopper attention quantization mode"),
+        (
+            {
+                "up_projection_precision": "fp8",
+                "projection_scaling": "block-128x128-128x128",
+            },
+            "Unsupported.*projection scaling",
+        ),
     ],
 )
 def test_hstu_rejects_invalid_precision_config(config_kind, overrides, error):
-    from configs import get_hstu_config, get_inference_hstu_config
-
-    config_args = dict(
-        hidden_size=128, num_layers=1, num_attention_heads=2, dtype=torch.bfloat16
-    )
     with pytest.raises(ValueError, match=error):
-        if config_kind == "training":
-            get_hstu_config(
-                **config_args, kv_channels=64, is_inference=True, **overrides
-            )
-        else:
-            get_inference_hstu_config(
-                **config_args,
-                head_dim=64,
-                max_batch_size=2,
-                max_seq_len=32,
-                **overrides,
-            )
+        _make_precision_config(config_kind, **overrides)
+
+
+@pytest.mark.parametrize("config_kind", ["training", "inference"])
+@pytest.mark.parametrize("major", [8, 9, 10])
+def test_hstu_validates_fp8_projection_compute_capability(
+    monkeypatch, config_kind, major
+):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_capability", lambda device=None: (major, 0)
+    )
+    assert _make_precision_config(config_kind).up_projection_precision is None
+
+    overrides = dict(
+        up_projection_precision="fp8", projection_scaling="block-1x128-128x128"
+    )
+    if major == 9:
+        assert (
+            _make_precision_config(config_kind, **overrides).up_projection_precision
+            == "fp8"
+        )
+    else:
+        with pytest.raises(ValueError, match="Hopper|compute capability"):
+            _make_precision_config(config_kind, **overrides)
 
 
 @pytest.mark.parametrize(
     "precision,error",
     [
-        ({"up_projection_precision": "fp8"}, "require rowwise scaling"),
+        ({"up_projection_precision": "fp8"}, "CUDA graphs with FP8 HSTU projections"),
+        (
+            {
+                "down_projection_precision": "fp8",
+                "projection_scaling": "block-128x128-1x128",
+            },
+            "CUDA graphs with FP8 HSTU projections",
+        ),
         ({"attention_quant_mode": 5}, "without CUDA graphs"),
     ],
 )
@@ -210,7 +251,7 @@ def test_hstu_rejects_unsupported_fp8_cuda_graphs(precision, error):
     options = dict(
         up_projection_precision=None,
         down_projection_precision=None,
-        linear_fp8_scaling="per-tensor",
+        projection_scaling="per-tensor",
         attention_quant_mode=-1,
     )
     options.update(precision)
@@ -227,12 +268,17 @@ def test_hstu_rejects_unsupported_fp8_cuda_graphs(precision, error):
     reason="FP8 HSTU inference requires Hopper",
 )
 @pytest.mark.parametrize(
-    "projection_precision, attention_quant_mode",
-    [("fp8", -1), (None, 4)],
-    ids=["rowwise-projections", "fp8-attention"],
+    "projection_scaling, attention_quant_mode",
+    [
+        pytest.param("rowwise", -1, id="rowwise-projections"),
+        pytest.param("block-1x128-1x128", -1, id="block-1d-1d"),
+        pytest.param("block-1x128-128x128", -1, id="block-1d-2d"),
+        pytest.param("block-128x128-1x128", -1, id="block-2d-1d"),
+        pytest.param(None, 4, id="fp8-attention"),
+    ],
 )
 @torch.inference_mode()
-def test_hstu_fp8_inference(monkeypatch, projection_precision, attention_quant_mode):
+def test_hstu_fp8_inference(monkeypatch, projection_scaling, attention_quant_mode):
     from configs import get_inference_hstu_config
     from modules.hstu_block_inference import HSTUBlockInference
     from modules.jagged_data import JaggedData
@@ -240,6 +286,7 @@ def test_hstu_fp8_inference(monkeypatch, projection_precision, attention_quant_m
     device = torch.cuda.current_device()
     dtype = torch.bfloat16
     hidden = 128
+    projection_precision = "fp8" if projection_scaling else None
     config_args = dict(
         hidden_size=hidden,
         num_layers=1,
@@ -260,7 +307,7 @@ def test_hstu_fp8_inference(monkeypatch, projection_precision, attention_quant_m
                 **config_args,
                 up_projection_precision=projection_precision,
                 down_projection_precision=projection_precision,
-                linear_fp8_scaling="rowwise",
+                projection_scaling=projection_scaling or "per-tensor",
                 attention_quant_mode=attention_quant_mode,
             )
         )
@@ -274,14 +321,27 @@ def test_hstu_fp8_inference(monkeypatch, projection_precision, attention_quant_m
 
     expected = baseline.predict(2, jd.values.size(0), jd.values, jd, None)
     projection_widths = []
-    scaled_mm = F.scaled_mm
+    if projection_scaling == "rowwise":
+        scaled_mm = F.scaled_mm
 
-    def capture_projection(a, b, *args, **kwargs):
-        assert a.dtype == b.dtype == torch.float8_e4m3fn
-        projection_widths.append(b.size(1))
-        return scaled_mm(a, b, *args, **kwargs)
+        def capture_projection(a, b, *args, **kwargs):
+            assert a.dtype == b.dtype == torch.float8_e4m3fn
+            projection_widths.append(b.size(1))
+            return scaled_mm(a, b, *args, **kwargs)
 
-    monkeypatch.setattr(F, "scaled_mm", capture_projection)
+        monkeypatch.setattr(F, "scaled_mm", capture_projection)
+    elif projection_scaling:
+        te = pytest.importorskip("transformer_engine.pytorch")
+        te_gemm = pytest.importorskip("transformer_engine.pytorch.cpp_extensions")
+        general_gemm = te_gemm.general_gemm
+
+        def capture_block_projection(a, b, *args, **kwargs):
+            assert isinstance(a, te.Float8BlockwiseQTensor)
+            assert isinstance(b, te.Float8BlockwiseQTensor)
+            projection_widths.append(a.size(0))
+            return general_gemm(a, b, *args, **kwargs)
+
+        monkeypatch.setattr(te_gemm, "general_gemm", capture_block_projection)
     attention_modes = []
     attention = torch.ops.fbgemm.hstu_varlen_fwd_90
 
