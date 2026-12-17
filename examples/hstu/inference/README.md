@@ -148,24 +148,12 @@ bash ./inference/launch_and_test_triton_python_backend.sh --help
 
 ## FP8 HSTU inference on Hopper
 
-With the BF16 HSTU backbone, add these bindings to the inference Gin config
-to run the UVQK and output projections with Transformer Engine FP8 autocast.
+Use the same FP8 projection settings for BF16 HSTU inference on Hopper.
+CUDA Graphs support block recipes with `1x128` activation blocks.
+[Projection Gin settings](../training/README.md#start-training)
 
-```gin
-MixedPrecisionArgs.up_projection_precision = "fp8"
-MixedPrecisionArgs.down_projection_precision = "fp8"
-MixedPrecisionArgs.projection_scaling = "per-tensor"
-```
-
-Each projection defaults to `None`, which uses the network dtype. All Hopper
-projection recipes support BF16 attention with or without the KV cache.
-CUDA graphs require a block recipe with `1x128` activation blocks.
-[Projection recipes](../training/README.md#start-training)
-
-To use FP8 attention, set
-`MixedPrecisionArgs.attention_quant_mode` to a Hopper FBGEMM mode (for
-example, `5` for per-tensor) and run with `--disable_kvcache`. FP8 attention
-requires eager execution, and HSTU FP8 is available in the PyTorch path.
+For FP8 attention, set `MixedPrecisionArgs.attention_quant_mode` and run
+eager inference with `--disable_kvcache`.
 
 ## Consistency Check for Inference
 

@@ -225,7 +225,7 @@ def get_hstu_config(
     down_projection_precision_backward: HSTUProjectionPrecision = None,
 ) -> HSTUConfig:
     """
-    Create the HSTU configuration.
+    Create the HSTU configuration. See HSTUConfig for precision options.
 
     Args:
         hidden_size (int): The hidden dimension size. (TransformerConfig)
@@ -247,12 +247,6 @@ def get_hstu_config(
         recompute_input_layernorm (bool, optional): Whether to recompute input layernorm. Defaults to False.
         recompute_input_silu (bool, optional): Whether to recompute input silu. Defaults to False.
         is_inference (bool, optional): Whether is the inference mode
-        attention_quant_mode (int, optional): Native Hopper FBGEMM mode, or -1 for unquantized attention.
-        up_projection_precision (str, optional): Use "fp8" for the UVQK projection or None for the model dtype.
-        down_projection_precision (str, optional): Use "fp8" for the output projection or None for the model dtype.
-        projection_scaling (str, optional): Named scaling recipe for enabled forward and backward projections.
-        up_projection_precision_backward (str, optional): Use "fp8" for UVQK backward GEMMs or None for the model dtype.
-        down_projection_precision_backward (str, optional): Use "fp8" for output projection backward GEMMs or None for the model dtype.
     Returns:
         HSTUConfig: The HSTU configuration object.
     """

@@ -102,62 +102,6 @@ def quantize_hopper_attention_backward_operands(
     return quantized, transposed, extra
 
 
-def hopper_hstu_attn_fwd(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    offsets: torch.Tensor,
-    max_seqlen: int,
-    scaling_seqlen: int,
-    num_contexts: Optional[torch.Tensor],
-    num_targets: Optional[torch.Tensor],
-    target_group_size: int,
-    alpha: float,
-    quant_mode: int,
-) -> torch.Tensor:
-    """Run packed Hopper attention at the requested FBGEMM quantization mode."""
-    assert q.dtype in (
-        torch.bfloat16,
-        torch.float16,
-    ), f"Hopper fwd expects bfloat16 or float16, got {q.dtype}"
-    attention_args = (
-        q,
-        k,
-        v,
-        offsets,
-        offsets,
-        None,
-        None,  # seqused_q, seqused_k
-        max_seqlen,
-        max_seqlen,
-        scaling_seqlen,
-        num_contexts,
-        num_targets,
-    )
-    if quant_mode != -1:
-        with torch.cuda.device(q.device):
-            return hstu_attn_varlen_func(
-                *attention_args,
-                target_group_size=target_group_size,
-                window_size=(-1, 0),
-                alpha=alpha,
-                quant_mode=quant_mode,
-            )
-
-    out, _ = torch.ops.fbgemm.hstu_varlen_fwd_90(
-        *attention_args,
-        target_group_size,
-        -1,
-        0,
-        alpha,
-        None,
-        None,  # rab, func
-        quant_mode=quant_mode,
-        output_dtype=0 if q.dtype == torch.bfloat16 else 1,
-    )
-    return out
-
-
 class HSTUAttention(torch.nn.Module):
     """
     Base module interface for different HSTUAttention backends.
