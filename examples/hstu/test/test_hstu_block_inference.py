@@ -299,6 +299,7 @@ def test_hstu_rejects_unsupported_fp8_cuda_graphs(precision, error):
     "projection_scaling, attention_quant_mode",
     [
         pytest.param("per-tensor", -1, id="per-tensor"),
+        pytest.param("delayed", -1, id="delayed"),
         pytest.param("block-1x128-1x128", -1, id="block-1d-1d"),
         pytest.param("block-1x128-128x128", -1, id="block-1d-2d"),
         pytest.param("block-128x128-1x128", -1, id="block-2d-1d"),

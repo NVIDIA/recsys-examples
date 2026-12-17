@@ -14,6 +14,7 @@
 # limitations under the License.
 
 from collections import OrderedDict
+from contextlib import nullcontext
 from typing import Optional, Tuple, Union
 
 import hstu  # noqa: F401 – registers torch.ops.fbgemm.*
@@ -1179,38 +1180,40 @@ def fused_hstu_op(
                 "FP8 HSTU projection backward requires synchronous weight gradients"
             )
         projection.train(training)
-    return FusedHSTULayerFunction.apply(
-        input,
-        seqlen_offsets,
-        max_seqlen,
-        scaling_seqlen,
-        linear_uvqk_weight,
-        linear_uvqk_bias,
-        linear_proj_weight,
-        num_heads,
-        linear_dim_per_head,
-        attention_dim_per_head,
-        ln_eps,
-        dropout_ratio,
-        training,
-        input_norm_weight,
-        input_norm_bias,
-        output_norm_weight,
-        output_norm_bias,
-        attn_backend,
-        num_targets,
-        num_contextuals,
-        target_group_size,
-        alpha,
-        causal,
-        seed,
-        residual,
-        wgrad_stream,
-        wgrad_event,
-        recompute_input_layernorm,
-        recompute_input_silu,
-        attention_quant_mode,
-        up_projection,
-        down_projection,
-        torch.is_grad_enabled(),
-    )
+    projection = up_projection or down_projection
+    with projection.autocast_scope() if projection is not None else nullcontext():
+        return FusedHSTULayerFunction.apply(
+            input,
+            seqlen_offsets,
+            max_seqlen,
+            scaling_seqlen,
+            linear_uvqk_weight,
+            linear_uvqk_bias,
+            linear_proj_weight,
+            num_heads,
+            linear_dim_per_head,
+            attention_dim_per_head,
+            ln_eps,
+            dropout_ratio,
+            training,
+            input_norm_weight,
+            input_norm_bias,
+            output_norm_weight,
+            output_norm_bias,
+            attn_backend,
+            num_targets,
+            num_contextuals,
+            target_group_size,
+            alpha,
+            causal,
+            seed,
+            residual,
+            wgrad_stream,
+            wgrad_event,
+            recompute_input_layernorm,
+            recompute_input_silu,
+            attention_quant_mode,
+            up_projection,
+            down_projection,
+            torch.is_grad_enabled(),
+        )

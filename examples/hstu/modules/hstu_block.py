@@ -12,6 +12,7 @@ from modules.fused_hstu_layer import FusedHSTULayer
 from modules.hstu_processor import HSTUBlockPostprocessor, HSTUBlockPreprocessor
 from modules.jagged_data import JaggedData
 from modules.native_hstu_layer import HSTULayer as NativeHSTULayer
+from ops.pt_ops.te_addmm import delayed_projection_scope
 from torchrec.sparse.jagged_tensor import JaggedTensor
 
 
@@ -81,8 +82,13 @@ class HSTUBlock(MegatronModule):
             if jd.num_candidates is not None
             else torch.zeros_like(seqlen_after_preprocessor)
         )
-        for hstu_layer in self._attention_layers:
-            jd = hstu_layer(jd)
+        with delayed_projection_scope(
+            self.config.projection_scaling,
+            self.config.up_projection_precision
+            or self.config.down_projection_precision,
+        ):
+            for hstu_layer in self._attention_layers:
+                jd = hstu_layer(jd)
         return self._postprocessor(jd), (
             seqlen_after_preprocessor.detach(),
             num_contextuals_after_preprocessor.detach(),
