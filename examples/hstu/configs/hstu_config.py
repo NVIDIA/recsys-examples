@@ -157,9 +157,9 @@ class HSTUConfig(TransformerConfig):
                     f"Unsupported HSTU projection precision: {precision!r}"
                 )
         if ("fp8" in projections or self.attention_quant_mode != -1) and (
-            self.hstu_layer_type != HSTULayerType.FUSED or not self.bf16
+            self.hstu_layer_type != HSTULayerType.FUSED or not (self.bf16 or self.fp16)
         ):
-            raise ValueError("HSTU FP8 requires the BF16 fused layer")
+            raise ValueError("HSTU FP8 requires a fused layer with a 16-bit base dtype")
         if "fp8" in projections and (
             not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9
         ):

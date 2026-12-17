@@ -148,8 +148,9 @@ bash ./inference/launch_and_test_triton_python_backend.sh --help
 
 ## FP8 HSTU inference on Hopper
 
-Row-wise FP8 projections support paged BF16 HSTU inference on Hopper (cc90),
-including CUDA graphs with BF16 attention. See the
+Row-wise FP8 projections support paged HSTU inference with a 16-bit base dtype
+on Hopper (cc90), including CUDA graphs with attention and KV cache in the
+model dtype. See the
 [projection Gin settings](../training/README.md#start-training).
 
 For eager FP8 attention, set `MixedPrecisionArgs.attention_quant_mode` and pass
