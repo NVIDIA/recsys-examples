@@ -5,14 +5,16 @@ import torch
 import torch.nn.functional as F
 from ops.triton_ops.triton_fp8_weight import triton_quantize_fp8_weight
 
+# for now (until backwards fp8 implemented) fp8 is e4m3
+FP8_DTYPE = torch.float8_e4m3fn
+FP8_MAX = torch.finfo(FP8_DTYPE).max
+
 
 def _quantize_fp8_per_row(tensor: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    fp8_dtype = torch.float8_e4m3fn
-    fp8_max = torch.finfo(fp8_dtype).max
     tensor = tensor.to(dtype=torch.float32, memory_format=torch.contiguous_format)
-    scale = tensor.abs().amax(dim=1, keepdim=True) / fp8_max
+    scale = tensor.abs().amax(dim=1, keepdim=True) / FP8_MAX
     scale = torch.where(scale == 0, 1.0, scale)
-    return (tensor / scale).clamp(-fp8_max, fp8_max).to(fp8_dtype), scale
+    return (tensor / scale).clamp(-FP8_MAX, FP8_MAX).to(FP8_DTYPE), scale
 
 
 def allocate_fp8_activation(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
