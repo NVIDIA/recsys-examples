@@ -257,7 +257,7 @@ class PagedHSTUInferLayer(torch.nn.Module):
         return output_data
 
     def proj_addmm_inplace_impl(self, input_data, residual, output_data, num_tokens):
-        if self._down_projection_fp8 or residual is None:
+        if self._down_projection_fp8:
             output_data.copy_(
                 self.proj_addmm_impl(
                     input_data,
@@ -265,7 +265,7 @@ class PagedHSTUInferLayer(torch.nn.Module):
                     num_tokens,
                 )
             )
-        elif num_tokens >= 1024:  # fusion impl
+        elif residual is not None and num_tokens >= 1024:  # fusion impl
             self.addmm_silu_impl(
                 x=input_data,
                 w=self._linear_proj_weight,  # transposed
@@ -274,7 +274,11 @@ class PagedHSTUInferLayer(torch.nn.Module):
                 out=output_data,
             )
         else:  # non fusion impl
-            torch.add(self._linear_proj(input_data), residual, out=output_data)
+            projected = self._linear_proj(input_data)
+            if residual is None:
+                output_data.copy_(projected)
+            else:
+                torch.add(projected, residual, out=output_data)
 
             # output_data = torch.addmm(residual, input_data, self._linear_proj_weight)
 
