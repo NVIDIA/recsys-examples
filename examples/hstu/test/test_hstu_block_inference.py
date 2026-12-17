@@ -187,7 +187,7 @@ def test_hstu_fp8_config_guards(monkeypatch, training):
         _precision_config(training, attention_quant_mode=True)
     with pytest.raises(ValueError, match="Unsupported.*projection scaling"):
         _precision_config(
-            training, up_projection_precision="fp8", projection_scaling="rowwise"
+            training, up_projection_precision="fp8", projection_scaling="delayed"
         )
     if training:
         with pytest.raises(ValueError, match="FP8 forward"):
@@ -207,6 +207,7 @@ def test_hstu_fp8_config_guards(monkeypatch, training):
 def test_hstu_fp8_graph_guard(monkeypatch, precision, error):
     from modules.hstu_block_inference import HSTUBlockInference
 
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (9, 0))
     block = SimpleNamespace(config=_precision_config(**precision), _hstu_graph=None)
     block.capture_graph = partial(HSTUBlockInference.capture_graph, block)

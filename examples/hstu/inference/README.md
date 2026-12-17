@@ -152,8 +152,8 @@ Use the same FP8 projection settings for BF16 HSTU inference on Hopper.
 CUDA Graphs support block recipes with `1x128` activation blocks.
 [Projection Gin settings](../training/README.md#start-training)
 
-For FP8 attention, set `MixedPrecisionArgs.attention_quant_mode` and run
-eager inference with `--disable_kvcache`.
+For FP8 attention, set `MixedPrecisionArgs.attention_quant_mode` and pass `--disable_kvcache`.
+[TODO]: support FP8 KV-cache
 
 ## Consistency Check for Inference
 

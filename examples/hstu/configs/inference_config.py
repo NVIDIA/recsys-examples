@@ -15,16 +15,11 @@
 import os
 from dataclasses import dataclass
 from enum import Enum, unique
-from typing import List, Optional
+from typing import List, Literal, Optional
 
 import torch
 
-from .hstu_config import (
-    HOPPER_ATTENTION_QUANT_MODES,
-    HSTUPreprocessingConfig,
-    HSTUProjectionPrecision,
-    PositionEncodingConfig,
-)
+from .hstu_config import HSTUPreprocessingConfig, PositionEncodingConfig
 
 
 @unique
@@ -121,8 +116,8 @@ class InferenceHSTUConfig:
     transformer_ffn_dim: Optional[int] = None
     transformer_fp8_linear: bool = False
     transformer_attention: str = "sdpa"
-    up_projection_precision: HSTUProjectionPrecision = None
-    down_projection_precision: HSTUProjectionPrecision = None
+    up_projection_precision: Literal["fp8"] | None = None
+    down_projection_precision: Literal["fp8"] | None = None
     projection_scaling: str = "per-tensor"
     attention_quant_mode: int = -1
 
@@ -132,9 +127,9 @@ class InferenceHSTUConfig:
         if self.backbone not in ("hstu", "transformer"):
             raise ValueError(f"Unknown inference backbone: {self.backbone}")
         # FBGEMM checks the ID only after the input was converted to FP8.
-        if (
-            type(self.attention_quant_mode) is not int
-            or self.attention_quant_mode not in HOPPER_ATTENTION_QUANT_MODES
+        if not (
+            type(self.attention_quant_mode) is int
+            and self.attention_quant_mode in range(-1, 6)
         ):
             raise ValueError(
                 "Hopper attention quantization mode must be an integer from -1 to 5"
@@ -212,8 +207,8 @@ def get_inference_hstu_config(
     hstu_preprocessing_config: Optional[HSTUPreprocessingConfig] = None,
     transformer_fp8_linear: bool = False,
     transformer_attention: str = "sdpa",
-    up_projection_precision: HSTUProjectionPrecision = None,
-    down_projection_precision: HSTUProjectionPrecision = None,
+    up_projection_precision: Literal["fp8"] | None = None,
+    down_projection_precision: Literal["fp8"] | None = None,
     projection_scaling: str = "per-tensor",
     attention_quant_mode: int = -1,
 ) -> InferenceHSTUConfig:

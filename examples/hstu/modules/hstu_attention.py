@@ -13,9 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import abc
-from typing import Optional, Union
+from typing import Optional
 
-import hstu
 import torch
 from commons.utils.nvtx_op import output_nvtx_hook
 from configs import KernelBackend
@@ -44,64 +43,6 @@ def prepare_hopper_fp8_attention_metadata(
     return offsets, num_contexts, num_targets
 
 
-def quantize_hopper_attention_backward_operands(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    offsets: torch.Tensor,
-    quant_mode: int,
-    dout: torch.Tensor,
-):
-    """Prepare operands and scales for the raw Hopper attention backward op."""
-    # The FBGEMM autograd wrapper allocates gradients. The fused layer passes
-    # views of its packed gradient buffer to the raw backward op.
-    operands = (q, k, v, dout)
-    transposed = (None, None, None)
-    extra: dict[str, torch.Tensor] = {}
-    with torch.cuda.device(q.device):
-        if quant_mode == 0:
-            quantized = tuple(x.to(torch.float8_e4m3fn) for x in operands)
-            descales = (q.new_ones((1,), dtype=torch.float32),) * len(operands)
-        elif quant_mode == 1:
-            quantized, descales, columns, column_descales, column_offsets = zip(
-                *(hstu.quantize_for_two_directions(x, offsets) for x in operands)
-            )
-            transposed = tuple(
-                columns[i].transpose(0, 2).contiguous().transpose(0, 2)
-                for i in (3, 0, 1)  # dout, q, k
-            )
-            extra.update(
-                dot_descale=column_descales[3],
-                qt_descale=column_descales[0],
-                kt_descale=column_descales[1],
-                cu_seqlens_qt_descale=column_offsets[0],
-                cu_seqlens_kt_descale=column_offsets[1],
-            )
-        elif quant_mode == 2:
-            bm, bn = hstu.get_bm_and_bn_block_size_bwd()
-            quantized, descales, block_offsets = zip(
-                *(
-                    hstu.quantize_for_block_scale(x, offsets, block_size=block_size)
-                    for x, block_size in zip(operands, (bm, bn, bn, bm))
-                )
-            )
-            extra.update(
-                cu_seqlens_q_block_descale=block_offsets[0],
-                cu_seqlens_kv_block_descale=block_offsets[1],
-            )
-        else:
-            quantized, descales = zip(
-                *(
-                    hstu.quantize_for_head_batch_tensor(
-                        x, offsets, quant_mode=quant_mode
-                    )
-                    for x in operands
-                )
-            )
-    extra.update(zip(("q_descale", "k_descale", "v_descale", "do_descale"), descales))
-    return quantized, transposed, extra
-
-
 class HSTUAttention(torch.nn.Module):
     """
     Base module interface for different HSTUAttention backends.
@@ -119,7 +60,7 @@ class HSTUAttention(torch.nn.Module):
         scaling_seqlen: int,
         target_group_size: int = 1,  # target <=> candidates
         num_candidates: Optional[torch.Tensor] = None,
-        num_contextuals: Optional[Union[int, torch.Tensor]] = None,
+        num_contextuals: Optional[int | torch.Tensor] = None,
     ) -> torch.Tensor:  # T, d
         """
         Abstract method for the forward pass of HSTUAttention.
@@ -172,7 +113,7 @@ class TorchHSTUAttention(HSTUAttention):
         scaling_seqlen: int = -1,
         target_group_size: int = 1,  # target == candidates
         num_candidates: Optional[torch.Tensor] = None,
-        num_contextuals: Optional[Union[int, torch.Tensor]] = None,
+        num_contextuals: Optional[int | torch.Tensor] = None,
     ) -> torch.Tensor:  # T, d
         """
         Forward pass of the TorchHSTUAttention module.
@@ -257,7 +198,7 @@ class TritonHSTUAttention(HSTUAttention):
         scaling_seqlen: int = -1,
         target_group_size: int = 1,  # target == candidates
         num_candidates: Optional[torch.Tensor] = None,
-        num_contextuals: Optional[Union[int, torch.Tensor]] = None,
+        num_contextuals: Optional[int | torch.Tensor] = None,
     ) -> torch.Tensor:  # T, d
         """
         Forward pass of the TritonHSTUAttention module.
@@ -341,7 +282,7 @@ class FusedHSTUAttention(HSTUAttention):
         scaling_seqlen: int = -1,
         target_group_size: int = 1,  # target == candidates
         num_candidates: Optional[torch.Tensor] = None,
-        num_contextuals: Optional[Union[int, torch.Tensor]] = None,
+        num_contextuals: Optional[int | torch.Tensor] = None,
     ) -> torch.Tensor:
         """
         Forward pass of the FusedHSTUAttention module.

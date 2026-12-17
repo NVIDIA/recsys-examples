@@ -14,7 +14,6 @@
 # limitations under the License.
 
 from collections import OrderedDict
-from contextlib import nullcontext
 from typing import Optional, Tuple, Union
 
 import hstu  # noqa: F401 – registers torch.ops.fbgemm.*
@@ -24,11 +23,7 @@ import torch
 import torch.nn.functional as F
 from commons.utils.clear_tensor_data import clear_tensor_data
 from configs import KernelBackend
-from configs.hstu_config import HOPPER_ATTENTION_QUANT_MODES
-from modules.hstu_attention import (
-    prepare_hopper_fp8_attention_metadata,
-    quantize_hopper_attention_backward_operands,
-)
+from modules.hstu_attention import prepare_hopper_fp8_attention_metadata
 from ops.pt_ops.te_addmm import TEProjection
 from ops.pt_ops.torch_addmm import torch_addmm_silu_fwd
 from ops.triton_ops.triton_addmm import triton_addmm_silu_bwd, triton_addmm_silu_fwd
@@ -165,7 +160,7 @@ class FusedHSTULayerFunction(torch.autograd.Function):
             wgrad_event (Optional[torch.cuda.Event]): CUDA event for weight gradient computation. Defaults to None.
             recompute_input_layernorm (bool): Whether to recompute the input layer norm. Defaults to False.
             recompute_input_silu (bool): Whether to recompute the input silu. Defaults to False.
-            attention_quant_mode (int): FBGEMM Hopper attention quantization mode, or -1 for unquantized attention.
+            attention_quant_mode (int): FBGEMM Hopper forward attention quantization mode, or -1 for unquantized forward.
             up_projection (Optional[TEProjection]): FP8 UVQK projection.
             down_projection (Optional[TEProjection]): FP8 output projection.
             record_projection_backward (bool): Save TE gradients when requested.
@@ -174,7 +169,8 @@ class FusedHSTULayerFunction(torch.autograd.Function):
         """
         ctx.attn_backend = attn_backend
         # A data-parallel rank can have no valid tokens in a jagged batch.
-        ctx.attention_quant_mode = attention_quant_mode if input.shape[0] else -1
+        if input.shape[0] == 0:
+            attention_quant_mode = -1
         ctx.learnable_input_norm = input_norm_weight is not None
         ctx.learnable_output_norm = output_norm_weight is not None
         ctx.eps = ln_eps
@@ -361,32 +357,32 @@ class FusedHSTULayerFunction(torch.autograd.Function):
                     None,
                     None,  # rab, func
                 )
-            elif sm_major_version == 9 and ctx.attention_quant_mode != -1:
+            elif sm_major_version == 9 and attention_quant_mode != -1:
                 (
-                    seq_offsets_q,
-                    num_contexts,
-                    num_targets,
+                    fp8_offsets,
+                    fp8_contexts,
+                    fp8_targets,
                 ) = prepare_hopper_fp8_attention_metadata(
-                    ctx.attention_quant_mode, seq_offsets_q, num_contexts, num_targets
+                    attention_quant_mode, seq_offsets_q, num_contexts, num_targets
                 )
                 with torch.cuda.device(q.device):
                     jagged_attn_output = hstu.hstu_attn_varlen_func(
                         q,
                         k,
                         v,
-                        seq_offsets_q,
-                        seq_offsets_q,
+                        fp8_offsets,
+                        fp8_offsets,
                         None,
                         None,
                         max_seqlen_q,
                         max_seqlen_q,
                         scaling_seqlen,
-                        num_contexts,
-                        num_targets,
+                        fp8_contexts,
+                        fp8_targets,
                         target_group_size=target_group_size,
                         window_size=(-1, 0),
                         alpha=alpha,
-                        quant_mode=ctx.attention_quant_mode,
+                        quant_mode=attention_quant_mode,
                     )
             elif sm_major_version == 9:
                 assert q.dtype in (
@@ -701,26 +697,13 @@ class FusedHSTULayerFunction(torch.autograd.Function):
                     torch.float16,
                 ), f"Hopper bwd expects bfloat16 or float16, got {dout.dtype}"
                 output_dtype = 0 if dout.dtype == torch.bfloat16 else 1
-                dout_t = q_t = k_t = None
-                attn_scales = {}
-                if ctx.attention_quant_mode != -1:
-                    with nvtx.annotate("fp8 attention prepare operands bwd"):
-                        (
-                            operands,
-                            transposed,
-                            attn_scales,
-                        ) = quantize_hopper_attention_backward_operands(
-                            q, k, v, seq_offsets_q, ctx.attention_quant_mode, dout
-                        )
-                        q, k, v, dout = operands
-                        dout_t, q_t, k_t = transposed
                 dq, dk, dv, _ = torch.ops.fbgemm.hstu_varlen_bwd_90(
                     dout,
-                    dout_t,
+                    None,  # dout_t
                     q,
-                    q_t,
+                    None,  # q_t
                     k,
-                    k_t,
+                    None,  # k_t
                     v,
                     seq_offsets_q,
                     seq_offsets_q,
@@ -738,9 +721,8 @@ class FusedHSTULayerFunction(torch.autograd.Function):
                     window_size_left,
                     window_size_right,
                     alpha,
-                    quant_mode=ctx.attention_quant_mode,
+                    quant_mode=-1,
                     output_dtype=output_dtype,
-                    **attn_scales,
                 )
             elif sm_major_version == 10:
                 assert dout.dtype in (
@@ -1138,10 +1120,7 @@ def fused_hstu_op(
     down_projection: Optional[TEProjection] = None,
 ):
     """Apply the fused HSTU layer with optional Hopper FP8 kernels."""
-    if (
-        type(attention_quant_mode) is not int
-        or attention_quant_mode not in HOPPER_ATTENTION_QUANT_MODES
-    ):
+    if not (type(attention_quant_mode) is int and attention_quant_mode in range(-1, 6)):
         raise ValueError(
             "Hopper attention quantization mode must be an integer from -1 to 5"
         )
@@ -1174,40 +1153,38 @@ def fused_hstu_op(
                 "FP8 HSTU projection backward requires synchronous weight gradients"
             )
         projection.train(training)
-    projection = up_projection or down_projection
-    with projection.autocast_scope() if projection is not None else nullcontext():
-        return FusedHSTULayerFunction.apply(
-            input,
-            seqlen_offsets,
-            max_seqlen,
-            scaling_seqlen,
-            linear_uvqk_weight,
-            linear_uvqk_bias,
-            linear_proj_weight,
-            num_heads,
-            linear_dim_per_head,
-            attention_dim_per_head,
-            ln_eps,
-            dropout_ratio,
-            training,
-            input_norm_weight,
-            input_norm_bias,
-            output_norm_weight,
-            output_norm_bias,
-            attn_backend,
-            num_targets,
-            num_contextuals,
-            target_group_size,
-            alpha,
-            causal,
-            seed,
-            residual,
-            wgrad_stream,
-            wgrad_event,
-            recompute_input_layernorm,
-            recompute_input_silu,
-            attention_quant_mode,
-            up_projection,
-            down_projection,
-            torch.is_grad_enabled(),
-        )
+    return FusedHSTULayerFunction.apply(
+        input,
+        seqlen_offsets,
+        max_seqlen,
+        scaling_seqlen,
+        linear_uvqk_weight,
+        linear_uvqk_bias,
+        linear_proj_weight,
+        num_heads,
+        linear_dim_per_head,
+        attention_dim_per_head,
+        ln_eps,
+        dropout_ratio,
+        training,
+        input_norm_weight,
+        input_norm_bias,
+        output_norm_weight,
+        output_norm_bias,
+        attn_backend,
+        num_targets,
+        num_contextuals,
+        target_group_size,
+        alpha,
+        causal,
+        seed,
+        residual,
+        wgrad_stream,
+        wgrad_event,
+        recompute_input_layernorm,
+        recompute_input_silu,
+        attention_quant_mode,
+        up_projection,
+        down_projection,
+        torch.is_grad_enabled(),
+    )

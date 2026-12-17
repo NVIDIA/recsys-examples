@@ -13,13 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple, Union, cast
+from typing import Dict, List, Literal, Optional, Tuple, Union, cast
 
 import gin
 from commons.datasets.hstu_batch import (  # noqa: F401 — registers @gin.configurable
     RandomDistribution,
 )
-from configs.hstu_config import HSTUProjectionPrecision
 
 
 @gin.configurable
@@ -452,11 +451,11 @@ class NetworkArgs:
 class MixedPrecisionArgs:
     """Optional Hopper FP8 settings for HSTU training and inference."""
 
-    up_projection_precision: HSTUProjectionPrecision = None
-    down_projection_precision: HSTUProjectionPrecision = None
+    up_projection_precision: Literal["fp8"] | None = None
+    down_projection_precision: Literal["fp8"] | None = None
     projection_scaling: str = "per-tensor"
-    up_projection_precision_backward: HSTUProjectionPrecision = None
-    down_projection_precision_backward: HSTUProjectionPrecision = None
+    up_projection_precision_backward: Literal["fp8"] | None = None
+    down_projection_precision_backward: Literal["fp8"] | None = None
     attention_quant_mode: int = -1
 
 
