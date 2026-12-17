@@ -349,6 +349,12 @@ class HSTUBlockInference(torch.nn.Module):
             )
             return hstu_output
 
+    def _check_cudagraph_support(self):
+        if self.config.attention_quant_mode != -1:
+            raise ValueError(
+                "[FBGEMM]: FP8 HSTU attention requires inference without CUDA graphs"
+            )
+
     def set_cudagraph(
         self,
         max_batch_size,
@@ -358,6 +364,7 @@ class HSTUBlockInference(torch.nn.Module):
         static_kvcache_metadata,
         cudagraph_configs=None,
     ):
+        self._check_cudagraph_support()
         max_num_tokens = max_batch_size * max_seq_len
         bs_list = [2**i for i in range(math.ceil(math.log2(max_batch_size)) + 1)]
         seqlen_list = [2**i for i in range(5, math.ceil(math.log2(max_seq_len)) + 1)]
@@ -414,6 +421,7 @@ class HSTUBlockInference(torch.nn.Module):
         static_kvcache_metadata,
         memory_pool=None,
     ):
+        self._check_cudagraph_support()
         # Create CUDA stream
         graph_capture_warmup_stream = torch.cuda.Stream()
         graph_capture_warmup_stream.wait_stream(torch.cuda.current_stream())

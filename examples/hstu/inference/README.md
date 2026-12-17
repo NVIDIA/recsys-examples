@@ -146,6 +146,36 @@ Show the path contract without launching Triton:
 bash ./inference/launch_and_test_triton_python_backend.sh --help
 ```
 
+## FP8 HSTU inference on Hopper
+
+The ranking example accepts the same `MixedPrecisionArgs` Gin settings as
+training. To use FP8 for both projections and BF16 for attention, add these
+bindings to the inference Gin config.
+
+```gin
+NetworkArgs.dtype_str = "bfloat16"
+MixedPrecisionArgs.up_projection_precision = "fp8"
+MixedPrecisionArgs.down_projection_precision = "fp8"
+```
+
+Each projection is independent. Omit either binding to keep that projection
+in BF16. FP8 projections require Hopper (SM90) and input and output widths
+that are positive multiples of 16. The paged layer quantizes weights once
+at initialization and refreshes them in place when loading a checkpoint,
+including after CUDA Graph capture. Activations use row-wise scales computed
+during normalization on each request.
+
+| Attention | KV cache | CUDA Graph replay |
+| --- | --- | --- |
+| BF16 (default, mode `-1`) | Supported | Supported |
+| FP8 (modes `0` through `5`) | Unsupported | Unsupported |
+
+To run eager FP8 attention, set `MixedPrecisionArgs.attention_quant_mode = 4`
+in the Gin config and pass `--disable_kvcache` to `inference_gr_ranking.py`.
+FP8 attention requires a head dimension of 64, 128, or 256. Mode 1 also
+requires sequence lengths divisible by 16. See [issue #457](https://github.com/NVIDIA/recsys-examples/issues/457)
+for FP8 KV-cache support. Export mode rejects both FP8 attention and FP8 projections.
+
 ## Consistency Check for Inference
 
 Currently, we use the evaluation metrics results (e.g. AUC) to check the consistency between training and inference.

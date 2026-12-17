@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple, Union, cast
+from typing import Dict, List, Literal, Optional, Tuple, Union, cast
 
 import gin
 from commons.datasets.hstu_batch import (  # noqa: F401 — registers @gin.configurable
@@ -444,6 +444,21 @@ class NetworkArgs:
             )
         if self.transformer_attention != "sdpa" and self.backbone != "transformer":
             raise ValueError("transformer_attention requires the transformer backbone")
+
+
+@gin.configurable
+@dataclass
+class MixedPrecisionArgs:
+    """Optional Hopper FP8 settings for HSTU training and inference."""
+
+    up_projection_precision: Literal["fp8"] | None = None
+    down_projection_precision: Literal["fp8"] | None = None
+    projection_scaling_mode: Literal["row-wise"] = "row-wise"
+    attention_quant_mode: int = -1
+
+    def __post_init__(self) -> None:
+        if self.projection_scaling_mode != "row-wise":
+            raise ValueError('projection_scaling_mode must be "row-wise"')
 
 
 @gin.configurable

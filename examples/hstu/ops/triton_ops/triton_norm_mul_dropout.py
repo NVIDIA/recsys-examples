@@ -15,12 +15,12 @@
 #!/usr/bin/env python3
 
 
-from typing import List, Optional, Tuple
+from typing import Optional
 
 import torch
 
 # torch 26.04 circular-import workaround for wrap_triton — do not remove
-import torch._inductor.dependencies  # noqa: F401
+import torch._inductor.dependencies
 
 # @manual=//triton:triton
 import triton
@@ -31,6 +31,8 @@ from commons.ops.triton_ops.common import (
     switch_to_contiguous_if_needed,
     triton_autotune,
 )
+
+from .triton_layer_norm import _FP8_MAX, _store_rowwise_fp8
 
 
 @triton.jit
@@ -55,6 +57,10 @@ def _ln_mul_dropout_fwd(
     BLOCK_D: tl.constexpr,
     TRAINING: tl.constexpr,
     CONCAT_UX: tl.constexpr,
+    FP8_OUTPUT=None,
+    FP8_SCALE=None,
+    WRITE_FP8: tl.constexpr = False,
+    FP8_MAX: tl.constexpr = None,
 ):
     row = tl.program_id(0)
     X += row.to(tl.int64) * stride_x
@@ -124,7 +130,17 @@ def _ln_mul_dropout_fwd(
         tl.store(Y + D + cols, x.to(Y.dtype.element_ty), mask=mask)
         tl.store(Y + 2 * D + cols, y.to(Y.dtype.element_ty), mask=mask)
     else:
-        tl.store(Y + cols, y.to(Y.dtype.element_ty), mask=mask)
+        y = y.to(Y.dtype.element_ty)
+        tl.store(Y + cols, y, mask=mask)
+        if WRITE_FP8:
+            _store_rowwise_fp8(
+                y,
+                FP8_OUTPUT + row.to(tl.int64) * D,
+                FP8_SCALE + row,
+                cols,
+                mask,
+                FP8_MAX,
+            )
 
 
 @triton.jit
@@ -183,7 +199,7 @@ def _ln_mul_dropout_bwd_dx_du(
     DW = DW + pid * D + cols
     DB = DB + pid * D + cols
 
-    for idx in range(0, rows_per_tile):
+    for idx in range(rows_per_tile):
         # Load data to SRAM
         x = tl.load(X + cols, mask=mask, other=0).to(tl.float32)
         if CONCAT_UX:
@@ -311,7 +327,7 @@ def _ln_mul_dropout_bwd_dx_du(
         row += tile_num
 
 
-def _get_bwd_dwdb_configs() -> List[triton.Config]:
+def _get_bwd_dwdb_configs() -> list[triton.Config]:
     configs = []
     for BLOCK_N in [32, 64, 128, 256]:
         for num_warps in [8, 16] + ([] if torch.ops.hip else [32]):
@@ -368,9 +384,16 @@ def triton_layer_norm_mul_dropout_fwd(
     training: bool,
     concat_ux: bool = False,
     seed: Optional[int] = None,
-) -> Tuple[
+    *,
+    fp8_output: Optional[torch.Tensor] = None,
+    fp8_scale: Optional[torch.Tensor] = None,
+) -> tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, int, int, int
 ]:  # y, mean, rstd, BLOCK_D, num_warps, seed
+    """Normalize, gate and drop out rows, optionally writing row-wise FP8.
+
+    Pass both buffers from `allocate_fp8_activation(x)` to enable FP8 output.
+    """
     assert x.dim() == 2
     x = switch_to_contiguous_if_needed(x)
     N, D = x.shape
@@ -379,6 +402,8 @@ def triton_layer_norm_mul_dropout_fwd(
     assert weight.numel() == D
     assert bias.numel() == D
     U_IS_3D = u.dim() == 3
+    if concat_ux and (fp8_output is not None or fp8_scale is not None):
+        raise ValueError("Row-wise FP8 output requires concat_ux=False")
     if concat_ux:
         y = torch.empty((N, 3 * D), dtype=x.dtype, device=x.device)
     else:
@@ -396,8 +421,11 @@ def triton_layer_norm_mul_dropout_fwd(
     if seed is None:
         seed = torch.randint(low=0, high=2**62, size=(1,), dtype=torch.int64).item()
     num_warps: int = min(max(BLOCK_D // 256, 1), 8)
+    kernel = _ln_mul_dropout_fwd
+    if fp8_output is None:
+        kernel = torch.library.wrap_triton(kernel)
     # pyre-ignore[28]
-    torch.library.wrap_triton(_ln_mul_dropout_fwd)[(N,)](
+    kernel[(N,)](
         x,
         u,
         y,
@@ -418,6 +446,10 @@ def triton_layer_norm_mul_dropout_fwd(
         BLOCK_D=BLOCK_D,
         TRAINING=training,
         CONCAT_UX=concat_ux,
+        FP8_OUTPUT=fp8_output,
+        FP8_SCALE=fp8_scale,
+        WRITE_FP8=fp8_output is not None,
+        FP8_MAX=_FP8_MAX,
         num_warps=num_warps,
     )
     return y, mean, rstd, BLOCK_D, num_warps, seed  # pyre-ignore [7]
@@ -441,7 +473,7 @@ def triton_layer_norm_mul_dropout_bwd(
     compute_y: bool = False,
     wait_event: Optional[torch.cuda.Event] = None,
     du: Optional[torch.Tensor] = None,
-) -> Tuple[
+) -> tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]
 ]:  # type: ignore
     y = None
@@ -565,7 +597,7 @@ class LayerNormMulDropoutFunction(torch.autograd.Function):
     # pyre-ignore[14]
     def backward(
         ctx, dy: torch.Tensor
-    ) -> Tuple[
+    ) -> tuple[
         torch.Tensor,
         torch.Tensor,
         torch.Tensor,
@@ -851,7 +883,7 @@ def triton_group_norm_mul_dropout_fwd(
     num_heads: int = 1,
     linear_dim: int = -1,
     seed: Optional[int] = None,
-) -> Tuple[
+) -> tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, int, int, int, int
 ]:  # y, mean, rstd, BLOCK_D, BLOCK_H, num_warps, seed
     assert x.dim() == 2
@@ -930,7 +962,7 @@ def triton_group_norm_mul_dropout_bwd(
     num_heads: int = 1,
     linear_dim: int = -1,
     compute_y: bool = False,
-) -> Tuple[
+) -> tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]
 ]:  # type: ignore
     y = None
@@ -960,7 +992,7 @@ def triton_group_norm_mul_dropout_bwd(
         GROUP_N = 96 * 8
     else:
         GROUP_N = 64 * 8
-    GROUP_N = N if GROUP_N > N else GROUP_N
+    GROUP_N = min(GROUP_N, N)
     _dweight = torch.zeros((GROUP_N, num_heads), dtype=torch.float32, device=x.device)
     _dbias = torch.zeros((GROUP_N, num_heads), dtype=torch.float32, device=x.device)
     dweight = torch.empty((num_heads,), dtype=weight.dtype, device=x.device)
@@ -1094,7 +1126,7 @@ class GroupNormMulDropoutFunction(torch.autograd.Function):
     # pyre-ignore[14]
     def backward(
         ctx, dy: torch.Tensor
-    ) -> Tuple[
+    ) -> tuple[
         torch.Tensor,
         torch.Tensor,
         torch.Tensor,
