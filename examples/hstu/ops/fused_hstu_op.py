@@ -26,7 +26,7 @@ from configs.hstu_config import validate_hopper_attention_quant_mode
 from modules.hstu_attention import (
     hopper_hstu_attn_fwd,
     prepare_hopper_fp8_attention_metadata,
-    quantize_hopper_attention_operands,
+    quantize_hopper_attention_backward_operands,
 )
 from ops.pt_ops.te_addmm import get_fp8_addmm_silu_fwd
 from ops.pt_ops.torch_addmm import torch_addmm_silu_fwd
@@ -715,7 +715,7 @@ class FusedHSTULayerFunction(torch.autograd.Function):
                             operands,
                             transposed,
                             attn_scales,
-                        ) = quantize_hopper_attention_operands(
+                        ) = quantize_hopper_attention_backward_operands(
                             q, k, v, seq_offsets_q, ctx.attention_quant_mode, dout
                         )
                         q, k, v, dout = operands

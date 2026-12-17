@@ -16,7 +16,6 @@ import abc
 from typing import Optional, Union
 
 import hstu
-import nvtx
 import torch
 from commons.utils.nvtx_op import output_nvtx_hook
 from configs import KernelBackend
@@ -45,22 +44,18 @@ def prepare_hopper_fp8_attention_metadata(
     return offsets, num_contexts, num_targets
 
 
-def _as_hopper_fp8_column_major(x: torch.Tensor) -> torch.Tensor:
-    return x.transpose(0, 2).contiguous().transpose(0, 2)
-
-
-def quantize_hopper_attention_operands(
+def quantize_hopper_attention_backward_operands(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
     offsets: torch.Tensor,
     quant_mode: int,
-    dout: Optional[torch.Tensor] = None,
+    dout: torch.Tensor,
 ):
-    """Prepare operands and scales for the raw Hopper attention kernels."""
+    """Prepare operands and scales for the raw Hopper attention backward op."""
     # The FBGEMM autograd wrapper allocates gradients. The fused layer passes
     # views of its packed gradient buffer to the raw backward op.
-    operands = (q, k, v) if dout is None else (q, k, v, dout)
+    operands = (q, k, v, dout)
     transposed = (None, None, None)
     extra: dict[str, torch.Tensor] = {}
     with torch.cuda.device(q.device):
@@ -71,29 +66,19 @@ def quantize_hopper_attention_operands(
             quantized, descales, columns, column_descales, column_offsets = zip(
                 *(hstu.quantize_for_two_directions(x, offsets) for x in operands)
             )
-            if dout is None:
-                extra.update(
-                    vt=_as_hopper_fp8_column_major(columns[2]),
-                    vt_descale=column_descales[2],
-                    cu_seqlens_vt_descale=column_offsets[2],
-                )
-            else:
-                transposed = tuple(
-                    _as_hopper_fp8_column_major(columns[i]) for i in (3, 0, 1)
-                )
-                extra.update(
-                    dot_descale=column_descales[3],
-                    qt_descale=column_descales[0],
-                    kt_descale=column_descales[1],
-                    cu_seqlens_qt_descale=column_offsets[0],
-                    cu_seqlens_kt_descale=column_offsets[1],
-                )
-        elif quant_mode == 2:
-            bm, bn = (
-                hstu.get_bm_and_bn_block_size_fwd(None, q.shape[-1])
-                if dout is None
-                else hstu.get_bm_and_bn_block_size_bwd()
+            transposed = tuple(
+                columns[i].transpose(0, 2).contiguous().transpose(0, 2)
+                for i in (3, 0, 1)  # dout, q, k
             )
+            extra.update(
+                dot_descale=column_descales[3],
+                qt_descale=column_descales[0],
+                kt_descale=column_descales[1],
+                cu_seqlens_qt_descale=column_offsets[0],
+                cu_seqlens_kt_descale=column_offsets[1],
+            )
+        elif quant_mode == 2:
+            bm, bn = hstu.get_bm_and_bn_block_size_bwd()
             quantized, descales, block_offsets = zip(
                 *(
                     hstu.quantize_for_block_scale(x, offsets, block_size=block_size)
@@ -135,15 +120,10 @@ def hopper_hstu_attn_fwd(
         torch.bfloat16,
         torch.float16,
     ), f"Hopper fwd expects bfloat16 or float16, got {q.dtype}"
-    operands = (q, k, v)
-    attn_scales = {}
-    if quant_mode != -1:
-        with nvtx.annotate("fp8 attention prepare operands fwd"):
-            operands, _, attn_scales = quantize_hopper_attention_operands(
-                q, k, v, offsets, quant_mode
-            )
-    out, _ = torch.ops.fbgemm.hstu_varlen_fwd_90(
-        *operands,
+    attention_args = (
+        q,
+        k,
+        v,
         offsets,
         offsets,
         None,
@@ -153,6 +133,19 @@ def hopper_hstu_attn_fwd(
         scaling_seqlen,
         num_contexts,
         num_targets,
+    )
+    if quant_mode != -1:
+        with torch.cuda.device(q.device):
+            return hstu_attn_varlen_func(
+                *attention_args,
+                target_group_size=target_group_size,
+                window_size=(-1, 0),
+                alpha=alpha,
+                quant_mode=quant_mode,
+            )
+
+    out, _ = torch.ops.fbgemm.hstu_varlen_fwd_90(
+        *attention_args,
         target_group_size,
         -1,
         0,
@@ -161,7 +154,6 @@ def hopper_hstu_attn_fwd(
         None,  # rab, func
         quant_mode=quant_mode,
         output_dtype=0 if q.dtype == torch.bfloat16 else 1,
-        **attn_scales,
     )
     return out
 
