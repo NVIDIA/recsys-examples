@@ -2,6 +2,8 @@
 set -e
 
 pytest test/unit_tests/table_operation/test_table_operation.py -s
+pytest test/unit_tests/table_operation/test_inclusive_placement.py -s
+pytest test/unit_tests/table_operation/test_storage_lookup_groups.py -s
 
 pytest test/unit_tests/table_operation/test_lru_lfu.py -s
 

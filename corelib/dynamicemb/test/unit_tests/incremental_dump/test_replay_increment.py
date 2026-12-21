@@ -100,7 +100,8 @@ def feature_from_keys(keys: List[int], device: torch.device):
 
 def touch(model, keys: List[int], device: torch.device, backward: bool = False):
     indices, offsets = feature_from_keys(keys, device)
-    out = model(indices, offsets)
+    with torch.set_grad_enabled(backward):
+        out = model(indices, offsets)
     if backward:
         out.sum().backward()
     torch.cuda.synchronize()
@@ -574,7 +575,8 @@ def test_replay_rejects_a_multi_table_delta_without_writing_any(current_device):
     keys = list(range(1001, 1101))
     indices = torch.tensor(keys * 2, dtype=torch.int64, device=device)
     offsets = torch.arange(0, len(keys) * 2 + 1, dtype=torch.int64, device=device)
-    src(indices, offsets)
+    with torch.no_grad():
+        src(indices, offsets)
     torch.cuda.synchronize()
 
     delta = src.incremental_dump({"t_0": 0, "t_1": 0})
@@ -610,7 +612,8 @@ def test_replay_rejects_a_malformed_column_before_writing_any_table(
     keys = list(range(1001, 1101))
     indices = torch.tensor(keys * 2, dtype=torch.int64, device=device)
     offsets = torch.arange(0, len(keys) * 2 + 1, dtype=torch.int64, device=device)
-    src(indices, offsets)
+    with torch.no_grad():
+        src(indices, offsets)
     torch.cuda.synchronize()
 
     delta = src.incremental_dump({"t_0": 0, "t_1": 0})
@@ -1141,7 +1144,8 @@ def test_an_unretained_erase_taints_only_its_own_table(current_device):
     keys = list(range(1001, 1101))
     indices = torch.tensor(keys * 2, dtype=torch.int64, device=device)
     offsets = torch.arange(0, len(keys) * 2 + 1, dtype=torch.int64, device=device)
-    src(indices, offsets)
+    with torch.no_grad():
+        src(indices, offsets)
     torch.cuda.synchronize()
 
     # Erase from t_0 only, without retaining it.

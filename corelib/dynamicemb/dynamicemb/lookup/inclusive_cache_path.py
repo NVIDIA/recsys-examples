@@ -19,7 +19,7 @@ import os
 from typing import Optional, Tuple
 
 import torch
-from dynamicemb.async_erase import table_section
+from dynamicemb.state.table_access import table_section
 from dynamicemb.batched_dynamicemb_function import (
     SequencePrefetch,
     _initialize_rows,
@@ -41,6 +41,7 @@ from dynamicemb.key_value_table import (
     get_find_score_arg,
     score_source,
 )
+from dynamicemb.state.exchange import ExchangeExecutor
 from dynamicemb.state.mixed_dim_buffers import can_exchange_rows
 from dynamicemb.types import CopyMode, MultiTableAdmitter
 from dynamicemb_extensions import (
@@ -561,7 +562,7 @@ def prefetch_inclusive_cache_path(
                     (num_miss,), -1, dtype=torch.int64, device=device
                 )
                 miss_slot_of[into_cache] = cache_slots
-            with state.buffers.sequence_exchange(sequence_args) as exchange:
+            with ExchangeExecutor(state.buffers).sequence_exchange(sequence_args) as exchange:
                 _exchange_with_storage(
                     storage,
                     None,

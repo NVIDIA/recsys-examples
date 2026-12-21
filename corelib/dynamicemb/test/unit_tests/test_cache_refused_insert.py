@@ -457,3 +457,32 @@ def test_cpu_refill_compacts_only_storage_hits(monkeypatch):
     expected = torch.tensor([-11., 29., -11.], device="cuda")
     torch.testing.assert_close(actual, expected[:, None].expand_as(actual), rtol=0, atol=0)
     assert transferred == [1]
+
+
+def test_placement_failure_blocks_old_work_and_maintenance(monkeypatch, tmp_path):
+    from dynamicemb.lookup import inclusive_placement as placement
+
+    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
+    model = make_model()
+    keys = torch.tensor([17], device="cuda")
+    offsets = torch.arange(2, device="cuda")
+    first = model(keys, offsets)
+    model.prefetch(keys, offsets)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("failed after publication")
+
+    monkeypatch.setattr(placement, "_exchange_with_storage", fail)
+    with pytest.raises(RuntimeError, match="failed after publication"):
+        model.prefetch(keys + 1, offsets)
+    for action in (
+        lambda: first.sum().backward(),
+        lambda: model(keys, offsets),
+        model.drain,
+        lambda: model.dump(str(tmp_path)),
+        lambda: model.eval()(keys, offsets),
+    ):
+        with pytest.raises(RuntimeError, match="failed after publication"):
+            action()
+    assert len(model._prefetch_states) == 1
+    assert not list(tmp_path.iterdir())

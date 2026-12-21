@@ -13,15 +13,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import inspect
 import logging
 import os
 import warnings
 from collections import deque
+from functools import wraps
 from typing import Dict, List, Optional, Set, Tuple
 
 import torch
 import torch.distributed as dist
 from dynamicemb.batched_dynamicemb_tables import BatchedDynamicEmbeddingTablesV2
+from dynamicemb.state.table_execution import drain_tables
 from torch import nn
 from torchrec.distributed.embedding import ShardedEmbeddingCollection
 from torchrec.distributed.embeddingbag import ShardedEmbeddingBagCollection
@@ -94,12 +97,48 @@ def get_dynamic_emb_module(model: nn.Module) -> List[nn.Module]:
     return dynamic_emb_module_list
 
 
+def DynamicEmbDrain(model: nn.Module, pg: Optional[dist.ProcessGroup] = None) -> None:
+    """Finish submitted DynamicEmb work after the caller drains its pipeline.
+
+    An outstanding forward or backward raises instead of blocking. This does
+    not flush cache rows. By default only this rank participates. With an
+    explicit process group every rank must call, including ranks with no tables.
+    """
+    drain_tables(get_dynamic_emb_module(model), pg)
+
+
+def _model_maintenance(*, distributed=False):
+    """Preflight the entire model once, before the first table or file changes."""
+    def decorate(fn):
+        signature = inspect.signature(fn)
+
+        @wraps(fn)
+        def checked(*args, **kwargs):
+            bound = signature.bind(*args, **kwargs)
+            modules = get_dynamic_emb_module(bound.arguments["model"])
+            pg = bound.arguments.get("pg")
+            if distributed and pg is None:
+                pg = dist.group.WORLD
+            drain_tables(modules, pg)
+            for module in modules:
+                module._execution.prechecked += 1
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                for module in modules:
+                    module._execution.prechecked -= 1
+
+        return checked
+    return decorate
+
+
 # TODO: Now only support Row-Wise sharding, will support TW/TWRW in future.
 # TODO: Currently, the dump and load functions enforce dumping and loading of all parameters of the optimizer.
 #      This mechanism prevents users from controlling certain parameters of the optimizer.
 #      In order to allow users to set optimizer parameters more flexibly in the future,
 #      we need to add functionality for dumping and loading specific args,
 #      allowing for more flexible configuration of optimizer arguments
+@_model_maintenance(distributed=True)
 def DynamicEmbDump(
     path: str,
     model: nn.Module,
@@ -166,8 +205,6 @@ def DynamicEmbDump(
         dist.barrier(group=pg, device_ids=[torch.cuda.current_device()])
         return
 
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
     # create path
     created_dirs = []
     if not os.path.exists(path):
@@ -236,6 +273,7 @@ def DynamicEmbDump(
 #      In order to allow users to set optimizer parameters more flexibly in the future,
 #      we need to add functionality for dumping and loading specific args,
 #      allowing for more flexible configuration of optimizer arguments
+@_model_maintenance(distributed=True)
 def DynamicEmbLoad(
     path: str,
     model: nn.Module,
@@ -281,9 +319,6 @@ def DynamicEmbLoad(
     -------
     None
     """
-
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
 
     if not os.path.exists(path):
         raise Exception("can't find path to load, path:", path)

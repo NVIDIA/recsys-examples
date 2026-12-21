@@ -2,8 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Inclusive prefetch with storage lookup, admission, insertion and cache placement."""
 
-from functools import partial
-
 import torch
 from dynamicemb.batched_dynamicemb_function import _initialize_rows
 from dynamicemb.dynamicemb_config import EvictedItemMode
@@ -18,7 +16,7 @@ from dynamicemb.lookup.inclusive_cache_path import _table_layout
 from dynamicemb.key_value_table import _exchange_with_storage
 from dynamicemb.score.args import get_find_score_arg, get_insert_score_arg, score_source
 from dynamicemb.state.evicted_items import _append_evicted
-from dynamicemb.types import CopyMode
+from dynamicemb.state.exchange import ExchangeExecutor, ExchangePlan
 from dynamicemb_extensions import (
     EvictStrategy,
     cache_place_and_prepare_rows,
@@ -56,14 +54,6 @@ def supports_placement(cache, storage, admitter):
             )
         )
     )
-
-
-def _exchange_on_stream(stream, exchange, storage, cache, *indices_and_values):
-    stream.wait_stream(torch.cuda.current_stream(cache.device))  # includes the victim snapshot
-    with torch.cuda.stream(stream):
-        for tensor in indices_and_values:
-            tensor.record_stream(stream)
-        exchange(storage, cache, *indices_and_values)
 
 
 def prefetch_with_placement(
@@ -195,11 +185,7 @@ def prefetch_with_placement(
         )
     nv = victim_slots.numel()
     if read_rows.numel():
-        writeback_values = buffers.load_to_padded(
-            victim_slots, writeback_tids, copy_mode=CopyMode.VALUE
-        )
         initialize = None
-        initialize_pdl = None
         if init_entries.numel():
 
             def initialize(pdl=False):
@@ -219,9 +205,6 @@ def prefetch_with_placement(
                     )
                     buffers.store_from_padded(init_entries, init_tids, fresh.values)
 
-            if inplace and buffers._combined_wait == "chain":
-                initialize_pdl = partial(initialize, True)
-
         sequence_args = None
         if gather_sequence:
             sequence_args = (
@@ -230,37 +213,22 @@ def prefetch_with_placement(
                 sequence.reverse_indices,
                 sequence.output,
             )
-        exchange_rows, exchange_slots, exchange_tids = read_rows, miss_slots, miss_tids
-        with buffers.sequence_exchange(
-            sequence_args, initialize=initialize, initialize_pdl=initialize_pdl
-        ) as exchange:
-            if sequence_args is None or not buffers._sequence_pdl:
-                num_reads = read_rows.numel() - init_entries.numel()
-                reader = backing.buffers._reader_for(buffers, num_reads, read_ahead)
-                if reader is not None:
-                    if init_entries.numel():
-                        # Placement supplied the exact count. Fresh slots are initialized separately.
-                        selected = torch.nonzero_static(read_rows >= 0, size=num_reads).flatten()
-                        exchange_rows, exchange_slots, exchange_tids = (
-                            t.index_select(0, selected) for t in (read_rows, miss_slots, miss_tids)
-                        )
-                    exchange = partial(exchange, host_reader=reader)
-            if backing.buffers._background_writeback:
-                exchange = partial(exchange, background_writeback=True)
-            if refill_stream is not None:
-                exchange = partial(_exchange_on_stream, refill_stream, exchange)
-            _exchange_with_storage(
-                storage,
-                None,
-                buffers,
-                exchange_rows,
-                exchange_slots,
-                exchange_tids,
-                victims,
-                writeback_tids,
-                writeback_values,
-                exchange=exchange,
-            )
+        plan = ExchangePlan(
+            read_rows=read_rows,
+            slots=miss_slots,
+            tids=miss_tids,
+            victims=victims,
+            victim_slots=victim_slots,
+            victim_tids=writeback_tids,
+            num_fresh=init_entries.numel(),
+            initialize=initialize,
+            inplace=inplace,
+            sequence=sequence_args,
+        )
+        ExchangeExecutor(buffers).submit(
+            storage, plan, _exchange_with_storage,
+            read_ahead=read_ahead, refill_stream=refill_stream,
+        )
         if sequence_args is not None:
             sequence.pending_rows = pending_slots
 

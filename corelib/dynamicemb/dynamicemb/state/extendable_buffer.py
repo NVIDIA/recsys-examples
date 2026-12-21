@@ -132,7 +132,7 @@ class DeviceExtendableBuffer(ExtendableBuffer):
         numel_add = _shape_to_numel(shape)
         if numel_add <= 0:
             return
-        torch.cuda.synchronize()
+        torch.cuda.synchronize(device=self._device)
         new_logical_numel = _shape_to_numel(self._shape) + numel_add
         self.vmm_tensor.extend(new_logical_numel)
         self._shape = _merge_extend_shape(self._shape, shape, numel_add)
@@ -209,7 +209,7 @@ class HostExtendableBuffer(ExtendableBuffer):
         numel_add = _shape_to_numel(shape)
         if numel_add <= 0:
             return
-        torch.cuda.synchronize()
+        torch.cuda.synchronize(device=self._device)
         new_logical_numel = _shape_to_numel(self._shape) + numel_add
         self.vmm_tensor.extend(new_logical_numel)
         self._shape = _merge_extend_shape(self._shape, shape, numel_add)

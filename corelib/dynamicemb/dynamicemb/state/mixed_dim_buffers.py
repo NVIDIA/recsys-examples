@@ -32,7 +32,6 @@ The buffers themselves know nothing of optimizers.
 
 import os
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 from typing import Callable, List, Optional, Sequence, Tuple
@@ -465,98 +464,12 @@ class MixedDimBuffers:
             encode_table_values(values, self.dtype),
         )
 
-    @contextmanager
-    def sequence_exchange(self, sequence, *, initialize=None, initialize_pdl=None):
-        """Submit the exchange, then initialize fresh slots before gathering them."""
-        if sequence is not None and self._sequence_pdl:
-            if initialize is None:
-                yield partial(exchange_rows, sequence=sequence, pdl_sequence=True)
-                return
-            if initialize_pdl is not None:
-                # The three launches are adjacent on the producer stream.
-                # Native code selects ordinary init if no PDL exchange launches.
-                yield partial(
-                    exchange_rows, sequence=sequence, pdl_sequence=True,
-                    prepare_sequence=initialize,
-                    initialize_after_exchange_trigger=initialize_pdl,
-                )
-                return
-            producer = torch.cuda.current_stream(self.device)
-            reader = self._sequence_reader()
-            reader.wait_stream(producer)  # snapshot dirty slots before recycling them
-            if self._combined_wait == "before":
-                try:
-                    with torch.cuda.stream(reader):
-                        initialize()
-                finally:
-                    producer.wait_stream(reader)
-                yield partial(exchange_rows, sequence=sequence, pdl_sequence=True)
-                return
-
-            def prepare_sequence():
-                # On the PDL path bulk is already queued. Publish fresh rows
-                # before the combined gather can read any cache slot.
-                with torch.cuda.stream(reader):
-                    initialize()
-                    ready = reader.record_event()
-                if self._combined_wait == "event" or torch.cuda.is_current_stream_capturing():
-                    producer.wait_event(ready)
-                else:
-                    ready.synchronize()
-
-            try:
-                yield partial(
-                    exchange_rows, sequence=sequence, pdl_sequence=True,
-                    prepare_sequence=prepare_sequence,
-                )
-            finally:
-                producer.wait_stream(reader)
-            return
-        if sequence is None and initialize is None:
-            yield exchange_rows
-            return
-        with self.gather_sequence_hits(sequence, initialize) as writebacks:
-            yield partial(exchange_rows, writebacks=writebacks)
-
     def _sequence_reader(self):
         if self._sequence_stream is None:
             self._sequence_stream = torch.cuda.Stream(device=self.device)
             props = torch.cuda.get_device_properties(self.device)
             self._sequence_sms = props.multi_processor_count
         return self._sequence_stream
-
-    @contextmanager
-    def gather_sequence_hits(self, sequence, initialize=None):
-        """Fork after the victim snapshot and rejoin before releasing the cache slots."""
-        if sequence is None and initialize is None:
-            yield
-            return
-        producer = torch.cuda.current_stream(self.device)
-        reader = self._sequence_reader()
-        reader.wait_stream(producer)
-        writebacks = []
-        try:
-            yield writebacks
-            with torch.cuda.stream(reader):
-                if initialize is not None:
-                    initialize()
-                if sequence is not None:
-                    slots, tids, reverse, output = sequence
-                    sms = self._sequence_sms
-                    max_blocks = 4 * sms if writebacks else max(1, sms // 2)
-                    if initialize is not None:
-                        # Measured with fresh rows on the H100, using the same cap as PDL.
-                        max_blocks = 264
-                    _load_emb(
-                        self._row_io_view(), slots, tids, output, reverse, None, max_blocks
-                    )
-        finally:
-            try:
-                for finish in writebacks:
-                    finish()
-            finally:
-                # Both streams must finish with these slots before the table gate opens.
-                producer.wait_stream(reader)
 
     def gather_emb_by_entry(
         self,

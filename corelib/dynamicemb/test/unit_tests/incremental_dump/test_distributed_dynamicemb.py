@@ -288,6 +288,7 @@ def release_hier_ops():
 @pytest.mark.parametrize("num_iteration", [12])
 @pytest.mark.parametrize("dump_interval", [3])
 @pytest.mark.parametrize("dim", [8])
+@torch.no_grad()
 def test_incremental_dump_api(
     request,
     table_num,
@@ -499,6 +500,7 @@ def _build_sharded_model(
 
 
 @pytest.mark.parametrize("table_num, dim, local_batch", [(2, 8, 64)])
+@torch.no_grad()
 def test_replay_increment_distributed(
     request, table_num, dim, local_batch, backend_session
 ):
@@ -569,6 +571,7 @@ def test_replay_increment_distributed(
         torch.testing.assert_close(served[feature], trained[feature])
 
 
+@torch.no_grad()
 def test_erase_untracked_is_the_groups_not_one_ranks(request, backend_session):
     """A delta gathers every rank's keys and slots, and is then handed whole to
     every receiver, so a rank that erased keys without retaining them has to taint
@@ -635,3 +638,31 @@ def test_erase_untracked_is_the_groups_not_one_ranks(request, backend_session):
 
     with pytest.raises(ValueError, match="without retaining"):
         replay_increment(serve_model, deltas)
+
+
+def test_drain_votes_before_touching_checkpoint(backend_session, tmp_path):
+    """Ranks without a local table still participate in the boundary."""
+    from dynamicemb import DynamicEmbDrain, DynamicEmbDump, DynamicEmbPoolingMode
+    from test_no_grad_slot_lifetime import batch, make_model
+
+    rank = dist.get_rank()
+    owner = dist.get_world_size() - 1
+    model = torch.nn.Module()
+    if rank == owner:
+        model, _ = make_model(DynamicEmbPoolingMode.NONE, "cache")
+        model.prefetch(*batch(0))
+    snapshot = tmp_path / "snapshot"
+    with pytest.raises(RuntimeError, match="1 forward" if rank == owner else "another rank"):
+        DynamicEmbDump(str(snapshot), model)
+    assert not snapshot.exists()
+    if rank == owner:
+        model(*batch(0)).sum().backward()
+    DynamicEmbDrain(model, pg=dist.group.WORLD)
+
+    def fail():
+        raise RuntimeError("last writer failed")
+
+    if rank == owner:
+        model._storage._state.buffers._submit_writeback(fail)
+    with pytest.raises(RuntimeError, match="last writer" if rank == owner else "another rank"):
+        DynamicEmbDrain(model, pg=dist.group.WORLD)

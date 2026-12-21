@@ -1,10 +1,10 @@
 # DynamicEmb 训练依赖与并行调度重构方案
 
-**待评审草案 · 2026-12-21**。重构前性能基线为 `53bdb299`，含独立回填流和 CPU 读 backing。本文提出的 `drain()`、`DynamicEmbDrain(model)` 和维护前置检查尚未实现。见[第二轮评审决策与验收](#review-status)和[已纳入设计的意见](table_execution_design_review.md)。
+**实现与评审记录 · 2026-12-21**。重构前性能基线为 `53bdb299`，含独立回填流和 CPU 读 backing。工作区已实现 `drain()`、`DynamicEmbDrain(model, pg=None)` 和维护预检。原设计中的用例和伪代码保留作对照，实际实现差异及测试范围见[验证记录](table_execution_validation.md)。见[第二轮评审决策与验收](#review-status)和[已纳入设计的意见](table_execution_design_review.md)。
 
-**上层 pipeline 负责跑完批次，DynamicEmb 负责确认批次已消费、等待表内异步工作完成并报告错误。** 每个 `BatchedDynamicEmbeddingTablesV2` 实例持有一个 `TableExecution`，每批持有自己的 `BatchReady`。正常训练中 forward 只等待自己消费的批次。保留当前 kernel 发射顺序，不在每步训练后排空。
+**上层 pipeline 负责跑完批次，DynamicEmb 负责确认批次已消费、等待表内异步工作完成并报告错误。** 每个 `BatchedDynamicEmbeddingTablesV2` 实例持有一个 `TableExecution`，每批持有自己的 `PrefetchState.placement_ready`。正常训练中 forward 只等待自己消费的批次。保留当前 kernel 发射顺序，不在每步训练后排空。
 
-## 本轮评审要决定的事项
+## 评审决策
 
 | 设计决策 | 建议 | 取舍 |
 |---|---|---|
@@ -127,7 +127,7 @@ flowchart LR
 |---|---|---|
 | 上层的有限输入段，或可选的 `pipeline.drain()` | 训练循环 | 停止读取新输入，按原顺序跑完已经接收的批次，交付每一步的结果。上层处理 loss、指标、步数和 scheduler |
 | `tables.drain() -> None` | 使用单个 DynamicEmb 模块的调用方 | 该实例无待消费批次、无待提交更新，先前提交的 GPU 工作与 CPU 后台任务已完成，异步错误已检查 |
-| `DynamicEmbDrain(model) -> None` | 包含多个分片模块的模型 | 复用 dump 的模块发现逻辑，按实例去重并先检查本 rank 的全部模块，再收尾。接口仅负责本 rank，分布式维护由上层协调 |
+| `DynamicEmbDrain(model) -> None` | 包含多个分片模块的模型 | 复用 dump 的模块发现逻辑，按实例去重并先检查本 rank 的全部模块，再收尾。默认只负责本 rank。显式传入 `pg` 时，组内所有 rank 共同确认成功，含无本地表的 rank |
 | 已有 `tables.flush()` | 需要读取 backing 最新值的调用方 | 按现有缓存策略写回有效数据。允许存在后续待消费批次。单独 drain 不写回所有驻留 cache 行，也不清空 cache |
 
 `prefetch()` 每次提交一批，forward 按序取走该批。一次 `drain()` 覆盖此前的所有提交。它不消费输入、不代跑 forward 或 backward、不丢弃队列，也不推进 score、optimizer step 或输出游标。空闲时重复调用应安全。返回后上层可恢复提交，单独调用 drain 不会长期锁住实例。
@@ -158,7 +158,7 @@ sequenceDiagram
 
 ### 4.2 HSTU 如何在指定 step 保存 checkpoint
 
-当前 [HSTU 训练循环](../examples/hstu/training/trainer/training.py#L185) 在两次 `progress()` 之间保存 checkpoint。[预取 pipeline](../examples/commons/pipeline/train_pipeline.py#L993) 在 B1 前已经提交 P2，还可能为后续批次启动输入分发。当前 [DynamicEmbDump](../corelib/dynamicemb/dynamicemb/dump_load.py#L148) 的设备同步可以等已发出的 kernel，无法补上 F2、B2。快照可能包含 P2 更新的 score 和准入状态，而 embedding 只更新到 B1。
+重构前的 [HSTU 训练循环](../examples/hstu/training/trainer/training.py#L185) 在两次 `progress()` 之间保存 checkpoint。[预取 pipeline](../examples/commons/pipeline/train_pipeline.py#L993) 在 B1 前已经提交 P2，还可能为后续批次启动输入分发。原 [DynamicEmbDump](../corelib/dynamicemb/dynamicemb/dump_load.py#L148) 的设备同步可以等已发出的 kernel，无法补上 F2、B2。快照可能包含 P2 更新的 score 和准入状态，而 embedding 只更新到 B1。
 
 **定期维护优先用有限输入段。** 复用 [HSTU 评估前的排空方式](../examples/hstu/training/trainer/training.py#L274)，每段在下一个 checkpoint、评估、增量导出或训练终点中最早的那个 step 截止。只给这段输入，启用 `execute_all_batches=True`，持续调用 `progress()` 直到 `StopIteration`。所有 rank 采用相同的边界和操作顺序。以第 1000 步为例，保存前不让第 1001 批进入 pipeline。
 
@@ -187,7 +187,7 @@ for boundary in maintenance_steps:
 
 1. **主机检查。** 成功提交 placement 后登记一个未完成批次，覆盖显式和按需 prefetch。出队时把同一个标记交给 forward 和 autograd ctx。no-grad 在最后一次读取和必要的 unpin 提交后结束，grad 在 optimizer 更新、generic 写回及必要的 unpin 提交后结束。队列长度只用于区分尚缺 forward 的批次。host-only 没有 pin，仍需登记。正常路径只用主机状态，避免扫描 GPU ref counter 或新增 D2H。
 2. **拒绝未完成的调用。** 实例健康时，仍有排队批次或待提交更新就报告各自数量，表和队列保持原状。例子是 `F1 → drain → B1`，第一次 drain 应失败，B1 后重试可成功。丢弃仍需 backward 的图时，首版保守拒绝维护，提示仅做读取时使用 no-grad。暂不通过 GC 自动解 pin，显式取消属于后续独立议题。
-3. **收尾后台工作。** 在不持有表锁或 value 锁时等待此前提交的所有 [erase handle](../corelib/dynamicemb/dynamicemb/async_erase.py#L223)。单个 worker 仍要逐块拿表锁。增加对未完成 handle 和早期失败的跟踪，避免只等最后一项而漏掉首错。再等待各 backing 持有的 [writer Future](../corelib/dynamicemb/dynamicemb/state/mixed_dim_buffers.py#L214)。CPU 可能尚未发起 D2H，单次设备同步覆盖不了这部分工作。
+3. **收尾后台工作。** 在不持有表锁或 value 锁时等待此前提交的所有 [erase handle](../corelib/dynamicemb/dynamicemb/async_erase.py#L56)。单个 worker 仍要逐块拿表锁。增加对未完成 handle 和早期失败的跟踪，避免只等最后一项而漏掉首错。再等待各 backing 持有的 [writer Future](../corelib/dynamicemb/dynamicemb/state/mixed_dim_buffers.py#L214)。CPU 可能尚未发起 D2H，单次设备同步覆盖不了这部分工作。
 4. **等待设备完成。** 确认后台任务不会再提交该轮工作后，首版允许使用 `torch.cuda.synchronize(device=table_device)`，覆盖 placement、独立 refill、已汇合的 CPU reader 回填、辅助流、optimizer 更新和 unpin。模型级调用按设备合并等待。该做法可能等待同设备的无关任务，仅在低频排空时使用。后续再验证能否缩小到相关 event。
 5. **错误和资源。** 参数错误或维护冲突允许重试。表已被修改后发生的放置、初始化、exchange 或异步写回失败，实例保存首错并拒绝后续训练、旧队列消费、旧 ctx 更新和导出。失败实例的 drain 仍尽力收尾已提交任务，保留资源至安全释放，最终抛出首错。它不能把已失效的实例恢复为可训练状态。
 
@@ -283,12 +283,12 @@ ctx.backward_started = True
 | `dynamicemb/state/table_access.py` | 迁出 `FairLock`、普通 `TableAccessGate`、`table_section`。提供公平提交、同设备 event 排序、异常退出时记录已经提交的工作。兼容旧导入和自定义 guard |
 | `dynamicemb/state/table_execution.py` | 每个表模块一个 `TableExecution`。组合表 gate、value gate、批次 ready、refill 流、未完成批次计数、drain 和首错状态 |
 | `batched_dynamicemb_tables.py` 与模型级入口 | 暴露 `tables.drain()` 与 `DynamicEmbDrain(model)`。复用实例发现、预检与收尾逻辑，训练循环保留进批和计步权 |
-| `dynamicemb/lookup/exchange.py` | `ExchangePlan` 持有读写索引、victim 快照、fresh 和 sequence 描述。执行器消费计划，组织 GPU 或 CPU 读、写回、辅助流和 PDL，向上返回完成信息 |
+| `dynamicemb/state/exchange.py` | `ExchangePlan` 持有读写索引、victim 快照、fresh 和 sequence 描述。执行器消费计划，组织 GPU 或 CPU 读、写回、辅助流和 PDL，向上返回完成信息 |
 | `dynamicemb/state/mixed_dim_buffers.py` 与 native I/O | 持有实际映射和 view、读写实现、复用缓冲与 writer Future。地址变更刷新描述符。底层直接调用仍通过同一 I/O 对象落实等待，避免双份 Future |
 | `dynamicemb/state/expansion.py` | 计算增长计划、区分重哈希和映射增长、在变更边界调用调度器。计数和扩容策略仍由这里管理 |
 | `dynamicemb/async_erase.py` | 保留 worker、handle、流选择和扫描调度。只取得每块的访问上下文，移除对 prefetch 流和读写策略的了解 |
 
-`PrefetchState` 保存每批不可被后面批次覆盖的 `BatchReady`。消费入口显式调用 `wait_on(stream)`，张量的 `record_stream` 专门处理分配器生命周期。`TableExecution` 跟踪已提交工作和未完成批次数，不保存训练输入或驱动 autograd。调度策略独立决定是否启用专用流、GPU 或 CPU 读、后台写回、PDL。改变深度或行宽阈值只会改变执行方式。
+`PrefetchState` 保存每批不可被后面批次覆盖的 `placement_ready` 事件。消费入口显式调用 `wait_on(stream)`，张量的 `record_stream` 专门处理分配器生命周期。`TableExecution` 跟踪已提交工作和未完成批次数，不保存训练输入或驱动 autograd。调度策略独立决定是否启用专用流、GPU 或 CPU 读、后台写回、PDL。改变深度或行宽阈值只会改变执行方式。
 
 **序列输出单独处理。** 显式 `sequence_output` 和已安装的 `output_alloc` 互斥，在入队前检查冲突、dtype、布局和支持的 stride。forward 统一确定目标和行映射，分层分配器只在窗口可用时调用一次，backward 沿用该映射。仅在可预填时提前申请内部输出。`ExchangePlan` 只接收允许提前写入的行和目标，部分拒绝或转换精度时普通 gather 也要兑现已接受的输出约定。
 
@@ -394,9 +394,9 @@ output = gather(state)
 
 | 审阅主题 | 工作区入口 |
 |---|---|
-| 提交顺序和 erase 换代 | [TableAccessGate](../corelib/dynamicemb/dynamicemb/async_erase.py#L121) · [分块扫描](../corelib/dynamicemb/dynamicemb/state/erase.py#L85) |
+| 提交顺序和 erase 换代 | [TableAccessGate](../corelib/dynamicemb/dynamicemb/state/table_access.py#L99) · [分块扫描](../corelib/dynamicemb/dynamicemb/state/erase.py#L85) |
 | 预取、提交与消费 | [dynamicemb_prefetch](../corelib/dynamicemb/dynamicemb/batched_dynamicemb_function.py#L1001) · [reserve placement](../corelib/dynamicemb/dynamicemb/lookup/inclusive_placement.py#L69) · [取出状态](../corelib/dynamicemb/dynamicemb/batched_dynamicemb_tables.py#L1389) |
-| 读写与序列输出 | [victim 解析](../corelib/dynamicemb/dynamicemb/key_value_table.py#L1932) · [sequence_exchange](../corelib/dynamicemb/dynamicemb/state/mixed_dim_buffers.py#L469) · [后台写回](../corelib/dynamicemb/dynamicemb/state/mixed_dim_buffers.py#L214) |
+| 读写与序列输出 | [victim 解析](../corelib/dynamicemb/dynamicemb/key_value_table.py#L1932) · [sequence_exchange](../corelib/dynamicemb/dynamicemb/state/exchange.py#L95) · [后台写回](../corelib/dynamicemb/dynamicemb/state/mixed_dim_buffers.py#L214) |
 | 扩容与映射 | [容量决策](../corelib/dynamicemb/dynamicemb/state/expansion.py#L375) · [rehash](../corelib/dynamicemb/dynamicemb/state/expansion.py#L37) · [grow_to](../corelib/dynamicemb/dynamicemb/state/mixed_dim_buffers.py#L370) · [HostVMM 扩容](../corelib/dynamicemb/src/vmm_tensor.cu#L488) |
 | pin 和维护 | [跨代重查](../corelib/dynamicemb/dynamicemb/batched_dynamicemb_function.py#L275) · [释放 pin](../corelib/dynamicemb/dynamicemb/batched_dynamicemb_function.py#L1465) · [flush 和 reset](../corelib/dynamicemb/dynamicemb/batched_dynamicemb_tables.py#L1174) |
 
@@ -415,4 +415,4 @@ output = gather(state)
 | P2 | 阶段 5 | “恢复后的下一批”涵盖的状态尚不明确 | 只承诺已保存的表状态和同进程分段连续性。用固定第 N+1 批核对加载结果。新进程自动恢复游标、随机状态和未选择保存的 admission counter 不在本次范围 |
 | P2 | 阶段 7 | 分段带来的重新填充开销可能被稳态均值掩盖 | 加入短段、单批尾段和保存与评估相邻的场景，分别记录重新填充、排空、文件 I/O 和总耗时 |
 
-第一轮关于无 pin 批次、同一 ctx 重复反向、输出归属、首错传播和跨流交接的意见已纳入草案，仍待代码实现和回归验证。表层同一 ctx 只允许一次 backward，分层通信可重复反向。该约定与上表中两个不同 ctx 的共享 key 更新分开验收。
+第一轮关于无 pin 批次、同一 ctx 重复反向、输出归属、首错传播和跨流交接的意见已落实在工作区，已验证的用例和剩余范围见[验证记录](table_execution_validation.md)。表层同一 ctx 只允许一次 backward，分层通信可重复反向。该约定与上表中两个不同 ctx 的共享 key 更新分开验收。

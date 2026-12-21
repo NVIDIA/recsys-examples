@@ -19,7 +19,11 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.distributed as dist
-from dynamicemb.dump_load import find_sharded_modules, get_dynamic_emb_module
+from dynamicemb.dump_load import (
+    _model_maintenance,
+    find_sharded_modules,
+    get_dynamic_emb_module,
+)
 from dynamicemb.dynamicemb_config import ReplayContent
 from dynamicemb.types import ReplayStats
 from torch import nn
@@ -346,6 +350,7 @@ def get_score(model: torch.nn.Module) -> Union[Dict[str, Dict[str, int]], None]:
     return ret_score_dict
 
 
+@_model_maintenance()
 def incremental_dump(
     model: torch.nn.Module,
     score_threshold: Union[int, Dict[str, Dict[str, int]]],
@@ -482,6 +487,7 @@ def incremental_dump(
     return ret
 
 
+@_model_maintenance()
 def replay_increment(
     model: torch.nn.Module,
     deltas: Dict[str, DeltaDumpResult],

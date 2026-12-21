@@ -14,6 +14,7 @@ from typing import Sequence
 
 import pytest
 import torch
+from dynamicemb.state.exchange import ExchangeExecutor
 from dynamicemb.state.mixed_dim_buffers import (
     MixedDimBuffers,
     PaddedBuffer,
@@ -309,7 +310,7 @@ def test_sequence_hits_join_the_producer_before_cache_reuse(dim):
         reverse = torch.arange(n, device="cuda") % 2
         output = torch.full((n, dim), -1.0, device="cuda")
         cache.tensor(0)[0].fill_(3.0)
-        with cache.gather_sequence_hits((slots, tids, reverse, output)):
+        with ExchangeExecutor(cache).gather_sequence_hits((slots, tids, reverse, output)):
             cache.tensor(0)[1].fill_(5.0)
         cache.tensor(0)[0].zero_()
     torch.cuda.current_stream().wait_stream(producer)
@@ -333,7 +334,7 @@ def test_pdl_sequence_only_reads_pinned_hits(dim, fill_miss, monkeypatch):
         sequence = (idx([0, -1]), idx([0, 0]), reverse, output)
         empty = idx([])
         rows = idx([0]) if fill_miss else empty
-        with cache.sequence_exchange(sequence) as exchange:
+        with ExchangeExecutor(cache).sequence_exchange(sequence) as exchange:
             exchange(storage, cache, rows, rows, rows + 1, empty, empty,
                      output[:0])
         cache.tensor(0)[0].zero_()
@@ -488,7 +489,7 @@ def test_host_writeback_across_chunks_after_growth(value_dim, schedule, monkeypa
             activities=[torch.profiler.ProfilerActivity.CPU]
         ) as prof:
             gather = (nullcontext(exchange_rows) if schedule == "serial"
-                      else cache.sequence_exchange(sequence))
+                      else ExchangeExecutor(cache).sequence_exchange(sequence))
             with gather as exchange:
                 exchange(
                     storage,
@@ -751,7 +752,7 @@ def test_chain_publishes_fresh_slots_before_sequence_gather(dim, exchange_active
             launches.append(pdl)
             initializer.initialize_cache_rows(cache, fresh, slots, tids, pdl)
 
-        with cache.sequence_exchange(
+        with ExchangeExecutor(cache).sequence_exchange(
             (visible, tids, reverse, output), initialize=initialize,
             initialize_pdl=lambda: initialize(True),
         ) as exchange:

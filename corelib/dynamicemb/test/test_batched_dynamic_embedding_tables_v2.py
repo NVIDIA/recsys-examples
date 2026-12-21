@@ -3787,7 +3787,7 @@ def test_multi_table_caching_flush(opt_type, opt_params):
     with torch.cuda.stream(prefetch_stream):
         bdeb.prefetch(indices, offsets, forward_stream)
 
-    with torch.cuda.stream(forward_stream):
+    with torch.cuda.stream(forward_stream), torch.no_grad():
         torch.cuda.current_stream().wait_stream(prefetch_stream)
         embs2 = bdeb(indices, offsets)
         _ = embs2.mean()

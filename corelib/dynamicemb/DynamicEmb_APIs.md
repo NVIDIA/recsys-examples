@@ -13,6 +13,7 @@ This document consists of two parts, one is the introduction to the API, which c
 - [DynamicEmbInitializerArgs](#dynamicembinitializerargs)
 - [DynamicEmbPoolingMode](#dynamicembpoolingmode)
 - [DynamicEmbTableOptions](#dynamicembtableoptions)
+- [DynamicEmbDrain](#dynamicembdrain)
 - [DynamicEmbDump](#dynamicembdump)
 - [DynamicEmbLoad](#dynamicembload)
 - [DynamicEmbReplicaSync](#dynamicembreplicasync)
@@ -1116,6 +1117,53 @@ Fields declared first (through `device_id`) are **planner/runtime-heavy**: `Dyna
 
     ```
 
+## DynamicEmbDrain
+
+`DynamicEmbDrain(model, pg=None)` waits for work already submitted to all
+DynamicEmb tables in a model. A single `BatchedDynamicEmbeddingTablesV2` also
+offers `tables.drain()`. Both calls return `None`. They join outstanding erase
+and writeback jobs, synchronize each affected CUDA device and surface failures.
+Resident cache values stay in the cache. Use `flush()` to write them to backing.
+
+Stop submitting inputs and run the pipeline through its final backward before
+calling drain. A pending prefetch needs a forward, and a training forward with
+a live graph needs a backward. Drain reports both counts immediately so the
+submitter can finish the missing steps and retry. Use `torch.no_grad()` for a
+lookup that will never have a backward. Dropping the graph does not cancel a batch.
+
+```python
+from dynamicemb import DynamicEmbDrain
+import torch.distributed as dist
+
+# Only expose the batches that belong to this checkpoint interval.
+segment = iter(segment_batches)
+while True:
+    try:
+        pipeline.progress(segment)  # includes backward and optimizer step
+    except StopIteration:
+        break
+DynamicEmbDrain(model, pg=dist.group.WORLD)
+# All participating ranks may now enter checkpoint maintenance.
+```
+
+By default drain is local. With an explicit process group every rank calls,
+including ranks with no tables. A failure on any rank rejects the boundary on
+all ranks. Call it before deleting an old checkpoint or changing directories.
+Keep the training submitter paused until maintenance returns. Dump, load,
+incremental dump, replay, export and cache reset check the boundary themselves.
+An error after placement or a consumed batch can leave rows incomplete. Stop
+using that instance and restore from a known good checkpoint.
+
+Each training forward supports **one table backward**, even with
+`retain_graph=True`. Combine losses before backpropagation. Cache and HBM-direct
+tables can have multiple independent forwards awaiting their own backwards.
+Other layouts update a private row copy and require the previous backward
+before another training forward. They can still queue the next prefetch.
+Order training updates and dependent reads on the same stream or provide an
+explicit stream dependency. A prefetched batch waits for its own placement
+when consumed. A caller-supplied `sequence_output` is filled at forward, must
+be detached and row-major, and is mutually exclusive with `output_alloc`.
+
 ## DynamicEmbDump
 
 Automatically find the dynamic embedding tables in the torch model and parallelly dump them into the file system, dumping into a single file.
@@ -1523,7 +1571,7 @@ The call returns at once with a handle; the scan runs on a thread of its own, on
 - *The threshold.* A key is erased when its score is **strictly below** `threshold`, an int in `[0, 2**64)`, in the unit the score has: the number you set or gave per key, a step, a frequency, or for `TIMESTAMP` the device clock, in ns, which you read with `dynamicemb.device_timestamp()` on the tables' device. An `LFU` frequency is the raw access count: it never decays (a `score_function` only changes how evictions rank), and a key just admitted starts at its first count, so an erase by `LFU` alone also removes the keys that came in recently. A frequency floor usually wants an age condition with it, which this call does not combine. For `(NO_EVICTION, CUSTOMIZED)` and `(NO_EVICTION, PRECISE_CUSTOMIZED)` tables the scores of the keys you keep must be at least 1: an erased slot is cleared to 0, so a key scored 0 ties with one.
 - *Layouts.* Supported: GPU-only tables, host-only tables (no HBM for values, `caching=False`), and a cache over host storage (only the storage behind the cache is erased; the cache is neither read nor changed, so a key it still holds can be written back when the cache lets it go). Refused when a table of the module would be scanned: `HybridStorage`, and any layout with an `external_storage`. Host-only tables pin no key: a key a batch is using can be erased between its forward and backward if its score is below the threshold, and that batch's update to it is then dropped (it is never `spared`). Not handled: if a later forward inserts the key again before that backward runs, the backward writes the erased row's updated embedding and optimizer state over the new row (the score is kept). Nothing raises; the row holds those values until the later batch's backward writes it, and a forward, dump or evaluation in between reads them. A loop that runs each backward before the next forward never hits this.
 - *What is spared.* Best effort. A key a prefetched batch is using -- from its prefetch to its backward -- is not erased even if its score is below the threshold; it is counted as spared instead. A key whose score is raised or lowered while the scan runs is erased or not by the score it has when the scan reaches it. If the table is expanded while it is scanned (the training inserted more keys than it has room for), that table is scanned again from its first bucket.
-- *What it overlaps.* Forward, backward and prefetch. **Not** dump, load, `incremental_dump`, `replay_increment`, `pop_evicted_keys`, `pop_erased_keys` or evaluation: call `wait()` on the handle first; this is not checked. The prefetch of a batch waits for the chunk the scan is in and the few it has in flight, not for the whole scan.
+- *What it overlaps.* Forward, backward and prefetch. Dump, load, incremental dump, replay, export and reset join outstanding erases during preflight. Wait on the handle before standalone `pop_evicted_keys`, `pop_erased_keys` or evaluation. A training prefetch waits only for the in-flight chunks.
 - *Which stream.* By default each module makes one stream of its own and keeps it, and the scan overlaps the training. You can pass a stream of the tables' device. The one the training runs on, the default stream or the prefetch stream also work, but the scan is then queued among the training's kernels, does not overlap them, and a `UserWarning` says so.
 - *Chunks.* The scan goes a chunk of at most `chunk_slots` slots at a time, with at most `max_in_flight` chunks launched and not yet finished on the device. They set how much the scan disturbs the training and how long it takes: smaller and fewer disturb it less and take longer. The defaults (`2**22` slots, `2`) were measured on an H100 with a table of `2**29` slots at half load and training steps of 0.7 ms, scans running back to back: a step was slowed by about 10%; with `2**24` slots it was slowed by 110%, with `2**26` it took about eight times as long, and with no limit on chunks in flight (`max_in_flight` large) a step took about six times as long as without a scan. A smaller chunk makes the scan take longer (in the same 300 steps, 13 to 15 scans finished with `2**22` slots and 115 with `2**24`). Those scans only read; erasing is slower (134 million keys removed in 21 ms, with chunks of `2**24` slots, against 3.4 ms to look at the table), and the disturbance while it erases was not measured. A real training step is longer than the 0.7 ms used, so the same disturbance should cost it proportionally less; that was not measured either. Both parameters are worth tuning for your tables.
 - *Ranks.* The call is local: each rank erases what it holds, there is no collective in it, and `result()` is what this rank erased. Add it up across the ranks with a collective if you need the total.

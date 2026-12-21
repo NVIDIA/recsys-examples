@@ -36,7 +36,7 @@ PINNING_LAYOUTS = ["hbm", "cache"]
 ALL_LAYOUTS = ["hbm", "cache", "hybrid", "host"]
 
 
-def make_model(pooling, layout, admit=False):
+def make_model(pooling, layout, admit=False, optim=EmbOptimType.SGD):
     assert torch.cuda.is_available()
     caching = layout == "cache"
     # Each table's HBM budget against its bytes picks the layout.
@@ -75,7 +75,7 @@ def make_model(pooling, layout, admit=False):
         feature_table_map=[0, 1],
         output_dtype=torch.float32,
         pooling_mode=pooling,
-        optimizer=EmbOptimType.SGD,
+        optimizer=optim,
         learning_rate=0.25,
     )
     assert model.training
@@ -277,3 +277,192 @@ def test_no_grad_release_after_rehash_by_a_later_prefetch(grad_first):
     grad_output = outputs[0 if grad_first else 1]
     grad_output.sum().backward()
     assert (counter() == 0).all(), "a ref counter is not 0 after the backward"
+
+
+@pytest.mark.parametrize("layout", ALL_LAYOUTS)
+@pytest.mark.parametrize("optim", [EmbOptimType.SGD, EmbOptimType.ADAM])
+def test_single_backward_and_drain(layout, optim):
+    model, counter = make_model(DynamicEmbPoolingMode.NONE, layout, optim=optim)
+    inputs = batch(0)
+    model.prefetch(*inputs)
+    with pytest.raises(RuntimeError, match="forward"):
+        model.drain()
+    out = model(*inputs)
+    with pytest.raises(RuntimeError, match="backward"):
+        model.drain()
+    out.sum().backward(retain_graph=True)
+    model.drain()
+    model.drain()
+    if counter is not None:
+        assert (counter == 0).all()
+    with torch.no_grad():
+        original = model(*inputs).clone()
+    iterations = getattr(model._optimizer, "_iterations", None)
+    with pytest.raises(RuntimeError, match="one backward"):
+        out.sum().backward()
+    assert getattr(model._optimizer, "_iterations", None) == iterations
+    with torch.no_grad():
+        torch.testing.assert_close(model(*inputs), original, rtol=0, atol=0)
+    if counter is not None:
+        assert (counter == 0).all()
+    model.drain()
+
+
+@pytest.mark.parametrize("layout", ALL_LAYOUTS)
+def test_second_forward_preserves_queued_batch(layout):
+    model, counter = make_model(DynamicEmbPoolingMode.NONE, layout)
+    inputs = batch(0)
+    first = model(*inputs)
+    model.prefetch(*inputs)
+    if counter is None:
+        queued = model._prefetch_states[0]
+        with pytest.raises(RuntimeError, match="previous backward"):
+            model(*inputs)
+        assert model._prefetch_states[0] is queued
+        first.sum().backward()
+        second = model(*inputs)
+    else:
+        second = model(*inputs)
+        both = counter.clone()
+        first.sum().backward(retain_graph=True)
+        with pytest.raises(RuntimeError, match="one backward"):
+            first.sum().backward()
+        assert torch.equal(counter * 2, both)
+    (second.sum() * 2).backward()
+    model.drain()
+    with torch.no_grad():
+        torch.testing.assert_close(model(*inputs), first.detach() - 0.75)
+
+
+@pytest.mark.parametrize("layout", ["cache", "host"])
+def test_output_owner_and_rejected_keys(layout):
+    model, _ = make_model(DynamicEmbPoolingMode.NONE, layout, admit=True)
+    inputs = batch(0)
+    dest = torch.full((32, DIM), float("nan"), device="cuda")
+    model.output_alloc = lambda *args: pytest.fail("allocator called on conflict")
+    with pytest.raises(ValueError, match="output_alloc"):
+        model.prefetch(*inputs, sequence_output=dest)
+    assert not model._prefetch_states
+    model.output_alloc = None
+    with torch.no_grad():
+        model.prefetch(*inputs, sequence_output=dest)
+        actual = model(*inputs)
+        assert actual.data_ptr() == dest.data_ptr()
+        check_values(actual, inputs[0], DynamicEmbPoolingMode.NONE)
+
+
+@pytest.mark.parametrize("where", ["allocator", "gather", "reduce"])
+def test_drain_reports_first_failure_after_takeover(monkeypatch, where):
+    from dynamicemb import batched_dynamicemb_function as ops
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("injected failure")
+
+    model, _ = make_model(DynamicEmbPoolingMode.NONE, "host")
+    if where == "allocator":
+        model.output_alloc = fail
+    else:
+        monkeypatch.setattr(ops, "gather_embedding" if where == "gather" else "reduce_grads", fail)
+    with pytest.raises(RuntimeError, match="injected failure"):
+        model(*batch(0)).sum().backward()
+    for action in (model.drain, model.flush, lambda: model(*batch(1))):
+        with pytest.raises(RuntimeError, match="injected failure"):
+            action()
+
+
+def test_model_drain_checks_hidden_tables_before_maintenance(tmp_path):
+    from dynamicemb import DynamicEmbDrain, DynamicEmbDump
+
+    model, _ = make_model(DynamicEmbPoolingMode.NONE, "cache")
+    other, _ = make_model(DynamicEmbPoolingMode.NONE, "host")
+    wrapper = torch.nn.Module()
+    wrapper.first = model
+    wrapper._lookups = [model, other]
+    inputs = batch(0)
+    other.prefetch(*inputs)
+    path = tmp_path / "snapshot"
+    with pytest.raises(RuntimeError, match="1 forward"):
+        DynamicEmbDump(str(path), wrapper)
+    assert not path.exists()
+    with torch.no_grad():
+        other(*inputs)
+    first = model(*inputs)
+    with pytest.raises(RuntimeError, match="1 backward"):
+        model.reset_cache_states()
+    first.sum().backward()
+    DynamicEmbDrain(wrapper)
+    model.reset_cache_states()
+    DynamicEmbDrain(wrapper)
+
+
+def test_drain_propagates_last_writeback_failure():
+    model, _ = make_model(DynamicEmbPoolingMode.NONE, "cache")
+    storage = model._storage._state.buffers
+
+    def fail():
+        raise RuntimeError("last writer failed")
+
+    storage._submit_writeback(fail)
+    for action in (model.drain, lambda: model(*batch(0)), model.reset_cache_states):
+        with pytest.raises(RuntimeError, match="last writer failed"):
+            action()
+
+
+@pytest.mark.parametrize("layout", ["cache", "host", "hbm"])
+def test_explicit_output_padded_rows(layout):
+    model, _ = make_model(DynamicEmbPoolingMode.NONE, layout)
+    inputs = batch(0)
+    buf = torch.full((32, DIM + 4), -1.0, device="cuda")
+    with torch.no_grad():
+        model.prefetch(*inputs, sequence_output=buf[:, :DIM])
+        out = model(*inputs)
+    assert out.data_ptr() == buf.data_ptr()
+    assert (buf[:, DIM:] == -1).all()
+    check_values(out, inputs[0], DynamicEmbPoolingMode.NONE)
+
+
+@pytest.mark.parametrize("layout", ALL_LAYOUTS)
+def test_adam_shared_key_updates_match_serial(layout):
+    model, counter = make_model(DynamicEmbPoolingMode.NONE, layout, optim=EmbOptimType.ADAM)
+    reference, _ = make_model(DynamicEmbPoolingMode.NONE, layout, optim=EmbOptimType.ADAM)
+    inputs = batch(0)
+    first = model(*inputs)
+    model.prefetch(*inputs)
+    if counter is None:
+        with torch.no_grad(), pytest.raises(RuntimeError, match="previous backward"):
+            model(*inputs)
+        first.sum().backward()
+        second = model(*inputs)
+    else:
+        second = model(*inputs)
+        first.sum().backward()
+    (-2 * second.sum()).backward()
+    for scale in (1, -2):
+        (scale * reference(*inputs).sum()).backward()
+    model.drain()
+    assert model._optimizer._iterations == 2
+    with torch.no_grad():
+        torch.testing.assert_close(model(*inputs), reference(*inputs), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("layout", ["cache", "host"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+def test_allocated_sequence_uses_mapped_rows_in_both_directions(layout, dtype):
+    model, _ = make_model(DynamicEmbPoolingMode.NONE, layout)
+    model.output_dtype = dtype
+    inputs = batch(0)
+    rows = torch.arange(31, -1, -1, dtype=torch.int32, device="cuda")
+    destination = torch.full((32, DIM), float("nan"), device="cuda", dtype=dtype)
+    model.output_alloc = lambda *args: (destination, rows)
+    out = model(*inputs)
+    assert out.data_ptr() == destination.data_ptr()
+    expected = inputs[0].float()[:, None].expand(-1, DIM)
+    torch.testing.assert_close(out[rows], expected.to(dtype), rtol=0, atol=0)
+    grads = torch.arange(1, 33, device="cuda", dtype=dtype)[:, None].expand_as(out)
+    out.backward(grads)
+    model.output_alloc = None
+    model.output_dtype = torch.float32
+    with torch.no_grad():
+        torch.testing.assert_close(
+            model(*inputs), expected - 0.25 * grads[rows].float(), rtol=0, atol=0
+        )

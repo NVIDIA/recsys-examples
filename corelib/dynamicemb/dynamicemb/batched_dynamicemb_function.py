@@ -13,11 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Callable, ContextManager, Optional, Tuple, Union
 
 import torch
-from dynamicemb.async_erase import TableAccessGate, table_section
 from dynamicemb.dynamicemb_config import EvictedItemMode
 from dynamicemb.initializer import MultiTableInitializer
 from dynamicemb.key_value_table import (
@@ -45,6 +45,8 @@ from dynamicemb.state.mixed_dim_buffers import (
     padded_values,
 )
 from dynamicemb.state.storage_layout import CachePolicy, StorageLayout
+from dynamicemb.state.table_access import table_section
+from dynamicemb.state.table_execution import TableExecution
 from dynamicemb.types import CopyMode, MultiTableAdmitter
 from dynamicemb.utils import decode_table_values, gradient_dtype
 from dynamicemb_extensions import (
@@ -249,13 +251,17 @@ class PrefetchState:
     # Explicit placement can finish its value transfer on a different stream.
     placement_ready: Optional[torch.cuda.Event] = None
 
+    execution: Optional[TableExecution] = None
+
+    def wait_on(self, stream: torch.cuda.Stream) -> None:
+        if self.placement_ready is not None:
+            stream.wait_event(self.placement_ready)
+
     def record_stream(self, stream: torch.cuda.Stream) -> None:
         """Marks the per-batch tensors used on ``stream``: a prefetch pipeline
         makes them on its own stream, and the forward that takes them and its
         backward read them on another, past the point where the caching
         allocator would otherwise hand their blocks to the next prefetch."""
-        if self.placement_ready is not None:
-            stream.wait_event(self.placement_ready)
         for tensor in (
             self.unique_keys,
             self.reverse_indices,
@@ -1017,6 +1023,7 @@ def dynamicemb_prefetch(
     *,
     prefill_sequence_hits: bool = False,
     pending_prefetches: int = 0,
+    execution: Optional[TableExecution] = None,
 ) -> PrefetchState:
     """Unified prefetch for all storage types (cache, HBM-direct, generic).
 
@@ -1051,10 +1058,12 @@ def dynamicemb_prefetch(
         if frequency_counters is not None:
             frequency_counts_int64 = frequency_counters.long()
 
+        exclusive = getattr(table_gate, "exclusive_unique", False) is True
         refill_stream = None
         if (
             forward_stream is not None
-            and isinstance(table_gate, TableAccessGate)
+            and exclusive
+            and getattr(table_gate, "ordered_refill", False) is True
             and isinstance(storage, DynamicEmbStorage)
             and storage._state.buffers._separate_refill
             and isinstance(cache, DynamicEmbCache)
@@ -1109,7 +1118,10 @@ def dynamicemb_prefetch(
             if refill_stream is not None
             else table_section(table_gate)
         )
-        with section as placement_ready:
+        # Validation and unique preprocessing have not changed table contents.
+        # Growth and placement can mutate rows even if the batch never queues.
+        guard = execution.submission() if execution is not None else nullcontext()
+        with guard, section as placement_ready:
             if refill_stream is not None:
                 # A growth estimate read by the CPU must reflect previous table metadata.
                 storage.collect_table_sizes(non_blocking=False)
@@ -1160,7 +1172,7 @@ def dynamicemb_prefetch(
                         admitter,
                         key_scores=unique_scores,
                         sequence=sequence,
-                        exclusive_unique=isinstance(table_gate, TableAccessGate),
+                        exclusive_unique=exclusive,
                         # Four batches already queued gives the depth-five schedule.
                         read_ahead=forward_stream is not None and pending_prefetches >= 4,
                         refill_stream=refill_stream,
@@ -1204,6 +1216,11 @@ def dynamicemb_prefetch(
                 )
                 key_map_generation = storage._state.key_map_generation
 
+        # A custom guard may provide exclusion without publishing a CUDA
+        # event. Record this batch after its guard has released the stream.
+        if not isinstance(placement_ready, torch.cuda.Event):
+            placement_ready = torch.cuda.current_stream(indices.device).record_event()
+
         return PrefetchState(
             unique_keys=unique_keys,
             reverse_indices=reverse_indices,
@@ -1219,7 +1236,8 @@ def dynamicemb_prefetch(
             value_row_indices=value_row_indices,
             key_map_generation=key_map_generation,
             table_gate=table_gate,
-            placement_ready=placement_ready if refill_stream is not None else None,
+            placement_ready=placement_ready,
+            execution=execution,
             sequence_output=sequence_output,
             sequence_pending_rows=sequence.pending_rows if sequence else None,
         )
@@ -1476,6 +1494,15 @@ def release_slot_pins(
     slot_owner.decrement_counter(slot_indices, unique_table_ids)
 
 
+def release_batch_pins(batch):
+    # Only HBM-direct storage can migrate pinned slots. Its physical value
+    # rows stay put. Protect the relookup and decrement as one map operation.
+    owner = batch.slot_owner
+    with table_section(batch.table_gate if isinstance(owner, DynamicEmbStorage) else None):
+        refresh_slots_after_rehash(owner._state, batch)
+        release_slot_pins(owner, batch.slot_indices, batch.unique_table_ids)
+
+
 def write_back_generic(
     storage: Storage,
     keys: torch.Tensor,
@@ -1633,8 +1660,7 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
                 sequence_output = prefetch_state.sequence_output
                 rows_to_gather = prefetch_state.value_row_indices
                 if (
-                    direct
-                    and sequence_output is not None
+                    sequence_output is not None
                     and sequence_output.dtype == output_dtype
                 ):
                     output_embs = sequence_output
@@ -1659,13 +1685,26 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
                         )
                 else:
                     with torch.cuda.nvtx.range("op:gather_embedding"):
+                        # The generic gather expects a dense output. A caller
+                        # can supply padded rows via explicit sequence_output.
+                        padded = (
+                            sequence_output is not None and not output_embs.is_contiguous()
+                        )
+                        target = (
+                            torch.empty_like(output_embs, memory_format=torch.contiguous_format)
+                            if padded else output_embs
+                        )
                         gather_embedding(
                             unique_embs,
-                            output_embs,
+                            target,
                             prefetch_state.reverse_indices,
                             out_rows,
                         )
+                        if padded:
+                            output_embs.copy_(target)
 
+            ctx.execution = prefetch_state.execution
+            ctx.backward_started = False
             ctx.unique_keys = prefetch_state.unique_keys
             ctx.reverse_indices = prefetch_state.reverse_indices
             # The backward reads key i's gradient from the row its output took.
@@ -1696,6 +1735,23 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grads):
+        execution = ctx.execution
+        if execution is not None:
+            execution.check()
+        if ctx.backward_started:
+            raise RuntimeError(
+                "DynamicEmb supports only one backward per table forward. "
+                "Combine losses before calling backward."
+            )
+        ctx.backward_started = True
+        with execution.submission() if execution is not None else nullcontext():
+            result = DynamicEmbeddingFunction._update(ctx, grads)
+            if execution is not None:
+                execution.active -= 1
+            return result
+
+    @staticmethod
+    def _update(ctx, grads):
         with torch.cuda.nvtx.range("DynamicEmbeddingFunction.backward"):
             storage = ctx.storage
             optimizer = ctx.optimizer
@@ -1741,7 +1797,6 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
                     # A later batch's prefetch may have rehashed the table
                     # since this one's prefetch (prefetch pipelines, several
                     # forwards before their backwards).
-                    refresh_slots_after_rehash(state, ctx)
                     with torch.cuda.nvtx.range(
                         "op:optimizer_update_fused"
                     ), table_section(ctx.cache_value_gate):
@@ -1755,11 +1810,7 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
                             unique_table_ids,
                         )
 
-                    release_slot_pins(
-                        ctx.slot_owner,
-                        ctx.slot_indices,
-                        ctx.unique_table_ids,
-                    )
+                    release_batch_pins(ctx)
 
                 if not ctx.use_counter and ctx.unique_values is not None:
                     unique_values = ctx.unique_values
