@@ -9,9 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
-#ifdef __x86_64__
-#include <immintrin.h>
-#endif
+#include "host_row_copy.h"
 
 namespace dyn_emb {
 namespace {
@@ -23,15 +21,6 @@ constexpr int kMaxChunks = 16;
 // In D128 SGD training, two scatter workers lost to the GPU exchange.
 constexpr int kMinScatterThreads = 4;
 constexpr int kMaxScatterThreads = 8;
-
-#ifdef __x86_64__
-__attribute__((target("avx512f")))
-void stream_row(char *dst, const char *src, int64_t bytes) {
-  for (int64_t j = 0; j < bytes; j += 64)
-    _mm512_stream_si512(reinterpret_cast<__m512i *>(dst + j),
-                        _mm512_loadu_si512(src + j));
-}
-#endif
 
 void scatter(const std::vector<MappedHostTable> &tables, const int64_t *rows,
              const int64_t *ids, const char *values, int64_t n, int64_t width) {
@@ -56,7 +45,7 @@ void scatter(const std::vector<MappedHostTable> &tables, const int64_t *rows,
       const char *src = values + i * width;
 #ifdef __x86_64__
       if (streaming && reinterpret_cast<uintptr_t>(dst) % 64 == 0) {
-        stream_row(dst, src, width);
+        stream_host_row(dst, src, width);
         continue;
       }
 #endif

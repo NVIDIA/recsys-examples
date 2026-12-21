@@ -226,6 +226,26 @@ def _lookup_and_pin(
     return st_founds, st_slots, founds, cache_slots, admitted, score_input
 
 
+def placement_enabled(cache, storage, admitter, exclusive_unique):
+    if not exclusive_unique:
+        return False
+    impl = os.getenv("DEMB_INCLUSIVE_LOOKUP_IMPL")
+    selected = impl == "reserve" or (
+        impl is None
+        and admitter is not None
+        and not os.getenv("DYNAMICEMB_CACHE_EVICT_IMPL")
+    )
+    if (
+        not selected
+        or os.getenv("DYNAMICEMB_CACHE_LOOKUP_LOCKED") == "1"
+        or "DEMB_DETERMINISM_MODE" in os.environ
+    ):
+        return False
+    from dynamicemb.lookup.inclusive_placement import supports_placement
+
+    return supports_placement(cache, storage, admitter)
+
+
 def prefetch_inclusive_cache_path(
     cache: DynamicEmbCache,
     storage: DynamicEmbStorage,
@@ -240,6 +260,8 @@ def prefetch_inclusive_cache_path(
     sequence: Optional[SequencePrefetch] = None,
     *,
     exclusive_unique: bool = False,
+    read_ahead: bool = False,
+    refill_stream=None,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Prefetch into the inclusive cache backed solely by ``storage``.
 
@@ -270,29 +292,17 @@ def prefetch_inclusive_cache_path(
             empty = torch.empty(0, dtype=torch.int64, device=device)
             return empty, None
 
-        impl = os.environ.get("DEMB_INCLUSIVE_LOOKUP_IMPL")
-        use_placement = impl == "reserve" or (
-            impl is None
-            and admitter is not None
-            and not os.environ.get("DYNAMICEMB_CACHE_EVICT_IMPL")
-        )
-        if (
-            exclusive_unique
-            and use_placement
-            and os.environ.get("DYNAMICEMB_CACHE_LOOKUP_LOCKED") != "1"
-            and "DEMB_DETERMINISM_MODE" not in os.environ
+        if refill_stream is not None or placement_enabled(
+            cache, storage, admitter, exclusive_unique
         ):
-            from dynamicemb.lookup.inclusive_placement import (
-                prefetch_with_placement,
-                supports_placement,
-            )
+            from dynamicemb.lookup.inclusive_placement import prefetch_with_placement
 
-            if supports_placement(cache, storage, admitter):
-                return prefetch_with_placement(
-                    cache, storage, unique_keys, unique_table_ids, padded_view,
-                    emb_dtype, initializer, accumulated_frequency, admitter,
-                    key_scores, sequence,
-                )
+            return prefetch_with_placement(
+                cache, storage, unique_keys, unique_table_ids, padded_view,
+                emb_dtype, initializer, accumulated_frequency, admitter,
+                key_scores, sequence, read_ahead=read_ahead,
+                refill_stream=refill_stream,
+            )
 
         # 1. Storage is the only place scores live: a key-only lookup of *every*
         # key -- hits included, and even when nothing missed -- updates its score

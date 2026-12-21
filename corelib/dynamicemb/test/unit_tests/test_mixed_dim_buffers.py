@@ -765,3 +765,37 @@ def test_chain_publishes_fresh_slots_before_sequence_gather(dim, exchange_active
         torch.testing.assert_close(output, expected, atol=0, rtol=0)
         assert torch.count_nonzero(cache.tensor(0)[1:-1, dim:]) == 0
         assert (cache.tensor(0)[-1] == (13 if exchange_active else -9)).all()
+
+
+@pytest.mark.parametrize("cache_kind", ["fixed", "device"])
+def test_chunked_host_read_preserves_skipped_slots_and_grown_rows(monkeypatch, cache_kind):
+    from dynamicemb.state import host_read
+
+    # This tests row movement and stream ordering even on small CPU allocations.
+    import os
+    monkeypatch.setattr(host_read, "gather_cores", lambda device: [min(os.sched_getaffinity(0))])
+    monkeypatch.setenv("DYNAMICEMB_HOST_READ", "cpu")
+    n = 65539  # two complete chunks and a partial one that reuses the first buffer
+    st = make("host", rows=(n - 7,), emb_dims=(128,), value_dims=(128,))
+    cache = make(cache_kind, rows=(n,), emb_dims=(128,), value_dims=(128,))
+    ids = torch.arange(n, device="cuda")
+    tids = torch.zeros_like(ids)
+    skipped = ids % 11 == 0
+    rr = torch.where(skipped, -1, ids)
+    cache.tensor(0).fill_(-1)
+    st.tensor(0).copy_(ids[:n-7, None].float())
+    for length in (n - 7, n):
+        if length == n:
+            assert st.grow_to(0, n)
+            st.tensor(0)[-7:].copy_(ids[-7:, None].float())
+        reader = st._reader_for(cache, length, True)
+        assert reader is not None
+        empty = tids[:0]
+        values = torch.empty((0, 128), device="cuda")
+        exchange_rows(st, cache, rr[:length], tids[:length], ids[:length],
+                      empty, empty, values, host_reader=reader)
+        expected = rr[:length, None].expand(-1, 128)
+        assert torch.equal(cache.tensor(0)[:length], expected)
+    if cache_kind == "device":
+        assert cache.grow_to(0, n + 1)
+        assert st._reader_for(cache, n, True) is not reader

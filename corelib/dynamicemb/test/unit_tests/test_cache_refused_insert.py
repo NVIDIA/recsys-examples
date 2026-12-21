@@ -383,3 +383,77 @@ def test_inline_sequence_reads_fresh_rows_after_initialization(monkeypatch, pdl)
     assert pending == [[False, False, True, False, True]]
     expected = torch.tensor([47., 10.75, -31., 47., -31.], device="cuda")
     torch.testing.assert_close(output, expected[:, None].expand(-1, DIM))
+
+
+def test_explicit_refill_waits_at_forward_and_flush(monkeypatch):
+    from dynamicemb.state import mixed_dim_buffers
+
+    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
+    monkeypatch.setenv("DYNAMICEMB_PREFETCH_REFILL_STREAM", "1")
+    model = make_model()
+    keys = torch.tensor([17, 41], device="cuda")
+    tids = torch.zeros_like(keys)
+    offsets = torch.arange(3, device="cuda")
+    expected = torch.full((2, DIM), 13., device="cuda")
+    model._storage.insert(keys, tids, expected)
+    producer = torch.cuda.Stream()
+    forward = torch.cuda.current_stream()
+    producer.wait_stream(forward)
+    exchange = mixed_dim_buffers.exchange_rows
+
+    def delayed(*args, **kwargs):
+        assert torch.cuda.current_stream() not in (forward, producer)
+        torch.cuda._sleep(5_000_000)
+        return exchange(*args, **kwargs)
+
+    monkeypatch.setattr(mixed_dim_buffers, "exchange_rows", delayed)
+    with torch.cuda.stream(producer):
+        model.prefetch(keys, offsets, forward_stream=forward)
+        model.prefetch(keys, offsets, forward_stream=forward)
+        assert all(s.placement_ready is not None for s in model._prefetch_states)
+    first = model(keys, offsets)
+    torch.testing.assert_close(first, expected, atol=0, rtol=0)
+    first.sum().backward()
+    with torch.no_grad():
+        torch.testing.assert_close(model(keys, offsets), expected - .25, atol=0, rtol=0)
+    model.flush()
+    found = model._storage.find(keys, tids, copy_mode=CopyMode.VALUE)
+    torch.testing.assert_close(found[7].values, expected - .25, atol=0, rtol=0)
+
+
+def test_cpu_refill_compacts_only_storage_hits(monkeypatch):
+    import os
+
+    from dynamicemb.state import host_read, mixed_dim_buffers
+
+    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
+    monkeypatch.setenv("DYNAMICEMB_HOST_READ", "cpu")
+    monkeypatch.setenv("DYNAMICEMB_SEQUENCE_PDL", "0")
+    monkeypatch.setattr(host_read, "gather_cores", lambda device: [min(os.sched_getaffinity(0))])
+    model = make_model()
+    backing = model._storage._state.buffers
+    known = torch.tensor([11], device="cuda")
+    model._storage.insert(
+        known, torch.zeros_like(known), torch.full((1, DIM), -11., device="cuda")
+    )
+    choose_reader = backing._reader_for
+    exchange = mixed_dim_buffers.exchange_rows
+    transferred = []
+
+    def small_batch(cache, count, read_ahead):
+        assert count == 1
+        return choose_reader(cache, 1 << 20, read_ahead)
+
+    def check_transfer(storage, cache, rows, *args, **kwargs):
+        assert kwargs["host_reader"] is not None
+        transferred.append(rows.numel())
+        return exchange(storage, cache, rows, *args, **kwargs)
+
+    monkeypatch.setattr(backing, "_reader_for", small_batch)
+    monkeypatch.setattr(mixed_dim_buffers, "exchange_rows", check_transfer)
+    keys = torch.tensor([11, 29, 11], device="cuda")
+    with torch.no_grad():
+        actual = model(keys, torch.arange(4, device="cuda"))
+    expected = torch.tensor([-11., 29., -11.], device="cuda")
+    torch.testing.assert_close(actual, expected[:, None].expand_as(actual), rtol=0, atol=0)
+    assert transferred == [1]

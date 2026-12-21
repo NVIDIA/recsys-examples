@@ -58,6 +58,14 @@ def supports_placement(cache, storage, admitter):
     )
 
 
+def _exchange_on_stream(stream, exchange, storage, cache, *indices_and_values):
+    stream.wait_stream(torch.cuda.current_stream(cache.device))  # includes the victim snapshot
+    with torch.cuda.stream(stream):
+        for tensor in indices_and_values:
+            tensor.record_stream(stream)
+        exchange(storage, cache, *indices_and_values)
+
+
 def prefetch_with_placement(
     cache,
     storage,
@@ -70,6 +78,9 @@ def prefetch_with_placement(
     admitter,
     key_scores,
     sequence,
+    *,
+    read_ahead=False,
+    refill_stream=None,
 ):
     """Place this unique batch while its caller holds the table access gate.
 
@@ -219,18 +230,32 @@ def prefetch_with_placement(
                 sequence.reverse_indices,
                 sequence.output,
             )
+        exchange_rows, exchange_slots, exchange_tids = read_rows, miss_slots, miss_tids
         with buffers.sequence_exchange(
             sequence_args, initialize=initialize, initialize_pdl=initialize_pdl
         ) as exchange:
+            if sequence_args is None or not buffers._sequence_pdl:
+                num_reads = read_rows.numel() - init_entries.numel()
+                reader = backing.buffers._reader_for(buffers, num_reads, read_ahead)
+                if reader is not None:
+                    if init_entries.numel():
+                        # Placement supplied the exact count. Fresh slots are initialized separately.
+                        selected = torch.nonzero_static(read_rows >= 0, size=num_reads).flatten()
+                        exchange_rows, exchange_slots, exchange_tids = (
+                            t.index_select(0, selected) for t in (read_rows, miss_slots, miss_tids)
+                        )
+                    exchange = partial(exchange, host_reader=reader)
             if backing.buffers._background_writeback:
                 exchange = partial(exchange, background_writeback=True)
+            if refill_stream is not None:
+                exchange = partial(_exchange_on_stream, refill_stream, exchange)
             _exchange_with_storage(
                 storage,
                 None,
                 buffers,
-                read_rows,
-                miss_slots,
-                miss_tids,
+                exchange_rows,
+                exchange_slots,
+                exchange_tids,
                 victims,
                 writeback_tids,
                 writeback_values,

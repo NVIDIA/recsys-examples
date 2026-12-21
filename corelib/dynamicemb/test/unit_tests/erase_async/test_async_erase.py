@@ -547,3 +547,18 @@ def test_training_goes_on_while_the_scan_runs_and_nothing_it_uses_is_lost(
     assert not bool(found(module, OLD[500:], device).any())
     assert erased >= len(OLD) - len(kept)
     assert erased <= len(OLD)
+
+
+def test_ordinary_table_access_joins_inflight_refill(device):
+    gate = TableAccessGate()
+    producer, refill = torch.cuda.Stream(), torch.cuda.Stream()
+    x = torch.zeros(1, device=device)
+    producer.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(producer), gate(refill_stream=refill):
+        refill.wait_stream(producer)
+        with torch.cuda.stream(refill):
+            torch.cuda._sleep(5_000_000)
+            x.fill_(7)
+    with gate():
+        observed = x.clone()
+    assert observed.item() == 7

@@ -185,6 +185,17 @@ class MixedDimBuffers:
             for rows, vd in zip(row_capacities, self.value_dims_list)
         ]
         self._ptrs = self._base_pointers()
+        self._host_read = (
+            os.getenv("DYNAMICEMB_HOST_READ", "auto") if kind == "host" else "gpu"
+        )
+        if self._host_read not in ("auto", "gpu", "cpu"):
+            raise ValueError("DYNAMICEMB_HOST_READ must be auto, gpu or cpu")
+        self._host_reader = None
+        self._reader_cache = None
+        self._refill_stream = None
+        self._separate_refill = (
+            kind == "host" and os.getenv("DYNAMICEMB_PREFETCH_REFILL_STREAM") == "1"
+        )
         self._background_writeback = (
             kind == "host" and os.getenv("DYNAMICEMB_BACKGROUND_WRITEBACK") == "1"
         )
@@ -293,6 +304,42 @@ class MixedDimBuffers:
             return []
         return [buffer.tensor() for buffer in self._buffers]
 
+    def refill_stream(self):
+        if self._separate_refill and not torch.cuda.is_current_stream_capturing():
+            if self._refill_stream is None:
+                self._refill_stream = torch.cuda.Stream(device=self.device)
+            return self._refill_stream
+        return None
+
+    def _reader_for(self, cache, num_reads, read_ahead):
+        if self._host_read == "gpu" or self.kind != "host" or not cache.on_device:
+            return None
+        width = self.max_value_dim * self.dtype.itemsize
+        if self._host_read == "auto" and not (
+            read_ahead
+            and self._separate_refill
+            and self._background_writeback
+            and self._writeback_tables
+            and self.dtype == torch.float32
+            and self.max_emb_dim == self.max_value_dim == 128
+        ):
+            return None
+        if (
+            num_reads * width < (8 << 20)
+            or width % 16
+            or not can_exchange_rows(self, cache)
+            or len(set(self.emb_dims_list)) != 1
+            or len(set(self.value_dims_list)) != 1
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+        if self._reader_cache != (cache, cache._flat_view):
+            from dynamicemb.state.host_read import make_reader
+
+            self._host_reader = make_reader(self, cache)
+            self._reader_cache = (cache, cache._flat_view)
+        return self._host_reader
+
     def _base_pointers(self) -> torch.Tensor:
         return torch.tensor(
             [b.tensor().data_ptr() for b in self._buffers],
@@ -329,6 +376,8 @@ class MixedDimBuffers:
         if num_rows <= have:
             return False
         self._await_writeback()
+        self._host_reader = None
+        self._reader_cache = None
         self._buffers[table].extend((num_rows - have, self.value_dims_list[table]))
         self._ptrs.copy_(self._base_pointers())
         self._flat_view = self._make_flat_view()
@@ -548,6 +597,7 @@ def exchange_rows(
     write_values: torch.Tensor,
     sequence: Optional[Tuple[torch.Tensor, ...]] = None,
     *,
+    host_reader=None,
     background_writeback: bool = False,
     region_bytes: Optional[int] = None,
     pdl_sequence: bool = False,
@@ -561,6 +611,9 @@ def exchange_rows(
     to a host-resident storage run at once. Within a table, write destinations
     must be unique and disjoint from the rows being read. Omit ``region_bytes``
     to use the native 4 KiB sort region.
+
+    A host reader gathers uniform backing rows into pinned chunks for H2D.
+    The current stream joins its scatter before exposing the cache values.
 
     Passing ``writebacks`` defers CPU-assisted victim writeback. The caller runs
     the appended callback before reusing the backing rows.
@@ -579,24 +632,33 @@ def exchange_rows(
     triggers the gather. Without a bulk exchange, prepare_sequence runs normally.
     """
     background = background_writeback and storage._background_writeback
-    finish = _exchange_rows(
-        storage._row_io_view(),
-        cache._row_io_view(),
-        storage._on_device_rows(read_rows),
-        read_tids,
-        cache._on_device_rows(cache_rows),
-        storage._on_device_rows(write_rows),
-        write_tids,
-        write_values,
-        *(sequence or ()),
-        host_tables=storage._writeback_tables if cache.on_device else (),
-        defer_host_writeback=background or writebacks is not None,
-        pdl_sequence=pdl_sequence,
-        **({"prepare_sequence": prepare_sequence} if prepare_sequence is not None else {}),
-        **({"initialize_after_exchange_trigger": initialize_after_exchange_trigger}
-           if initialize_after_exchange_trigger is not None else {}),
-        **({"region_bytes": region_bytes} if region_bytes is not None else {}),
-    )
+    storage_view = storage._row_io_view()  # Join any older victim writes before reading.
+    if host_reader is not None:
+        host_reader.submit(read_rows, read_tids, cache_rows)
+        # The host reader owns the fill. The native exchange only has victims to write.
+        read_rows = read_tids = cache_rows = read_rows[:0]
+    try:
+        finish = _exchange_rows(
+            storage_view,
+            cache._row_io_view(),
+            storage._on_device_rows(read_rows),
+            read_tids,
+            cache._on_device_rows(cache_rows),
+            storage._on_device_rows(write_rows),
+            write_tids,
+            write_values,
+            *(sequence or ()),
+            host_tables=storage._writeback_tables if cache.on_device else (),
+            defer_host_writeback=background or writebacks is not None,
+            pdl_sequence=pdl_sequence,
+            **({"prepare_sequence": prepare_sequence} if prepare_sequence is not None else {}),
+            **({"initialize_after_exchange_trigger": initialize_after_exchange_trigger}
+               if initialize_after_exchange_trigger is not None else {}),
+            **({"region_bytes": region_bytes} if region_bytes is not None else {}),
+        )
+    finally:
+        if host_reader is not None:
+            host_reader.join()
     if finish is not None:
         if writebacks is not None:
             if background:

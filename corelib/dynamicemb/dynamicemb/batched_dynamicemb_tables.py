@@ -1345,6 +1345,10 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             if isinstance(self._storage, (DynamicEmbStorage, HybridStorage)):
                 self._storage.training = False
                 self._storage.set_score(fused_score)
+            if self._prefetch_states:
+                ready = self._prefetch_states[-1].placement_ready
+                if ready is not None:
+                    torch.cuda.current_stream(indices.device).wait_event(ready)
             return dynamicemb_eval_forward(
                 indices,
                 offsets,
@@ -1576,6 +1580,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                 table_gate=self._table_gate,
                 sequence_output=sequence_output,
                 prefill_sequence_hits=prefill_sequence_hits,
+                pending_prefetches=len(self._prefetch_states),
             )
         )
         self._update_score()

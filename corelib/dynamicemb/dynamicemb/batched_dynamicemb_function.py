@@ -246,11 +246,16 @@ class PrefetchState:
     sequence_output: Optional[torch.Tensor] = None
     sequence_pending_rows: Optional[torch.Tensor] = None
 
+    # Explicit placement can finish its value transfer on a different stream.
+    placement_ready: Optional[torch.cuda.Event] = None
+
     def record_stream(self, stream: torch.cuda.Stream) -> None:
         """Marks the per-batch tensors used on ``stream``: a prefetch pipeline
         makes them on its own stream, and the forward that takes them and its
         backward read them on another, past the point where the caching
         allocator would otherwise hand their blocks to the next prefetch."""
+        if self.placement_ready is not None:
+            stream.wait_event(self.placement_ready)
         for tensor in (
             self.unique_keys,
             self.reverse_indices,
@@ -1011,6 +1016,7 @@ def dynamicemb_prefetch(
     sequence_output: Optional[torch.Tensor] = None,
     *,
     prefill_sequence_hits: bool = False,
+    pending_prefetches: int = 0,
 ) -> PrefetchState:
     """Unified prefetch for all storage types (cache, HBM-direct, generic).
 
@@ -1045,7 +1051,21 @@ def dynamicemb_prefetch(
         if frequency_counters is not None:
             frequency_counts_int64 = frequency_counters.long()
 
-        if hasattr(storage, "collect_table_sizes"):
+        refill_stream = None
+        if (
+            forward_stream is not None
+            and isinstance(table_gate, TableAccessGate)
+            and isinstance(storage, DynamicEmbStorage)
+            and storage._state.buffers._separate_refill
+            and isinstance(cache, DynamicEmbCache)
+            and external_storage is None
+            and storage_layout.cache_policy == CachePolicy.INCLUSIVE
+        ):
+            from dynamicemb.lookup.inclusive_cache_path import placement_enabled
+
+            if placement_enabled(cache, storage, admitter, True):
+                refill_stream = storage._state.buffers.refill_stream()
+        if refill_stream is None and hasattr(storage, "collect_table_sizes"):
             storage.collect_table_sizes(non_blocking=True)
 
         indices_table_range = get_table_range(offsets, feature_offsets)
@@ -1084,7 +1104,15 @@ def dynamicemb_prefetch(
             else None
         )
 
-        with table_section(table_gate):
+        section = (
+            table_gate(refill_stream=refill_stream)
+            if refill_stream is not None
+            else table_section(table_gate)
+        )
+        with section as placement_ready:
+            if refill_stream is not None:
+                # A growth estimate read by the CPU must reflect previous table metadata.
+                storage.collect_table_sizes(non_blocking=False)
             if hasattr(storage, "expand_if_need"):
                 storage.expand_if_need(unique_size_per_table)
 
@@ -1133,6 +1161,9 @@ def dynamicemb_prefetch(
                         key_scores=unique_scores,
                         sequence=sequence,
                         exclusive_unique=isinstance(table_gate, TableAccessGate),
+                        # Four batches already queued gives the depth-five schedule.
+                        read_ahead=forward_stream is not None and pending_prefetches >= 4,
+                        refill_stream=refill_stream,
                     )
                 else:
                     (
@@ -1188,6 +1219,7 @@ def dynamicemb_prefetch(
             value_row_indices=value_row_indices,
             key_map_generation=key_map_generation,
             table_gate=table_gate,
+            placement_ready=placement_ready if refill_stream is not None else None,
             sequence_output=sequence_output,
             sequence_pending_rows=sequence.pending_rows if sequence else None,
         )

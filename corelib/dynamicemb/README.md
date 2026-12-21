@@ -141,6 +141,27 @@ In the H100 `TestCaching` benchmark (10 FP32 D128 tables, cache footprint ratio
 1,536-byte rows the GPU exchange took 9.40 ms/step and CPU writeback took
 11.20 ms/step. The automatic width limit reflects these two measured layouts.
 
+Explicit inclusive placement (`DEMB_INCLUSIVE_LOOKUP_IMPL=reserve`) can refill
+on a separate CUDA stream. Set `DYNAMICEMB_PREFETCH_REFILL_STREAM=1` before
+constructing the tables and pass the consumer's `forward_stream` to `prefetch`
+on the producer stream. Forward waits for its batch's values. The next batch
+can deduplicate and place keys during the transfer. Flush and erase join the refill.
+
+`DYNAMICEMB_HOST_READ=gpu` selects direct GPU reads. With `cpu`, eligible
+reads of at least 8 MiB gather uniform rows into two pinned buffers, transfer
+32,768 rows per chunk with H2D, and scatter the dense result to cache slots.
+Each reader uses up to 28 physical cores from the intersection of process
+affinity and the GPU's local CPUs, independently of PyTorch's intra-op pool.
+The default `auto` selects this path for uniform FP32 D128 rows without
+optimizer state when four earlier batches are queued, the refill stream and
+background host writeback are enabled, and 28 local cores are available.
+On-demand forward and Adam use GPU reads in auto mode. CUDA capture, mixed
+dimensions and inline PDL gather use the existing GPU path.
+
+For the continuous-training comparison with dense compute, enable
+`DYNAMICEMB_BACKGROUND_WRITEBACK=1` and `DYNAMICEMB_HOST_WRITEBACK=1` to
+hold victim writeback fixed across both reads and both optimizers.
+
 Set `DYNAMICEMB_HOST_PAGE_POLICY` before constructing host-backed tables.
 The default, `system`, follows the Linux policy for anonymous memory.
 `base` requests base pages and `thp` requests transparent huge pages before

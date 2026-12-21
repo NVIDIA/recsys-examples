@@ -126,7 +126,7 @@ class TableAccessGate:
     streams in lock order may still run out of that order on the device. So the
     holder, on leaving, records an event on the stream it launched on, and the next
     holder's stream waits for it before anything it launches. The kernels of the
-    holders are then one chain on the device, in the order of the lock, while the
+    ordinary holders are then one chain on the device, in the order of the lock, while the
     streams of forward and backward (which never enter) are not part of it.
 
     The lock is held while launching, not while waiting for the device, and it is fair
@@ -136,27 +136,47 @@ class TableAccessGate:
     ``ERASE_MAX_CHUNKS_IN_FLIGHT``).
 
     ``gate()`` returns the context manager of one section; a section runs on, and
-    orders, the current stream of the thread that enters it.
+    orders, the current stream of the thread that enters it. Inclusive placement
+    can also supply its ordered refill stream. The yielded event joins both
+    streams for the batch consumer and subsequent ordinary holders.
     """
 
     def __init__(self) -> None:
         self._lock = FairLock()
         self._last_access: Optional[torch.cuda.Event] = None
+        self._last_metadata: Optional[torch.cuda.Event] = None
+        self._refill_stream: Optional[torch.cuda.Stream] = None
 
     @contextlib.contextmanager
-    def __call__(self):
+    def __call__(self, *, refill_stream: Optional[torch.cuda.Stream] = None):
         with self._lock:
-            stream = torch.cuda.current_stream()
-            if self._last_access is not None:
-                stream.wait_event(self._last_access)
+            stream = torch.cuda.current_stream(
+                refill_stream.device if refill_stream is not None else None
+            )
+            # Consecutive placements may pipeline metadata. The refill stream
+            # orders backing reads and writes. Each batch pins its cache rows
+            # until forward has consumed them and backward releases them.
+            previous = (
+                self._last_metadata
+                if refill_stream is not None and refill_stream == self._refill_stream
+                else self._last_access
+            )
+            if previous is not None:
+                stream.wait_event(previous)
+            ready = torch.cuda.Event() if refill_stream is not None else None
             try:
-                yield
+                yield ready
             finally:
-                # Also after a failure: whatever was launched is still on the
-                # stream, and the next holder has to come after it.
-                event = torch.cuda.Event()
-                event.record(stream)
-                self._last_access = event
+                self._last_metadata = stream.record_event()
+                self._refill_stream = refill_stream
+                if refill_stream is None:
+                    self._last_access = self._last_metadata
+                else:
+                    # Joins fresh initialization and metadata too. Ordinary
+                    # table users (including erase and flush) wait for both.
+                    refill_stream.wait_event(self._last_metadata)
+                    ready.record(refill_stream)
+                    self._last_access = ready
 
     def __reduce__(self):
         # A lock and an event belong to one process and one device; a copy of the
