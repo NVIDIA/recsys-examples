@@ -1297,6 +1297,9 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             D_offsets=self.D_offsets_t,
             feature_dims_vec4=self.feature_dims_vec4,
         )
+        if unpooled:
+            # The requester applies any per-sample weights when it pools the rows.
+            pooling_weights = None
         if pooling_weights is not None:
             if frequency_counters is not None:
                 # Both are fed from the single KJT weights channel: the
@@ -1308,10 +1311,10 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                     "exclusive (both are derived from KeyedJaggedTensor "
                     "weights); got both."
                 )
-            if self.pooling_mode != DynamicEmbPoolingMode.SUM:
+            if layout.pooling_mode != DynamicEmbPoolingMode.SUM:
                 raise ValueError(
                     "pooling_weights requires pooling_mode=SUM (weighted pooling "
-                    f"is only supported for SUM, got {self.pooling_mode})."
+                    f"is only supported for SUM, got {layout.pooling_mode})."
                 )
             if pooling_weights.dtype != torch.float32:
                 raise ValueError(

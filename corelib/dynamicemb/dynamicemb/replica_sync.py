@@ -62,9 +62,16 @@ def replica_sync_errors(
     errors: List[str] = []
     for kernel in kernels:
         names = list(kernel.table_names)
-        if kernel.cache is not None or not isinstance(kernel.tables, DynamicEmbStorage):
+        storage = kernel.tables
+        # Single-tier DDR also uses DynamicEmbStorage. Mapped host buffers can
+        # expose CUDA tensors, so check where the values were allocated.
+        if (
+            kernel.cache is not None
+            or not isinstance(storage, DynamicEmbStorage)
+            or not storage.tables[0].buffers.on_device
+        ):
             errors.append(
-                f"{names} keep values outside HBM ({type(kernel.tables).__name__}"
+                f"{names} keep values outside HBM ({type(storage).__name__}"
                 f"{' with a cache' if kernel.cache is not None else ''}); the sync "
                 "reads and writes rows in HBM only."
             )
@@ -76,7 +83,7 @@ def replica_sync_errors(
                 "DMPCollection's default context can be merged."
             )
             continue
-        state = kernel.tables.tables[0]
+        state = storage.tables[0]
         for table_id, name in enumerate(names):
             strategy = state.options_list[table_id].score_strategy
             if not score_strategy_has_timestamp_column(strategy):

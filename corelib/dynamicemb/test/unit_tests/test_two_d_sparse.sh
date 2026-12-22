@@ -32,6 +32,7 @@ run 2 1 --mode pipeline --score-strategy lru
 run 2 1 --mode sync --optimizer sgd
 run 2 1 --mode sync --grow --mixed-tables
 run 2 1 --mode slot_reuse
+run 2 1 --mode storage
 run 2 1 --mode reject --score-strategy step
 if ${four_gpus}; then
   run 4 2 --mode pipeline --strided --optimizer adam

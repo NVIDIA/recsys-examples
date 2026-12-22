@@ -110,7 +110,12 @@ def _layout(args, table):
 
 
 def _build(
-    args, initial_accumulator=INITIAL_ACCUMULATOR, *, mixed_row_layouts=False
+    args,
+    initial_accumulator=INITIAL_ACCUMULATOR,
+    *,
+    mixed_row_layouts=False,
+    hbm_bytes=1024**3,
+    caching=False,
 ) -> DMPCollection:
     ebc = torchrec.EmbeddingBagCollection(
         device=torch.device("meta"),
@@ -136,7 +141,8 @@ def _build(
             enforce_hbm=True,
             use_dynamicemb=True,
             dynamicemb_options=DynamicEmbTableOptions(
-                global_hbm_for_values=1024**3,
+                global_hbm_for_values=hbm_bytes,
+                caching=caching,
                 init_capacity=(
                     GROW_CAPACITY
                     if args.grow or (mixed_row_layouts and table == TABLES[1])
@@ -555,6 +561,30 @@ def check_checkpoint(args) -> None:
     _check_rows(args, loaded, before, after, stats, dict.fromkeys(TABLES, touched))
 
 
+def check_storage(args) -> None:
+    """Only uncached, device-resident values support replica sync."""
+    for hbm_bytes, caching, on_device in [
+        (1024**3, False, True),
+        (0, False, False),
+        (256 * 1024, True, False),
+    ]:
+        model = _build(args, hbm_bytes=hbm_bytes, caching=caching)
+        kernels = get_dynamic_emb_module(model)
+        assert kernels
+        for kernel in kernels:
+            assert (kernel.cache is not None) == caching
+            assert kernel.tables.tables[0].buffers.on_device == on_device
+        if on_device:
+            DynamicEmbReplicaSync(model)
+            continue
+        try:
+            DynamicEmbReplicaSync(model)
+        except ValueError as error:
+            assert "outside HBM" in str(error), error
+        else:
+            raise AssertionError(f"accepted host storage with caching={caching}")
+
+
 def check_reject(args) -> None:
     model = _build(args)
     try:
@@ -570,6 +600,7 @@ MODES = {
     "pipeline": check_pipeline,
     "slot_reuse": check_slot_reuse,
     "checkpoint": check_checkpoint,
+    "storage": check_storage,
     "reject": check_reject,
 }
 

@@ -631,7 +631,7 @@ eval mode, only for `SUM` (no weighted-MEAN variant), and works with mixed-D tab
 
 - **Through TorchRec's `EmbeddingBagCollection`**: build the collection with
   `is_weighted=True` and attach the weights to the features KJT (`KeyedJaggedTensor(keys=..., values=indices, weights=weights, lengths=...)`);
-  call `model(features)` as usual. The weights ride the KJT through the all2all distribution and reach the DynamicEmb lookup as pooling weights.
+  call `model(features)` as usual. Owner-side pooling sends the weights to the lookup. Requester-side pooling keeps them on the requester and applies them after receiving the unique rows.
 
   **`is_weighted=True` is required, not merely conventional.** DynamicEmb only reads the KJT weights as pooling weights when the collection
   declares itself weighted; on an `is_weighted=False` collection the weights are ignored and the result is a plain unweighted sum, with no
@@ -639,6 +639,7 @@ eval mode, only for `SUM` (no weighted-MEAN variant), and works with mixed-D tab
   eviction, and the sequence (`EmbeddingCollection`) path reads it as LFU frequency counters — so the flag is what disambiguates them.
 - **Through `BatchedDynamicEmbeddingTablesV2.forward` directly**:
   `module(indices, offsets, pooling_weights=w)` where `w` is a float32 tensor aligned with `indices` (`w.numel() == indices.numel()`).
+  Passing `unpooled=True` returns one embedding per input index for this call and ignores `pooling_weights` in forward and backward. The module's configured pooling mode is unchanged.
 
 **The weights are not differentiable.** No gradient is computed for them, so learned per-position weights are not supported: passing a tensor with
 `requires_grad=True` while grad mode is enabled raises `ValueError` rather than letting the producing module train against a gradient that is
@@ -2047,7 +2048,7 @@ reference in `test/unit_tests/test_weighted_pooled_embedding_v2.py` and end-to-e
 `BatchedDynamicEmbeddingTablesV2.forward` previously took `per_sample_weights`, which was consumed as **LFU frequency counters**. That parameter is now split:
 
 - `frequency_counters: Optional[Tensor]` — per-position LFU frequency counters (the old `per_sample_weights` semantics).
-- `pooling_weights: Optional[Tensor]` — per-position float32 weights for weighted-SUM pooling (new; SUM only). The two are mutually exclusive.
+- `pooling_weights: Optional[Tensor]` — per-position float32 weights for weighted SUM. With `unpooled=True`, the lookup ignores this argument and still accepts frequency counters. Otherwise the two arguments are mutually exclusive.
 
 Callers that passed `per_sample_weights=...` for LFU counting must pass `frequency_counters=...` instead.
 
