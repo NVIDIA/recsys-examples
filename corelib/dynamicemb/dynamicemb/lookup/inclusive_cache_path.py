@@ -16,15 +16,14 @@
 """Inclusive cache prefetch with a single backing storage tier."""
 
 import os
-from typing import Optional, Tuple
+from typing import NamedTuple, Optional, Tuple
 
 import torch
 from dynamicemb.state.table_access import table_section
-from dynamicemb.batched_dynamicemb_function import (
-    SequencePrefetch,
-    _initialize_rows,
-    _load_storage_values,
-)
+from dynamicemb.lookup.initialization import _initialize_rows
+from dynamicemb.lookup.prefetch_state import SequencePrefetch
+from dynamicemb.lookup.row_io import _load_storage_values
+from dynamicemb.state.key_index_ops import _table_layout
 from dynamicemb.embedding_admission import (
     MultiTableFrequencyAdmitter,
     MultiTableKVCounter,
@@ -102,16 +101,6 @@ def _admit_storage_misses(
             score_input = score_input.clone()
             score_input[positions] = counts
     return admitted, score_input
-
-
-def _table_layout(key_map):
-    return (
-        key_map.table_storage_,
-        key_map.table_bucket_offsets_,
-        key_map.bucket_capacity_,
-        key_map.num_scores_,
-        key_map.table_global_capacities_,
-    )
 
 
 def _lookup_and_pin(
@@ -227,24 +216,42 @@ def _lookup_and_pin(
     return st_founds, st_slots, founds, cache_slots, admitted, score_input
 
 
-def placement_enabled(cache, storage, admitter, exclusive_unique):
-    if not exclusive_unique:
-        return False
-    impl = os.getenv("DEMB_INCLUSIVE_LOOKUP_IMPL")
-    selected = impl == "reserve" or (
-        impl is None
-        and admitter is not None
-        and not os.getenv("DYNAMICEMB_CACHE_EVICT_IMPL")
-    )
-    if (
-        not selected
-        or os.getenv("DYNAMICEMB_CACHE_LOOKUP_LOCKED") == "1"
-        or "DEMB_DETERMINISM_MODE" in os.environ
-    ):
-        return False
+class InclusiveRoute(NamedTuple):
+    placement: bool
+    ordered_refill: bool
+    gather_sequence: bool
+    fallback_reason: Optional[str]
+
+
+def select_inclusive_route(
+    cache, storage, admitter, exclusive_unique, *, ordered_refill=False,
+    inline_sequence=False,
+):
+    """Decide before acquiring the gate. Never infer access rights from a stream."""
     from dynamicemb.lookup.inclusive_placement import supports_placement
 
-    return supports_placement(cache, storage, admitter)
+    impl = os.getenv("DEMB_INCLUSIVE_LOOKUP_IMPL")
+    automatic = (
+        impl is None and admitter is not None
+        and not os.getenv("DYNAMICEMB_CACHE_EVICT_IMPL")
+    )
+    reason = None
+    if not exclusive_unique:
+        reason = "shared access"
+    elif impl != "reserve" and not automatic:
+        reason = "reference selected"
+    elif os.getenv("DYNAMICEMB_CACHE_LOOKUP_LOCKED") == "1":
+        reason = "locked lookup"
+    elif "DEMB_DETERMINISM_MODE" in os.environ:
+        reason = "deterministic mode"
+    elif not supports_placement(cache, storage, admitter):
+        reason = "unsupported table or admission"
+    return InclusiveRoute(
+        reason is None,
+        reason is None and ordered_refill,
+        inline_sequence and admitter is None,
+        reason,
+    )
 
 
 def prefetch_inclusive_cache_path(
@@ -263,6 +270,7 @@ def prefetch_inclusive_cache_path(
     exclusive_unique: bool = False,
     read_ahead: bool = False,
     refill_stream=None,
+    route: Optional[InclusiveRoute] = None,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Prefetch into the inclusive cache backed solely by ``storage``.
 
@@ -278,8 +286,8 @@ def prefetch_inclusive_cache_path(
     batch. ``backfill_pos`` refers to its cache hits, and ``miss_pos`` maps a
     cache miss number back to its position in that batch.
 
-    Built-in admission on gated single-score storage installs keys in vacant slots
-    during storage lookup. Full buckets recycle rows after exchange.
+    Placement protects batch hits before recycling eligible full-bucket rows.
+    The separate path defers storage insertion until its source rows are read.
     DEMB_INCLUSIVE_LOOKUP_IMPL=reserve also enables this path without admission.
     The independent ops can be selected with separate.
 
@@ -293,9 +301,16 @@ def prefetch_inclusive_cache_path(
             empty = torch.empty(0, dtype=torch.int64, device=device)
             return empty, None
 
-        if refill_stream is not None or placement_enabled(
-            cache, storage, admitter, exclusive_unique
-        ):
+        if route is None:
+            route = select_inclusive_route(
+                cache, storage, admitter, exclusive_unique,
+                inline_sequence=sequence is not None,
+            )
+        if refill_stream is not None and not route.ordered_refill:
+            raise ValueError("Independent refill requires an ordered placement gate")
+        if not route.gather_sequence:
+            sequence = None
+        if route.placement:
             from dynamicemb.lookup.inclusive_placement import prefetch_with_placement
 
             return prefetch_with_placement(

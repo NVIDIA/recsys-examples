@@ -60,6 +60,7 @@ from dynamicemb.dynamicemb_config import (
     DynamicEmbTableOptions,
     EvictedItemMode,
     ReplayContent,
+    RowMapping,
     has_no_eviction,
     score_load_permutation,
 )
@@ -297,6 +298,34 @@ class DynamicEmbCache:
 # ---------------------------------------------------------------------------
 
 
+def _resolve_value_row_mapping(options: List[DynamicEmbTableOptions]) -> RowMapping:
+    """Resolve once, after sharding and tier budgets have set the capacities."""
+    mapping = options[0].value_row_mapping
+    if any(opt.value_row_mapping != mapping for opt in options):
+        raise ValueError(
+            "All tables sharing a storage must have the same value_row_mapping"
+        )
+    if mapping is RowMapping.INDIRECT:
+        return mapping
+    # Rehash moves slots. In-flight batches must keep stable value rows.
+    requires_rows = any(
+        opt.max_capacity is None
+        or opt.init_capacity != opt.max_capacity
+        or has_no_eviction(opt.score_strategy)
+        for opt in options
+    )
+    if mapping is RowMapping.AUTO:
+        return RowMapping.INDIRECT if requires_rows else RowMapping.SLOT
+    if mapping is RowMapping.SLOT:
+        if requires_rows:
+            raise ValueError(
+                "value_row_mapping=SLOT is incompatible with growing or NO_EVICTION "
+                "storage. Use AUTO or INDIRECT."
+            )
+        return mapping
+    raise ValueError(f"Unsupported value_row_mapping {mapping!r}")
+
+
 class DynamicEmbStorage:
     def __init__(
         self,
@@ -314,14 +343,7 @@ class DynamicEmbStorage:
             # DynamicEmbStorage is always a last tier (single tier or the backing
             # store under a cache), so it honors evicted_item_mode.
             evicted_item_mode=options[0].evicted_item_mode,
-            # A fused group shares one key map. Keep rows stable across rehash if
-            # any table can grow, including beyond max_capacity in NO_EVICTION.
-            use_rows=any(
-                opt.max_capacity is None
-                or opt.init_capacity != opt.max_capacity
-                or has_no_eviction(opt.score_strategy)
-                for opt in options
-            ),
+            use_rows=_resolve_value_row_mapping(options) is RowMapping.INDIRECT,
             use_ref_counter=use_ref_counter,
         )
 
@@ -1944,6 +1966,20 @@ def _write_back_evicted(
         _spill_gone(st, next_tier, keys, table_ids, values, in_storage, num_present)
 
 
+def _resolve_writeback_rows(st, keys, table_ids):
+    """Resolve victim keys under the table gate before deferring row I/O."""
+    if keys.numel():
+        found = _find_keys(
+            st, keys, table_ids, const_lookup=True, compact_missing=False
+        )
+        in_storage, rows = found[5], found[7]
+        write_rows = torch.where(in_storage, rows, -1)
+    else:
+        in_storage = torch.empty(0, dtype=torch.bool, device=keys.device)
+        write_rows = torch.empty(0, dtype=torch.int64, device=keys.device)
+    return in_storage, write_rows
+
+
 def _exchange_with_storage(
     storage: DynamicEmbStorage,
     next_tier: Optional[Storage],
@@ -1971,15 +2007,7 @@ def _exchange_with_storage(
     wants_gone = (
         next_tier is not None or EvictedItemMode.RETAIN_KEY in st.evicted_item_mode
     )
-    if num_evicted > 0:
-        found = _find_keys(
-            st, keys, table_ids, const_lookup=True, compact_missing=False
-        )
-        in_storage, rows = found[5], found[7]
-        write_rows = torch.where(in_storage, rows, -1)
-    else:
-        in_storage = torch.empty(0, dtype=torch.bool, device=keys.device)
-        write_rows = torch.empty(0, dtype=torch.int64, device=keys.device)
+    in_storage, write_rows = _resolve_writeback_rows(st, keys, table_ids)
     with torch.cuda.nvtx.range("op:exchange_rows"):
         exchange(
             st.buffers,

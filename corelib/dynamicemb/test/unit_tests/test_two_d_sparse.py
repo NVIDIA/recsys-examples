@@ -453,6 +453,26 @@ def check_checkpoint(args) -> None:
     _train(args, model)
     # No sync: the replicas disagree, so the rows a load returns say who wrote.
     first = _gather_replicas(model, _rows(model))[0]
+    # A failed writer must notify both its shard peers and the replicas
+    # that do not enter the writer group. The subsequent dump also checks
+    # that the group ordering and the maintenance state are reusable.
+    writer = dist.get_rank(_replica_group(model)) == 0
+    inject = writer and dist.get_rank(model.device_mesh.get_group("shard")) == 0
+
+    def prepare(*args):
+        assert writer, "non-writing replica attempted to create the directory"
+        if inject:
+            raise RuntimeError("injected writer failure")
+
+    with patch("dynamicemb.dump_load._prepare_dump_directory", side_effect=prepare):
+        try:
+            DynamicEmbDump(args.save_path, model, optim=True)
+        except RuntimeError as exc:
+            message = "injected writer failure" if inject else "another rank"
+            assert message in str(exc), exc
+        else:
+            raise AssertionError("a replica missed the failed dump")
+    dist.barrier()
     DynamicEmbDump(args.save_path, model, optim=True)
     if dist.get_rank() == 0:
         key_files = [

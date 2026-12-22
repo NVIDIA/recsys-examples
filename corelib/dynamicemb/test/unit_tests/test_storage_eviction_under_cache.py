@@ -36,6 +36,7 @@ from dynamicemb import (
     FrequencyAdmissionStrategy,
     KVCounter,
     ProbabilisticAdmissionStrategy,
+    RowMapping,
 )
 from dynamicemb.batched_dynamicemb_tables import BatchedDynamicEmbeddingTablesV2
 from dynamicemb.key_ownership import murmur3_fmix64
@@ -146,9 +147,15 @@ def test_same_batch_storage_and_cache_victims_retained_once(monkeypatch):
     assert recorded.numel() == recorded.unique().numel()
 
 
-def _make_backfill_model(admit_strategy=None, cache_rows=CACHE_ROWS, initializer_args=None):
+def _make_backfill_model(
+    admit_strategy=None,
+    cache_rows=CACHE_ROWS,
+    initializer_args=None,
+    value_row_mapping=RowMapping.AUTO,
+):
     options = DynamicEmbTableOptions(
         dim=DIM,
+        value_row_mapping=value_row_mapping,
         max_capacity=STORAGE_ROWS,
         init_capacity=STORAGE_ROWS,
         bucket_capacity=BUCKET,
@@ -228,9 +235,10 @@ def test_fresh_adam_rows_preserve_dirty_victims(monkeypatch, pdl, inplace):
     torch.testing.assert_close(restored, before[evicted], rtol=0, atol=0)
 
 
-def test_adam_preserves_storage_hit_and_its_optimizer_state(monkeypatch):
+@pytest.mark.parametrize("mapping", [RowMapping.AUTO, RowMapping.INDIRECT])
+def test_adam_preserves_storage_hit_and_its_optimizer_state(monkeypatch, mapping):
     monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
-    module = _make_backfill_model()
+    module = _make_backfill_model(value_row_mapping=mapping)
     storage = module._storage
     backing = storage._state
     table = backing.key_index_map

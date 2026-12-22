@@ -25,7 +25,9 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple, 
 import torch  # usort:skip
 import torch.distributed as dist
 from dynamicemb.state.table_access import TableAccessGate
-from dynamicemb.state.table_execution import TableExecution, drain_tables, maintenance
+from dynamicemb.state.table_execution import (
+    TableExecution, collective_phase, drain_tables, maintenance,
+)
 from dynamicemb.async_erase import (
     AsyncEraser,
     EraseHandle,
@@ -35,11 +37,11 @@ from dynamicemb.async_erase import (
 from dynamicemb.batched_dynamicemb_function import (
     DynamicEmbeddingFunction,
     OutputAlloc,
-    PrefetchState,
     dynamicemb_eval_forward,
-    dynamicemb_prefetch,
     release_batch_pins,
 )
+from dynamicemb.lookup.prefetch import dynamicemb_prefetch
+from dynamicemb.lookup.prefetch_state import PrefetchState
 from dynamicemb.checkpoint.files import (  # noqa: F401 - preserve checkpoint helper exports
     encode_checkpoint_file_path,
     encode_counter_checkpoint_file_path,
@@ -1396,8 +1398,8 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                     device=indices.device,
                 )
             self._prefetch(
-                indices=indices,
-                offsets=offsets,
+                indices,
+                offsets,
                 forward_stream=None,
                 prefill_sequence_hits=True,
                 frequency_counters=frequency_counters,
@@ -1494,22 +1496,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         scores: Optional[Tensor] = None,
         sequence_output: Optional[Tensor] = None,
     ) -> None:
-        """Prefetch keys into the cache/storage on the current CUDA stream.
-
-        Args:
-            indices: 1-D key tensor, normalized to ``self.index_type``.
-            offsets: 1-D jagged offsets tensor, normalized to ``torch.int64``.
-            forward_stream: Stream on which ``forward`` will consume the
-                prefetched state, or ``None`` for synchronous prefetch.
-            batch_size_per_feature_per_rank: Accepted for interface
-                compatibility with TorchRec's pooled lookup prefetch contract;
-                currently unused by DynamicEmb.
-            frequency_counters: Optional per-key occurrence counts for LFU or
-                frequency admission.
-            scores: Optional per-key int64 scores for ``PRECISE_CUSTOMIZED``
-                tables.
-            sequence_output: Optional sequence buffer filled by forward.
-        """
+        """Queue placements for forward. A supplied sequence buffer is filled by forward."""
         self._execution.check()
         if sequence_output is not None:
             if self.output_alloc is not None:
@@ -1544,10 +1531,22 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         *,
         prefill_sequence_hits: bool,
     ) -> None:
+        """Prefetch keys into the cache/storage on the current CUDA stream.
+
+        Args:
+            indices: 1-D key tensor, normalized to ``self.index_type``.
+            offsets: 1-D jagged offsets tensor, normalized to ``torch.int64``.
+            forward_stream: Stream on which ``forward`` will consume the
+                prefetched state, or ``None`` for synchronous prefetch.
+            frequency_counters: Optional per-key occurrence counts for LFU or
+                frequency admission.
+            scores: Optional per-key int64 scores for ``PRECISE_CUSTOMIZED``
+                tables.
+        """
         self._check_scores(scores, indices)
         if not self.training:
             return
-        current_stream = torch.cuda.current_stream()
+        current_stream = torch.cuda.current_stream(indices.device)
         if forward_stream is not None:
             assert current_stream != forward_stream, (
                 "prefetch_stream and forward_stream should not be the same stream"
@@ -1567,7 +1566,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             scores.record_stream(current_stream)
 
         frequency_counters = self._counters_for_group(frequency_counters)
-        if frequency_counters is not None:
+        if frequency_counters is not None and frequency_counters.is_cuda:
             frequency_counters.record_stream(current_stream)
 
         table_scores = [self._scores[name] for name in self._table_names]
@@ -2000,6 +1999,17 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         table_names: Optional[List[str]] = None,
         pg: Optional[dist.ProcessGroup] = None,
     ) -> None:
+        # Model-level dumps vote once for all local shards, including on
+        # ranks with no tables. Only standalone dumps vote in the shard group.
+        group = None
+        if not self._execution.prechecked and dist.is_initialized():
+            group = self._shard_pg if self._shard_pg is not None else pg
+            if group is None:
+                group = dist.group.WORLD
+        with collective_phase(group, "table dump"):
+            self._dump_local(save_dir, optim, counter, table_names)
+
+    def _dump_local(self, save_dir, optim, counter, table_names):
         if table_names is None:
             table_names = self._table_names
 
@@ -2036,7 +2046,6 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             )
 
             storage = self._storage
-            self._shard_barrier(pg)
             ts = device_timestamp()
             storage.dump(
                 table_id,

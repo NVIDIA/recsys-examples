@@ -849,11 +849,27 @@ with either setting; the accumulator is converted to the table's precision.
 
 Per-table configuration for dynamic embedding, passed into `DynamicEmbParameterConstraints` as `dynamicemb_options`. The authoritative definition lives in `dynamicemb.dynamicemb_config.DynamicEmbTableOptions` (this section mirrors its docstring).
 
+Use `value_row_mapping` to choose how `DynamicEmbStorage` finds the embedding and optimizer state for a key. This applies to standalone storage and to the backing store under a cache. Cache slots, hybrid storage and external stores keep their own addressing.
+
+```python
+from dynamicemb import DynamicEmbTableOptions, RowMapping
+
+options = DynamicEmbTableOptions(value_row_mapping=RowMapping.INDIRECT)
+```
+
+| Mapping | How a key selects its value row |
+|---|---|
+| `AUTO` (default) | After sharding, use `SLOT` for a fixed group that allows eviction. If any table can grow or uses `NO_EVICTION`, use `INDIRECT` for the whole group. |
+| `SLOT` | Use the table-local hash slot directly. Construction fails if the group can grow or uses `NO_EVICTION`. |
+| `INDIRECT` | Read a separate row ID from the slot. Rehash can move a key to a new slot while preserving its value row for batches in flight. The mapping costs 8 bytes of HBM per slot plus 16 bytes per table for the row count and limit. |
+
+Tables with different requested mappings form separate groups. Incremental replay requires the same **resolved** mapping on both sides. To switch between `SLOT` and `INDIRECT`, load a full checkpoint so the destination can rebuild the mapping by key.
+
 Fields declared first (through `device_id`) are **planner/runtime-heavy**: `DynamicEmbeddingShardingPlanner` fills them via `_prepare_dynemb_table_options` together with internal `_sharded_table_bucket_layout` (and thus the same per-rank row count as `get_sharded_table_capacity`). User-facing knobs such as `training`, `bucket_capacity`, `global_hbm_for_values`, and `initializer_args` follow. Hash-table **scores** are driven by `score_strategy` and kernels, not by a separate score-dtype field on this dataclass.
 
     ```python
     #How to import
-    from dynamicemb import DynamicEmbTableOptions
+    from dynamicemb import DynamicEmbTableOptions, RowMapping
 
     #API arguments
     @dataclass
@@ -1114,6 +1130,7 @@ Fields declared first (through `device_id`) are **planner/runtime-heavy**: `Dyna
         node_dedup: bool = True
         output_dist_capacity: Optional[Union[int, Dict[str, int]]] = None
         optimizer_state_dtype: Optional[torch.dtype] = None
+        value_row_mapping: RowMapping = RowMapping.AUTO
 
     ```
 
@@ -1419,9 +1436,9 @@ The same rule is enforced per key inside the kernel — a slot that does not lan
 
 > **Precondition:** writing a key at its source slot **overwrites whatever occupies that slot** in the target. That is what makes a replica converge — if the source evicted key `B` to make room for `A`, a same-capacity replica must do the same. It also means a replayed table must be built *only* by loading/replaying from its source: a table that also takes independent writes can lose a key whose slot a delta key claims.
 
-*Rows and erases.* A growable storage group keeps a value row per key, apart from the key's slot, and an erased key leaves its slot reclaimed, still owning its row. For a replica to keep the same rows, an erase that should be replayed has to be **retained**: `erase_keys(..., mode=EvictedItemMode.RETAIN_KEY)`. A table that erased keys **without** `RETAIN_KEY` (on any rank of the dumping group) -- by `erase_keys`, or by [`erase_by_score_async`](#erase_by_score_async), which retains nothing -- is marked, `meta["erase_untracked"]` is set, and `replay_increment` raises `ValueError` for its deltas; the mark is sticky, so rebuild the replica from a full checkpoint after such an erase. Within a delta the order is: erase by key, recreate the reclaimed slots (`meta["erased_slot_index"]`), then upsert.
+*Rows and erases.* A storage group using `RowMapping.INDIRECT` keeps a value row per key, apart from the key's slot, and an erased key leaves its slot reclaimed, still owning its row. For a replica to keep the same rows, an erase that should be replayed has to be **retained**: `erase_keys(..., mode=EvictedItemMode.RETAIN_KEY)`. A table that erased keys **without** `RETAIN_KEY` (on any rank of the dumping group) -- by `erase_keys`, or by [`erase_by_score_async`](#erase_by_score_async), which retains nothing -- is marked, `meta["erase_untracked"]` is set, and `replay_increment` raises `ValueError` for its deltas; the mark is sticky, so rebuild the replica from a full checkpoint after such an erase. Within a delta the order is: erase by key, recreate the reclaimed slots (`meta["erased_slot_index"]`), then upsert.
 
-Exact replay requires matching row layouts. When upgrading a fixed-capacity group from a version that stored independent rows, start a new delta chain from matching layouts.
+Exact replay requires matching row mappings. For a fixed-capacity group that previously stored independent rows, use `RowMapping.INDIRECT` to preserve the mapping. Switching to `SLOT` requires a new delta chain from a full checkpoint.
 
 *The source growing ends the delta chain.* A target's capacity does not change on its own. Once the source table expands (rehash), its capacity no longer matches the target's, and every delta dumped from then on is rejected (`capacity` mismatch). Rebuild the target from a full checkpoint of the grown source and replay what comes after it.
 

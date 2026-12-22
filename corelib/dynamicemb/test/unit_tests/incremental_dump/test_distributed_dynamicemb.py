@@ -16,6 +16,7 @@
 import os
 import random
 import sys
+from datetime import timedelta
 from typing import Any, Dict, List, Optional
 
 import pytest
@@ -209,7 +210,7 @@ def optimizer_kwargs():
 
 @pytest.fixture(scope="session")
 def backend_session():
-    dist.init_process_group(backend="nccl")
+    dist.init_process_group(backend="nccl", timeout=timedelta(seconds=120))
     local_rank = int(os.environ["LOCAL_RANK"])
     int(os.environ["WORLD_SIZE"])
     torch.cuda.set_device(local_rank)
@@ -666,3 +667,56 @@ def test_drain_votes_before_touching_checkpoint(backend_session, tmp_path):
         model._storage._state.buffers._submit_writeback(fail)
     with pytest.raises(RuntimeError, match="last writer" if rank == owner else "another rank"):
         DynamicEmbDrain(model, pg=dist.group.WORLD)
+
+
+@pytest.mark.parametrize("failure", ["empty", "topology", "discovery", "root", "second_table", "no_local"])
+def test_dump_phase_votes(backend_session, tmp_path, monkeypatch, failure):
+    import dynamicemb.batched_dynamicemb_tables as tables
+    import dynamicemb.dump_load as dl
+    from dynamicemb import DynamicEmbPoolingMode
+    from test_no_grad_slot_lifetime import make_model
+
+    if dist.get_world_size() < 2:
+        pytest.skip("needs a peer")
+    owner = dist.get_rank() == 0
+    model = torch.nn.Module()
+    if failure != "empty" and (owner or failure != "no_local"):
+        model, _ = make_model(DynamicEmbPoolingMode.NONE, "hbm")
+    collections = [("model", "model", model)]
+    if failure == "empty" or (failure == "topology" and not owner):
+        collections = []
+    monkeypatch.setattr(dl, "find_sharded_modules", lambda *args: collections)
+    snapshot = tmp_path / f"snapshot-{dist.get_rank()}"
+    if failure == "empty":
+        with pytest.warns(UserWarning, match="No sharded"):
+            dl.DynamicEmbDump(str(snapshot), model)
+        assert not snapshot.exists()
+        return
+    if failure == "no_local":
+        dl.DynamicEmbDump(str(snapshot), model)
+        assert (snapshot / "model").is_dir()
+        return
+    if failure == "topology":
+        with pytest.raises(RuntimeError, match="paths differ"):
+            dl.DynamicEmbDump(str(snapshot), model)
+        assert not snapshot.exists()
+        return
+
+    def fail(*args):
+        raise RuntimeError("injected dump failure")
+
+    if owner:
+        if failure == "discovery":
+            monkeypatch.setattr(dl, "find_sharded_modules", fail)
+        elif failure == "root":
+            monkeypatch.setattr(dl, "_prepare_dump_directory", fail)
+        else:
+            encode = tables.encode_meta_json_file_path
+
+            def encode_checked(path, name):
+                return fail() if name == "t1" else encode(path, name)
+
+            monkeypatch.setattr(tables, "encode_meta_json_file_path", encode_checked)
+    with pytest.raises(RuntimeError, match="injected dump failure" if owner else "another rank"):
+        dl.DynamicEmbDump(str(snapshot), model)
+    assert all(not m._execution.prechecked for m in dl.get_dynamic_emb_module(model))

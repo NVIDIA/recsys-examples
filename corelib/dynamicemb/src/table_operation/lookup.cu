@@ -481,10 +481,10 @@ void table_lookup_single_score(
         const char *impl = std::getenv("DYNAMICEMB_STORAGE_LOOKUP_IMPL");
         // The caller selecting readonly_keys orders all writers to the key
         // array outside Const launches. A Const policy alone cannot ensure that.
-        const bool async4 = impl && std::strcmp(impl, "pipeline4_readonly_keys") == 0;
+        const bool async4 = exclusive_unique && impl && std::strcmp(impl, "pipeline4_readonly_keys") == 0;
         const bool use4 = async4 || (impl && std::strcmp(impl, "pipeline4") == 0);
-        const bool async8 = impl && std::strcmp(impl, "pipeline8_readonly_keys") == 0;
-        const bool async16 = impl && std::strcmp(impl, "pipeline16_readonly_keys") == 0;
+        const bool async8 = exclusive_unique && impl && std::strcmp(impl, "pipeline8_readonly_keys") == 0;
+        const bool async16 = exclusive_unique && impl && std::strcmp(impl, "pipeline16_readonly_keys") == 0;
         const bool use16 = async16 || (impl && std::strcmp(impl, "pipeline16") == 0);
         if (use4 || use16 || async8 || (impl && std::strcmp(impl, "pipeline8") == 0)) {
           auto kernel = use16 ? storage_lookup_pipeline_kernel<Table, PolicyTypeV, 16>

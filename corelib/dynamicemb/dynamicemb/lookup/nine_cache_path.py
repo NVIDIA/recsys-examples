@@ -18,7 +18,8 @@
 from typing import Optional, Tuple
 
 import torch
-from dynamicemb.batched_dynamicemb_function import _bool_item, _initialize_rows
+from dynamicemb.lookup.initialization import _initialize_rows
+from dynamicemb.lookup.unique import _bool_item
 from dynamicemb.initializer import MultiTableInitializer
 from dynamicemb.key_value_table import (
     DynamicEmbCache,

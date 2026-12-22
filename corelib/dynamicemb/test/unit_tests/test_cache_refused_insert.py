@@ -190,23 +190,27 @@ def test_cache_publishes_before_exchange_and_orders_next_prefetch(monkeypatch):
     incoming = keys + CACHE_ROWS
     expected = -incoming.float()[:, None].expand(-1, DIM).contiguous()
     model._storage.insert(incoming, tids, expected)
-    exchange = placement._exchange_with_storage
+    resolve = placement._resolve_writeback_rows
+    submit = placement.ExchangeExecutor.submit
     victims_seen = []
 
-    def check_then_exchange(storage, tier, cache_buffers, rows, dest, read_tids,
-                            victims, victim_tids, values, **kwargs):
+    def record_victims(state, victims, victim_tids):
+        victims_seen.append(victims)
+        return resolve(state, victims, victim_tids)
+
+    def check_then_exchange(self, backing, plan, **kwargs):
         # New owners are already searchable, but each captured victim still
         # has its original trained value at this point.
         _, found, assigned = cache.lookup(incoming, tids)
         assert found.all()
         assert assigned.unique().numel() == len(incoming)
+        victims = victims_seen[-1]
         assert victims.numel() > 0
-        torch.testing.assert_close(values, dirty[victims - 1])
-        victims_seen.append(victims)
-        exchange(storage, tier, cache_buffers, rows, dest, read_tids,
-                 victims, victim_tids, values, **kwargs)
+        torch.testing.assert_close(plan.write_values, dirty[victims - 1])
+        return submit(self, backing, plan, **kwargs)
 
-    monkeypatch.setattr(placement, "_exchange_with_storage", check_then_exchange)
+    monkeypatch.setattr(placement, "_resolve_writeback_rows", record_victims)
+    monkeypatch.setattr(placement.ExchangeExecutor, "submit", check_then_exchange)
     first, second = torch.cuda.Stream(), torch.cuda.Stream()
     first.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(first):
@@ -472,7 +476,7 @@ def test_placement_failure_blocks_old_work_and_maintenance(monkeypatch, tmp_path
     def fail(*args, **kwargs):
         raise RuntimeError("failed after publication")
 
-    monkeypatch.setattr(placement, "_exchange_with_storage", fail)
+    monkeypatch.setattr(placement.ExchangeExecutor, "submit", fail)
     with pytest.raises(RuntimeError, match="failed after publication"):
         model.prefetch(keys + 1, offsets)
     for action in (

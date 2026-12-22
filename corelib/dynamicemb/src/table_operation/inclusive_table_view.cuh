@@ -26,6 +26,12 @@ struct StorageView {
   TableView map;
   const int64_t *rows;
 
+  // Physical slots span the fused group. Values are addressed per table.
+  __device__ int64_t row_from_flat(int64_t tid, int64_t flat) const {
+    return rows ? rows[flat]
+                : flat - map.offsets[tid] * map.table.bucket_capacity();
+  }
+
   __device__ int64_t row(int64_t tid, int64_t slot) const {
     if (slot < 0 || !rows)
       return slot;

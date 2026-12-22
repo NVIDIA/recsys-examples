@@ -22,6 +22,7 @@ from dynamicemb import (
     DynamicEmbScoreStrategy,
     DynamicEmbTableOptions,
     EmbOptimType,
+    RowMapping,
 )
 from dynamicemb.batched_dynamicemb_tables import BatchedDynamicEmbeddingTablesV2
 from dynamicemb.embedding_admission import FrequencyAdmissionStrategy, KVCounter
@@ -210,7 +211,9 @@ def test_no_grad_release_leaves_other_batch_pinned(pooling, layout, admit, grad_
 
 
 @pytest.mark.parametrize("grad_first", [False, True])
-def test_no_grad_release_after_rehash_by_a_later_prefetch(grad_first):
+@pytest.mark.parametrize("pooling", POOLINGS)
+@pytest.mark.parametrize("mapping", [RowMapping.AUTO, RowMapping.INDIRECT])
+def test_no_grad_release_after_rehash_by_a_later_prefetch(grad_first, pooling, mapping):
     """The second batch's prefetch expands the tables (a rehash), which moves the
     first batch's keys to other slots. Whichever batch runs under no_grad gives
     its pins back at the slots its keys hold now: no counter goes below 0, the
@@ -220,7 +223,9 @@ def test_no_grad_release_after_rehash_by_a_later_prefetch(grad_first):
     options = [
         DynamicEmbTableOptions(
             dim=DIM,
+            initializer_args=DynamicEmbInitializerArgs(mode=DynamicEmbInitializerMode.DEBUG),
             init_capacity=1024,
+            value_row_mapping=mapping,
             max_capacity=16384,
             index_type=torch.int64,
             embedding_dtype=torch.float32,
@@ -236,7 +241,7 @@ def test_no_grad_release_after_rehash_by_a_later_prefetch(grad_first):
         table_options=options,
         table_names=names,
         feature_table_map=[0, 1],
-        pooling_mode=DynamicEmbPoolingMode.SUM,
+        pooling_mode=pooling,
         optimizer=EmbOptimType.SGD,
         learning_rate=0.3,
     )
@@ -260,6 +265,9 @@ def test_no_grad_release_after_rehash_by_a_later_prefetch(grad_first):
     counts = [len(names) * len(first_keys), len(names) * len(second_keys)]
 
     model.prefetch(*batches[0])
+    first = model._prefetch_states[0]
+    old_slots = first.slot_indices.clone()
+    old_rows = first.value_row_indices.clone()
     capacities = [capacity(t) for t in range(len(names))]
     model.prefetch(*batches[1])
     assert all(
@@ -267,10 +275,24 @@ def test_no_grad_release_after_rehash_by_a_later_prefetch(grad_first):
     ), "the second prefetch did not expand every table"
     assert pins(counter()) == sum(counts)
 
+    from dynamicemb.state.key_index_ops import _find_keys
+
+    *_, rows, slots = _find_keys(
+        model.tables._state, first.unique_keys, first.unique_table_ids,
+        const_lookup=True, return_slots=True, compact_missing=False,
+    )
+    assert (old_slots != slots).any()
+    torch.testing.assert_close(rows, old_rows)
     outputs = []
     for no_grad in [not grad_first, grad_first]:
         with torch.set_grad_enabled(not no_grad):
-            outputs.append(model(*batches[len(outputs)]))
+            inputs = batches[len(outputs)]
+            output = model(*inputs)
+            expected = inputs[0].float()[:, None].expand(-1, DIM)
+            if pooling == DynamicEmbPoolingMode.SUM:
+                expected = torch.cat(expected.chunk(2), dim=1)
+            torch.testing.assert_close(output, expected)
+            outputs.append(output)
         assert (counter() >= 0).all(), "a ref counter went below 0"
     # Only the no-grad batch gave its pins back.
     assert pins(counter()) == counts[0 if grad_first else 1]

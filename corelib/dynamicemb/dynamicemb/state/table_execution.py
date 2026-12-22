@@ -75,16 +75,15 @@ class TableExecution:
             yield
 
 
-def drain_tables(modules, pg=None):
+@contextmanager
+def collective_phase(pg, operation):
+    """Vote after local work, before any rank can enter the next collective."""
     if pg is None:
-        _drain_local(modules)
+        yield
         return
-
-    # Even a rank with no local tables must vote before another rank may
-    # overwrite a checkpoint or enter a per-table collective.
     error = None
     try:
-        _drain_local(modules)
+        yield
     except Exception as exc:
         error = exc
     device = torch.cuda.current_device() if dist.get_backend(pg) == "nccl" else "cpu"
@@ -93,7 +92,13 @@ def drain_tables(modules, pg=None):
     if error is not None:
         raise error
     if failed.item():
-        raise RuntimeError("DynamicEmb drain failed on another rank")
+        raise RuntimeError(f"DynamicEmb {operation} failed on another rank")
+
+
+def drain_tables(modules, pg=None):
+    # Even ranks with no local tables vote before a checkpoint can change.
+    with collective_phase(pg, "drain"):
+        _drain_local(modules)
 
 
 def _drain_local(modules):

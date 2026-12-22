@@ -10,20 +10,19 @@ from typing import Callable, Optional, Tuple
 
 import torch
 from dynamicemb.state import mixed_dim_buffers as io
-from dynamicemb.types import CopyMode
 
 
 @dataclass(frozen=True)
 class ExchangePlan:
-    """Placement results. Fresh rows are negative entries in read_rows."""
+    """Resolved row I/O. Only pairs with a valid source and destination transfer."""
 
     read_rows: torch.Tensor
     slots: torch.Tensor
     tids: torch.Tensor
-    victims: torch.Tensor
-    victim_slots: torch.Tensor
-    victim_tids: torch.Tensor
-    num_fresh: int
+    num_reads: int
+    write_rows: torch.Tensor
+    write_tids: torch.Tensor
+    write_values: torch.Tensor
     initialize: Optional[Callable]
     inplace: bool
     sequence: Optional[Tuple[torch.Tensor, ...]]
@@ -46,13 +45,8 @@ class ExchangeExecutor:
         self.cache = cache
 
     def submit(
-        self, storage, plan: ExchangePlan, transfer, *, read_ahead, refill_stream
+        self, backing: io.MixedDimBuffers, plan: ExchangePlan, *, read_ahead, refill_stream
     ):
-        # Both initialization and refill can overwrite a dirty victim slot.
-        values = self.cache.load_to_padded(
-            plan.victim_slots, plan.victim_tids, copy_mode=CopyMode.VALUE
-        )
-        backing = storage._state.buffers
         rows, slots, tids = plan.read_rows, plan.slots, plan.tids
         initialize_pdl = None
         if plan.initialize and plan.inplace and self.cache._combined_wait == "chain":
@@ -62,12 +56,12 @@ class ExchangeExecutor:
             plan.sequence, initialize=plan.initialize, initialize_pdl=initialize_pdl
         ) as exchange:
             if plan.sequence is None or not self.cache._sequence_pdl:
-                num_reads = rows.numel() - plan.num_fresh
+                num_reads = plan.num_reads
                 reader = backing._reader_for(self.cache, num_reads, read_ahead)
                 if reader is not None:
-                    if plan.num_fresh:
+                    if num_reads != rows.numel():
                         selected = torch.nonzero_static(
-                            rows >= 0, size=num_reads
+                            (rows >= 0) & (slots >= 0), size=num_reads
                         ).flatten()
                         rows, slots, tids = (
                             t.index_select(0, selected) for t in (rows, slots, tids)
@@ -77,19 +71,11 @@ class ExchangeExecutor:
                 exchange = partial(exchange, background_writeback=True)
             if refill_stream is not None:
                 exchange = partial(_exchange_on_stream, refill_stream, exchange)
-            # Resolve victim keys under the map gate. Only row I/O can be deferred.
-            transfer(
-                storage,
-                None,
-                self.cache,
-                rows,
-                slots,
-                tids,
-                plan.victims,
-                plan.victim_tids,
-                values,
-                exchange=exchange,
-            )
+            with torch.cuda.nvtx.range("op:exchange_rows"):
+                exchange(
+                    backing, self.cache, rows, tids, slots,
+                    plan.write_rows, plan.write_tids, plan.write_values,
+                )
 
     @contextmanager
     def sequence_exchange(self, sequence, *, initialize=None, initialize_pdl=None):

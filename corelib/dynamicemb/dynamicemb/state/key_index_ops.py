@@ -25,6 +25,16 @@ from dynamicemb.state.table_state import DynamicEmbTableState
 from dynamicemb_extensions import flagged_compact
 
 
+def _table_layout(key_map):
+    return (
+        key_map.table_storage_,
+        key_map.table_bucket_offsets_,
+        key_map.bucket_capacity_,
+        key_map.num_scores_,
+        key_map.table_global_capacities_,
+    )
+
+
 def _find_keys(
     state: DynamicEmbTableState,
     unique_keys: torch.Tensor,

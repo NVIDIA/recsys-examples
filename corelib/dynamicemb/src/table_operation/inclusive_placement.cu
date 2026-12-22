@@ -232,9 +232,11 @@ __host__ __device__ inline bool is_admitted(uint8_t status) {
 }
 constexpr ScoreType kProtected = UINT64_MAX;
 
-struct IsFull {
+struct NeedsStorageSlot {
+  bool require_storage;
   __host__ __device__ bool operator()(uint8_t state) const {
-    return state == static_cast<uint8_t>(ProbeStatus::Full);
+    return state == ProbeStatus::Full ||
+           (require_storage && state == ProbeStatus::NoCapacity);
   }
 };
 
@@ -273,11 +275,11 @@ struct InsertBatch {
 __device__ void finish_storage_insert(Bucket b, int64_t bucket, int64_t tid,
                                       int64_t i, int64_t r, Key key,
                                       DigestType digest, ScoreType score,
-                                      InsertBatch insert) {
+                                      StorageView storage, InsertBatch insert) {
   const auto flat = r / 2;
   auto slot = flat - bucket * b.capacity();
-  int64_t row = insert.rows[flat];
-  if (row < 0) {
+  int64_t row = storage.row_from_flat(tid, flat);
+  if (insert.rows && row < 0) {
     row = atomicAdd(insert.row_counts + tid, int64_t{1});
     CUDA_KERNEL_ASSERT(row < insert.row_limits[tid]);
     insert.rows[flat] = row;
@@ -329,7 +331,7 @@ __global__ void storage_lookup_admit_kernel(
         *b.scores(p.hit) = kProtected;
         insert.record(i, ProbeStatus::Hit, h.id * b.capacity() + p.hit, score);
         insert.output_rows[i] =
-            st.row(tid, (h.id - h.first) * b.capacity() + p.hit);
+            st.row_from_flat(tid, h.id * b.capacity() + p.hit);
       }
       return;
     }
@@ -389,7 +391,7 @@ __global__ void storage_lookup_admit_kernel(
   auto score = insert.score(i, total);
   if (r >= 0) {
     finish_storage_insert(b, h.id, tid, i, r, key,
-                          Bucket::hashcode_to_digest(hash), score, insert);
+                          Bucket::hashcode_to_digest(hash), score, st, insert);
   } else {
     insert.record(i, ProbeStatus::Full, -(h.id + 1), score);
   }
@@ -493,7 +495,7 @@ ScoreType *score_vector(const OptionalTensor &s, const Tensor &keys,
 // to kProtected, so a lost CAS invalidates that candidate for this whole pass.
 template <bool Shared128, bool Retain>
 __global__ void replace_storage_victims(
-    Table table, const Key *keys, const int64_t *rows, int64_t *inputs,
+    StorageView storage, const Key *keys, int64_t *inputs,
     const int64_t *full_count, const int64_t *tids, int64_t *victim_tids,
     int64_t *failed_count, int64_t *slot_indices, int64_t *output_rows) {
   constexpr int warps = kBlock / 32;
@@ -508,7 +510,7 @@ __global__ void replace_storage_victims(
     // slot.
     const int64_t bucket =
         tile.shfl(lane == 0 ? -1 - slot_indices[i] : int64_t{0}, 0);
-    auto b = table[bucket];
+    auto b = storage.map.table[bucket];
     const int width = Shared128 ? 128 : b.capacity();
     using AtomicScore = cuda::atomic_ref<ScoreType, cuda::thread_scope_device>;
     if constexpr (Shared128) {
@@ -567,7 +569,7 @@ __global__ void replace_storage_victims(
           int64_t victim_slot = slot;
           b.unlock(victim_slot, key);
           slot_indices[i] = flat;
-          output_rows[i] = rows[flat];
+          output_rows[i] = storage.row_from_flat(tids[i], flat);
         }
       }
       if (tile.shfl(int(won), 0))
@@ -600,14 +602,15 @@ __global__ void restore_batch_scores(Table table, int64_t n,
 
 auto storage_lookup_admit_insert(
     const Tensor &keys, const Tensor &tids, const TableLayout &layout,
-    const Tensor &rows, const OptionalTensor &scores, ScorePolicyType policy,
+    const OptionalTensor &rows, const OptionalTensor &scores, ScorePolicyType policy,
     const std::optional<FrequencyAdmission> &frequency,
     const OptionalTensor &increments, const OptionalTensor &probability_mask,
-    bool four_lanes, const Tensor &bucket_sizes, const Tensor &row_counts,
-    const Tensor &row_limits, ScorePolicyType insert_policy,
+    bool four_lanes, const Tensor &bucket_sizes, const OptionalTensor &row_counts,
+    const OptionalTensor &row_limits, ScorePolicyType insert_policy,
     const OptionalTensor &insert_scores, bool use_totals,
     const Tensor &work_counts, const OptionalTensor &retry_offsets,
-    const std::optional<std::pair<Tensor, Tensor>> &retained) {
+    const std::optional<std::pair<Tensor, Tensor>> &retained,
+    bool allow_eviction) {
   const auto *k = key_vector(keys);
   c10::cuda::CUDAGuard guard(keys.device());
   const auto n = keys.numel(), num_tables = std::get<1>(layout).numel() - 1;
@@ -624,9 +627,13 @@ auto storage_lookup_admit_insert(
               "admission totals require a frequency counter");
   TORCH_CHECK(insert_policy != ScorePolicyType::LruLfu,
               "expected a single-word insert policy");
-  StorageView storage{
-      map, vector_on(rows, dev, at::kLong, table_capacity(map.table), "rows")
-               .data_ptr<int64_t>()};
+  TORCH_CHECK(rows.has_value() == row_counts.has_value() &&
+                  rows.has_value() == row_limits.has_value(),
+              "provide rows, row counts and row limits together");
+  auto *row_data = rows ? vector_on(*rows, dev, at::kLong, table_capacity(map.table),
+                                    "rows").data_ptr<int64_t>()
+                        : nullptr;
+  StorageView storage{map, row_data};
   auto t = vector_on(tids, dev, at::kLong, n, "table IDs").data_ptr<int64_t>();
   auto sc = score_vector(scores, keys, policy);
   auto f = increments ? vector_on(*increments, dev, at::kLong, n, "frequency")
@@ -656,11 +663,11 @@ auto storage_lookup_admit_insert(
   auto saved_scores = at::empty_like(tids, at::kUInt64);
   InsertBatch insert{
       sizes,
-      rows.data_ptr<int64_t>(),
-      vector_on(row_counts, dev, at::kLong, num_tables, "row counters")
-          .data_ptr<int64_t>(),
-      vector_on(row_limits, dev, at::kLong, num_tables, "row limits")
-          .data_ptr<int64_t>(),
+      row_data,
+      row_counts ? vector_on(*row_counts, dev, at::kLong, num_tables,
+                             "row counters").data_ptr<int64_t>() : nullptr,
+      row_limits ? vector_on(*row_limits, dev, at::kLong, num_tables,
+                             "row limits").data_ptr<int64_t>() : nullptr,
       insert_policy,
       score_vector(insert_scores, keys, insert_policy),
       saved_scores.data_ptr<ScoreType>(),
@@ -699,9 +706,9 @@ auto storage_lookup_admit_insert(
                               : replace_storage_victims<true, false>)
                   : (retained ? replace_storage_victims<false, true>
                               : replace_storage_victims<false, false>);
-    const int victim_blocks = victim_grid_size(n, victim_kernel);
+    const int victim_blocks = allow_eviction ? victim_grid_size(n, victim_kernel) : 0;
     auto flags =
-        thrust::make_transform_iterator(status.data_ptr<uint8_t>(), IsFull{});
+        thrust::make_transform_iterator(status.data_ptr<uint8_t>(), NeedsStorageSlot{!allow_eviction});
     auto compact = [&](void *scratch, size_t &bytes) {
       return cub::DeviceSelect::Flagged(
           scratch, bytes, thrust::counting_iterator<int64_t>(0), flags,
@@ -723,11 +730,13 @@ auto storage_lookup_admit_insert(
                                           insert, diagnostics);
     });
     C10_CUDA_CHECK(compact(scratch.data_ptr(), scratch_bytes));
-    victim_kernel<<<victim_blocks, kBlock, 0, stream>>>(
-        map.table, k, storage.rows, full_inputs.data_ptr<int64_t>(),
-        counts + kFullCount, t, victim_tids,
-        retained ? counts + kCountWords : nullptr,
-        slot_indices.data_ptr<int64_t>(), row.data_ptr<int64_t>());
+    if (allow_eviction) {
+      victim_kernel<<<victim_blocks, kBlock, 0, stream>>>(
+          storage, k, full_inputs.data_ptr<int64_t>(),
+          counts + kFullCount, t, victim_tids,
+          retained ? counts + kCountWords : nullptr,
+          slot_indices.data_ptr<int64_t>(), row.data_ptr<int64_t>());
+    }
     restore_batch_scores<<<blocks, kBlock, 0, stream>>>(
         map.table, n, slot_indices.data_ptr<int64_t>(),
         saved_scores.data_ptr<ScoreType>());
@@ -740,6 +749,13 @@ auto storage_lookup_admit_insert(
           c, status.data_ptr<uint8_t>(), k, n);
     }
     DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+    if (!allow_eviction) {
+      // Table-wide growth cannot guarantee a free slot in every bucket.
+      // Only this policy needs a host decision before cache publication.
+      const auto missing = work_counts[kFullCount].item<int64_t>();
+      TORCH_CHECK(missing == 0, "NO_EVICTION storage could not place ", missing,
+                  " admitted keys after expansion. A target bucket has no space.");
+    }
   }
   return std::make_tuple(status, slot_indices, row);
 }
@@ -1380,7 +1396,8 @@ void bind_inclusive_placement(pybind11::module &m) {
         arg("probability_mask"), arg("four_lanes"), arg("bucket_sizes"),
         arg("row_counts"), arg("row_limits"), arg("insert_policy"),
         arg("insert_scores"), arg("use_totals"), arg("work_counts"),
-        arg("retry_offsets") = std::nullopt, arg("retained") = std::nullopt);
+        arg("retry_offsets") = std::nullopt, arg("retained") = std::nullopt,
+        arg("allow_eviction") = true);
   m.def("cache_place_and_prepare_rows", &cache_place_and_prepare_rows);
   m.def("cache_lookup_insert_evict",
         &cache_lookup_insert_evict,

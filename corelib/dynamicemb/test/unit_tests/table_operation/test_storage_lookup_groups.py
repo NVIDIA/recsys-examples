@@ -166,7 +166,8 @@ def test_pipeline_releases_locks_and_counts_successful_updates(impl, monkeypatch
 
 
 @pytest.mark.parametrize("impl", PIPELINE_IMPLS)
-def test_pipeline_candidate_buffer_boundaries(impl, monkeypatch):
+@pytest.mark.parametrize("exclusive", [False, True])
+def test_pipeline_candidate_buffer_boundaries(impl, monkeypatch, exclusive):
     from dynamicemb.key_ownership import murmur3_hash_64bits
 
     monkeypatch.setenv("DYNAMICEMB_STORAGE_LOOKUP_IMPL", impl)
@@ -193,7 +194,7 @@ def test_pipeline_candidate_buffer_boundaries(impl, monkeypatch):
         values = torch.ones_like(ids, dtype=torch.uint64) if policy == ScorePolicy.ACCUMULATE else None
         _, found, actual = table_lookup(
             table.table_storage_, table.table_bucket_offsets_, 128, q, ids,
-            values, policy, four_lane_lookup=True,
+            values, policy, four_lane_lookup=True, exclusive_unique=exclusive,
         )
         oracle = torch.tensor(expected, device="cuda", dtype=actual.dtype)
         torch.testing.assert_close(actual, oracle)

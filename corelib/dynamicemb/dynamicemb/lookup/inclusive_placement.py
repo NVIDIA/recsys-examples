@@ -3,7 +3,7 @@
 """Inclusive prefetch with storage lookup, admission, insertion and cache placement."""
 
 import torch
-from dynamicemb.batched_dynamicemb_function import _initialize_rows
+from dynamicemb.lookup.initialization import _initialize_rows
 from dynamicemb.dynamicemb_config import EvictedItemMode
 from dynamicemb.embedding_admission import (
     MultiTableFrequencyAdmitter,
@@ -12,8 +12,9 @@ from dynamicemb.embedding_admission import (
 )
 from dynamicemb.initializer import NormalInitializer
 from dynamicemb.optimizer import AdamDynamicEmbeddingOptimizer, SGDDynamicEmbeddingOptimizer
-from dynamicemb.lookup.inclusive_cache_path import _table_layout
-from dynamicemb.key_value_table import _exchange_with_storage
+from dynamicemb.state.key_index_ops import _table_layout
+from dynamicemb.key_value_table import _resolve_writeback_rows, _spill_gone
+from dynamicemb.types import CopyMode
 from dynamicemb.score.args import get_find_score_arg, get_insert_score_arg, score_source
 from dynamicemb.state.evicted_items import _append_evicted
 from dynamicemb.state.exchange import ExchangeExecutor, ExchangePlan
@@ -43,7 +44,6 @@ def supports_placement(cache, storage, admitter):
     backing = storage._state.key_index_map
     return (
         cache.training
-        and backing.use_rows_
         and backing.num_scores_ == 1
         and (
             admitter is None
@@ -137,6 +137,7 @@ def prefetch_with_placement(
             use_totals,
             work_counts,
             retained=retained,
+            allow_eviction=not backing.no_eviction,
         )
         del slot_indices
 
@@ -185,7 +186,6 @@ def prefetch_with_placement(
         )
     nv = victim_slots.numel()
     if read_rows.numel():
-        initialize = None
         if init_entries.numel():
 
             def initialize(pdl=False):
@@ -205,6 +205,9 @@ def prefetch_with_placement(
                     )
                     buffers.store_from_padded(init_entries, init_tids, fresh.values)
 
+        else:
+            initialize = None
+
         sequence_args = None
         if gather_sequence:
             sequence_args = (
@@ -213,22 +216,36 @@ def prefetch_with_placement(
                 sequence.reverse_indices,
                 sequence.output,
             )
+        # Snapshot the old owner before either initialization or refill can
+        # reuse its slot. Only the resolved row transfers may leave the gate.
+        write_values = buffers.load_to_padded(
+            victim_slots, writeback_tids, copy_mode=CopyMode.VALUE
+        )
+        in_storage, write_rows = _resolve_writeback_rows(backing, victims, writeback_tids)
         plan = ExchangePlan(
             read_rows=read_rows,
             slots=miss_slots,
             tids=miss_tids,
-            victims=victims,
-            victim_slots=victim_slots,
-            victim_tids=writeback_tids,
-            num_fresh=init_entries.numel(),
+            # This native op omits rejected entries from the transfer list.
+            num_reads=read_rows.numel() - init_entries.numel(),
+            write_rows=write_rows,
+            write_tids=writeback_tids,
+            write_values=write_values,
             initialize=initialize,
             inplace=inplace,
             sequence=sequence_args,
         )
         ExchangeExecutor(buffers).submit(
-            storage, plan, _exchange_with_storage,
+            backing.buffers, plan,
             read_ahead=read_ahead, refill_stream=refill_stream,
         )
+        if retain and nv:
+            num_present = int(in_storage.sum())
+            if num_present < nv:
+                _spill_gone(
+                    backing, None, victims, writeback_tids, write_values,
+                    in_storage, num_present,
+                )
         if sequence_args is not None:
             sequence.pending_rows = pending_slots
 

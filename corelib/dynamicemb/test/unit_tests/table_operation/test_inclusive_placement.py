@@ -37,6 +37,7 @@ def lookup_insert(
     insert_scores=None,
     counts=None,
     retained=None,
+    allow_eviction=True,
 ):
     return storage_lookup_admit_insert(
         keys,
@@ -57,6 +58,7 @@ def lookup_insert(
         False,
         new_placement_counts(ids, retained is not None) if counts is None else counts,
         retained=retained,
+        allow_eviction=allow_eviction,
     )
 
 
@@ -578,3 +580,56 @@ def test_compacted_exchange_rows_stay_in_input_order(n, inplace, sequence):
         torch.testing.assert_close(split[1], torch.where(ready, -1, slots))
     else:
         assert split[0].numel() == split[1].numel() == 0
+
+
+@pytest.mark.parametrize("four_lanes", [False, True])
+def test_fixed_storage_rows_are_table_local(four_lanes):
+    table = get_scored_table(
+        capacity=[128, 128],
+        bucket_capacity=128,
+        use_rows=False,
+        key_type=torch.int64,
+        score_specs=[ScoreSpec(name="count", policy=ScorePolicy.ACCUMULATE)],
+    )
+    assert table.rows_ is table.row_counters_ is table.row_limits_ is None
+    keys = torch.arange(128, device="cuda").repeat(2)
+    ids = torch.arange(2, device="cuda").repeat_interleave(128)
+
+    def check(k, t):
+        status, slots, rows = lookup_insert(table, k, t, four_lanes)
+        assert (rows >= 0).all() and (rows < 128).all()
+        torch.testing.assert_close(slots, rows + t * 128)
+        torch.testing.assert_close(table.keys_.view(torch.long).flatten()[slots], k)
+        return status, slots
+
+    _, initial = check(keys, ids)
+    status, hits = check(keys, ids)
+    assert (status == 1).all()
+    torch.testing.assert_close(hits, initial)
+    table.erase(keys[128:129], ids[128:129])
+    _, reused = check(keys[128:129], ids[128:129])
+    torch.testing.assert_close(reused, initial[128:129])
+    check(keys[128:129] + 256, ids[128:129])
+    status, hits = check(keys[:128], ids[:128])
+    assert (status == 1).all()
+    torch.testing.assert_close(hits, initial[:128])
+
+
+def test_partial_row_allocator_is_rejected():
+    table = make_table(torch.int64)
+    table.row_limits_ = None
+    keys = torch.tensor([42], device="cuda")
+    with pytest.raises(RuntimeError, match="row limits together"):
+        lookup_insert(table, keys, torch.zeros_like(keys), False)
+
+
+def test_no_capacity_is_fatal_only_for_admitted_no_eviction_keys():
+    table = get_scored_table(capacity=[128, 0], bucket_capacity=128, use_rows=True)
+    key = torch.tensor([7], device="cuda")
+    ids = torch.ones_like(key)
+    status, _, _ = lookup_insert(
+        table, key, ids, False, mask=key < 0, allow_eviction=False
+    )
+    assert status.item() == 0
+    with pytest.raises(RuntimeError, match="NO_EVICTION"):
+        lookup_insert(table, key, ids, False, allow_eviction=False)
