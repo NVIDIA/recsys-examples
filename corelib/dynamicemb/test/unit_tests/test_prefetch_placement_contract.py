@@ -99,6 +99,7 @@ def lookup(model, keys):
 def test_backend_and_victim_eligibility(monkeypatch, impl, mapping, tmp_path):
     from dynamicemb.lookup import inclusive_placement
 
+    monkeypatch.delenv("DYNAMICEMB_CACHE_EVICT_IMPL", raising=False)
     monkeypatch.delenv("DEMB_INCLUSIVE_LOOKUP_IMPL", raising=False)
     if impl:
         monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", impl)
@@ -123,8 +124,8 @@ def test_backend_and_victim_eligibility(monkeypatch, impl, mapping, tmp_path):
     incoming = keys[[0, -1]]
     out = model(*batch(incoming), scores=torch.tensor([1, 1000], device="cuda"))
     torch.testing.assert_close(out, incoming.float()[:, None].expand(-1, DIM))
-    assert calls == ([WIDTH, 2] if impl == "reserve" else [])
-    victim = 1 if impl == "reserve" else 0
+    assert calls == ([] if impl == "separate" else [WIDTH, 2])
+    victim = 0 if impl == "separate" else 1
     model.flush()
     expected = torch.ones_like(keys, dtype=torch.bool)
     expected[victim] = False
@@ -145,9 +146,13 @@ def test_backend_and_victim_eligibility(monkeypatch, impl, mapping, tmp_path):
 
 @pytest.mark.parametrize("retain", [False, True])
 @pytest.mark.parametrize("factor", [1, 2])
+@pytest.mark.parametrize("impl", [None, "reserve"])
 @torch.no_grad()
-def test_no_eviction_cannot_replace_a_resident(monkeypatch, retain, factor):
-    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
+def test_no_eviction_cannot_replace_a_resident(monkeypatch, retain, factor, impl):
+    monkeypatch.delenv("DYNAMICEMB_CACHE_EVICT_IMPL", raising=False)
+    monkeypatch.delenv("DEMB_INCLUSIVE_LOOKUP_IMPL", raising=False)
+    if impl:
+        monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", impl)
     model = make_model(cache=True, score=Score.NO_EVICTION, retain=retain)
     keys = colliders(model, factor)
     model(*batch(keys[:-1]))
@@ -169,6 +174,29 @@ def test_no_eviction_cannot_replace_a_resident(monkeypatch, retain, factor):
     torch.testing.assert_close(current[6], original[6])
     with pytest.raises(RuntimeError, match="table failed"):
         model.flush()
+
+
+@torch.no_grad()
+def test_default_no_eviction_cannot_replace_a_resident_for_backfill(monkeypatch):
+    monkeypatch.delenv("DEMB_INCLUSIVE_LOOKUP_IMPL", raising=False)
+    monkeypatch.delenv("DYNAMICEMB_CACHE_EVICT_IMPL", raising=False)
+    model = make_model(cache=True, score=Score.NO_EVICTION)
+    keys = colliders(model)
+    cached = keys[-1:]
+    model(*batch(cached))
+    # Leave this key in cache only, then fill its backing bucket completely.
+    assert model.tables.erase_keys(0, cached) == 1
+    model(*batch(keys[:-1]))
+    assert model.cache.lookup(cached, torch.zeros_like(cached))[1].all()
+    before = lookup(model, keys)
+    assert before[5][:-1].all() and not before[5][-1]
+    with pytest.raises(RuntimeError, match="NO_EVICTION"):
+        model.prefetch(*batch(cached))
+    after = lookup(model, keys)
+    torch.testing.assert_close(after[5], before[5])
+    torch.testing.assert_close(after[7][:-1], before[7][:-1])
+    assert not model._prefetch_states
+    assert model.cache._state.key_index_map._ref_counter.count_nonzero() == 0
 
 
 @pytest.mark.parametrize("retain", [False, True])
@@ -213,6 +241,8 @@ def test_hbm_direct_rejected_duplicates_are_initialized():
     "option,reason",
     [
         ("explicit", None),
+        ("default", None),
+        ("cache_override", "reference selected"),
         ("eval", "unsupported table or admission"),
         ("shared", "shared access"),
         ("deterministic", "deterministic mode"),
@@ -228,7 +258,12 @@ def test_placement_route_permissions(monkeypatch, option, reason):
     class CustomAdmitter(MultiTableProbabilisticAdmitter):
         pass
 
-    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
+    monkeypatch.delenv("DEMB_INCLUSIVE_LOOKUP_IMPL", raising=False)
+    monkeypatch.delenv("DYNAMICEMB_CACHE_EVICT_IMPL", raising=False)
+    if option == "explicit":
+        monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
+    if option == "cache_override":
+        monkeypatch.setenv("DYNAMICEMB_CACHE_EVICT_IMPL", "scan")
     score = (Score.TIMESTAMP, Score.LFU) if option == "two_scores" else Score.TIMESTAMP
     model = make_model(cache=True, score=score)
     model.cache.training = option != "eval"
@@ -352,7 +387,8 @@ def test_exchange_plan_filters_both_source_and_destination(monkeypatch, cpu, val
 def test_no_eviction_conflict_survives_actual_growth(monkeypatch):
     from dynamicemb.state.table_state import NO_EVICTION_LOAD_FACTOR
 
-    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
+    monkeypatch.delenv("DEMB_INCLUSIVE_LOOKUP_IMPL", raising=False)
+    monkeypatch.delenv("DYNAMICEMB_CACHE_EVICT_IMPL", raising=False)
     model = make_model(cache=True, score=Score.NO_EVICTION)
     capacity = model.tables.key_index_map.capacity(0)
     keys = colliders(model, 2)

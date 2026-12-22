@@ -231,10 +231,8 @@ def select_inclusive_route(
     from dynamicemb.lookup.inclusive_placement import supports_placement
 
     impl = os.getenv("DEMB_INCLUSIVE_LOOKUP_IMPL")
-    automatic = (
-        impl is None and admitter is not None
-        and not os.getenv("DYNAMICEMB_CACHE_EVICT_IMPL")
-    )
+    # An explicit cache eviction implementation opts out of automatic placement.
+    automatic = impl is None and not os.getenv("DYNAMICEMB_CACHE_EVICT_IMPL")
     reason = None
     if not exclusive_unique:
         reason = "shared access"
@@ -288,8 +286,8 @@ def prefetch_inclusive_cache_path(
 
     Placement protects batch hits before recycling eligible full-bucket rows.
     The separate path defers storage insertion until its source rows are read.
-    DEMB_INCLUSIVE_LOOKUP_IMPL=reserve also enables this path without admission.
-    The independent ops can be selected with separate.
+    Eligible tables default to placement with or without admission.
+    DEMB_INCLUSIVE_LOOKUP_IMPL=separate selects the independent ops.
 
     Returns (slot_indices, non_admitted_positions).
     """

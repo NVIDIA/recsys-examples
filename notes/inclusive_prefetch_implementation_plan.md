@@ -1,13 +1,13 @@
 # DynamicEmb inclusive prefetch 实施计划
 
-2026-12-21 · 已按顺序实施，默认替换仍待评审 · 基线 `efca914f`，上游 `b0345f96`
+2026-12-22 · 已按顺序实施，符合条件的本地 inclusive 训练默认走 placement · 基线 `efca914f`，上游 `b0345f96`
 
 [第 5 节](#implementation-review)保留评审原文。以下决策取代[早期评审](inclusive_prefetch_production_review.md)中改造 reference 和整批重试的建议。沿用既有 [TableExecution](table_execution_design.md)，不新增调度器。
 
-- **冻结 reference**。保留旧入口、算法、提交时机和搬运实现，用作对照及未覆盖配置的兼容路径。新功能集中在 placement。稳定且覆盖完整后再单独决定替换和移除 reference。
+- **冻结 reference**。保留旧入口、算法、提交时机和搬运实现，用作对照及未覆盖配置的兼容路径。新功能集中在 placement。无准入器也默认尝试 placement。显式选择 separate、指定旧 cache 淘汰实现、非独占、确定性模式、强制加锁、双 score 及不支持的准入器保留原路径。旧路径的淘汰行为不在本轮修改范围。
 - **本批 key 受保护**。placement 保护命中和已成功安置的行。允许与 reference 有不同的 victim，即使分数不同。分别检查成员、保留项和快照。仅 cache 驻留不能保证 flush 后写入 backing，更不能保证 reset 或重载后恢复。
 - **禁止淘汰**。prefetch 在索引操作前按表扩容。全表负载不能证明单桶有空位。placement 在禁止淘汰时跳过 victim 替换，在 cache 安置前检查已准入但无行的输入，明确失败并封锁实例。先不做局部重试。普通可淘汰表不增加回读。reference 的既有风险单列，不能据此宣称所有旧路径都已安全。
-- **实施顺序**。A 对照 → A1 HBM-direct → B1 上游对齐 → B2 禁止淘汰 → B3 分布式维护 → C 行寻址 → D1 依赖 → D2 路由 → D3 传输 → E 隔离实验 → F 验证覆盖。保留现有默认选路、公开 API 和文件格式。默认切换、删除绑定、改变 checkpoint 发布方式各自评审。
+- **实施顺序**。A 对照 → A1 HBM-direct → B1 上游对齐 → B2 禁止淘汰 → B3 分布式维护 → C 行寻址 → D1 依赖 → D2 路由 → D3 传输 → E 隔离实验 → F 验证覆盖。保留现有公开 API 和文件格式。删除绑定、改变 checkpoint 发布方式各自评审。
 
 [EOS 验证记录](inclusive_prefetch_validation.md)列出实际覆盖、未解决问题和性能数据。固定表的两种寻址都能运行 placement。默认沿用上游规则，对 host backing 可显式选择 `value_row_mapping=RowMapping.INDIRECT`。
 
@@ -97,6 +97,8 @@ BatchedDynamicEmbeddingTablesV2._prefetch
 
 - [x] 父组预检、写入副本组执行、分片组目录检查、父组汇报按顺序完成。覆盖模型和第二张表的目录异常、全空和不兼容拓扑。保留通信超时处理进程失联。
 
+- [x] 2D 同步由上层停止投递，消费全部预取并完成反向。同步入口检查排空，沿分片和副本两个方向传播预检失败，之后才根据时间戳选择 key。未完成批次不推进阈值，完成后可重试。`mark_synced()` 只检查本地状态，由上层确保各副本一致。
+
 ### C. 原生支持固定表和可增长表
 
 在 [inclusive_table_view.cuh](../corelib/dynamicemb/src/table_operation/inclusive_table_view.cuh) 和 [inclusive_placement.cu](../corelib/dynamicemb/src/table_operation/inclusive_placement.cu) 收拢行寻址。按整个 storage group 选择策略，命中、首次插入、reclaimed 复用、victim 替换四处共用同一规则。
@@ -126,7 +128,7 @@ BatchedDynamicEmbeddingTablesV2._prefetch
 ### F. 验证替换条件
 
 - [x] 自定义 initializer 继续使用 padded 路径。保留自定义 admit 的真实 miss、累计频率和子类契约。双 score、PS 等未覆盖场景保持原有入口。
-- [x] 用固定分数验证两个后端各自的 victim 语义，核对连续 pop、flush、reset、重载及重新访问。长期目标是经验证后替换 reference，本轮不切默认。
+- [x] 用固定分数验证两个后端各自的 victim 语义，核对连续 pop、flush、reset、重载及重新访问。无准入器的默认选路和显式 reserve 都必须保护本批命中，显式 separate 保留旧 victim 语义。
 
 ## 4. 发布前的性能和回退检查
 
@@ -138,7 +140,7 @@ BatchedDynamicEmbeddingTablesV2._prefetch
 
 同节点、同批输入、相同初始状态下轮换运行。首先固定相同传输开关比较索引，再单独评估独立 refill、后台写回及 CPU 读。SGD 和 Adam 各测按需、预取深度 1 和 5，分别报冷启动、稳态、高淘汰。保留现有 TestCaching 对照，补真实 HSTU dense 和多 GPU 资源竞争。
 
-记录实际后端、吞吐、单步 P50/P95、CPU 等待、GPU 时间线、kernel 数、D2H 次数、峰值 HBM、pinned memory 与 CPU 核占用。计时覆盖最后一次 backward、写回和 drain。重复测量同一版本建立波动范围，持续超出波动的退化要定位到具体阶段，未解决前保持原默认。
+记录实际后端、吞吐、单步 P50/P95、CPU 等待、GPU 时间线、kernel 数、D2H 次数、峰值 HBM、pinned memory 与 CPU 核占用。计时覆盖最后一次 backward、写回和 drain。重复测量同一版本建立波动范围，持续超出波动的退化要定位到具体阶段，保留显式 separate 以便对照。
 
 **回退边界**　纯重构可逐提交撤回。后端切换在新实例或安全的批次开始前完成。发生部分写入并封锁的实例从有效 checkpoint 重建，不在原表上重放失败批次。每阶段将实际通过的用例、未覆盖组合和测量配置另记入验证报告。
 

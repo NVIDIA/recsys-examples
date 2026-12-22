@@ -31,6 +31,7 @@ from dynamicemb.dump_load import get_dynamic_emb_module
 from dynamicemb.key_value_table import DynamicEmbStorage
 from dynamicemb.score.strategy import score_strategy_has_timestamp_column
 from dynamicemb.state.mixed_dim_buffers import PaddedBuffer
+from dynamicemb.state.table_execution import collective_phase, drain_tables
 from dynamicemb.types import DynamicEmbInitializerMode
 from dynamicemb.utils import encode_table_values
 from dynamicemb_extensions import device_timestamp, table_scatter_score_blocks
@@ -126,6 +127,9 @@ def _install_missing(storage, keys, values, scores):
 class DynamicEmbReplicaSync:
     """Merges the DynamicEmb tables of a ``DMPCollection``'s replicas by key.
 
+    Stop submitting prefetches and finish every forward and backward before
+    calling either sync. A prefetch timestamps its keys before backward writes
+    their values. Advancing the threshold between them could lose the update.
     Call :meth:`sync` wherever ``DMPCollection.sync`` is called. Each sync takes
     the keys any replica touched since the last one (the table's last-access
     timestamp says which), averages the embedding, the optimizer state and the
@@ -163,7 +167,8 @@ class DynamicEmbReplicaSync:
         if self.max_staging_bytes <= 0:
             raise ValueError("max_staging_bytes must be positive on every replica")
         self.kernels = get_dynamic_emb_module(model)
-        shard_ranks = dist.get_process_group_ranks(mesh.get_group("shard"))
+        self._shard_group = mesh.get_group("shard")
+        shard_ranks = dist.get_process_group_ranks(self._shard_group)
         if errors := replica_sync_errors(self.kernels, shard_ranks):
             raise ValueError(
                 "DynamicEmb tables cannot be merged across 2D replicas: "
@@ -236,17 +241,26 @@ class DynamicEmbReplicaSync:
     def mark_synced(self) -> None:
         """Take now as when the replicas last agreed; a sync covers keys touched since.
 
-        Call it once all replicas hold the same rows without a sync, e.g. after
-        every replica has loaded the same checkpoint.
+        Call it locally once every replica has finished its pipeline and holds
+        the same rows, e.g. after loading the same checkpoint.
         """
-        torch.cuda.synchronize()
+        drain_tables(self.kernels)
         self.threshold = device_timestamp()
 
     def sync(self) -> List[TableSyncStats]:
-        """Merge every row touched on any replica since the last sync into all replicas."""
-        self._refresh_views()
+        """Merge touched rows after the caller has drained the training pipeline."""
+        # Propagate a local failure across both axes before any shard can write
+        # rows or advance its threshold. Only ranks in this mesh participate.
+        shard_pg = self._shard_group
+        if dist.get_world_size(shard_pg) == 1:
+            shard_pg = None
+        with collective_phase(self.replica_group, "replica sync preflight"), collective_phase(
+            shard_pg, "shard sync preflight"
+        ):
+            drain_tables(self.kernels)
+            self._refresh_views()
         if not self._names:
-            self.mark_synced()
+            self.threshold = device_timestamp()
             return []
         (
             counts,
@@ -281,5 +295,6 @@ class DynamicEmbReplicaSync:
                     scores[offset:end],
                 )
                 offset = end
-        self.mark_synced()
+        torch.cuda.synchronize()
+        self.threshold = device_timestamp()
         return stats
