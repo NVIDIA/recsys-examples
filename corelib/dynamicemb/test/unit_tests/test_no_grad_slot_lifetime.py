@@ -266,8 +266,8 @@ def test_no_grad_release_after_rehash_by_a_later_prefetch(grad_first, pooling, m
 
     model.prefetch(*batches[0])
     first = model._prefetch_states[0]
-    old_slots = first.slot_indices.clone()
-    old_rows = first.value_row_indices.clone()
+    old_slots = first.placement.slots.clone()
+    old_rows = first.placement.value_rows.clone()
     capacities = [capacity(t) for t in range(len(names))]
     model.prefetch(*batches[1])
     assert all(
@@ -278,7 +278,7 @@ def test_no_grad_release_after_rehash_by_a_later_prefetch(grad_first, pooling, m
     from dynamicemb.state.key_index_ops import _find_keys
 
     *_, rows, slots = _find_keys(
-        model.tables._state, first.unique_keys, first.unique_table_ids,
+        model.tables._state, first.unique_batch.keys, first.unique_batch.tids,
         const_lookup=True, return_slots=True, compact_missing=False,
     )
     assert (old_slots != slots).any()

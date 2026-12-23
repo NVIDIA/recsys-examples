@@ -413,6 +413,7 @@ def test_lfu_insert_inherits_admission_total_without_explicit_frequencies(
     monkeypatch, impl, strategy
 ):
     from dynamicemb.batched_dynamicemb_function import _padded_buffer_view
+    from dynamicemb.lookup.batch import EmbeddingBatch
     from dynamicemb.lookup.inclusive_cache_path import prefetch_inclusive_cache_path
 
     if impl == "deterministic":
@@ -433,8 +434,8 @@ def test_lfu_insert_inherits_admission_total_without_explicit_frequencies(
     with module._table_gate():
         for expected_score in (3, 4):
             slots, _ = prefetch_inclusive_cache_path(
-                cache, storage, keys, tids, _padded_buffer_view(storage),
-                storage.embedding_dtype(), module._initializer, None, module._admitter,
+                cache, storage, EmbeddingBatch(keys, tids), _padded_buffer_view(storage),
+                storage.embedding_dtype(), module._initializer, module._admitter,
                 exclusive_unique=True,
             )
             cache.decrement_counter(slots, tids)
@@ -627,7 +628,7 @@ def test_placement_obeys_probability_decisions_for_mixed_hits(monkeypatch, impl)
             offsets = torch.arange(n + 1, device=query.device)
             model.prefetch(query, offsets, frequency_counters=frequency[:n])
             state = model._prefetch_states[-1]
-            rejected = state.non_admitted_positions
+            rejected = state.placement.non_admitted_positions
             assert rejected is not None and 0 < rejected.numel() < n
             expected = resident[:n] | decisions[:n]
             found = _find_keys(
@@ -635,9 +636,9 @@ def test_placement_obeys_probability_decisions_for_mixed_hits(monkeypatch, impl)
             )[5]
             torch.testing.assert_close(found, expected)
             torch.testing.assert_close(
-                state.unique_keys[rejected].sort().values, query[~expected]
+                state.unique_batch.keys[rejected].sort().values, query[~expected]
             )
-            assert (state.slot_indices[rejected] == -1).all()
+            assert (state.placement.slots[rejected] == -1).all()
             assert model._cache.cache_metrics[1].item() == resident[:n].sum().item()
             resident[:n] = expected
             model(query, offsets, frequency_counters=frequency[:n]).sum().backward()

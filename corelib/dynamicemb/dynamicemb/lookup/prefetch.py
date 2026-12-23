@@ -16,7 +16,7 @@
 """Prepare one training batch and publish its placement under the table gate."""
 
 from contextlib import nullcontext
-from typing import Callable, ContextManager, Optional
+from typing import Callable, ContextManager, Optional, Union, cast
 
 import torch
 from dynamicemb.initializer import MultiTableInitializer
@@ -26,14 +26,15 @@ from dynamicemb.key_value_table import (
     DynamicEmbStorage,
     Storage,
 )
+from dynamicemb.lookup.batch import EmbeddingBatch, PlacedBatch
 from dynamicemb.lookup.prefetch_state import PrefetchState, SequencePrefetch
 from dynamicemb.lookup.row_io import _padded_buffer_view
-from dynamicemb.lookup.unique import largest_score_per_unique_key, segmented_unique
+from dynamicemb.lookup.unique import deduplicate_batch
 from dynamicemb.state.storage_layout import CachePolicy, StorageLayout
 from dynamicemb.state.table_access import table_section
 from dynamicemb.state.table_execution import TableExecution
 from dynamicemb.types import MultiTableAdmitter
-from dynamicemb_extensions import EvictStrategy, expand_table_ids_cuda, get_table_range
+from dynamicemb_extensions import EvictStrategy, get_table_range
 from dynamicemb.lookup.inclusive_cache_path import (
     prefetch_inclusive_cache_path,
     select_inclusive_route,
@@ -90,9 +91,9 @@ def dynamicemb_prefetch(
         padded_view = _padded_buffer_view(storage)
 
         evict_strat = EvictStrategy(evict_strategy.value) if evict_strategy else None
-        frequency_counts_int64 = None
-        if frequency_counters is not None:
-            frequency_counts_int64 = frequency_counters.long()
+        batch = EmbeddingBatch(
+            keys=indices, frequencies=frequency_counters, customized_scores=scores
+        )
 
         exclusive = getattr(table_gate, "exclusive_unique", False) is True
         route = None
@@ -126,35 +127,10 @@ def dynamicemb_prefetch(
             storage.collect_table_sizes(non_blocking=True)
 
         indices_table_range = get_table_range(offsets, feature_offsets)
-        (
-            unique_keys,
-            reverse_indices,
-            unique_indices_table_range,
-            lfu_accumulated_frequency,
-            unique_size_per_table,
-        ) = segmented_unique(
-            indices,
-            indices_table_range,
-            evict_strat,
-            frequency_counts_int64,
+        unique_batch, reverse_indices, unique_size_per_table = deduplicate_batch(
+            batch, indices_table_range, evict_strat
         )
-        unique_scores = (
-            None
-            if scores is None
-            else largest_score_per_unique_key(
-                scores, reverse_indices, unique_keys.numel()
-            )
-        )
-
-        unique_table_ids = expand_table_ids_cuda(
-            unique_indices_table_range,
-            unique_keys.numel(),
-        )
-
-        slot_indices = None
-        non_admitted_positions = None
-        value_row_indices = None
-        key_map_generation = 0
+        data: Union[EmbeddingBatch, PlacedBatch] = unique_batch
         sequence = (
             SequencePrefetch(sequence_output, reverse_indices)
             if prefill_sequence_hits and sequence_output is not None
@@ -177,38 +153,36 @@ def dynamicemb_prefetch(
                 storage.expand_if_need(unique_size_per_table)
 
             if storage_layout.caching:
+                cache_owner = cast(DynamicEmbCache, cache)
                 if storage_layout.cache_policy == CachePolicy.NINE:
                     (
                         slot_indices,
                         non_admitted_positions,
                     ) = prefetch_nine_cache_path(
-                        cache,
+                        cache_owner,
                         storage,
-                        unique_keys,
-                        unique_table_ids,
+                        unique_batch.keys,
+                        unique_batch.tids,
                         padded_view,
                         emb_dtype,
                         initializer,
                         evict_strat,
-                        lfu_accumulated_frequency,
+                        unique_batch.frequencies,
                         admitter,
-                        key_scores=unique_scores,
+                        key_scores=unique_batch.customized_scores,
                     )
                 elif external_storage is None:
                     (
                         slot_indices,
                         non_admitted_positions,
                     ) = prefetch_inclusive_cache_path(
-                        cache,
+                        cache_owner,
                         storage,
-                        unique_keys,
-                        unique_table_ids,
+                        unique_batch,
                         padded_view,
                         emb_dtype,
                         initializer,
-                        lfu_accumulated_frequency,
                         admitter,
-                        key_scores=unique_scores,
                         sequence=sequence,
                         exclusive_unique=exclusive,
                         # Four batches already queued gives the depth-five schedule.
@@ -226,42 +200,54 @@ def dynamicemb_prefetch(
                         slot_indices,
                         non_admitted_positions,
                     ) = _prefetch_inclusive_cache_path(
-                        cache,
+                        cache_owner,
                         storage,
-                        unique_keys,
-                        unique_table_ids,
+                        unique_batch.keys,
+                        unique_batch.tids,
                         padded_view,
                         emb_dtype,
                         initializer,
                         evict_strat,
-                        lfu_accumulated_frequency,
+                        unique_batch.frequencies,
                         admitter,
                         external_storage,
-                        key_scores=unique_scores,
+                        key_scores=unique_batch.customized_scores,
                     )
-                # The cache addresses its own value buffer by cache slot: a cache is
-                # never NO_EVICTION (it enables overflow, which NO_EVICTION rejects
-                # at construction), so the two index spaces coincide here.
-                value_row_indices = slot_indices
+                data = PlacedBatch(
+                    unique_batch,
+                    cache_owner,
+                    slots=slot_indices,
+                    value_rows=slot_indices,
+                    non_admitted_positions=non_admitted_positions,
+                )
             elif storage_layout.hbm_direct:
                 from dynamicemb.batched_dynamicemb_function import _prefetch_hbm_direct_path
+
+                hbm = cast(DynamicEmbStorage, storage)
 
                 (
                     slot_indices,
                     non_admitted_positions,
                     value_row_indices,
                 ) = _prefetch_hbm_direct_path(
-                    storage,
-                    unique_keys,
-                    unique_table_ids,
+                    hbm,
+                    unique_batch.keys,
+                    unique_batch.tids,
                     padded_view,
                     initializer,
                     evict_strat,
-                    lfu_accumulated_frequency,
+                    unique_batch.frequencies,
                     admitter,
-                    key_scores=unique_scores,
+                    key_scores=unique_batch.customized_scores,
                 )
-                key_map_generation = storage._state.key_map_generation
+                data = PlacedBatch(
+                    unique_batch,
+                    hbm,
+                    slots=slot_indices,
+                    value_rows=value_row_indices,
+                    non_admitted_positions=non_admitted_positions,
+                    key_map_generation=hbm._state.key_map_generation,
+                )
 
         # A custom guard may provide exclusion without publishing a CUDA
         # event. Record this batch after its guard has released the stream.
@@ -269,19 +255,9 @@ def dynamicemb_prefetch(
             placement_ready = torch.cuda.current_stream(indices.device).record_event()
 
         return PrefetchState(
-            unique_keys=unique_keys,
+            data=data,
             reverse_indices=reverse_indices,
-            unique_table_ids=unique_table_ids,
-            lfu_accumulated_frequency=lfu_accumulated_frequency,
-            table_num=table_num,
-            emb_dtype=emb_dtype,
-            slot_indices=slot_indices,
             storage_layout=storage_layout,
-            slot_owner=cache if storage_layout.caching else storage,
-            non_admitted_positions=non_admitted_positions,
-            unique_scores=unique_scores,
-            value_row_indices=value_row_indices,
-            key_map_generation=key_map_generation,
             table_gate=table_gate,
             placement_ready=placement_ready,
             execution=execution,

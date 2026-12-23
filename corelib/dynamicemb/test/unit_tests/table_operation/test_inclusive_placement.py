@@ -33,8 +33,6 @@ def lookup_insert(
     counter=None,
     increments=None,
     mask=None,
-    insert_policy=ScorePolicy.CONST,
-    insert_scores=None,
     counts=None,
     retained=None,
     allow_eviction=True,
@@ -53,9 +51,6 @@ def lookup_insert(
         table.bucket_sizes,
         table.row_counters_,
         table.row_limits_,
-        insert_policy,
-        insert_scores,
-        False,
         new_placement_counts(ids, retained is not None) if counts is None else counts,
         retained=retained,
         allow_eviction=allow_eviction,
@@ -81,8 +76,7 @@ def test_protected_bucket_scores_and_unplaced_miss(width, four_lanes):
     delta[width - 1] = 0
     result = lookup_insert(
         table, colliding, ids, four_lanes, policy=ScorePolicy.ACCUMULATE,
-        scores=delta, mask=mask, insert_policy=ScorePolicy.ASSIGN,
-        insert_scores=delta,
+        scores=delta, mask=mask,
     )
     status, slots, rows = result
     assert status.tolist() == [1] * width + [4, 0]
@@ -214,8 +208,8 @@ def test_reclaimed_reservations_and_full_bucket(dtype, four_lanes):
     retained = (torch.empty_like(ids), torch.empty_like(ids))
     rows_before = table.row_counters_.clone()
     status, slots, writes = lookup_insert(
-        table, incoming, ids, four_lanes, insert_policy=ScorePolicy.ASSIGN,
-        insert_scores=scores, counts=counts, retained=retained,
+        table, incoming, ids, four_lanes, policy=ScorePolicy.ASSIGN,
+        scores=scores, counts=counts, retained=retained,
     )
     victims, victim_tids = retained
     assert (status >= 2).all()
@@ -241,8 +235,12 @@ def test_reclaimed_reservations_and_full_bucket(dtype, four_lanes):
 
 @pytest.mark.parametrize("four_lanes", [False, True])
 @pytest.mark.parametrize("counter_width", [48, 128])
+@pytest.mark.parametrize(
+    "policy",
+    [ScorePolicy.ACCUMULATE, ScorePolicy.CONST, ScorePolicy.ASSIGN, ScorePolicy.FLAG],
+)
 def test_frequency_counter_pending_insert_and_resident_bypass(
-    four_lanes, counter_width
+    four_lanes, counter_width, policy
 ):
     table = make_table(torch.int64)
     counters = make_table(torch.int64, rows=False, bucket_capacity=counter_width)
@@ -259,10 +257,13 @@ def test_frequency_counter_pending_insert_and_resident_bypass(
             keys,
             ids,
             four_lanes,
-            policy=ScorePolicy.ACCUMULATE,
-            scores=values,
+            policy=policy,
+            scores={
+                ScorePolicy.ACCUMULATE: values,
+                ScorePolicy.ASSIGN: torch.full_like(keys, 17),
+            }.get(policy),
             counter=counter,
-            increments=values,
+            increments=None if policy == ScorePolicy.ACCUMULATE else values,
         )
         torch.testing.assert_close(status == 1, keys < 10)
         torch.testing.assert_close(status >= 2, (keys >= 10) & (delta == 2))
@@ -271,10 +272,16 @@ def test_frequency_counter_pending_insert_and_resident_bypass(
         assert (counts.long()[pending] == 1).all()
     actual, found, _ = table.lookup(keys, ids, const)
     assert found.all()
-    assert (actual[:10] == 4).all()
-    # The admitted keys use CONST storage score 0 even though their counter
-    # reached 3. The same scratch word held rejected counter totals previously.
-    assert (actual[10:] == 0).all()
+    # Only LFU uses counter totals as initial scores. The scratch word also
+    # held rejected counter totals on the first call.
+    hit, inserted = {
+        ScorePolicy.ACCUMULATE: (4, 3),
+        ScorePolicy.CONST: (1, 0),
+        ScorePolicy.ASSIGN: (17, 17),
+        ScorePolicy.FLAG: (1, 1),
+    }[policy]
+    assert (actual[:10] == hit).all()
+    assert (actual[10:] == inserted).all()
 
 
 @pytest.mark.parametrize("impl", ["sorted", "scalar"])

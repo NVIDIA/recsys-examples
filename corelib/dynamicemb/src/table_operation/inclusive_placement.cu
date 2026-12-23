@@ -245,9 +245,7 @@ struct InsertBatch {
   int *sizes;
   int64_t *rows, *row_counts;
   const int64_t *row_limits;
-  ScorePolicyType policy;
-  ScoreType *input_scores, *saved_scores;
-  bool use_totals;
+  ScoreType *saved_scores;
   int64_t *output_rows;
   int64_t *slots;
   uint8_t *status;
@@ -257,18 +255,6 @@ struct InsertBatch {
     status[i] = static_cast<uint8_t>(state);
     slots[i] = slot;
     saved_scores[i] = score;
-  }
-
-  __device__ ScoreType score(int64_t i, int64_t total) const {
-    if (use_totals)
-      return total;
-    if (policy == ScorePolicyType::GlobalTimer)
-      return Timer::get(nullptr, i);
-    if (policy == ScorePolicyType::Flag)
-      return 1;
-    if (policy == ScorePolicyType::Const)
-      return 0;
-    return input_scores[i];
   }
 };
 
@@ -295,13 +281,13 @@ __device__ void finish_storage_insert(Bucket b, int64_t bucket, int64_t tid,
   insert.output_rows[i] = row;
 }
 
-enum class Admission { Always, Probability, Frequency };
+enum class Admission { Always, Mask, Frequency };
 
 template <ScorePolicyType Policy, int Lanes, Admission Mode>
 __global__ void storage_lookup_admit_kernel(
     StorageView st, CounterWork counter, int64_t n, const Key *keys,
     const int64_t *tids, ScoreType *scores, const int64_t *freq,
-    const bool *probability_mask, InsertBatch insert, Queue diagnostics) {
+    const bool *admission_mask, InsertBatch insert, Queue diagnostics) {
   const auto tile = cg::tiled_partition<Lanes>(cg::this_thread_block());
   const int64_t i = (int64_t(blockIdx.x) * blockDim.x + threadIdx.x) / Lanes;
   if (i >= n)
@@ -309,8 +295,12 @@ __global__ void storage_lookup_admit_kernel(
   const bool leader = tile.thread_rank() == 0;
   const Key key = keys[i];
   int64_t total = 0;
-  if constexpr (Mode == Admission::Frequency)
-    total = freq ? freq[i] : 1;
+  if constexpr (Mode == Admission::Frequency) {
+    if constexpr (Policy == ScorePolicyType::Accumulate)
+      total = scores[i];
+    else
+      total = freq ? freq[i] : 1;
+  }
   if (leader) {
     insert.record(i, ProbeStatus::Skipped, -1, 0);
     insert.output_rows[i] = -1;
@@ -326,8 +316,12 @@ __global__ void storage_lookup_admit_kernel(
     p = placement_probe<Lanes, true>(tile, b, key, hash, insert.sizes, h.id);
     if (p.hit >= 0) {
       if (leader) {
-        auto score = ScorePolicy<Policy>::get(scores, i);
-        read_or_update_lookup_score<Policy, true>(b, key, p.hit, score);
+        // Flags are set on insertion only.
+        constexpr auto hit_policy = Policy == ScorePolicyType::Flag
+                                        ? ScorePolicyType::Const
+                                        : Policy;
+        auto score = ScorePolicy<hit_policy>::get(scores, i);
+        read_or_update_lookup_score<hit_policy, true>(b, key, p.hit, score);
         *b.scores(p.hit) = kProtected;
         insert.record(i, ProbeStatus::Hit, h.id * b.capacity() + p.hit, score);
         insert.output_rows[i] =
@@ -361,8 +355,8 @@ __global__ void storage_lookup_admit_kernel(
       }
     }
     accepted = total >= counter.threshold;
-  } else if constexpr (Mode == Admission::Probability) {
-    accepted = probability_mask[i];
+  } else if constexpr (Mode == Admission::Mask) {
+    accepted = admission_mask[i];
   }
   if (!leader)
     return;
@@ -388,7 +382,14 @@ __global__ void storage_lookup_admit_kernel(
       r = claim_after_collision(b, offset, hash, p.vacant);
     }
   }
-  auto score = insert.score(i, total);
+  // LFU starts at the full admission count. With a custom counter the
+  // miss positions in scores already hold these totals.
+  ScoreType score;
+  if constexpr (Mode == Admission::Frequency &&
+                Policy == ScorePolicyType::Accumulate)
+    score = total;
+  else
+    score = ScorePolicy<Policy>::get(scores, i);
   if (r >= 0) {
     finish_storage_insert(b, h.id, tid, i, r, key,
                           Bucket::hashcode_to_digest(hash), score, st, insert);
@@ -398,11 +399,11 @@ __global__ void storage_lookup_admit_kernel(
 }
 
 template <ScorePolicyType Policy, int Lanes>
-auto placement_kernel(bool frequency, bool probability) {
+auto placement_kernel(bool frequency, bool masked) {
   if (frequency)
     return storage_lookup_admit_kernel<Policy, Lanes, Admission::Frequency>;
-  if (probability)
-    return storage_lookup_admit_kernel<Policy, Lanes, Admission::Probability>;
+  if (masked)
+    return storage_lookup_admit_kernel<Policy, Lanes, Admission::Mask>;
   return storage_lookup_admit_kernel<Policy, Lanes, Admission::Always>;
 }
 
@@ -604,11 +605,10 @@ auto storage_lookup_admit_insert(
     const Tensor &keys, const Tensor &tids, const TableLayout &layout,
     const OptionalTensor &rows, const OptionalTensor &scores, ScorePolicyType policy,
     const std::optional<FrequencyAdmission> &frequency,
-    const OptionalTensor &increments, const OptionalTensor &probability_mask,
+    const OptionalTensor &increments, const OptionalTensor &admission_mask,
     bool four_lanes, const Tensor &bucket_sizes, const OptionalTensor &row_counts,
-    const OptionalTensor &row_limits, ScorePolicyType insert_policy,
-    const OptionalTensor &insert_scores, bool use_totals,
-    const Tensor &work_counts, const OptionalTensor &retry_offsets,
+    const OptionalTensor &row_limits, const Tensor &work_counts,
+    const OptionalTensor &retry_offsets,
     const std::optional<std::pair<Tensor, Tensor>> &retained,
     bool allow_eviction) {
   const auto *k = key_vector(keys);
@@ -623,10 +623,8 @@ auto storage_lookup_admit_insert(
   auto sizes = vector_on(bucket_sizes, dev, at::kInt, map.table.num_buckets_,
                          "bucket sizes")
                    .data_ptr<int>();
-  TORCH_CHECK(!use_totals || frequency,
-              "admission totals require a frequency counter");
-  TORCH_CHECK(insert_policy != ScorePolicyType::LruLfu,
-              "expected a single-word insert policy");
+  TORCH_CHECK(!increments || (frequency && policy != ScorePolicyType::Accumulate),
+              "separate increments require a counter and a non-LFU score");
   TORCH_CHECK(rows.has_value() == row_counts.has_value() &&
                   rows.has_value() == row_limits.has_value(),
               "provide rows, row counts and row limits together");
@@ -639,11 +637,11 @@ auto storage_lookup_admit_insert(
   auto f = increments ? vector_on(*increments, dev, at::kLong, n, "frequency")
                             .data_ptr<int64_t>()
                       : nullptr;
-  auto pm = probability_mask
-                ? vector_on(*probability_mask, dev, at::kBool, n, "decisions")
+  auto mask = admission_mask
+                ? vector_on(*admission_mask, dev, at::kBool, n, "decisions")
                       .data_ptr<bool>()
                 : nullptr;
-  TORCH_CHECK(!frequency || !pm, "ambiguous admission");
+  TORCH_CHECK(!frequency || !mask, "ambiguous admission");
   auto row = at::empty_like(tids);
   auto counts =
       vector_on(work_counts, dev, at::kLong, kCountWords + retained.has_value(),
@@ -668,10 +666,7 @@ auto storage_lookup_admit_insert(
                              "row counters").data_ptr<int64_t>() : nullptr,
       row_limits ? vector_on(*row_limits, dev, at::kLong, num_tables,
                              "row limits").data_ptr<int64_t>() : nullptr,
-      insert_policy,
-      score_vector(insert_scores, keys, insert_policy),
       saved_scores.data_ptr<ScoreType>(),
-      use_totals,
       row.data_ptr<int64_t>(),
       slot_indices.data_ptr<int64_t>(),
       status.data_ptr<uint8_t>()};
@@ -723,10 +718,10 @@ auto storage_lookup_admit_insert(
     DISPATCH_SCORE_POLICY(policy, P, [&] {
       auto kernel =
           four_lanes
-              ? placement_kernel<P, 4>(frequency.has_value(), pm != nullptr)
-              : placement_kernel<P, 1>(frequency.has_value(), pm != nullptr);
+              ? placement_kernel<P, 4>(frequency.has_value(), mask != nullptr)
+              : placement_kernel<P, 1>(frequency.has_value(), mask != nullptr);
       const int grid = (n * (four_lanes ? 4 : 1) + kBlock - 1) / kBlock;
-      kernel<<<grid, kBlock, 0, stream>>>(storage, c, n, k, t, sc, f, pm,
+      kernel<<<grid, kBlock, 0, stream>>>(storage, c, n, k, t, sc, f, mask,
                                           insert, diagnostics);
     });
     C10_CUDA_CHECK(compact(scratch.data_ptr(), scratch_bytes));
@@ -1393,9 +1388,8 @@ void bind_inclusive_placement(pybind11::module &m) {
   m.def("storage_lookup_admit_insert", &storage_lookup_admit_insert,
         arg("keys"), arg("tids"), arg("layout"), arg("rows"), arg("scores"),
         arg("policy"), arg("frequency"), arg("increments"),
-        arg("probability_mask"), arg("four_lanes"), arg("bucket_sizes"),
-        arg("row_counts"), arg("row_limits"), arg("insert_policy"),
-        arg("insert_scores"), arg("use_totals"), arg("work_counts"),
+        arg("admission_mask"), arg("four_lanes"), arg("bucket_sizes"),
+        arg("row_counts"), arg("row_limits"), arg("work_counts"),
         arg("retry_offsets") = std::nullopt, arg("retained") = std::nullopt,
         arg("allow_eviction") = true);
   m.def("cache_place_and_prepare_rows", &cache_place_and_prepare_rows);

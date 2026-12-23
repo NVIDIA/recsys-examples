@@ -1439,8 +1439,8 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             # Grad-mode forwards keep their slot pins until backward. Without an
             # autograd graph, release on this stream after the gather consumed them.
             if not res.requires_grad:
-                if prefetch_state.slot_indices is not None:
-                    release_batch_pins(prefetch_state)
+                if prefetch_state.placement is not None:
+                    release_batch_pins(prefetch_state.placement, prefetch_state.table_gate)
                 self._execution.active -= 1
         if isinstance(self._cache, DynamicEmbCache):
             self._cache.training = False

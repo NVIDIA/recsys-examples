@@ -3767,7 +3767,7 @@ def test_multi_table_caching_flush(opt_type, opt_params):
             batch_size_per_feature_per_rank=[[2], [2]],
         )
         assert len(bdeb._prefetch_states) == 1
-        assert bdeb._prefetch_states[0].unique_keys.dtype == key_type
+        assert bdeb._prefetch_states[0].unique_batch.keys.dtype == key_type
 
     with torch.cuda.stream(forward_stream):
         torch.cuda.current_stream().wait_stream(prefetch_stream)

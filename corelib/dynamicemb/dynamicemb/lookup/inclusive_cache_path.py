@@ -20,6 +20,7 @@ from typing import NamedTuple, Optional, Tuple
 
 import torch
 from dynamicemb.state.table_access import table_section
+from dynamicemb.lookup.batch import EmbeddingBatch
 from dynamicemb.lookup.initialization import _initialize_rows
 from dynamicemb.lookup.prefetch_state import SequencePrefetch
 from dynamicemb.lookup.row_io import _load_storage_values
@@ -255,14 +256,11 @@ def select_inclusive_route(
 def prefetch_inclusive_cache_path(
     cache: DynamicEmbCache,
     storage: DynamicEmbStorage,
-    unique_keys: torch.Tensor,
-    unique_table_ids: torch.Tensor,
+    unique_batch: EmbeddingBatch,
     padded_view: PaddedBufferView,
     emb_dtype: torch.dtype,
     initializer: MultiTableInitializer,
-    accumulated_frequency: Optional[torch.Tensor],
     admitter: Optional[MultiTableAdmitter],
-    key_scores: Optional[torch.Tensor] = None,
     sequence: Optional[SequencePrefetch] = None,
     *,
     exclusive_unique: bool = False,
@@ -292,6 +290,9 @@ def prefetch_inclusive_cache_path(
     Returns (slot_indices, non_admitted_positions).
     """
     with torch.cuda.nvtx.range("_prefetch_inclusive_cache_path"):
+        if unique_batch.num_valid is not None or unique_batch.tids is None:
+            raise ValueError("inclusive prefetch expects exact-sized unique keys with tids")
+        unique_keys, unique_table_ids = unique_batch.keys, unique_batch.tids
         device = unique_keys.device
         state = cache._state
 
@@ -312,12 +313,13 @@ def prefetch_inclusive_cache_path(
             from dynamicemb.lookup.inclusive_placement import prefetch_with_placement
 
             return prefetch_with_placement(
-                cache, storage, unique_keys, unique_table_ids, padded_view,
-                emb_dtype, initializer, accumulated_frequency, admitter,
-                key_scores, sequence, read_ahead=read_ahead,
+                cache, storage, unique_batch, padded_view, emb_dtype, initializer,
+                admitter, sequence, read_ahead=read_ahead,
                 refill_stream=refill_stream,
             )
 
+        accumulated_frequency = unique_batch.frequencies
+        key_scores = unique_batch.customized_scores
         # 1. Storage is the only place scores live: a key-only lookup of *every*
         # key -- hits included, and even when nothing missed -- updates its score
         # there without moving a value. The cache only ranks by timestamp.

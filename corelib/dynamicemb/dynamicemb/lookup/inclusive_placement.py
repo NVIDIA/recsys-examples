@@ -2,7 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Inclusive prefetch with storage lookup, admission, insertion and cache placement."""
 
+from dataclasses import dataclass
+from typing import NamedTuple, Optional
+
 import torch
+from dynamicemb.lookup.batch import EmbeddingBatch
 from dynamicemb.lookup.initialization import _initialize_rows
 from dynamicemb.dynamicemb_config import EvictedItemMode
 from dynamicemb.embedding_admission import (
@@ -15,11 +19,14 @@ from dynamicemb.optimizer import AdamDynamicEmbeddingOptimizer, SGDDynamicEmbedd
 from dynamicemb.state.key_index_ops import _find_keys, _table_layout
 from dynamicemb.key_value_table import _resolve_writeback_rows, _spill_gone
 from dynamicemb.types import CopyMode
-from dynamicemb.score.args import get_find_score_arg, get_insert_score_arg, score_source
+from dynamicemb.scored_hashtable import LinearBucketTable
+from dynamicemb.score.args import ScoreArg, get_find_score_arg, score_source
 from dynamicemb.state.evicted_items import _append_evicted
 from dynamicemb.state.exchange import ExchangeExecutor, ExchangePlan
 from dynamicemb_extensions import (
     EvictStrategy,
+    ScorePolicy,
+    flagged_compact,
     cache_place_and_prepare_rows,
     new_placement_counts,
     storage_lookup_admit_insert,
@@ -41,43 +48,120 @@ def _retained_victims(buffers, key_dtype, n_full, n_failed):
 
 
 def supports_placement(cache, storage):
-    return cache.training and storage._state.key_index_map.num_scores_ == 1
+    return (
+        cache.training
+        and storage.training
+        and storage._state.key_index_map.num_scores_ == 1
+    )
 
 
-def _custom_admission(backing, admitter, keys, tids, frequencies, scores):
-    """Call the public admitter once on the exact storage misses, including cache hits."""
-    # Both probes run under the same table gate. Only placement updates hit scores.
-    count, missing, positions, missing_tids, _, found, _, _ = _find_keys(
-        backing, keys, tids, const_lookup=True
+class CounterLayout(NamedTuple):
+    table: tuple
+    bucket_sizes: torch.Tensor
+    threshold: int
+
+
+@dataclass(frozen=True)
+class AdmissionPlan:
+    """Use either a fused counter or a precomputed mask. With neither, admit all.
+
+    Effective frequencies are batch increments except where a custom counter
+    has already computed the initial LFU score for a storage miss.
+    """
+
+    counter: Optional[CounterLayout] = None
+    mask: Optional[torch.Tensor] = None
+    effective_frequencies: Optional[torch.Tensor] = None
+
+
+def prepare_admission(backing, unique_batch: EmbeddingBatch, admitter) -> AdmissionPlan:
+    frequencies = unique_batch.frequencies
+    if admitter is None:
+        return AdmissionPlan(effective_frequencies=frequencies)
+    if (
+        type(admitter) is MultiTableFrequencyAdmitter
+        and type(admitter._counter) is MultiTableKVCounter
+        and isinstance(admitter._counter.table_, LinearBucketTable)
+    ):
+        ct = admitter._counter.table_
+        counter = CounterLayout(_table_layout(ct), ct.bucket_sizes, admitter._threshold)
+        ct._occupied = None
+        ct._storage_load_dirty = True
+        return AdmissionPlan(counter=counter, effective_frequencies=frequencies)
+    if type(admitter) is MultiTableProbabilisticAdmitter:
+        mask = admitter.admit(unique_batch.keys, unique_batch.tids, frequencies)
+        return AdmissionPlan(mask=mask, effective_frequencies=frequencies)
+
+    return _custom_admission(backing, unique_batch, admitter)
+
+
+def _custom_admission(backing, unique_batch: EmbeddingBatch, admitter) -> AdmissionPlan:
+    """Run the public admitter once on exactly the storage misses, including cache hits."""
+    frequencies = unique_batch.frequencies
+    # Only placement updates hit scores. The same gate covers both probes.
+    found = _find_keys(
+        backing,
+        unique_batch.keys,
+        unique_batch.tids,
+        const_lookup=True,
+        compact_missing=False,
+    )[5]
+    lfu = backing.evict_strategy == EvictStrategy.KLfu
+    if lfu and frequencies is None:
+        frequencies = torch.ones_like(unique_batch.tids)
+    # A const lookup has no score input to compact. Collect the batch counts
+    # alongside the missing keys so the admitter can overwrite its private copy.
+    count, positions, (keys, tids, counts) = flagged_compact(
+        ~found, [unique_batch.keys, unique_batch.tids, frequencies]
     )
     if not count:
-        return None, scores
+        return AdmissionPlan(effective_frequencies=frequencies)
 
-    # The admitter may overwrite its private copy with cumulative frequencies.
-    # LFU needs that result even for implicit unit increments.
-    lfu = backing.evict_strategy == EvictStrategy.KLfu
+    decisions = admitter.admit(keys, tids, counts)
+    if count == unique_batch.keys.numel():
+        # Stable compaction kept the original order.
+        return AdmissionPlan(
+            mask=decisions.contiguous(),
+            effective_frequencies=counts if lfu else frequencies,
+        )
+    # Hits bypass admission, so their true bits can stay in the mask.
+    mask = found
+    mask[positions] = decisions
     if lfu:
-        frequencies = scores
-    counts = frequencies[positions] if frequencies is not None else None
-    mask = torch.zeros_like(found)
-    mask[positions] = admitter.admit(missing, missing_tids, counts)
-    if lfu:
-        scores = scores.clone()
-        scores[positions] = counts
-    return mask, scores
+        assert frequencies is not None
+        frequencies = frequencies.index_copy(0, positions, counts)
+    return AdmissionPlan(mask=mask, effective_frequencies=frequencies)
+
+
+def prepare_placement_score(
+    backing, unique_batch: EmbeddingBatch, admission: AdmissionPlan
+) -> ScoreArg:
+    """Choose how to update hits and obtain the initial score for new keys.
+
+    Placement always assigns the initial score, even for ACCUMULATE. A new
+    LFU key starts with its admission total when available, otherwise its
+    batch frequency. FLAG preserves hits and sets new slots to one.
+    """
+    if backing.score_policy.policy == ScorePolicy.FLAG:
+        return ScoreArg(name=backing.score_policy.name, policy=ScorePolicy.FLAG)
+    values = score_source(
+        backing.evict_strategy,
+        admission.effective_frequencies,
+        unique_batch.customized_scores,
+    )
+    return get_find_score_arg(
+        backing, unique_batch.keys.numel(), unique_batch.keys.device, values
+    )
 
 
 def prefetch_with_placement(
     cache,
     storage,
-    keys,
-    tids,
+    unique_batch: EmbeddingBatch,
     padded_view,
     emb_dtype,
     initializer,
-    frequencies,
     admitter,
-    key_scores,
     sequence,
     *,
     read_ahead=False,
@@ -92,6 +176,7 @@ def prefetch_with_placement(
     slots still hold the victim values until exchange. A failure during value
     movement is fatal for this table instance.
     """
+    keys, tids = unique_batch.keys, unique_batch.tids
     backing = storage._state
     table = backing.key_index_map
     cmap = cache._state.key_index_map
@@ -103,35 +188,14 @@ def prefetch_with_placement(
         cmap.overflow_output_offsets_,
         cmap._ref_counter,
     )
-    scores = score_source(backing.evict_strategy, frequencies, key_scores)
-    lookup_scores, policy = table._parse_score(
-        get_find_score_arg(backing, keys.numel(), keys.device, scores)
-    )
-    counter = admission_mask = None
-    if (
-        type(admitter) is MultiTableFrequencyAdmitter
-        and type(admitter._counter) is MultiTableKVCounter
-    ):
-        ct = admitter._counter.table_
-        counter = (_table_layout(ct), ct.bucket_sizes, admitter._threshold)
-        ct._occupied = None
-        ct._storage_load_dirty = True
-    elif type(admitter) is MultiTableProbabilisticAdmitter:
-        admission_mask = admitter.admit(keys, tids, frequencies)
-    elif admitter is not None:
-        # Lookup already materialized unit LFU increments when none were supplied.
-        # Insert arguments need a valid score vector even for an all-hit batch.
-        if backing.evict_strategy == EvictStrategy.KLfu:
-            scores = lookup_scores
-        admission_mask, scores = _custom_admission(
-            backing, admitter, keys, tids, frequencies, scores
-        )
-
-    use_totals = counter is not None and backing.evict_strategy == EvictStrategy.KLfu
-    insert_scores, insert_policy = table._parse_score(
-        get_insert_score_arg(
-            backing, keys.numel(), keys.device, lookup_scores if use_totals else scores
-        )
+    admission = prepare_admission(backing, unique_batch, admitter)
+    score = prepare_placement_score(backing, unique_batch, admission)
+    scores, policy = table._parse_score(score)
+    # LFU uses the same input for hits and counter increments.
+    increments = (
+        admission.effective_frequencies
+        if admission.counter is not None and policy != ScorePolicy.ACCUMULATE
+        else None
     )
     retain = EvictedItemMode.RETAIN_KEY in backing.evicted_item_mode
     with torch.cuda.nvtx.range("op:storage_lookup_admit_insert"):
@@ -145,18 +209,15 @@ def prefetch_with_placement(
             tids,
             storage_layout,
             table.rows_,
-            lookup_scores,
+            scores,
             policy,
-            counter,
-            frequencies,
-            admission_mask,
+            admission.counter,
+            increments,
+            admission.mask,
             four_lanes,
             table.bucket_sizes,
             table.row_counters_,
             table.row_limits_,
-            insert_policy,
-            insert_scores,
-            use_totals,
             work_counts,
             retained=retained,
             allow_eviction=not backing.no_eviction,
@@ -208,9 +269,10 @@ def prefetch_with_placement(
         )
     nv = victim_slots.numel()
     if read_rows.numel():
+        initialize = None
         if init_entries.numel():
 
-            def initialize(pdl=False):
+            def initialize_rows(pdl=False):
                 with torch.cuda.nvtx.range("op:initialize_cache_rows"):
                     # In-place initialization indexes the unique inputs. Padded
                     # initialization gets their keys, table IDs and cache slots.
@@ -227,8 +289,7 @@ def prefetch_with_placement(
                     )
                     buffers.store_from_padded(init_entries, init_tids, fresh.values)
 
-        else:
-            initialize = None
+            initialize = initialize_rows
 
         sequence_args = None
         if gather_sequence:

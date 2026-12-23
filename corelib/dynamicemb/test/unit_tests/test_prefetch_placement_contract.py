@@ -215,6 +215,7 @@ def test_hbm_direct_rejected_duplicates_are_initialized():
         ("default", None),
         ("cache_override", "reference selected"),
         ("eval", "unsupported table"),
+        ("storage_eval", "unsupported table"),
         ("shared", "shared access"),
         ("deterministic", "deterministic mode"),
         ("locked", "locked lookup"),
@@ -238,6 +239,7 @@ def test_placement_route_permissions(monkeypatch, option, reason):
     score = (Score.TIMESTAMP, Score.LFU) if option == "two_scores" else Score.TIMESTAMP
     model = make_model(cache=True, score=score)
     model.cache.training = option != "eval"
+    model.tables.training = option != "storage_eval"
     if option == "deterministic":
         monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
     if option == "locked":
@@ -446,3 +448,98 @@ def test_mixed_capacity_group_uses_rows_for_every_table(monkeypatch, optimizer):
     torch.testing.assert_close(
         model(*batch(keys)), keys.float()[:, None].expand(-1, DIM)
     )
+
+
+@pytest.mark.parametrize("keep_num_valid", [False, True])
+def test_unique_batch_keeps_table_local_counts_and_max_scores(keep_num_valid):
+    from dynamicemb.lookup.batch import EmbeddingBatch
+    from dynamicemb.lookup.unique import deduplicate_batch
+
+    raw = EmbeddingBatch(
+        keys=torch.tensor([3, 5, 3, 3, 3], device="cuda"),
+        frequencies=torch.tensor([1, 2, 3, 4, 5], device="cuda", dtype=torch.int32),
+        customized_scores=torch.tensor([-5, 6, -7, 9, 10], device="cuda"),
+    )
+    unique_batch, reverse, sizes = deduplicate_batch(
+        raw, raw.keys.new_tensor([0, 3, 5]), keep_num_valid=keep_num_valid
+    )
+    assert sizes.is_cuda == keep_num_valid
+    if keep_num_valid:
+        assert unique_batch.num_valid.is_cuda and unique_batch.num_valid.item() == 3
+        assert unique_batch.keys.numel() == raw.keys.numel()
+    else:
+        assert unique_batch.num_valid is None and unique_batch.keys.numel() == 3
+    assert sizes.tolist() == [2, 1]
+    torch.testing.assert_close(unique_batch.keys[reverse], raw.keys)
+    assert unique_batch.tids[reverse].tolist() == [0, 0, 0, 1, 1]
+    assert unique_batch.frequencies[reverse].tolist() == [4, 2, 4, 9, 9]
+    assert unique_batch.customized_scores[reverse].tolist() == [-5, 6, -5, 10, 10]
+    assert unique_batch.embs is None
+
+
+@pytest.mark.parametrize("resident", [[], [3], [3, 5]])
+@torch.no_grad()
+def test_effective_frequencies_preserve_batch_increments(resident):
+    from dynamicemb.lookup.batch import EmbeddingBatch
+    from dynamicemb.lookup.inclusive_placement import (
+        prepare_admission,
+        prepare_placement_score,
+    )
+
+    class CountingAdmitter:
+        def admit(self, keys, tids, frequencies):
+            assert keys.numel() == 2 - len(resident) > 0
+            frequencies.add_(7)
+            return frequencies >= 10
+
+    model = make_model(cache=True, score=Score.LFU)
+    keys = torch.tensor([3, 5], device="cuda")
+    if resident:
+        model(*batch(keys[: len(resident)]))
+    backing = model.tables._state
+    model.tables.training = True
+    unique_batch = EmbeddingBatch(keys, torch.zeros_like(keys), keys.new_tensor([3, 2]))
+    with model._table_gate():
+        original = prepare_admission(backing, unique_batch, None)
+        plan = prepare_admission(backing, unique_batch, CountingAdmitter())
+        score = prepare_placement_score(backing, unique_batch, plan)
+    assert original.effective_frequencies is unique_batch.frequencies
+    assert unique_batch.frequencies.tolist() == [3, 2]
+    assert score.value is plan.effective_frequencies
+    expected = [3 if 3 in resident else 10, 2 if 5 in resident else 9]
+    assert score.value.tolist() == expected
+    if len(resident) == 2:
+        assert plan.mask is None and score.value is unique_batch.frequencies
+    else:
+        assert plan.mask.tolist() == [True, False]
+
+
+def test_backward_keeps_locations_without_retaining_forward_inputs():
+    model = make_model(cache=True, score=Score.LFU)
+    keys = torch.tensor([7, 9, 7], device="cuda")
+    model.prefetch(*batch(keys))
+    placed = model._prefetch_states[0].placement
+    assert placed.slot_owner is model.cache
+    assert placed.unique_batch.frequencies is not None
+    assert placed.unique_batch.embs is None
+    output = model(*batch(keys))
+    saved = output.grad_fn.placement
+    assert saved.unique_batch.keys is placed.unique_batch.keys
+    assert saved.unique_batch.tids is placed.unique_batch.tids
+    assert saved.unique_batch.frequencies is None and saved.unique_batch.embs is None
+    assert saved.slots is saved.value_rows is placed.slots
+    output.sum().backward()
+    assert not model.cache._state.key_index_map._ref_counter.any()
+
+
+def test_device_count_empty_batch():
+    from dynamicemb.lookup.batch import EmbeddingBatch
+    from dynamicemb.lookup.unique import deduplicate_batch
+
+    raw = EmbeddingBatch(torch.empty(0, device="cuda", dtype=torch.long))
+    unique_batch, reverse, sizes = deduplicate_batch(
+        raw, raw.keys.new_tensor([0, 0, 0]), keep_num_valid=True
+    )
+    assert unique_batch.num_valid.is_cuda and unique_batch.num_valid.item() == 0
+    assert sizes.is_cuda and sizes.tolist() == [0, 0]
+    assert unique_batch.keys.numel() == reverse.numel() == unique_batch.tids.numel() == 0
