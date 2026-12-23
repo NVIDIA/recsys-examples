@@ -26,7 +26,7 @@ from dynamicemb.key_value_table import (
     DynamicEmbStorage,
     Storage,
 )
-from dynamicemb.lookup.batch import EmbeddingBatch, PlacedBatch
+from dynamicemb.lookup.batch import BatchPlacement, EmbeddingBatch
 from dynamicemb.lookup.prefetch_state import PrefetchState, SequencePrefetch
 from dynamicemb.lookup.row_io import _padded_buffer_view
 from dynamicemb.lookup.unique import deduplicate_batch
@@ -130,7 +130,7 @@ def dynamicemb_prefetch(
         unique_batch, reverse_indices, unique_size_per_table = deduplicate_batch(
             batch, indices_table_range, evict_strat
         )
-        data: Union[EmbeddingBatch, PlacedBatch] = unique_batch
+        data: Union[EmbeddingBatch, BatchPlacement] = unique_batch
         sequence = (
             SequencePrefetch(sequence_output, reverse_indices)
             if prefill_sequence_hits and sequence_output is not None
@@ -213,7 +213,7 @@ def dynamicemb_prefetch(
                         external_storage,
                         key_scores=unique_batch.customized_scores,
                     )
-                data = PlacedBatch(
+                data = BatchPlacement(
                     unique_batch,
                     cache_owner,
                     slots=slot_indices,
@@ -240,7 +240,7 @@ def dynamicemb_prefetch(
                     admitter,
                     key_scores=unique_batch.customized_scores,
                 )
-                data = PlacedBatch(
+                data = BatchPlacement(
                     unique_batch,
                     hbm,
                     slots=slot_indices,

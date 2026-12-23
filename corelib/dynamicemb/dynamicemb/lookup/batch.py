@@ -41,7 +41,7 @@ class EmbeddingBatch:
 
 
 @dataclass
-class PlacedBatch:
+class BatchPlacement:
     """Locations in the table serving forward, one per unique key.
 
     Pins address hash slots. Values address physical rows, which can survive
@@ -55,7 +55,7 @@ class PlacedBatch:
     non_admitted_positions: Optional[torch.Tensor] = None
     key_map_generation: int = 0
 
-    def for_backward(self) -> "PlacedBatch":
+    def for_backward(self) -> "BatchPlacement":
         """Drop forward-only inputs without copying keys, slots or value rows."""
         unique_batch = self.unique_batch
         if (
@@ -65,7 +65,7 @@ class PlacedBatch:
             and self.non_admitted_positions is None
         ):
             return self
-        return PlacedBatch(
+        return BatchPlacement(
             EmbeddingBatch(
                 unique_batch.keys, unique_batch.tids, num_valid=unique_batch.num_valid
             ),

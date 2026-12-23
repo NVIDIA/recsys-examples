@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Callable, ContextManager, Optional, Union
 
 import torch
-from dynamicemb.lookup.batch import EmbeddingBatch, PlacedBatch
+from dynamicemb.lookup.batch import BatchPlacement, EmbeddingBatch
 from dynamicemb.state.storage_layout import StorageLayout
 from dynamicemb.state.table_execution import TableExecution
 
@@ -28,7 +28,7 @@ class SequencePrefetch:
 @dataclass
 class PrefetchState:
     # Generic storage defers placement until forward.
-    data: Union[EmbeddingBatch, PlacedBatch]
+    data: Union[EmbeddingBatch, BatchPlacement]
     reverse_indices: torch.Tensor
     storage_layout: StorageLayout
     table_gate: Optional[Callable[[], ContextManager]] = None
@@ -43,13 +43,15 @@ class PrefetchState:
     execution: Optional[TableExecution] = None
 
     @property
-    def placement(self) -> Optional[PlacedBatch]:
-        return self.data if isinstance(self.data, PlacedBatch) else None
+    def placement(self) -> Optional[BatchPlacement]:
+        return self.data if isinstance(self.data, BatchPlacement) else None
 
     @property
     def unique_batch(self) -> EmbeddingBatch:
         return (
-            self.data.unique_batch if isinstance(self.data, PlacedBatch) else self.data
+            self.data.unique_batch
+            if isinstance(self.data, BatchPlacement)
+            else self.data
         )
 
     def wait_on(self, stream: torch.cuda.Stream) -> None:

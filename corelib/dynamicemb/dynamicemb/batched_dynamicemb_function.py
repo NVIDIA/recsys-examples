@@ -36,7 +36,7 @@ from dynamicemb.key_value_table import (
     get_insert_score_arg,
     score_source,
 )
-from dynamicemb.lookup.batch import EmbeddingBatch, PlacedBatch
+from dynamicemb.lookup.batch import BatchPlacement, EmbeddingBatch
 from dynamicemb.lookup.embedding_layout import EmbeddingLayout
 from dynamicemb.lookup.initialization import _initialize_rows
 from dynamicemb.lookup.prefetch import dynamicemb_prefetch  # noqa: F401 - legacy import
@@ -70,9 +70,11 @@ OutputAlloc = Callable[
 ]
 
 
-def refresh_slots_after_rehash(state: DynamicEmbTableState, placed: PlacedBatch) -> None:
+def refresh_slots_after_rehash(
+    state: DynamicEmbTableState, placement: BatchPlacement
+) -> None:
     """Refresh pinned slots after growth. Value rows and rejected keys stay put."""
-    if placed.key_map_generation == state.key_map_generation:
+    if placement.key_map_generation == state.key_map_generation:
         return
     # Only a table that stores a row per key keeps its value rows through a
     # rehash (``use_rows_``). Without it the row is the slot and the value moves
@@ -83,13 +85,13 @@ def refresh_slots_after_rehash(state: DynamicEmbTableState, placed: PlacedBatch)
     )
     slots = _find_keys(
         state,
-        placed.unique_batch.keys,
-        placed.unique_batch.tids,
+        placement.unique_batch.keys,
+        placement.unique_batch.tids,
         const_lookup=True,
         return_slots=True,
     )[-1]
-    placed.slots = torch.where(placed.slots >= 0, slots, placed.slots)
-    placed.key_map_generation = state.key_map_generation
+    placement.slots = torch.where(placement.slots >= 0, slots, placement.slots)
+    placement.key_map_generation = state.key_map_generation
 
 
 def _apply_admission(
@@ -892,13 +894,13 @@ def _generic_forward_path(
         return unique_values, persisted_unique_indices
 
 
-def release_batch_pins(placed: PlacedBatch, table_gate) -> None:
-    owner = placed.slot_owner
+def release_batch_pins(placement: BatchPlacement, table_gate) -> None:
+    owner = placement.slot_owner
     # Only HBM-direct storage can migrate pinned slots. Its physical value
     # rows stay put. Protect the relookup and decrement as one map operation.
     with table_section(table_gate if isinstance(owner, DynamicEmbStorage) else None):
-        refresh_slots_after_rehash(owner._state, placed)
-        owner.decrement_counter(placed.slots, placed.unique_batch.tids)
+        refresh_slots_after_rehash(owner._state, placement)
+        owner.decrement_counter(placement.slots, placement.unique_batch.tids)
 
 
 def write_back_generic(
@@ -967,30 +969,30 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
             is_pooling = layout.is_pooling
 
             unique_batch = prefetch_state.unique_batch
-            placed = prefetch_state.placement
+            placement = prefetch_state.placement
             # A sequence lookup whose rows all come from the table, at its own
             # dtype, loads each key's row straight into the output: no unique
             # rows to write and read back in between.
             direct = False
-            if placed is not None:
-                state = placed.slot_owner._state
+            if placement is not None:
+                state = placement.slot_owner._state
                 direct = (
                     not is_pooling
-                    and placed.non_admitted_positions is None
+                    and placement.non_admitted_positions is None
                     and output_dtype == state.buffers.dtype
                 )
                 if not direct:
                     with torch.cuda.nvtx.range("op:load_from_flat"):
                         # Value buffer: address by row (the slot, for a cache).
                         embs = state.buffers.load_to_padded(
-                            placed.value_rows,
+                            placement.value_rows,
                             unique_batch.tids,
                             copy_mode=CopyMode.EMBEDDING,
                         )
                         unique_batch = replace(unique_batch, embs=embs)
-                if placed.non_admitted_positions is not None:
+                if placement.non_admitted_positions is not None:
                     assert unique_batch.embs is not None
-                    na = placed.non_admitted_positions
+                    na = placement.non_admitted_positions
                     non_admitted_initializer = (
                         admitter.non_admitted_initializer
                         if admitter is not None
@@ -1059,7 +1061,7 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
                     else None
                 )
                 sequence_output = prefetch_state.sequence_output
-                rows_to_gather = placed.value_rows if placed is not None else None
+                rows_to_gather = placement.value_rows if placement is not None else None
                 if (
                     sequence_output is not None
                     and sequence_output.dtype == output_dtype
@@ -1106,7 +1108,7 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
 
             ctx.execution = prefetch_state.execution
             ctx.backward_started = False
-            ctx.placement = placed.for_backward() if placed is not None else None
+            ctx.placement = placement.for_backward() if placement is not None else None
             ctx.unique_batch = (
                 ctx.placement.unique_batch
                 if ctx.placement is not None

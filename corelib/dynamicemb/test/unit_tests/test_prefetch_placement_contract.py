@@ -518,16 +518,16 @@ def test_backward_keeps_locations_without_retaining_forward_inputs():
     model = make_model(cache=True, score=Score.LFU)
     keys = torch.tensor([7, 9, 7], device="cuda")
     model.prefetch(*batch(keys))
-    placed = model._prefetch_states[0].placement
-    assert placed.slot_owner is model.cache
-    assert placed.unique_batch.frequencies is not None
-    assert placed.unique_batch.embs is None
+    placement = model._prefetch_states[0].placement
+    assert placement.slot_owner is model.cache
+    assert placement.unique_batch.frequencies is not None
+    assert placement.unique_batch.embs is None
     output = model(*batch(keys))
     saved = output.grad_fn.placement
-    assert saved.unique_batch.keys is placed.unique_batch.keys
-    assert saved.unique_batch.tids is placed.unique_batch.tids
+    assert saved.unique_batch.keys is placement.unique_batch.keys
+    assert saved.unique_batch.tids is placement.unique_batch.tids
     assert saved.unique_batch.frequencies is None and saved.unique_batch.embs is None
-    assert saved.slots is saved.value_rows is placed.slots
+    assert saved.slots is saved.value_rows is placement.slots
     output.sum().backward()
     assert not model.cache._state.key_index_map._ref_counter.any()
 
