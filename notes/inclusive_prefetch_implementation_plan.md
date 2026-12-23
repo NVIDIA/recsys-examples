@@ -1,13 +1,13 @@
 # DynamicEmb inclusive prefetch 实施计划
 
-2026-12-22 · 已按顺序实施，符合条件的本地 inclusive 训练默认走 placement · 基线 `efca914f`，上游 `b0345f96`
+2026-12-23 · HBM-direct 插入失败检查留待单独处理，符合条件的本地 inclusive 训练默认走 placement · 基线 `efca914f`，上游 `b0345f96`
 
 [第 5 节](#implementation-review)保留评审原文。以下决策取代[早期评审](inclusive_prefetch_production_review.md)中改造 reference 和整批重试的建议。沿用既有 [TableExecution](table_execution_design.md)，不新增调度器。
 
 - **冻结 reference**。保留旧入口、算法、提交时机和搬运实现，用作对照及未覆盖配置的兼容路径。新功能集中在 placement。无准入器也默认尝试 placement。显式选择 separate、指定旧 cache 淘汰实现、非独占、确定性模式、强制加锁、双 score 及不支持的准入器保留原路径。旧路径的淘汰行为不在本轮修改范围。
 - **本批 key 受保护**。placement 保护命中和已成功安置的行。允许与 reference 有不同的 victim，即使分数不同。分别检查成员、保留项和快照。仅 cache 驻留不能保证 flush 后写入 backing，更不能保证 reset 或重载后恢复。
 - **禁止淘汰**。prefetch 在索引操作前按表扩容。全表负载不能证明单桶有空位。placement 在禁止淘汰时跳过 victim 替换，在 cache 安置前检查已准入但无行的输入，明确失败并封锁实例。先不做局部重试。普通可淘汰表不增加回读。reference 的既有风险单列，不能据此宣称所有旧路径都已安全。
-- **实施顺序**。A 对照 → A1 HBM-direct → B1 上游对齐 → B2 禁止淘汰 → B3 分布式维护 → C 行寻址 → D1 依赖 → D2 路由 → D3 传输 → E 隔离实验 → F 验证覆盖。保留现有公开 API 和文件格式。删除绑定、改变 checkpoint 发布方式各自评审。
+- **实施顺序**。A 对照 → B1 上游对齐 → B2 禁止淘汰 → B3 分布式维护 → C 行寻址 → D1 依赖 → D2 路由 → D3 传输 → E 隔离实验 → F 验证覆盖。保留现有公开 API 和文件格式。删除绑定、改变 checkpoint 发布方式各自评审。
 
 [EOS 验证记录](inclusive_prefetch_validation.md)列出实际覆盖、未解决问题和性能数据。固定表的两种寻址都能运行 placement。默认沿用上游规则，对 host backing 可显式选择 `value_row_mapping=RowMapping.INDIRECT`。
 
@@ -83,7 +83,7 @@ BatchedDynamicEmbeddingTablesV2._prefetch
 
 ### A1. HBM-direct 插入失败
 
-- [x] 已准入项插入后若没有有效行，在发布批次前报错。保留普通拒绝的 lazy 初始化。测试重复位置哨兵、转换 dtype、pooling、retain 开关、跨批 rehash 后输出和 pin 释放。
+- [ ] 本次 PR 保留上游 HBM-direct 实现。后续单独处理已准入项插入后没有有效行的情况，在发布批次前报错。保留普通拒绝的 lazy 初始化。测试重复位置哨兵、转换 dtype、pooling、retain 开关、跨批 rehash 后输出和 pin 释放。
 
 ### B1. 对齐上游
 

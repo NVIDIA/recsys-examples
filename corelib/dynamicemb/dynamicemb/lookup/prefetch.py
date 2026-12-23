@@ -34,8 +34,6 @@ from dynamicemb.state.table_access import table_section
 from dynamicemb.state.table_execution import TableExecution
 from dynamicemb.types import MultiTableAdmitter
 from dynamicemb_extensions import EvictStrategy, expand_table_ids_cuda, get_table_range
-from dynamicemb.lookup.external_cache_path import _prefetch_inclusive_cache_path
-from dynamicemb.lookup.hbm_direct_path import _prefetch_hbm_direct_path
 from dynamicemb.lookup.inclusive_cache_path import (
     prefetch_inclusive_cache_path,
     select_inclusive_route,
@@ -220,6 +218,10 @@ def dynamicemb_prefetch(
                         route=route,
                     )
                 else:
+                    from dynamicemb.batched_dynamicemb_function import (
+                        _prefetch_inclusive_cache_path,
+                    )
+
                     (
                         slot_indices,
                         non_admitted_positions,
@@ -231,6 +233,7 @@ def dynamicemb_prefetch(
                         padded_view,
                         emb_dtype,
                         initializer,
+                        evict_strat,
                         lfu_accumulated_frequency,
                         admitter,
                         external_storage,
@@ -241,6 +244,8 @@ def dynamicemb_prefetch(
                 # at construction), so the two index spaces coincide here.
                 value_row_indices = slot_indices
             elif storage_layout.hbm_direct:
+                from dynamicemb.batched_dynamicemb_function import _prefetch_hbm_direct_path
+
                 (
                     slot_indices,
                     non_admitted_positions,

@@ -2,6 +2,10 @@
 
 2026-12-21 · [实施计划](inclusive_prefetch_implementation_plan.md) · EOS 6935592、6937363 · H100 80 GB
 
+## 2026-12-23 范围调整
+
+HBM-direct 和带外部 PS 的 inclusive 路径恢复为 [上游实现](../corelib/dynamicemb/dynamicemb/batched_dynamicemb_function.py)。下方 EOS 记录中的满桶报错检查和外部 PS 路径优化仅适用于当时的版本。HBM-direct 遇到满桶且所有槽位被 pin 时，仍可能返回未写入的行，详见[后续修复计划](inclusive_prefetch_implementation_plan.md#54-hbm-direct-的输出与跨批-rehash)。
+
 ## 2026-12-22 更新 · EOS 6943094
 
 符合条件的本地 inclusive 训练在没有准入器时也默认走 placement。显式 `separate` 和不支持的配置仍可走 reference，旧路径的淘汰逻辑未改。下面 12 月 21 日的性能表中“新版默认”指切换前的 reference。本次未重新计时。
@@ -15,7 +19,7 @@
 ## 实施边界
 
 - 将 NVIDIA `b0345f96` 的 `corelib/dynamicemb` 变更与当前 `efca914f` 合并到工作树。包含 EBC、pooled、初始化器、2D replica sync、测试及相关文档。未合并仓库其他目录。三个冲突点为表入口、dump 和单测清单。
-- [prefetch.py](../corelib/dynamicemb/dynamicemb/lookup/prefetch.py) 负责批次编排，包括选路、去重、扩容及就绪事件。[HBM-direct](../corelib/dynamicemb/dynamicemb/lookup/hbm_direct_path.py) 和 [外部 PS](../corelib/dynamicemb/dynamicemb/lookup/external_cache_path.py) 分开。去重、初始化、行读写和批次状态各自独立，训练和 eval 仍共享需要的 helper。
+- [prefetch.py](../corelib/dynamicemb/dynamicemb/lookup/prefetch.py) 负责批次编排，包括选路、去重、扩容及就绪事件。当时 HBM-direct 和外部 PS 各自独立成文件。去重、初始化、行读写和批次状态各自独立，训练和 eval 仍共享需要的 helper。
 - [本地入口](../corelib/dynamicemb/dynamicemb/lookup/inclusive_cache_path.py) 保留默认选择规则，显式预取不提前 gather。reference 从 storage 查找起的实现与原分支逐字相同。[placement](../corelib/dynamicemb/dynamicemb/lookup/inclusive_placement.py) 在表访问保护下先保留 victim 值，再解析目的行。[ExchangeExecutor](../corelib/dynamicemb/dynamicemb/state/exchange.py) 只接收 buffer、行、快照和可选工作。原地初始化条件不影响索引后端选择。
 - [CUDA placement](../corelib/dynamicemb/src/table_operation/inclusive_placement.cu) 以 flat slot 为输入，在同一处解析固定表内 slot 或独立 row。未提供完整行分配器会被拒绝。允许淘汰时保护本批命中和已经安置的 key，禁淘汰时不运行 victim 替换。无独占许可时，实验性 readonly 查找回退到常规查找。
 

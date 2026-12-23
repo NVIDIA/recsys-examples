@@ -35,8 +35,6 @@ def make_model(
     cache=False,
     score=Score.TIMESTAMP,
     retain=False,
-    pooling=Pooling.NONE,
-    dtype=torch.float32,
     admission=None,
     value_row_mapping=RowMapping.AUTO,
 ):
@@ -64,8 +62,8 @@ def make_model(
         table_options=[option],
         table_names=["t"],
         feature_table_map=[0],
-        pooling_mode=pooling,
-        output_dtype=dtype,
+        pooling_mode=Pooling.NONE,
+        output_dtype=torch.float32,
         optimizer=EmbOptimType.SGD,
         learning_rate=0.0,
     )
@@ -197,33 +195,6 @@ def test_default_no_eviction_cannot_replace_a_resident_for_backfill(monkeypatch)
     torch.testing.assert_close(after[7][:-1], before[7][:-1])
     assert not model._prefetch_states
     assert model.cache._state.key_index_map._ref_counter.count_nonzero() == 0
-
-
-@pytest.mark.parametrize("retain", [False, True])
-@pytest.mark.parametrize(
-    "pooling,dtype",
-    [
-        (Pooling.NONE, torch.float32),
-        (Pooling.NONE, torch.float16),
-        (Pooling.SUM, torch.float32),
-    ],
-)
-@torch.no_grad()
-def test_hbm_direct_busy_is_not_an_admission_rejection(pooling, dtype, retain):
-    model = make_model(pooling=pooling, dtype=dtype, retain=retain)
-    keys = colliders(model)
-    model(*batch(keys[:-1]))
-    # Hit and pin all residents before asking for one new key twice.
-    inputs = batch(torch.cat((keys, keys[-1:])))
-    kwargs = {}
-    if pooling == Pooling.NONE:
-        dest = torch.full((WIDTH + 2, DIM), float("nan"), device="cuda", dtype=dtype)
-        kwargs["sequence_output"] = dest
-    with pytest.raises(RuntimeError, match="HBM-direct"):
-        model.prefetch(*inputs, **kwargs)
-    assert not model._prefetch_states
-    with pytest.raises(RuntimeError, match="table failed"):
-        model(*inputs)
 
 
 @torch.no_grad()

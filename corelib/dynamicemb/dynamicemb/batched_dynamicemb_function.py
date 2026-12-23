@@ -17,6 +17,7 @@ from contextlib import nullcontext
 from typing import Callable, Optional, Tuple, Union
 
 import torch
+from dynamicemb.dynamicemb_config import EvictedItemMode
 from dynamicemb.initializer import MultiTableInitializer
 from dynamicemb.key_value_table import (
     Cache,
@@ -24,18 +25,24 @@ from dynamicemb.key_value_table import (
     DynamicEmbStorage,
     DynamicEmbTableState,
     Storage,
+    _append_evicted,
     _find_keys,
+    _insert_and_evict_keys,
+    _select,
+    _write_back_evicted,
     eval_lookup,
     get_find_score_arg,
+    get_insert_score_arg,
     score_source,
 )
 from dynamicemb.lookup.embedding_layout import EmbeddingLayout
+from dynamicemb.lookup.initialization import _initialize_rows
 from dynamicemb.lookup.prefetch import dynamicemb_prefetch  # noqa: F401 - legacy import
 from dynamicemb.lookup.prefetch_state import PrefetchState, SequencePrefetch  # noqa: F401
-from dynamicemb.lookup.row_io import _padded_buffer_view
+from dynamicemb.lookup.row_io import _load_storage_values, _padded_buffer_view
 from dynamicemb.lookup.unique import segmented_unique
 from dynamicemb.optimizer import BaseDynamicEmbeddingOptimizer
-from dynamicemb.state.mixed_dim_buffers import PaddedBuffer
+from dynamicemb.state.mixed_dim_buffers import PaddedBuffer, padded_values
 from dynamicemb.state.table_access import table_section
 from dynamicemb.types import CopyMode, MultiTableAdmitter
 from dynamicemb.utils import decode_table_values, gradient_dtype
@@ -48,6 +55,7 @@ from dynamicemb_extensions import (
     gather_embedding_pooled,
     get_table_range,
     reduce_grads,
+    select_insert_failed_values,
 )
 
 # An output dist's allocator of a sequence lookup's rows (output_alloc): for
@@ -190,6 +198,470 @@ def _apply_admission(
             positions_in_unique,
             indices_to_init,
         )
+
+
+def _lookup_next_tier(
+    next_tier: Optional[Storage],
+    miss_keys: torch.Tensor,
+    miss_tids: torch.Tensor,
+    in_storage: torch.Tensor,
+    values: torch.Tensor,
+) -> torch.Tensor:
+    """Ask ``next_tier`` for the misses storage lacks; fill their ``values``.
+
+    Returns the mask (over the misses) of those it had.
+    """
+    in_next = torch.zeros_like(in_storage)
+    if next_tier is None:
+        return in_next
+    with torch.cuda.nvtx.range("op:flagged_compact"):
+        num_asked, asked, (asked_keys, asked_tids) = flagged_compact(
+            ~in_storage, [miss_keys, miss_tids]
+        )
+    if num_asked == 0:
+        return in_next
+    with torch.cuda.nvtx.range("op:next_tier_find"):
+        result = next_tier.find(asked_keys, asked_tids, copy_mode=CopyMode.VALUE)
+    found, found_values = result[5], padded_values(result[7])
+    in_next[asked[found]] = True
+    values[asked[found]] = found_values[found]
+    return in_next
+
+
+def _insert_into_storage(
+    storage: DynamicEmbStorage,
+    next_tier: Optional[Storage],
+    keys: torch.Tensor,
+    table_ids: torch.Tensor,
+    values: torch.Tensor,
+    scores: Optional[torch.Tensor],
+) -> None:
+    """Insert new keys into ``storage``; what it evicts for room moves to ``next_tier``."""
+    if next_tier is None:
+        storage.insert(keys, table_ids, values, scores)
+        return
+    # NO_EVICTION is deliberately not handled below: its storage never evicts
+    # (it expands instead), so there is nothing to spill. The tables module
+    # rejects NO_EVICTION together with an ``external_storage``.
+    st = storage._state
+    (
+        slots,
+        num_evicted,
+        evicted_keys,
+        evicted_table_ids,
+        evicted_slots,
+        _,
+    ) = _insert_and_evict_keys(st, keys, table_ids, scores)
+    if num_evicted > 0:
+        evicted_values = st.buffers.load_to_padded(
+            evicted_slots, evicted_table_ids, copy_mode=CopyMode.VALUE
+        )
+        # A key the storage refused (e.g. its bucket is full and the score does
+        # not beat any stored one) comes back as an "evicted" row with a negative
+        # slot: load_to_padded left its value unwritten, so take the key's own
+        # input value instead, as HybridStorage.insert does.
+        select_insert_failed_values(evicted_slots, values, evicted_values)
+    st.buffers.store_from_padded(slots, table_ids, values)
+    if num_evicted > 0:
+        next_tier.insert(evicted_keys, evicted_table_ids, evicted_values)
+
+
+def _prefetch_inclusive_cache_path(
+    cache: DynamicEmbCache,
+    storage: DynamicEmbStorage,
+    unique_keys: torch.Tensor,
+    unique_table_ids: torch.Tensor,
+    padded_view: PaddedBufferView,
+    emb_dtype: torch.dtype,
+    initializer: MultiTableInitializer,
+    evict_strategy: Optional[EvictStrategy],
+    accumulated_frequency: Optional[torch.Tensor],
+    admitter: Optional[MultiTableAdmitter],
+    external_storage: Optional[Storage] = None,
+    key_scores: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """Cache prefetch with counter protection and overflow buffer (CachePolicy.INCLUSIVE).
+
+    ``storage`` is the tier that owns every key's score; the cache above it
+    ranks by timestamp only, and holds the freshest value of a key until it is
+    written back. When ``external_storage`` is given (a
+    score-less store below ``storage``, e.g. a PS) it holds the keys ``storage`` has
+    evicted: keys missing from ``storage`` are fetched from it, and what
+    ``storage`` evicts is spilled to it.
+
+    Only admitted keys are inserted into the cache.  Non-admitted keys get
+    slot_indices = -1 and their positions (in the unique_keys array) are
+    returned so the forward pass can lazily initialize their embeddings.
+
+    Index spaces: ``unique_*`` arrays are indexed by position in the unique
+    batch; everything after the cache lookup is over the *misses* only, indexed
+    by miss number, and ``miss_pos`` maps a miss number back to its position
+    in the unique batch.
+
+    Returns (slot_indices, non_admitted_positions).
+    """
+    with torch.cuda.nvtx.range("_prefetch_inclusive_cache_path"):
+        device = unique_keys.device
+        state = cache._state
+
+        if unique_keys.numel() == 0:
+            empty = torch.empty(0, dtype=torch.int64, device=device)
+            return empty, None
+
+        # 1. Lookup with overflow fallback; pin what is found. The counter
+        # kernel skips the misses' slots (-1), so the hits need no compaction
+        # (nor its sync).
+        with torch.cuda.nvtx.range("op:cache_lookup"):
+            _, founds, cache_indices = cache.lookup(unique_keys, unique_table_ids)
+        slot_indices = cache_indices.clone()
+        cache.increment_counter(cache_indices, unique_table_ids)
+
+        # 2. Storage is the only place scores live: a key-only lookup of *every*
+        # key -- hits included, and even when nothing missed -- updates its score
+        # there without moving a value. The cache only ranks by timestamp.
+        # ``score_input`` is what the storage's score is made from, chosen once
+        # here and carried with the keys from now on; ``accumulated_frequency``
+        # is only for admission below.
+        score_input = score_source(
+            storage._state.evict_strategy, accumulated_frequency, key_scores
+        )
+        with torch.cuda.nvtx.range("op:storage_find"):
+            (_, _, _, _, _, st_founds, _, st_slots) = _find_keys(
+                storage._state,
+                unique_keys,
+                unique_table_ids,
+                score_input=score_input,
+            )
+
+        # 3. The misses, with everything later steps need about them
+        with torch.cuda.nvtx.range("op:flagged_compact"):
+            (
+                num_miss,
+                miss_pos,
+                (
+                    miss_keys,
+                    miss_tids,
+                    miss_freq,
+                    miss_score_input,
+                    miss_slots,
+                ),
+            ) = flagged_compact(
+                ~founds,
+                [
+                    unique_keys,
+                    unique_table_ids,
+                    accumulated_frequency,
+                    score_input,
+                    st_slots,
+                ],
+            )
+        if num_miss == 0:
+            return slot_indices, None
+
+        # 4. Where each miss lives: storage, the tier below it, or nowhere (new).
+        # ``values`` holds the first two's rows; new ones are filled in at 6.
+        in_storage = st_founds[miss_pos]
+        values = _load_storage_values(storage, miss_slots, miss_tids)
+        in_next = _lookup_next_tier(
+            external_storage, miss_keys, miss_tids, in_storage, values
+        )
+
+        # 5. Admit the new ones (a key from the tier below was admitted before)
+        is_new = ~(in_storage | in_next)
+        admitted = is_new.clone()
+        non_admitted_positions: Optional[torch.Tensor] = None
+        if admitter is not None:
+            with torch.cuda.nvtx.range("op:flagged_compact"):
+                (
+                    num_new,
+                    new_rows,
+                    (new_keys, new_tids, new_freq, new_pos),
+                ) = flagged_compact(is_new, [miss_keys, miss_tids, miss_freq, miss_pos])
+            if num_new > 0:
+                admit_mask = admitter.admit(new_keys, new_tids, new_freq)
+                if (
+                    miss_score_input is not None
+                    and new_freq is not None
+                    and storage._state.evict_strategy == EvictStrategy.KLfu
+                ):
+                    # An LFU score is a frequency: the admitter hands back each
+                    # key's running total in the frequencies it was given.
+                    miss_score_input[new_rows] = new_freq
+                admitted[new_rows] = admit_mask
+                with torch.cuda.nvtx.range("op:flagged_compact"):
+                    num_refused, _, (refused_pos,) = flagged_compact(
+                        ~admit_mask, [new_pos]
+                    )
+                if num_refused > 0:
+                    non_admitted_positions = refused_pos
+                    slot_indices[refused_pos] = -1  # a refused key has no slot
+
+        to_cache = in_storage | in_next | admitted
+        with torch.cuda.nvtx.range("op:flagged_compact"):
+            (
+                num_cache,
+                into_cache,
+                (cache_keys, cache_tids, cache_pos),
+            ) = flagged_compact(to_cache, [miss_keys, miss_tids, miss_pos])
+        if num_cache == 0:
+            return slot_indices, non_admitted_positions
+
+        # 6. Initialize the admitted-new rows, and put everything storage lacks
+        # into it -- with its score -- before the cache sees it.
+        with torch.cuda.nvtx.range("op:flagged_compact"):
+            num_adm, adm_rows, (adm_keys, adm_tids) = flagged_compact(
+                admitted, [miss_keys, miss_tids]
+            )
+        if num_adm > 0:
+            values[adm_rows] = _initialize_rows(
+                state,
+                initializer,
+                adm_keys,
+                adm_tids,
+                padded_view,
+                emb_dtype,
+            ).values
+        with torch.cuda.nvtx.range("op:flagged_compact"):
+            num_st, into_storage, (st_keys, st_tids, st_score_input) = flagged_compact(
+                to_cache & ~in_storage, [miss_keys, miss_tids, miss_score_input]
+            )
+        if num_st > 0:
+            with torch.cuda.nvtx.range("op:storage_insert"):
+                _insert_into_storage(
+                    storage,
+                    external_storage,
+                    st_keys,
+                    st_tids,
+                    _select(values, into_storage, num_st == values.size(0)),
+                    st_score_input,
+                )
+
+        # 7. Bring the keys into the cache, ranked by timestamp only. The insert
+        # also flags the keys it could not place, in pinned host memory that the
+        # read of num_evicted waits for.
+        with torch.cuda.nvtx.range("op:cache_insert_evict"):
+            (
+                cache_slots,
+                num_evicted,
+                evicted_keys,
+                evicted_slots,
+                _,
+                evicted_tids,
+                num_refused,
+            ) = cache.insert_and_evict(
+                cache_keys, cache_tids, None, report_refused=True
+            )
+        if num_refused > 0:
+            # Every key of a batch must be in the cache when its forward reads
+            # it. A refused key (its bucket and its table's overflow area held
+            # only keys the insert may not evict: pinned by batches in flight, or
+            # placed by this insert) has no slot; it comes back among the evicted
+            # ones with a negative one, and nothing is written back.
+            raise RuntimeError(
+                f"The cache could not place {num_refused} keys of this batch: their "
+                "buckets and their tables' overflow areas held only keys it may not "
+                "evict (pinned by batches in flight, or placed by this batch). "
+                "Increase the cache size, or reduce the prefetch pipeline depth or "
+                "the batch size."
+            )
+
+        # 8. What it evicted: read before the slots are overwritten, then write back
+        with torch.cuda.nvtx.range("op:load_from_flat"):
+            evicted_values = state.buffers.load_to_padded(
+                evicted_slots, evicted_tids, copy_mode=CopyMode.VALUE
+            )
+        with torch.cuda.nvtx.range("op:store_to_flat"):
+            state.buffers.store_from_padded(
+                cache_slots,
+                cache_tids,
+                _select(values, into_cache, num_cache == values.size(0)),
+            )
+        if num_evicted > 0:
+            _write_back_evicted(
+                storage, external_storage, evicted_keys, evicted_tids, evicted_values
+            )
+
+        # 9. Counter & slot mapping
+        cache.increment_counter(cache_slots, cache_tids)
+        slot_indices[cache_pos] = cache_slots
+        return slot_indices, non_admitted_positions
+
+
+def _prefetch_hbm_direct_path(
+    storage: DynamicEmbStorage,
+    unique_keys: torch.Tensor,
+    unique_table_ids: torch.Tensor,
+    padded_view: PaddedBufferView,
+    initializer: MultiTableInitializer,
+    evict_strategy: Optional[EvictStrategy],
+    accumulated_frequency: Optional[torch.Tensor],
+    admitter: Optional[MultiTableAdmitter],
+    key_scores: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+    """HBM-direct prefetch with counter protection.
+
+    Only admitted keys are inserted.  Non-admitted keys get slot_indices = -1
+    and their positions are returned for lazy initialization at forward time.
+
+    Returns ``(slot_indices, non_admitted_positions, value_row_indices)``. The
+    two index spaces are kept apart because they can differ:
+    ``slot_indices`` addresses the hash table (and the ref counter beside it),
+    ``value_row_indices`` addresses the flat value buffer. Growable storage stores a
+    row per key, so they differ: rows are handed out densely while slots come
+    from the key's hash, and the key map of a table that never evicts is sized
+    ``1 / load factor`` times the value buffer, so a slot can point past the end
+    of it. A table whose row is its slot returns the slot tensor itself as the
+    rows, so the caller always gets something it can address values with.
+    """
+    with torch.cuda.nvtx.range("_prefetch_hbm_direct_path"):
+        state = storage._state
+        device = unique_keys.device
+        h_num_total = unique_keys.numel()
+
+        if h_num_total == 0:
+            empty = torch.empty(0, dtype=torch.int64, device=device)
+            return empty, None, empty
+
+        with torch.cuda.nvtx.range("op:storage_find"):
+            (
+                h_num_missing,
+                missing_keys,
+                missing_indices,
+                missing_table_ids,
+                missing_scores,
+                _,
+                _,
+                indices,
+                slot_indices,
+            ) = _find_keys(
+                state,
+                unique_keys,
+                unique_table_ids,
+                score_input=score_source(
+                    state.evict_strategy, accumulated_frequency, key_scores
+                ),
+                return_slots=True,
+            )
+
+        # ``indices`` are rows for a table that stores them, hash slots otherwise,
+        # and ``slot_indices`` the hash slots either way (the same tensor when the
+        # row is the slot). The ref counter is keyed by slot. Its kernel skips
+        # the missing keys' slots (-1), so the found ones need no compaction
+        # (nor its sync).
+        storage.increment_counter(slot_indices, unique_table_ids)
+
+        # Values are addressed by row, the counter by slot: a storage stores a row
+        # per key, so these are different tensors and both are kept up to date.
+        rows = indices
+
+        if h_num_missing == 0:
+            return slot_indices, None, rows
+
+        # Determine admission for missing keys
+        non_admitted_positions: Optional[torch.Tensor] = None
+
+        if admitter is not None:
+            freq_for_admission = (
+                accumulated_frequency[missing_indices]
+                if accumulated_frequency is not None
+                else None
+            )
+            admit_mask = admitter.admit(
+                missing_keys, missing_table_ids, freq_for_admission
+            )
+            if (
+                freq_for_admission is not None
+                and missing_scores is not None
+                and state.evict_strategy == EvictStrategy.KLfu
+            ):
+                # An LFU score is a frequency: the admitter hands back each key's
+                # running total in the frequencies it was given.
+                missing_scores = freq_for_admission
+
+            admitted_keys = missing_keys[admit_mask]
+            admitted_tids = missing_table_ids[admit_mask]
+            admitted_scores = (
+                missing_scores[admit_mask] if missing_scores is not None else None
+            )
+            admitted_unique_positions = missing_indices[admit_mask]
+
+            non_admit = ~admit_mask
+            if non_admit.any():
+                non_admitted_positions = missing_indices[non_admit]
+        else:
+            admitted_keys = missing_keys
+            admitted_tids = missing_table_ids
+            admitted_scores = missing_scores
+            admitted_unique_positions = missing_indices
+
+        # Initialize and insert admitted keys
+        if admitted_keys.numel() > 0:
+            n_admitted = admitted_keys.numel()
+            init_buffer = PaddedBuffer.empty(
+                padded_view, n_admitted, state.buffers.dtype, device
+            )
+            init_values = init_buffer.values
+            init_idx = torch.arange(n_admitted, dtype=torch.int64, device=device)
+            with torch.cuda.nvtx.range("op:initializer"):
+                initializer(
+                    init_buffer.emb(),
+                    admitted_keys,
+                    admitted_tids,
+                    init_idx,
+                )
+
+            if init_buffer.has_state:
+                state.optimizer.reset_optimizer_states(
+                    init_buffer.state(),
+                    emb_dims=padded_view.emb_dims[admitted_tids],
+                )
+
+            score_arg = get_insert_score_arg(state, n_admitted, device, admitted_scores)
+            with torch.cuda.nvtx.range("op:storage_insert"):
+                # HBM-direct is a last tier: this insert may evict, and the
+                # victims are dropped here (unlike the cache path, which spills
+                # to storage). Retain them when configured -- this is the
+                # forward-path analogue of the _insert_key_values collection.
+                if EvictedItemMode.RETAIN_KEY in state.evicted_item_mode:
+                    (
+                        new_indices,
+                        num_evicted,
+                        evicted_keys,
+                        evicted_table_ids,
+                        new_slots,
+                    ) = state.key_index_map.insert(
+                        admitted_keys,
+                        admitted_tids,
+                        score_arg,
+                        collect_evicted=True,
+                        return_slots=True,
+                    )
+                    _append_evicted(state, evicted_keys, evicted_table_ids, num_evicted)
+                else:
+                    new_indices, new_slots = state.key_index_map.insert(
+                        admitted_keys,
+                        admitted_tids,
+                        score_arg,
+                        return_slots=True,
+                    )
+            # The insert returns rows, and the slots as well. Keep both: the
+            # counter is indexed by slot, the value buffer by row.
+            new_rows = new_indices
+            with torch.cuda.nvtx.range("op:store_to_flat"):
+                state.buffers.store_from_padded(new_rows, admitted_tids, init_values)
+
+            # Keys the insert could not place (-1) are skipped by the kernel.
+            storage.increment_counter(new_slots, admitted_tids)
+
+            slot_indices[admitted_unique_positions] = new_slots
+            rows[admitted_unique_positions] = new_rows
+
+        # Non-admitted keys: ensure slot_indices = -1
+        if non_admitted_positions is not None:
+            slot_indices[non_admitted_positions] = -1
+            rows[non_admitted_positions] = -1
+
+        return slot_indices, non_admitted_positions, rows
 
 
 def dynamicemb_eval_forward(
