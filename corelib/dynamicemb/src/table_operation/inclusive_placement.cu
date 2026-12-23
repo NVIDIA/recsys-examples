@@ -50,7 +50,8 @@ struct Probe {
 
 // PTX models a vector load as accesses to its scalar elements. Match the
 // one-byte store below so concurrent publication cannot race a wider element.
-// Resident keys keep their digest. A changing sentinel is only a candidate:
+// Storage publishes new keys and the counter reclaims admitted keys. Keys
+// sought by other inputs keep their digests. A sentinel is only a candidate:
 // find_in_segment checks the physical key, and claim rechecks it with CAS.
 __device__ uint32_t load_digest_bytes(const DigestType *ptr) {
   static_assert(sizeof(DigestType) == 1 && Bucket::BufferDim == 16);
@@ -62,6 +63,12 @@ __device__ uint32_t load_digest_bytes(const DigestType *ptr) {
                : "l"(ptr)
                : "memory");
   return word;
+}
+
+__device__ void store_digest(Bucket b, int64_t slot, DigestType digest) {
+  asm volatile("st.relaxed.gpu.global.u8 [%0], %1;" ::"l"(b.digests(slot)),
+               "r"(uint32_t(digest))
+               : "memory");
 }
 
 template <bool Publishing>
@@ -108,27 +115,22 @@ __device__ Probe probe(Bucket b, Key key, int64_t hash) {
 
 // Four lanes examine four successive 16-digest segments in probe order.
 // A hit wins within its segment. Earlier empty segments terminate the search.
-template <int Lanes, bool Publishing>
+template <int Lanes>
 __device__ Probe placement_probe(
     const cg::thread_block_tile<Lanes, cg::thread_block> &tile, Bucket b,
     Key key, int64_t hash, int *sizes, int64_t bucket_id) {
   if constexpr (Lanes == 1) {
-    return probe<Publishing>(b, key, hash);
+    return probe<true>(b, key, hash);
   } else {
     constexpr int stride = Bucket::BufferDim;
     const int width = b.capacity();
-    bool full;
-    if constexpr (Publishing) {
-      // All four lanes must agree before they enter the collective below.
-      int size = 0;
-      if (tile.thread_rank() == 0)
-        size =
-            cuda::atomic_ref<int, cuda::thread_scope_device>(sizes[bucket_id])
-                .load(cuda::memory_order_relaxed);
-      full = tile.shfl(size, 0) == width;
-    } else {
-      full = sizes[bucket_id] == width;
-    }
+    // Storage can grow and the counter can shrink during the probe. All
+    // lanes must agree on whether to enter the vacancy ballot below.
+    int size = 0;
+    if (tile.thread_rank() == 0)
+      size = cuda::atomic_ref<int, cuda::thread_scope_device>(sizes[bucket_id])
+                 .load(cuda::memory_order_relaxed);
+    const bool full = tile.shfl(size, 0) == width;
     const int first = hash % width / stride * stride;
     const auto target =
         Bucket::digest_to_vector(Bucket::hashcode_to_digest(hash));
@@ -143,7 +145,7 @@ __device__ Probe placement_probe(
         int base = first + offset;
         if (base >= width)
           base -= width;
-        const auto v = load_probe_digests<Publishing>(b, base);
+        const auto v = load_probe_digests<true>(b, base);
         hit = b.find_in_segment(v, base, target, key);
         if (!full && hit < 0) {
           stop = b.find_in_segment(v, base, empty, Bucket::EmptyKey);
@@ -220,8 +222,9 @@ struct CounterWork {
   TableView map;
   int *sizes;
   int64_t threshold;
-  int64_t *slots; // hit: physical slot; miss: encoded reservation
-  bool *hit;
+  // Before placement, a pending miss holds an encoded reservation or retry.
+  // Afterwards only slots that still need unlocking have a nonnegative index.
+  int64_t *slots;
   Queue pending;
 };
 
@@ -273,9 +276,7 @@ __device__ void finish_storage_insert(Bucket b, int64_t bucket, int64_t tid,
   insert.record(i, (r & 1) ? ProbeStatus::Reclaimed : ProbeStatus::Empty, flat,
                 score);
   *b.scores(slot) = kProtected;
-  asm volatile("st.relaxed.gpu.global.u8 [%0], %1;" ::"l"(b.digests(slot)),
-               "r"(uint32_t(digest))
-               : "memory");
+  store_digest(b, slot, digest);
   b.unlock(slot, key);
   atomicAdd(insert.sizes + bucket, 1);
   insert.output_rows[i] = row;
@@ -304,6 +305,8 @@ __global__ void storage_lookup_admit_kernel(
   if (leader) {
     insert.record(i, ProbeStatus::Skipped, -1, 0);
     insert.output_rows[i] = -1;
+    if constexpr (Mode == Admission::Frequency)
+      counter.slots[i] = -1;
   }
   if (!Bucket::is_valid(key))
     return;
@@ -313,7 +316,7 @@ __global__ void storage_lookup_admit_kernel(
   Probe p;
   if (h.capacity) {
     auto b = st.map.table[h.id];
-    p = placement_probe<Lanes, true>(tile, b, key, hash, insert.sizes, h.id);
+    p = placement_probe<Lanes>(tile, b, key, hash, insert.sizes, h.id);
     if (p.hit >= 0) {
       if (leader) {
         // Flags are set on insertion only.
@@ -336,8 +339,7 @@ __global__ void storage_lookup_admit_kernel(
     const auto ch = home(counter.map, tid, hash);
     if (ch.capacity) {
       auto b = counter.map.table[ch.id];
-      auto cp = placement_probe<Lanes, false>(tile, b, key, hash, counter.sizes,
-                                              ch.id);
+      auto cp = placement_probe<Lanes>(tile, b, key, hash, counter.sizes, ch.id);
       if (!leader)
         return;
       const int64_t offset = ch.id * b.capacity();
@@ -346,8 +348,18 @@ __global__ void storage_lookup_admit_kernel(
         bool locked = b.try_lock(cp.hit, expected);
         CUDA_KERNEL_ASSERT(locked);
         total += *b.scores(cp.hit);
-        counter.hit[i] = true;
-        counter.slots[i] = offset + cp.hit;
+        if (total >= counter.threshold) {
+          // Unique inputs cannot need this key again. Make the slot available
+          // to pending misses, including probes that already saw a full bucket.
+          *b.scores(cp.hit) = 0;
+          store_digest(b, cp.hit, Bucket::reclaimed_digest());
+          atomicSub(counter.sizes + ch.id, 1);
+          b.unlock(cp.hit, Bucket::ReclaimKey);
+        } else {
+          // Protect this count from eviction until all pending misses finish.
+          *b.scores(cp.hit) = total;
+          counter.slots[i] = offset + cp.hit;
+        }
       } else if (total < counter.threshold) {
         counter.slots[i] =
             cp.vacant < 0 ? kFull : claim(b, offset, cp.vacant, cp.original);
@@ -399,30 +411,12 @@ __global__ void storage_lookup_admit_kernel(
 }
 
 template <ScorePolicyType Policy, int Lanes>
-auto placement_kernel(bool frequency, bool masked) {
-  if (frequency)
+auto placement_kernel(bool frequency_admission, bool masked) {
+  if (frequency_admission)
     return storage_lookup_admit_kernel<Policy, Lanes, Admission::Frequency>;
   if (masked)
     return storage_lookup_admit_kernel<Policy, Lanes, Admission::Mask>;
   return storage_lookup_admit_kernel<Policy, Lanes, Admission::Always>;
-}
-
-__global__ void update_counter_hits(CounterWork c, const uint8_t *status,
-                                    const ScoreType *totals, int64_t n) {
-  int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= n || !c.hit[i])
-    return;
-  const int64_t width = c.map.table.bucket_capacity(), flat = c.slots[i];
-  auto b = c.map.table[flat / width];
-  int64_t s = flat % width;
-  if (is_admitted(status[i])) {
-    *b.scores(s) = 0;
-    *b.digests(s) = Bucket::reclaimed_digest();
-    atomicSub(c.sizes + flat / width, 1);
-    b.unlock(s, Bucket::ReclaimKey);
-  } else {
-    *b.scores(s) = totals[i];
-  }
 }
 
 __global__ void place_counter_misses(CounterWork c, const Key *keys,
@@ -456,16 +450,6 @@ __global__ void place_counter_misses(CounterWork c, const Key *keys,
   }
   *b.scores(s) = totals[i];
   c.slots[i] = offset + s;
-}
-
-__global__ void publish_counters(CounterWork c, const uint8_t *status,
-                                 const Key *keys, int64_t n) {
-  int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= n || is_admitted(status[i]) || c.slots[i] < 0)
-    return;
-  auto flat = c.slots[i], w = c.map.table.bucket_capacity();
-  int64_t s = flat % w;
-  c.map.table[flat / w].unlock(s, keys[i]);
 }
 
 const Key *key_vector(const Tensor &keys) {
@@ -591,20 +575,33 @@ template <typename Kernel> int victim_grid_size(int64_t n, Kernel kernel) {
   return std::min<int64_t>(resident, (n + kBlock / 32 - 1) / (kBlock / 32));
 }
 
+// Keep counter hits and new entries locked until every pending miss has
+// finished selecting victims. Storage score restoration shares this boundary.
+template <bool HasCounter>
 __global__ void restore_batch_scores(Table table, int64_t n,
                                      const int64_t *slots,
-                                     const ScoreType *scores) {
+                                     const ScoreType *scores, CounterWork c,
+                                     const Key *keys) {
   const auto i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i < n && slots[i] >= 0) {
+  if (i >= n)
+    return;
+  if (slots[i] >= 0) {
     const int64_t flat = slots[i], width = table.bucket_capacity();
     *table[flat / width].scores(flat % width) = scores[i];
+  }
+  if constexpr (HasCounter) {
+    if (c.slots[i] >= 0) {
+      const int64_t flat = c.slots[i], width = c.map.table.bucket_capacity();
+      int64_t slot = flat % width;
+      c.map.table[flat / width].unlock(slot, keys[i]);
+    }
   }
 }
 
 auto storage_lookup_admit_insert(
     const Tensor &keys, const Tensor &tids, const TableLayout &layout,
     const OptionalTensor &rows, const OptionalTensor &scores, ScorePolicyType policy,
-    const std::optional<FrequencyAdmission> &frequency,
+    const std::optional<FrequencyAdmission> &frequency_admission,
     const OptionalTensor &increments, const OptionalTensor &admission_mask,
     bool four_lanes, const Tensor &bucket_sizes, const OptionalTensor &row_counts,
     const OptionalTensor &row_limits, const Tensor &work_counts,
@@ -623,7 +620,8 @@ auto storage_lookup_admit_insert(
   auto sizes = vector_on(bucket_sizes, dev, at::kInt, map.table.num_buckets_,
                          "bucket sizes")
                    .data_ptr<int>();
-  TORCH_CHECK(!increments || (frequency && policy != ScorePolicyType::Accumulate),
+  TORCH_CHECK(!increments ||
+                  (frequency_admission && policy != ScorePolicyType::Accumulate),
               "separate increments require a counter and a non-LFU score");
   TORCH_CHECK(rows.has_value() == row_counts.has_value() &&
                   rows.has_value() == row_limits.has_value(),
@@ -641,7 +639,7 @@ auto storage_lookup_admit_insert(
                 ? vector_on(*admission_mask, dev, at::kBool, n, "decisions")
                       .data_ptr<bool>()
                 : nullptr;
-  TORCH_CHECK(!frequency || !mask, "ambiguous admission");
+  TORCH_CHECK(!frequency_admission || !mask, "ambiguous admission");
   auto row = at::empty_like(tids);
   auto counts =
       vector_on(work_counts, dev, at::kLong, kCountWords + retained.has_value(),
@@ -676,9 +674,9 @@ auto storage_lookup_admit_insert(
                                   : nullptr,
                     counts + kRetryCount};
   CounterWork c{};
-  Tensor slots, counter_hits, pending;
-  if (frequency) {
-    const auto &[cl, sizes, threshold] = *frequency;
+  Tensor slots, pending;
+  if (frequency_admission) {
+    const auto &[cl, sizes, threshold] = *frequency_admission;
     c.map = make_view(cl, dev, num_tables);
     TORCH_CHECK(c.map.table.num_scores_ == 1, "invalid counter score layout");
     c.sizes = vector_on(sizes, dev, at::kInt, c.map.table.num_buckets_,
@@ -686,10 +684,8 @@ auto storage_lookup_admit_insert(
                   .data_ptr<int>();
     c.threshold = threshold;
     pending = at::empty_like(tids);
-    slots = at::full_like(tids, -1);
-    counter_hits = at::zeros_like(tids, at::kBool);
+    slots = at::empty_like(tids);
     c.slots = slots.data_ptr<int64_t>();
-    c.hit = counter_hits.data_ptr<bool>();
     c.pending = {pending.data_ptr<int64_t>(), counts + kCounterCount};
   }
   if (n) {
@@ -716,10 +712,9 @@ auto storage_lookup_admit_insert(
         at::empty({static_cast<int64_t>(std::max<size_t>(1, scratch_bytes))},
                   status.options());
     DISPATCH_SCORE_POLICY(policy, P, [&] {
-      auto kernel =
-          four_lanes
-              ? placement_kernel<P, 4>(frequency.has_value(), mask != nullptr)
-              : placement_kernel<P, 1>(frequency.has_value(), mask != nullptr);
+      const bool has_counter = frequency_admission.has_value();
+      auto kernel = four_lanes ? placement_kernel<P, 4>(has_counter, mask != nullptr)
+                               : placement_kernel<P, 1>(has_counter, mask != nullptr);
       const int grid = (n * (four_lanes ? 4 : 1) + kBlock - 1) / kBlock;
       kernel<<<grid, kBlock, 0, stream>>>(storage, c, n, k, t, sc, f, mask,
                                           insert, diagnostics);
@@ -732,17 +727,15 @@ auto storage_lookup_admit_insert(
           retained ? counts + kCountWords : nullptr,
           slot_indices.data_ptr<int64_t>(), row.data_ptr<int64_t>());
     }
-    restore_batch_scores<<<blocks, kBlock, 0, stream>>>(
-        map.table, n, slot_indices.data_ptr<int64_t>(),
-        saved_scores.data_ptr<ScoreType>());
-    if (frequency) {
-      update_counter_hits<<<blocks, kBlock, 0, stream>>>(
-          c, status.data_ptr<uint8_t>(), saved_scores.data_ptr<ScoreType>(), n);
+    if (frequency_admission) {
       place_counter_misses<<<blocks, kBlock, 0, stream>>>(
           c, k, t, saved_scores.data_ptr<ScoreType>());
-      publish_counters<<<blocks, kBlock, 0, stream>>>(
-          c, status.data_ptr<uint8_t>(), k, n);
     }
+    auto restore = frequency_admission ? restore_batch_scores<true>
+                                       : restore_batch_scores<false>;
+    restore<<<blocks, kBlock, 0, stream>>>(
+        map.table, n, slot_indices.data_ptr<int64_t>(),
+        saved_scores.data_ptr<ScoreType>(), c, k);
     DEMB_CUDA_KERNEL_LAUNCH_CHECK();
     if (!allow_eviction) {
       // Table-wide growth cannot guarantee a free slot in every bucket.
@@ -1387,7 +1380,7 @@ void bind_inclusive_placement(pybind11::module &m) {
   using pybind11::arg;
   m.def("storage_lookup_admit_insert", &storage_lookup_admit_insert,
         arg("keys"), arg("tids"), arg("layout"), arg("rows"), arg("scores"),
-        arg("policy"), arg("frequency"), arg("increments"),
+        arg("policy"), arg("frequency_admission"), arg("increments"),
         arg("admission_mask"), arg("four_lanes"), arg("bucket_sizes"),
         arg("row_counts"), arg("row_limits"), arg("work_counts"),
         arg("retry_offsets") = std::nullopt, arg("retained") = std::nullopt,

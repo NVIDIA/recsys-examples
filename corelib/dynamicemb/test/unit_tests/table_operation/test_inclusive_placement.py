@@ -396,6 +396,48 @@ def test_pending_counter_insert_reuses_slot_freed_by_admission(four_lanes):
 
 
 @pytest.mark.parametrize("four_lanes", [False, True])
+@pytest.mark.parametrize("width", [48, 128, 1024])
+@pytest.mark.parametrize("extra_miss", [0, 1])
+def test_counter_reclaims_and_protects_hits_across_blocks(four_lanes, width, extra_miss):
+    # Half the full bucket reaches the threshold. Even with one more miss
+    # than released slots, no pending insert may evict a hit from this batch.
+    specs = [ScoreSpec(name="count", policy=ScorePolicy.ACCUMULATE)]
+    counter = get_scored_table(
+        capacity=[width], bucket_capacity=width, score_specs=specs
+    )
+    table = get_scored_table(
+        capacity=[max(128, 2 * width)], bucket_capacity=128, score_specs=specs
+    )
+    resident = torch.arange(width, device="cuda")
+    fresh = torch.arange(width // 2 + extra_miss, device="cuda") + width
+    keys = torch.cat((fresh, resident))
+    ids = torch.zeros_like(keys)
+    prior = torch.where(resident % 2 == 0, 3, 1)
+    counter.insert(resident, ids[:width], ScoreArg(name="count", value=prior))
+    status, _, _ = lookup_insert(
+        table,
+        keys,
+        ids,
+        four_lanes,
+        policy=ScorePolicy.ACCUMULATE,
+        scores=torch.ones_like(keys),
+        counter=(_table_layout(counter), counter.bucket_sizes, 4),
+    )
+    admitted = (keys < width) & (keys % 2 == 0)
+    torch.testing.assert_close(status >= 2, admitted)
+    const = ScoreArg(name="count", policy=ScorePolicy.CONST)
+    stored_scores, stored, _ = table.lookup(keys, ids, const)
+    torch.testing.assert_close(stored, admitted)
+    assert (stored_scores.long()[stored] == 4).all()
+    scores, found, _ = counter.lookup(keys, ids, const)
+    torch.testing.assert_close(found[keys < width], resident % 2 == 1)
+    assert found[keys >= width].sum().item() == width // 2
+    expected = torch.where(keys >= width, 1, 2)
+    torch.testing.assert_close(scores.long()[found], expected[found])
+    assert counter.bucket_sizes.item() == width
+
+
+@pytest.mark.parametrize("four_lanes", [False, True])
 def test_storage_probability_reserves_only_accepted_misses(four_lanes):
     table = make_table(torch.int64)
     keys = torch.arange(65, device="cuda")
