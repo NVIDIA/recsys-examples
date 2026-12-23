@@ -12,7 +12,7 @@ from dynamicemb.embedding_admission import (
 )
 from dynamicemb.initializer import NormalInitializer
 from dynamicemb.optimizer import AdamDynamicEmbeddingOptimizer, SGDDynamicEmbeddingOptimizer
-from dynamicemb.state.key_index_ops import _table_layout
+from dynamicemb.state.key_index_ops import _find_keys, _table_layout
 from dynamicemb.key_value_table import _resolve_writeback_rows, _spill_gone
 from dynamicemb.types import CopyMode
 from dynamicemb.score.args import get_find_score_arg, get_insert_score_arg, score_source
@@ -40,20 +40,31 @@ def _retained_victims(buffers, key_dtype, n_full, n_failed):
     return keys.view(key_dtype), tids
 
 
-def supports_placement(cache, storage, admitter):
-    backing = storage._state.key_index_map
-    return (
-        cache.training
-        and backing.num_scores_ == 1
-        and (
-            admitter is None
-            or type(admitter) is MultiTableProbabilisticAdmitter
-            or (
-                type(admitter) is MultiTableFrequencyAdmitter
-                and type(admitter._counter) is MultiTableKVCounter
-            )
-        )
+def supports_placement(cache, storage):
+    return cache.training and storage._state.key_index_map.num_scores_ == 1
+
+
+def _custom_admission(backing, admitter, keys, tids, frequencies, scores):
+    """Call the public admitter once on the exact storage misses, including cache hits."""
+    # Both probes run under the same table gate. Only placement updates hit scores.
+    count, missing, positions, missing_tids, _, found, _, _ = _find_keys(
+        backing, keys, tids, const_lookup=True
     )
+    if not count:
+        return None, scores
+
+    # The admitter may overwrite its private copy with cumulative frequencies.
+    # LFU needs that result even for implicit unit increments.
+    lfu = backing.evict_strategy == EvictStrategy.KLfu
+    if lfu:
+        frequencies = scores
+    counts = frequencies[positions] if frequencies is not None else None
+    mask = torch.zeros_like(found)
+    mask[positions] = admitter.admit(missing, missing_tids, counts)
+    if lfu:
+        scores = scores.clone()
+        scores[positions] = counts
+    return mask, scores
 
 
 def prefetch_with_placement(
@@ -96,14 +107,25 @@ def prefetch_with_placement(
     lookup_scores, policy = table._parse_score(
         get_find_score_arg(backing, keys.numel(), keys.device, scores)
     )
-    counter = probability = None
-    if type(admitter) is MultiTableFrequencyAdmitter:
+    counter = admission_mask = None
+    if (
+        type(admitter) is MultiTableFrequencyAdmitter
+        and type(admitter._counter) is MultiTableKVCounter
+    ):
         ct = admitter._counter.table_
         counter = (_table_layout(ct), ct.bucket_sizes, admitter._threshold)
         ct._occupied = None
         ct._storage_load_dirty = True
     elif type(admitter) is MultiTableProbabilisticAdmitter:
-        probability = admitter.admit(keys, tids, frequencies)
+        admission_mask = admitter.admit(keys, tids, frequencies)
+    elif admitter is not None:
+        # Lookup already materialized unit LFU increments when none were supplied.
+        # Insert arguments need a valid score vector even for an all-hit batch.
+        if backing.evict_strategy == EvictStrategy.KLfu:
+            scores = lookup_scores
+        admission_mask, scores = _custom_admission(
+            backing, admitter, keys, tids, frequencies, scores
+        )
 
     use_totals = counter is not None and backing.evict_strategy == EvictStrategy.KLfu
     insert_scores, insert_policy = table._parse_score(
@@ -127,7 +149,7 @@ def prefetch_with_placement(
             policy,
             counter,
             frequencies,
-            probability,
+            admission_mask,
             four_lanes,
             table.bucket_sizes,
             table.row_counters_,

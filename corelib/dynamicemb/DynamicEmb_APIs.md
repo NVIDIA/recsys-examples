@@ -2069,10 +2069,16 @@ after the growth check fails the batch before cache placement. Existing keys
 are preserved. Other inserts in the same batch may already have succeeded,
 so restore a valid checkpoint before continuing.
 
+Custom admitters and counters use placement too. An extra read-only storage
+lookup collects the deduplicated misses, including keys still in cache.
+Placement calls `admit` once for those misses and skips the call if all keys
+are present in storage. LFU inserts use the cumulative counts returned through
+`frequencies`. Built-in probability admission and frequency admission with the
+built-in KV counter skip the extra lookup.
+
 `DEMB_INCLUSIVE_LOOKUP_IMPL=separate` selects the reference implementation.
-Deterministic mode, two score columns and unsupported admission strategies
-also use fallback paths. The placement guarantee for full buckets applies
-only to placement.
+Deterministic mode and two score columns also use fallback paths. The placement
+guarantee for full buckets applies only to placement.
 
 ## External storage
 

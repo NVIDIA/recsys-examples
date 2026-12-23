@@ -39,6 +39,7 @@ from dynamicemb import (
     RowMapping,
 )
 from dynamicemb.batched_dynamicemb_tables import BatchedDynamicEmbeddingTablesV2
+from dynamicemb.embedding_admission import MultiTableFrequencyAdmitter, MultiTableKVCounter
 from dynamicemb.key_ownership import murmur3_fmix64
 from dynamicemb.lookup.inclusive_cache_path import _lookup_and_pin
 from dynamicemb.scored_hashtable import ScoreArg, ScorePolicy
@@ -275,12 +276,51 @@ def test_adam_preserves_storage_hit_and_its_optimizer_state(monkeypatch, mapping
     assert not torch.equal(cached[0, DIM:], cached[1, DIM:])
 
 
-@pytest.mark.parametrize("admission", ["none", "frequency", "probability"])
+class _RecordingCounter(MultiTableKVCounter):
+    """A counter subclass must keep its public add/erase hooks under placement."""
+
+    def __init__(self, counters, device):
+        super().__init__(counters, device)
+        self.increments = []
+        self.erased = []
+
+    def add(self, keys, table_ids, frequencies):
+        self.increments.append(frequencies.tolist())
+        return super().add(keys, table_ids, frequencies)
+
+    def erase(self, keys, table_ids):
+        self.erased.append(sorted(keys.tolist()))
+        super().erase(keys, table_ids)
+
+
+class _CountingStrategy(FrequencyAdmissionStrategy):
+    @classmethod
+    def create_admitter(cls, table_strategies, device):
+        counter = _RecordingCounter([s.counter for s in table_strategies], device)
+        return MultiTableFrequencyAdmitter(table_strategies[0].threshold, counter)
+
+
+@pytest.mark.parametrize(
+    "admission", ["none", "frequency", "probability", "custom_counter"]
+)
 def test_readmitted_cache_hit_preserves_value_through_reset(admission, monkeypatch):
+    from dynamicemb.lookup import inclusive_placement
+
+    def unexpected_probe(*args):
+        pytest.fail("Built-in admission must not run a second storage probe")
+
     monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
+    if admission != "custom_counter":
+        monkeypatch.setattr(inclusive_placement, "_custom_admission", unexpected_probe)
     strategy = None
-    if admission == "frequency":
-        strategy = FrequencyAdmissionStrategy(
+    frequency = admission in ("frequency", "custom_counter")
+    if frequency:
+        strategy_cls = (
+            _CountingStrategy
+            if admission == "custom_counter"
+            else FrequencyAdmissionStrategy
+        )
+        strategy = strategy_cls(
             threshold=3, counter=KVCounter(capacity=1024)
         )
     elif admission == "probability":
@@ -301,7 +341,7 @@ def test_readmitted_cache_hit_preserves_value_through_reset(admission, monkeypat
     module._storage._state.buffers.tensor(0).fill_(-1234)
 
     with torch.no_grad():
-        if admission == "frequency":
+        if frequency:
             # Admission can reject the storage repair while forward still uses
             # the existing cache slot. The two observations then reach 3.
             first = module(keys, offsets, frequency_counters=torch.ones_like(keys))
@@ -313,8 +353,12 @@ def test_readmitted_cache_hit_preserves_value_through_reset(admission, monkeypat
     torch.testing.assert_close(actual, cached[:, :DIM])
     result = _find_keys(module._storage._state, keys, table_ids, const_lookup=True)
     assert result[5].all()
-    if admission == "frequency":
+    if frequency:
         assert result[6].tolist() == [3, 3]
+    if admission == "custom_counter":
+        counter = module._admitter.state()
+        assert counter.increments == [[3, 3], [1, 1], [2, 2]]
+        assert counter.erased == [[7, 17], [7, 17]]
     pending = module._storage._state.buffers.load_to_padded(
         result[7], table_ids, CopyMode.VALUE
     )
@@ -354,8 +398,20 @@ def test_load_refreshes_resident_cache_rows_before_reset(tmp_path, monkeypatch):
     torch.testing.assert_close(buffers.load_to_padded(row, tids, CopyMode.VALUE), saved)
 
 
-@pytest.mark.parametrize("impl", ["reserve", "separate", "fused", "prefetch", "deterministic"])
-def test_lfu_insert_inherits_admission_total_without_explicit_frequencies(monkeypatch, impl):
+@pytest.mark.parametrize(
+    "impl,strategy",
+    [
+        ("reserve", FrequencyAdmissionStrategy),
+        ("reserve", _CountingStrategy),
+        ("separate", FrequencyAdmissionStrategy),
+        ("fused", FrequencyAdmissionStrategy),
+        ("prefetch", FrequencyAdmissionStrategy),
+        ("deterministic", FrequencyAdmissionStrategy),
+    ],
+)
+def test_lfu_insert_inherits_admission_total_without_explicit_frequencies(
+    monkeypatch, impl, strategy
+):
     from dynamicemb.batched_dynamicemb_function import _padded_buffer_view
     from dynamicemb.lookup.inclusive_cache_path import prefetch_inclusive_cache_path
 
@@ -363,9 +419,11 @@ def test_lfu_insert_inherits_admission_total_without_explicit_frequencies(monkey
         monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
     else:
         monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
-    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "separate" if impl == "deterministic" else impl)
+    monkeypatch.setenv(
+        "DEMB_INCLUSIVE_LOOKUP_IMPL", "separate" if impl == "deterministic" else impl
+    )
     module = _make_backfill_model(
-        FrequencyAdmissionStrategy(threshold=3, counter=KVCounter(capacity=1024))
+        strategy(threshold=3, counter=KVCounter(capacity=1024))
     )
     cache, storage = module._cache, module._storage
     cache.training = storage.training = True

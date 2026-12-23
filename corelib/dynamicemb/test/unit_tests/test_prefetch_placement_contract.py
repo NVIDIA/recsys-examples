@@ -214,12 +214,12 @@ def test_hbm_direct_rejected_duplicates_are_initialized():
         ("explicit", None),
         ("default", None),
         ("cache_override", "reference selected"),
-        ("eval", "unsupported table or admission"),
+        ("eval", "unsupported table"),
         ("shared", "shared access"),
         ("deterministic", "deterministic mode"),
         ("locked", "locked lookup"),
-        ("custom", "unsupported table or admission"),
-        ("two_scores", "unsupported table or admission"),
+        ("custom", None),
+        ("two_scores", "unsupported table"),
     ],
 )
 def test_placement_route_permissions(monkeypatch, option, reason):
@@ -257,25 +257,37 @@ def test_placement_route_permissions(monkeypatch, option, reason):
 @torch.no_grad()
 def test_custom_admission_sees_only_storage_misses(monkeypatch):
     from dynamicemb.embedding_admission import MultiTableProbabilisticAdmitter
+    from dynamicemb.lookup import inclusive_placement
 
     calls = []
+    placements = []
+    native = inclusive_placement.storage_lookup_admit_insert
+
+    def observe(*args, **kwargs):
+        placements.append(args[0].numel())
+        return native(*args, **kwargs)
 
     class CustomAdmitter(MultiTableProbabilisticAdmitter):
         def admit(self, keys, table_ids, frequencies=None):
-            calls.append(keys.tolist())
-            return super().admit(keys, table_ids, frequencies)
+            calls.append(sorted(keys.tolist()))
+            return keys != 7
 
-    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
+    monkeypatch.delenv("DEMB_INCLUSIVE_LOOKUP_IMPL", raising=False)
+    monkeypatch.setattr(inclusive_placement, "storage_lookup_admit_insert", observe)
     model = make_model(
         cache=True, admission=ProbabilisticAdmissionStrategy(probability=1.0)
     )
     model._admitter = CustomAdmitter(1.0)
-    for values in ([5], [5, 6, 6], [5, 6]):
+    for values in ([5], [5, 7, 6, 6, 7], [5, 6]):
         keys = torch.tensor(values, device="cuda")
         torch.testing.assert_close(
             model(*batch(keys)), keys.float()[:, None].expand(-1, DIM)
         )
-    assert calls == [[5], [6]]
+    assert calls == [[5], [6, 7]]
+    assert placements == [1, 3, 2]
+    keys = torch.tensor([5, 6, 7], device="cuda")
+    assert lookup(model, keys)[5].tolist() == [True, True, False]
+    assert model.cache.lookup(keys, torch.zeros_like(keys))[1].tolist() == [True, True, False]
 
 
 @torch.no_grad()

@@ -242,8 +242,8 @@ def select_inclusive_route(
         reason = "locked lookup"
     elif "DEMB_DETERMINISM_MODE" in os.environ:
         reason = "deterministic mode"
-    elif not supports_placement(cache, storage, admitter):
-        reason = "unsupported table or admission"
+    elif not supports_placement(cache, storage):
+        reason = "unsupported table"
     return InclusiveRoute(
         reason is None,
         reason is None and ordered_refill,
