@@ -238,27 +238,97 @@ __device__ __forceinline__ void reduce_into(int64_t *address, int64_t val,
   }
 }
 
-// Initialize the chaining hash structures: bucket heads and chain pointers to
-// -1 (empty), node_freq to the identity of the reduction (freq_init), and the per-table counters to 0.  rep_local and
-// output_indices need no init -- core writes rep_local for every input and
-// finalize writes every output_indices.
-__global__ void segmented_unique_prepare(int *head, int *next_arr,
-                                         int64_t *node_freq,
-                                         int64_t *table_counters,
-                                         bool count_freq, int64_t freq_init,
-                                         size_t num_buckets, size_t num_keys,
-                                         int64_t num_tables) {
+// Both modes start with empty chains and the reduction identity. The fast
+// path counts claims per table. Stable mode starts each input as a candidate
+// first occurrence and eliminates all but one candidate per chain identity.
+template <bool Stable>
+__global__ void segmented_unique_prepare(
+    int *head, int *next_arr, int64_t *node_freq, int64_t freq_init,
+    size_t num_buckets, size_t num_keys, int64_t *table_counters,
+    int64_t num_tables, int *groups, int *flags) {
   const size_t stride = blockDim.x * gridDim.x;
   const size_t gtid = blockIdx.x * blockDim.x + threadIdx.x;
   for (size_t i = gtid; i < num_buckets; i += stride)
     head[i] = -1;
   for (size_t i = gtid; i < num_keys; i += stride) {
     next_arr[i] = -1;
-    if (count_freq)
+    if constexpr (Stable) {
+      groups[i] = static_cast<int>(i);
+      flags[i] = 1;
+    }
+    if (node_freq)
       node_freq[i] = freq_init;
   }
-  for (size_t i = gtid; i < static_cast<size_t>(num_tables); i += stride)
-    table_counters[i] = 0;
+  if constexpr (!Stable) {
+    for (size_t i = gtid; i < static_cast<size_t>(num_tables); i += stride)
+      table_counters[i] = 0;
+  }
+}
+
+template <typename Key, typename Hasher>
+__device__ __forceinline__ ChainEntry find_or_claim(
+    const Key *keys, size_t i, const int64_t *segment, int *head, int *next) {
+  const Key key = keys[i];
+  const size_t buckets = 4ull * (segment[1] - segment[0]);
+  const size_t bucket = 4ull * segment[0] + Hasher::hash(key) % buckets;
+  return chain_insert(head, next, bucket, i,
+                      [&](int node) { return keys[node] == key; });
+}
+
+// The chain owner is schedule-dependent. Use it only for grouping and
+// reduction, and number the groups by their first input position instead.
+template <typename Key>
+__global__ void stable_unique_group(
+    const Key *keys, int n, const int64_t *ranges, int num_tables, int *head,
+    int *next, int *groups, int *flags, const int64_t *weights,
+    int64_t *node_freq, FreqReduceOp op) {
+  for (int64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n;
+       i += blockDim.x * gridDim.x) {
+    const int t = binary_search_upper_bound(ranges, num_tables + 1, i);
+    const auto entry = find_or_claim<Key, MurmurHash3_32<Key>>(
+        keys, i, ranges + t, head, next);
+    const int r = entry.node;
+    // An owner stores its group's earliest position (initially itself).
+    // Only duplicates store a negative link, so a plain store and atomicMin
+    // never target the same element. Later duplicates need no atomic.
+    if (!entry.claimed) {
+      groups[i] = -r - 1;
+      // The loser is either this duplicate or the previous minimum.
+      // Each non-minimum loses exactly once, regardless of arrival order.
+      const int idx = static_cast<int>(i);
+      const int old = idx < r ? atomicMin(groups + r, idx) : r;
+      flags[max(idx, old)] = 0;
+    }
+    if (node_freq)
+      reduce_into(node_freq + r, weights ? weights[i] : 1, op);
+  }
+}
+
+template <typename Key>
+__global__ void stable_unique_finalize(
+    const Key *keys, int n, const int *groups, const int *prefix,
+    const int64_t *node_freq, const int64_t *ranges, int num_tables, Key *out,
+    int64_t *reverse, int64_t *offsets, int64_t *freq) {
+  const int64_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const int64_t stride = blockDim.x * gridDim.x;
+  // The input is grouped by table. Sampling one global inclusive scan at
+  // table boundaries also handles repeated offsets for empty tables.
+  for (int64_t t = tid; t <= num_tables; t += stride) {
+    const int64_t end = ranges[t];
+    offsets[t] = end ? prefix[end - 1] : 0;
+  }
+  for (int64_t i = tid; i < n; i += stride) {
+    const int g = groups[i];
+    const int r = g < 0 ? -g - 1 : static_cast<int>(i);
+    const int pos = g < 0 ? groups[r] : g;
+    const int rank = prefix[pos] - 1;
+    reverse[i] = rank;
+    if (i == pos) {
+      out[rank] = keys[i];
+      if (freq)
+        freq[rank] = node_freq[r];
+    }
+  }
 }
 
 // Core dedup kernel (chaining hash, per-table bucket space).  One pass over the
@@ -317,20 +387,11 @@ segmented_unique_core(
     int rep = -1; // representative node (idx if claim, matched node if dup)
     int rank = 0;
     if (valid) {
-      const KeyType key = d_keys[idx];
       t = binary_search_upper_bound(s_segrange, static_cast<int>(num_tables) + 1,
                                     static_cast<int64_t>(idx));
       input_freq = input_frequencies ? input_frequencies[idx] : 1;
-      const int64_t seg_t = s_segrange[t];
-      const uint64_t nbkt =
-          4ull * static_cast<uint64_t>(s_segrange[t + 1] - seg_t);
-      const size_t bucket = static_cast<size_t>(4ull * static_cast<uint64_t>(seg_t) +
-                                                (Hasher::hash(key) % nbkt));
-
-      // Lock-free tail-append dedup (chain_insert, dedup_chain.cuh).
-      const ChainEntry entry =
-          chain_insert(d_head, d_next, bucket, idx,
-                       [&](int node) { return d_keys[node] == key; });
+      const ChainEntry entry = find_or_claim<KeyType, Hasher>(
+          d_keys, idx, s_segrange + t, d_head, d_next);
       kind = entry.claimed ? 1 : 2;
       rep = entry.node;
     }
@@ -595,11 +656,6 @@ segmented_unique_cuda(at::Tensor keys, at::Tensor segmented_range,
     grid64 = 1;
   const int grid_size = static_cast<int>(grid64);
 
-  // No per-key table_ids array: the dedup and adjust kernels cache
-  // segmented_range in shared and binary-search it to get a key's table_id on
-  // the fly.  Keys must be sorted by table:
-  // keys[segmented_range[t]:segmented_range[t+1]] all belong to table t.
-
   const auto i32 = at::TensorOptions().dtype(at::kInt).device(device);
   const auto i64 = at::TensorOptions().dtype(at::kLong).device(device);
 
@@ -611,14 +667,8 @@ segmented_unique_cuda(at::Tensor keys, at::Tensor segmented_range,
   at::Tensor next_arr = at::empty({num_keys}, i32);
   at::Tensor rep_local = at::empty({num_keys}, i32);
 
-  // Output indices (per-table-local during core, adjusted to global in
-  // finalize).  Initialized to -1 in prepare so duplicates spin until their
-  // representative publishes a valid index.
+  // Reverse mapping from each input position to its unique key.
   at::Tensor output_indices = at::empty({num_keys}, i64);
-
-  // Per-table unique counters, and their cumulative offsets (computed/published
-  // in segmented_unique_finalize).
-  at::Tensor table_counters = at::empty({num_tables}, i64);
   at::Tensor unique_table_offsets = at::empty({num_tables + 1}, i64);
 
   // Per-node accumulated frequency (only when frequency counting is enabled).
@@ -626,6 +676,64 @@ segmented_unique_cuda(at::Tensor keys, at::Tensor segmented_range,
   if (enable_freq_counting)
     node_freq = at::empty({num_keys}, i64);
 
+  // Allocate compacted output with size num_keys (worst case: all keys unique)
+  // Actual count is unique_table_offsets[num_tables], available on device
+  at::Tensor unique_keys = at::empty({num_keys}, keys.options());
+  at::Tensor output_freq_counters =
+      at::empty({enable_freq_counting ? num_keys : 0}, i64);
+  auto *freq = enable_freq_counting ? node_freq.data_ptr<int64_t>() : nullptr;
+  const auto *weights =
+      has_input_freq ? input_frequencies.data_ptr<int64_t>() : nullptr;
+  const auto *ranges = segmented_range.data_ptr<int64_t>();
+
+  if (std::getenv("DEMB_DETERMINISM_MODE")) {
+    auto *groups = rep_local.data_ptr<int>();
+    // The reverse mapping is written only after scanning these int32 flags.
+    auto flags = output_indices.view(at::kInt);
+    segmented_unique_prepare<true><<<grid_size, BLOCK_SIZE, 0, stream>>>(
+        head.data_ptr<int>(), next_arr.data_ptr<int>(), freq,
+        freq_reduce_identity(freq_op), num_buckets, num_keys, nullptr, 0, groups,
+        flags.data_ptr<int>());
+    DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+    dispatch_key_type(key_dtype, [&]<typename Key>() {
+      stable_unique_group<<<grid_size, BLOCK_SIZE, 0, stream>>>(
+          keys.data_ptr<Key>(), num_keys, ranges, num_tables,
+          head.data_ptr<int>(), next_arr.data_ptr<int>(), groups,
+          flags.data_ptr<int>(), weights, freq, freq_op);
+      DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+    });
+
+    // The chain links are dead after grouping. Reuse them for the ranks.
+    auto *prefix = next_arr.data_ptr<int>();
+    size_t bytes = 0;
+    auto scan = [&](void *temp) {
+      C10_CUDA_CHECK(cub::DeviceScan::InclusiveSum(
+          temp, bytes, flags.data_ptr<int>(), prefix, static_cast<int>(num_keys),
+          stream));
+    };
+    scan(nullptr);
+    // Bucket heads are no longer read. Fall back to a separate allocation
+    // when the scan workspace exceeds their size (e.g. very small inputs).
+    auto scratch = bytes <= head.nbytes()
+                       ? head
+                       : at::empty({static_cast<int64_t>(bytes)},
+                                   i32.dtype(at::kByte));
+    scan(scratch.data_ptr());
+
+    dispatch_key_type(key_dtype, [&]<typename Key>() {
+      stable_unique_finalize<<<grid_size, BLOCK_SIZE, 0, stream>>>(
+          keys.data_ptr<Key>(), num_keys, groups, prefix, freq, ranges,
+          num_tables, unique_keys.data_ptr<Key>(),
+          output_indices.data_ptr<int64_t>(), unique_table_offsets.data_ptr<int64_t>(),
+          enable_freq_counting ? output_freq_counters.data_ptr<int64_t>() : nullptr);
+      DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+    });
+    return std::make_tuple(
+        unique_table_offsets.slice(0, num_tables, num_tables + 1), unique_keys,
+        output_indices, unique_table_offsets, output_freq_counters);
+  }
+
+  at::Tensor table_counters = at::empty({num_tables}, i64);
   // Grid for the flush-on-fill shared kernel: each block owns a contiguous
   // chunk of keys.  Cap at SHARED_BLOCKS_PER_SM blocks/SM (the 96KB persistent
   // table at S=4096 allows 2 resident blocks of 1024 threads = full occupancy
@@ -643,12 +751,10 @@ segmented_unique_cuda(at::Tensor keys, at::Tensor segmented_range,
   const int shared_grid = static_cast<int>(shared_grid64);
 
   // Initialize the chaining structures + counters (not key-type dependent).
-  segmented_unique_prepare<<<grid_size, BLOCK_SIZE, 0, stream>>>(
-      get_pointer<int32_t>(head), get_pointer<int32_t>(next_arr),
-      enable_freq_counting ? get_pointer<int64_t>(node_freq) : nullptr,
-      get_pointer<int64_t>(table_counters), enable_freq_counting,
-      freq_reduce_identity(freq_op), static_cast<size_t>(num_buckets), num_keys,
-      num_tables);
+  segmented_unique_prepare<false><<<grid_size, BLOCK_SIZE, 0, stream>>>(
+      head.data_ptr<int>(), next_arr.data_ptr<int>(), freq,
+      freq_reduce_identity(freq_op), num_buckets, num_keys,
+      table_counters.data_ptr<int64_t>(), num_tables, nullptr, nullptr);
   DEMB_CUDA_KERNEL_LAUNCH_CHECK();
 
   dispatch_key_type(key_dtype, [&]<typename KeyType>() {
@@ -686,27 +792,10 @@ segmented_unique_cuda(at::Tensor keys, at::Tensor segmented_range,
     kernel<<<pk_grid, SHARED_BLOCK_SIZE, smem_bytes, stream>>>(
         get_pointer<const KeyType>(keys), num_keys,
         get_pointer<int32_t>(head), get_pointer<int32_t>(next_arr),
-        enable_freq_counting ? get_pointer<int64_t>(node_freq) : nullptr,
-        get_pointer<int32_t>(rep_local), get_pointer<int64_t>(table_counters),
-        get_pointer<const int64_t>(segmented_range),
-        has_input_freq ? get_pointer<const int64_t>(input_frequencies)
-                       : nullptr,
-        num_tables, freq_op);
+        freq, get_pointer<int32_t>(rep_local), get_pointer<int64_t>(table_counters),
+        ranges, weights, num_tables, freq_op);
     DEMB_CUDA_KERNEL_LAUNCH_CHECK();
   });
-
-  // Allocate compacted output with size num_keys (worst case: all keys unique)
-  // Actual count is unique_table_offsets[num_tables], available on device
-  at::Tensor unique_keys = at::empty({num_keys}, keys.options());
-  at::Tensor output_freq_counters;
-  if (enable_freq_counting) {
-    output_freq_counters = at::empty(
-        {num_keys}, at::TensorOptions().dtype(at::kLong).device(device));
-  } else {
-    // Return an empty tensor when frequency counting is disabled
-    output_freq_counters =
-        at::empty({0}, at::TensorOptions().dtype(at::kLong).device(device));
-  }
 
   // Fused tail: build unique_table_offsets (parallel prefix sum of
   // table_counters), compact keys + frequency counters, AND adjust
@@ -722,8 +811,7 @@ segmented_unique_cuda(at::Tensor keys, at::Tensor segmented_range,
                          static_cast<int>(tail_smem));
     segmented_unique_finalize<<<grid_size, BLOCK_SIZE, tail_smem, stream>>>(
         get_pointer<const KeyType>(keys), get_pointer<const int32_t>(rep_local),
-        enable_freq_counting ? get_pointer<const int64_t>(node_freq) : nullptr,
-        get_pointer<const int64_t>(segmented_range),
+        freq, ranges,
         get_pointer<const int64_t>(table_counters),
         num_tables, get_pointer<KeyType>(unique_keys),
         enable_freq_counting ? get_pointer<int64_t>(output_freq_counters)
@@ -857,7 +945,8 @@ Segmented unique: deduplicate keys per table using GPU hash table.
 
 Keys must be pre-sorted by table: keys[segmented_range[t]:segmented_range[t+1]]
 all belong to table t. Keys are deduplicated within each table independently.
-The same key can appear in different tables.
+The same key can appear in different tables. When DEMB_DETERMINISM_MODE
+is set, keys within each table are emitted in first-occurrence order.
 
 NOTE: This function is fully asynchronous with no GPU-CPU synchronization.
 

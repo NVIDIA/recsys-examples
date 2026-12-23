@@ -53,7 +53,8 @@ def segmented_unique(
     Perform segmented unique operation on keys with segment_range.
 
     This function deduplicates keys within each table segment, using the
-    GPU-accelerated segmented_unique_cuda kernel.
+    GPU-accelerated segmented_unique_cuda kernel. When DEMB_DETERMINISM_MODE
+    is set, unique keys follow first occurrence within each table.
 
     Args:
         keys: Input key tensor (int64 or uint64)

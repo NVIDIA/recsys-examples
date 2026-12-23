@@ -46,6 +46,51 @@ def setup_device():
 # ============================================================================
 
 
+@pytest.mark.parametrize("dtype", [torch.int64, torch.uint64])
+@pytest.mark.parametrize("mode", ["none", "count", "sum", "min", "max"])
+def test_segmented_unique_deterministic(setup_device, monkeypatch, dtype, mode):
+    # Duplicates span blocks, with the same key on both sides of an empty table.
+    edge = 2**64 - 1 if dtype == torch.uint64 else -(2**63)
+    left = [9, edge, 4, 9, 2] * 1501
+    right = [2, 9, 2, edge] * 1031
+    raw = left + right + [9]
+    offsets = [0, 0, len(left), len(left), len(raw) - 1, len(raw), len(raw)]
+    expected_keys = [9, edge, 4, 2, 2, 9, edge, 9]
+    expected_reverse = [0, 1, 2, 0, 3] * 1501 + [4, 5, 4, 6] * 1031 + [7]
+    weights = [(i * 37) % 113 - 55 for i in range(len(raw))]
+    grouped = [[] for _ in expected_keys]
+    for j, value in zip(expected_reverse, weights):
+        grouped[j].append(value)
+    combine = {"count": len, "max": max, "min": min}.get(mode, sum)
+    expected_freq = [combine(group) for group in grouped]
+
+    keys = torch.tensor(raw, dtype=dtype, device=setup_device)
+    ranges = torch.tensor(offsets, device=setup_device)
+    freq = None
+    if mode != "none":
+        freq = torch.tensor(
+            [] if mode == "count" else weights, dtype=torch.int64, device=setup_device
+        )
+    reduce = mode if mode in ("min", "max") else "sum"
+    monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
+    segmented_unique_cuda(keys, ranges, len(offsets) - 1, freq, reduce)
+    monkeypatch.setenv("DEMB_DETERMINISM_MODE", "ON")
+    for stream in (torch.cuda.current_stream(), torch.cuda.Stream()):
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            n, unique, reverse, ends, reduced = segmented_unique_cuda(
+                keys, ranges, len(offsets) - 1, freq, reduce
+            )
+            assert n.item() == len(expected_keys)
+            assert unique[: len(expected_keys)].tolist() == expected_keys
+            assert reverse.tolist() == expected_reverse
+            assert ends.tolist() == [0, 0, 4, 4, 7, 8, 8]
+            if mode == "none":
+                assert reduced.numel() == 0
+            else:
+                assert reduced[: len(expected_keys)].tolist() == expected_freq
+
+
 def test_segmented_unique_basic(setup_device):
     """Test basic segmented unique operation with large input (1M keys)."""
     device = setup_device
