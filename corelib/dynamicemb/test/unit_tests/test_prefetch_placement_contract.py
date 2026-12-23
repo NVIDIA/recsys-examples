@@ -34,6 +34,7 @@ def make_model(
     *,
     cache=False,
     score=Score.TIMESTAMP,
+    score_function=None,
     retain=False,
     admission=None,
     value_row_mapping=RowMapping.AUTO,
@@ -51,6 +52,7 @@ def make_model(
         admit_strategy=admission,
         value_row_mapping=value_row_mapping,
         score_strategy=score,
+        score_function=score_function,
         evicted_item_mode=EvictedItemMode.RETAIN_KEY
         if retain
         else EvictedItemMode.DISCARD,
@@ -220,7 +222,7 @@ def test_hbm_direct_rejected_duplicates_are_initialized():
         ("deterministic", "deterministic mode"),
         ("locked", "locked lookup"),
         ("custom", None),
-        ("two_scores", "unsupported table"),
+        ("two_scores", None),
     ],
 )
 def test_placement_route_permissions(monkeypatch, option, reason):
@@ -543,3 +545,73 @@ def test_device_count_empty_batch():
     assert unique_batch.num_valid.is_cuda and unique_batch.num_valid.item() == 0
     assert sizes.is_cuda and sizes.tolist() == [0, 0]
     assert unique_batch.keys.numel() == reverse.numel() == unique_batch.tids.numel() == 0
+
+
+@torch.no_grad()
+def test_dual_score_placement_with_counter(monkeypatch):
+    from dynamicemb import FrequencyAdmissionStrategy, KVCounter
+    from dynamicemb.lookup import inclusive_placement
+
+    native = inclusive_placement.storage_lookup_admit_insert
+    calls = []
+
+    def observe(*args, **kwargs):
+        calls.append(args[0].numel())
+        return native(*args, **kwargs)
+
+    monkeypatch.setattr(inclusive_placement, "storage_lookup_admit_insert", observe)
+    model = make_model(
+        cache=True,
+        score=(Score.TIMESTAMP, Score.LFU),
+        admission=FrequencyAdmissionStrategy(
+            threshold=3, counter=KVCounter(capacity=CAPACITY, bucket_capacity=WIDTH)
+        ),
+    )
+    keys = torch.tensor([10, 20], device="cuda")
+    model(*batch(keys[[0, 0, 0, 1, 1]]))
+    torch.testing.assert_close(lookup(model, keys)[5], keys == 10)
+    model(*batch(keys[[0, 0, 1, 1]]))
+    assert calls == [2, 2]
+    table = model.tables.key_index_map
+    slots = table.slots_of(keys, torch.zeros_like(keys))
+    assert (slots >= 0).all()
+    scores = table.gather_score_blocks(0, slots).long()
+    assert (scores[:, 0] > 0).all()
+    assert scores[:, 1].tolist() == [5, 4]
+
+
+def _evict_highest_frequency(scores, cur_timestamp):
+    return -float(scores[0])
+
+
+@torch.no_grad()
+def test_dual_score_custom_ranking_protects_batch_hit(monkeypatch):
+    from dynamicemb.lookup import inclusive_placement
+
+    monkeypatch.delenv("DEMB_INCLUSIVE_LOOKUP_IMPL", raising=False)
+    monkeypatch.delenv("DYNAMICEMB_CACHE_EVICT_IMPL", raising=False)
+    native = inclusive_placement.storage_lookup_admit_insert
+    calls = []
+
+    def observe(*args, **kwargs):
+        calls.append(kwargs["score_fn_key"])
+        return native(*args, **kwargs)
+
+    monkeypatch.setattr(inclusive_placement, "storage_lookup_admit_insert", observe)
+    model = make_model(
+        cache=True,
+        score=(Score.LFU, Score.TIMESTAMP),
+        score_function=_evict_highest_frequency,
+        retain=True,
+    )
+    keys = colliders(model)
+    # A is the hottest resident, B the next hottest. Only A is in batch two.
+    model(*batch(torch.cat((keys[:-1], keys[[0, 0, 1]]))))
+    model.reset_cache_states()
+    incoming = keys[[0, -1]]
+    output = model(*batch(incoming))
+    torch.testing.assert_close(output, incoming.float()[:, None].expand(-1, DIM))
+    fn_key = model.tables.key_index_map.score_fn_key_
+    assert fn_key and calls == [fn_key, fn_key]
+    torch.testing.assert_close(model.tables.pop_evicted_keys(0), keys[[1]])
+    torch.testing.assert_close(lookup(model, keys)[5], keys != keys[1])

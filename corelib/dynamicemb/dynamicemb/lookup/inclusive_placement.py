@@ -51,7 +51,10 @@ def supports_placement(cache, storage):
     return (
         cache.training
         and storage.training
-        and storage._state.key_index_map.num_scores_ == 1
+        and (
+            storage._state.key_index_map.num_scores_ == 1
+            or storage._state.score_policy.policy == ScorePolicy.LRU_LFU
+        )
     )
 
 
@@ -191,10 +194,11 @@ def prefetch_with_placement(
     admission = prepare_admission(backing, unique_batch, admitter)
     score = prepare_placement_score(backing, unique_batch, admission)
     scores, policy = table._parse_score(score)
-    # LFU uses the same input for hits and counter increments.
+    # Both frequency-based policies share the input with the counter.
     increments = (
         admission.effective_frequencies
-        if admission.counter is not None and policy != ScorePolicy.ACCUMULATE
+        if admission.counter is not None
+        and policy not in (ScorePolicy.ACCUMULATE, ScorePolicy.LRU_LFU)
         else None
     )
     retain = EvictedItemMode.RETAIN_KEY in backing.evicted_item_mode
@@ -221,6 +225,7 @@ def prefetch_with_placement(
             work_counts,
             retained=retained,
             allow_eviction=not backing.no_eviction,
+            score_fn_key=table.score_fn_key_,
         )
         del slot_indices
 

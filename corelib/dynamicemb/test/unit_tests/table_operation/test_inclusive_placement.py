@@ -12,13 +12,13 @@ from dynamicemb_extensions import (
 )
 
 
-def make_table(dtype, rows=True, bucket_capacity=128):
+def make_table(dtype, rows=True, bucket_capacity=128, policy=ScorePolicy.ACCUMULATE):
     return get_scored_table(
         capacity=[128],
         bucket_capacity=bucket_capacity,
         use_rows=rows,
         key_type=dtype,
-        score_specs=[ScoreSpec(name="count", policy=ScorePolicy.ACCUMULATE)],
+        score_specs=[ScoreSpec(name="count", policy=policy)],
     )
 
 
@@ -54,6 +54,7 @@ def lookup_insert(
         new_placement_counts(ids, retained is not None) if counts is None else counts,
         retained=retained,
         allow_eviction=allow_eviction,
+        score_fn_key=table.score_fn_key_,
     )
 
 
@@ -192,8 +193,9 @@ def test_storage_publication_preserves_neighbor_digests(four_lanes):
 
 @pytest.mark.parametrize("dtype", [torch.int64, torch.uint64])
 @pytest.mark.parametrize("four_lanes", [False, True])
-def test_reclaimed_reservations_and_full_bucket(dtype, four_lanes):
-    table = make_table(dtype)
+@pytest.mark.parametrize("policy", [ScorePolicy.ASSIGN, ScorePolicy.LRU_LFU])
+def test_reclaimed_reservations_and_full_bucket(dtype, four_lanes, policy):
+    table = make_table(dtype, policy=policy)
     keys = torch.arange(128, device="cuda").to(dtype)
     tids = torch.zeros_like(keys, dtype=torch.long)
     ones = torch.ones_like(tids)
@@ -208,7 +210,7 @@ def test_reclaimed_reservations_and_full_bucket(dtype, four_lanes):
     retained = (torch.empty_like(ids), torch.empty_like(ids))
     rows_before = table.row_counters_.clone()
     status, slots, writes = lookup_insert(
-        table, incoming, ids, four_lanes, policy=ScorePolicy.ASSIGN,
+        table, incoming, ids, four_lanes, policy=policy,
         scores=scores, counts=counts, retained=retained,
     )
     victims, victim_tids = retained
@@ -237,12 +239,21 @@ def test_reclaimed_reservations_and_full_bucket(dtype, four_lanes):
 @pytest.mark.parametrize("counter_width", [48, 128])
 @pytest.mark.parametrize(
     "policy",
-    [ScorePolicy.ACCUMULATE, ScorePolicy.CONST, ScorePolicy.ASSIGN, ScorePolicy.FLAG],
+    [
+        ScorePolicy.ACCUMULATE,
+        ScorePolicy.LRU_LFU,
+        ScorePolicy.CONST,
+        ScorePolicy.ASSIGN,
+        ScorePolicy.FLAG,
+    ],
 )
 def test_frequency_counter_pending_insert_and_resident_bypass(
     four_lanes, counter_width, policy
 ):
-    table = make_table(torch.int64)
+    frequency = policy in (ScorePolicy.ACCUMULATE, ScorePolicy.LRU_LFU)
+    table = make_table(
+        torch.int64, policy=policy if frequency else ScorePolicy.ACCUMULATE
+    )
     counters = make_table(torch.int64, rows=False, bucket_capacity=counter_width)
     keys = torch.arange(100, device="cuda")
     ids = torch.zeros_like(keys)
@@ -260,10 +271,11 @@ def test_frequency_counter_pending_insert_and_resident_bypass(
             policy=policy,
             scores={
                 ScorePolicy.ACCUMULATE: values,
+                ScorePolicy.LRU_LFU: values,
                 ScorePolicy.ASSIGN: torch.full_like(keys, 17),
             }.get(policy),
             counter=counter,
-            increments=None if policy == ScorePolicy.ACCUMULATE else values,
+            increments=None if frequency else values,
         )
         torch.testing.assert_close(status == 1, keys < 10)
         torch.testing.assert_close(status >= 2, (keys >= 10) & (delta == 2))
@@ -276,6 +288,7 @@ def test_frequency_counter_pending_insert_and_resident_bypass(
     # held rejected counter totals on the first call.
     hit, inserted = {
         ScorePolicy.ACCUMULATE: (4, 3),
+        ScorePolicy.LRU_LFU: (4, 3),
         ScorePolicy.CONST: (1, 0),
         ScorePolicy.ASSIGN: (17, 17),
         ScorePolicy.FLAG: (1, 1),
@@ -682,3 +695,81 @@ def test_no_capacity_is_fatal_only_for_admitted_no_eviction_keys():
     assert status.item() == 0
     with pytest.raises(RuntimeError, match="NO_EVICTION"):
         lookup_insert(table, key, ids, False, allow_eviction=False)
+
+
+def _prefer_frequent_victim(scores, cur_timestamp):
+    # Logical order is LFU first, the physical order is timestamp first.
+    return -float(scores[0])
+
+
+@pytest.mark.parametrize("width,four_lanes", [(48, False), (128, False), (128, True)])
+@pytest.mark.parametrize("indirect", [False, True])
+@pytest.mark.parametrize("custom", [False, True])
+def test_dual_score_placement_victims(width, four_lanes, indirect, custom):
+    score_fn_key = 0
+    if custom:
+        from dynamicemb import DynamicEmbScoreStrategy as Score
+        from dynamicemb.score.jit import register_score_function
+
+        score_fn_key = register_score_function(
+            _prefer_frequent_victim,
+            (Score.LFU, Score.TIMESTAMP),
+            *torch.cuda.get_device_capability(),
+        )
+    policy = ScorePolicy.LRU_LFU
+    table = get_scored_table(
+        capacity=[width],
+        bucket_capacity=width,
+        use_rows=indirect,
+        key_type=torch.int64,
+        score_specs=[ScoreSpec(name="count", policy=policy)],
+        score_fn_key=score_fn_key,
+    )
+    residents = torch.arange(width, device="cuda")
+    ids = torch.zeros_like(residents)
+    _, slots, rows = lookup_insert(
+        table, residents, ids, four_lanes, policy=policy, scores=torch.ones_like(ids)
+    )
+    assert slots.unique().numel() == width and rows.unique().numel() == width
+    # Oldest first within an LFU tie. The first candidate is also a batch hit
+    # and must survive even when several warps compete for this bucket.
+    freq = residents + 1 if custom else residents // (width // 2) + 1
+    blocks = torch.stack((width - residents, freq), dim=1)
+    table.scatter_score_blocks(0, slots, blocks)
+    first = width - 1 if custom else width // 2 - 1
+    count = width // 4
+    keys = torch.cat((residents[[first]], residents[:count] + width))
+    retained = (torch.empty_like(keys), torch.empty_like(keys))
+    status, placed, writes = lookup_insert(
+        table,
+        keys,
+        ids[: len(keys)],
+        four_lanes,
+        policy=policy,
+        scores=torch.full_like(keys, 7),
+        retained=retained,
+    )
+    assert status.tolist() == [1] + [4] * count
+    assert placed.unique().numel() == len(keys) and (placed >= 0).all()
+    victims = retained[0][:count]
+    torch.testing.assert_close(victims.sort().values, residents[first - count : first])
+    assert (retained[1][:count] == 0).all()
+    torch.testing.assert_close(writes[1:], rows[victims])
+    torch.testing.assert_close(table.slots_of(keys, ids[: len(keys)]), placed)
+    after = table.gather_score_blocks(0, placed).long()
+    assert (after[:, 0] > width).all()
+    assert after[0, 1] == freq[first] + 7 and (after[1:, 1] == 7).all()
+
+
+def test_dual_score_unregistered_comparator_leaves_table_unlocked():
+    policy = ScorePolicy.LRU_LFU
+    table = make_table(torch.int64, policy=policy)
+    keys = torch.arange(128, device="cuda")
+    ids = torch.zeros_like(keys)
+    delta = torch.ones_like(keys)
+    lookup_insert(table, keys, ids, True, policy=policy, scores=delta)
+    before = table.table_storage_.clone()
+    table.score_fn_key_ = -1
+    with pytest.raises(RuntimeError, match="not registered"):
+        lookup_insert(table, keys, ids, True, policy=policy, scores=delta)
+    torch.testing.assert_close(table.table_storage_, before)

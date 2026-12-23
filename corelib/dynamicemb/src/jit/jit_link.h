@@ -68,4 +68,12 @@ CUfunction demb_get_insert_collect_fn(int64_t key);
 void demb_launch_evict(CUfunction fn, EvictParams params, int64_t batch,
                        CUstream stream);
 
+// Resolve and size the launch before the probe starts locking slots.
+struct PlacementLaunch {
+  CUfunction kernel;
+  int blocks;
+  void launch(PlacementVictims params, CUstream stream) const;
+};
+PlacementLaunch demb_prepare_placement(int64_t key, int64_t batch, int num_sms);
+
 } // namespace dyn_emb

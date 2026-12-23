@@ -17,6 +17,7 @@ All rights reserved. # SPDX-License-Identifier: Apache-2.0
 
 #include "jit_link.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <map>
 #include <mutex>
@@ -37,6 +38,8 @@ struct EvictModule {
   CUfunction noovf = nullptr;
   CUfunction insert = nullptr;
   CUfunction insert_collect = nullptr;
+  CUfunction placement = nullptr;
+  int placement_blocks_per_sm = 0;
 };
 
 // Source material for a custom score_function, kept device-agnostic so the
@@ -236,6 +239,34 @@ void demb_launch_evict(CUfunction fn, EvictParams params, int64_t batch,
   cu_check(cuLaunchKernel(fn, grid, 1, 1, BLOCK, 1, 1, 0, stream, args,
                           nullptr),
            "cuLaunchKernel(evict)");
+}
+
+namespace {
+constexpr int kPlacementThreads = 128;
+}
+
+PlacementLaunch demb_prepare_placement(int64_t key, int64_t batch, int num_sms) {
+  std::lock_guard<std::mutex> lk(g_mu);
+  auto &m = get_module_locked(current_device(), key);
+  if (!m.placement_blocks_per_sm) {
+    cu_check(cuModuleGetFunction(&m.placement, m.module,
+                                 DYN_EMB_EVICT_NAME("dyn_emb_placement_victims")),
+             "cuModuleGetFunction(placement victims)");
+    cu_check(cuOccupancyMaxActiveBlocksPerMultiprocessor(
+                 &m.placement_blocks_per_sm, m.placement, kPlacementThreads, 0),
+             "cuOccupancyMaxActiveBlocksPerMultiprocessor(placement victims)");
+  }
+  constexpr int warps = kPlacementThreads / 32;
+  const int resident = m.placement_blocks_per_sm * num_sms;
+  return {m.placement, static_cast<int>(std::min<int64_t>(
+                           resident, (batch + warps - 1) / warps))};
+}
+
+void PlacementLaunch::launch(PlacementVictims params, CUstream stream) const {
+  void *args[] = {&params};
+  cu_check(cuLaunchKernel(kernel, blocks, 1, 1, kPlacementThreads, 1, 1, 0,
+                          stream, args, nullptr),
+           "cuLaunchKernel(placement victims)");
 }
 
 } // namespace dyn_emb

@@ -25,18 +25,20 @@ All rights reserved. # SPDX-License-Identifier: Apache-2.0
 //
 // KeyType/IndexType/CounterType are all int64, ScoreType is uint64, InsertResult
 // is a uint8 enum -- fixed for LruLfu (§11.2), so this ABI is monomorphic. The
-// cubin exposes these entry points (all take EvictParams by value; each name
+// cubin exposes these entry points (one by-value parameter each, each name
 // ends in _abi<DYN_EMB_EVICT_ABI>, below):
 //   dyn_emb_evict_entry_ovf(EvictParams)     -- insert_and_evict, overflow tier
 //   dyn_emb_evict_entry_noovf(EvictParams)   -- insert_and_evict, no overflow
 //   dyn_emb_insert_entry(EvictParams)        -- plain insert (evicts a full
 //       bucket via the ranked comparator but collects no evicted output;
 //       the evicted_* and ovf_* fields are unused / may be null).
+//   dyn_emb_insert_collect_entry(EvictParams) -- insert and retain victim keys
+//   dyn_emb_placement_victims(PlacementVictims) -- reserve full-bucket victims
 #pragma once
 
 #include <cstdint>
 
-// The ABI version of EvictParams: bump it whenever the struct changes. The
+// Bump the ABI version whenever either parameter layout changes. The
 // cubin's entry points carry it in their names, so an image built against
 // another layout does not export the names the launcher asks for, and the
 // load raises (load_from_image, jit_link.cpp). Without it a stale fatbin
@@ -57,6 +59,24 @@ All rights reserved. # SPDX-License-Identifier: Apache-2.0
 #define DYN_EMB_EVICT_NAME(base) base "_abi" DYN_EMB_STR(DYN_EMB_EVICT_ABI)
 
 namespace dyn_emb {
+
+// Per-warp replacement of already-probed full buckets. The queue length
+// stays on the device. The caller publishes keys only after this pass.
+struct PlacementVictims {
+  uint8_t *storage;
+  uint64_t num_buckets;
+  int64_t bucket_capacity;
+  int64_t num_scores;
+  const int64_t *offsets;
+  const int64_t *rows;
+  int64_t *inputs;
+  const int64_t *full_count;
+  const int64_t *tids;
+  int64_t *victim_tids;
+  int64_t *failed_count;
+  int64_t *slots;
+  int64_t *output_rows;
+};
 
 struct EvictParams {
   // --- main table (reconstruct LinearBucketTable device-side) ---
