@@ -212,13 +212,7 @@ struct Queue {
   }
 };
 
-struct CounterWork {
-  TableView map;
-  int *sizes;
-  int64_t threshold;
-  // Before placement, a pending miss holds an encoded reservation or retry.
-  // Afterwards only slots that still need unlocking have a nonnegative index.
-  int64_t *slots;
+struct CounterWork : CounterView {
   Queue pending;
 };
 
@@ -565,9 +559,9 @@ auto storage_lookup_admit_insert(
     bool allow_eviction, int64_t score_fn_key) {
   // Match segmented_unique: presence enables the mode, even for "0".
   const bool deterministic = std::getenv("DEMB_DETERMINISM_MODE") != nullptr;
-  TORCH_CHECK(!deterministic || (!frequency_admission && score_fn_key == 0),
-              "deterministic storage placement does not yet support a fused "
-              "admission counter or a custom eviction comparator");
+  TORCH_CHECK(!deterministic || score_fn_key == 0,
+              "deterministic storage placement does not support a custom "
+              "eviction comparator");
   const auto *k = key_vector(keys);
   c10::cuda::CUDAGuard guard(keys.device());
   const auto n = keys.numel(), num_tables = std::get<1>(layout).numel() - 1;
@@ -645,14 +639,16 @@ auto storage_lookup_admit_insert(
                         "counter sizes")
                   .data_ptr<int>();
     c.threshold = threshold;
-    pending = at::empty_like(tids);
     slots = at::empty_like(tids);
     c.slots = slots.data_ptr<int64_t>();
-    c.pending = {pending.data_ptr<int64_t>(), counts + kCounterCount};
+    if (!deterministic) {
+      pending = at::empty_like(tids);
+      c.pending = {pending.data_ptr<int64_t>(), counts + kCounterCount};
+    }
   }
   if (deterministic) {
     if (n)
-      ordered::run(storage, tids, k, sc, policy, mask, num_tables, insert,
+      ordered::run(storage, tids, k, sc, policy, mask, c, f, num_tables, insert,
                    full_inputs.data_ptr<int64_t>(), counts + kFullCount,
                    victim_tids, retained ? counts + kCountWords : nullptr,
                    allow_eviction);

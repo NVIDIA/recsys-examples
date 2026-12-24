@@ -63,12 +63,37 @@ CUDA event 计时。每组先预热，舍弃 15 个采样，再取 100 个采样
 
 ### Storage 第一步的实现
 
-设置 `DEMB_DETERMINISM_MODE` 后，直接调用原生 `storage_lookup_admit_insert` 会选择 [storage_placement.cuh](../corelib/dynamicemb/src/table_operation/storage_placement.cuh) 的有序放置实现。调用方无需传入模式参数。输入为按表去重后的 key，调用方持有独占访问权。该分支支持无准入器或预先计算的 mask。传入融合准入 counter 或自定义 JIT 淘汰函数会在修改表之前报错。训练入口仍由 `select_inclusive_route` 在确定性模式下选择 reference。
+设置 `DEMB_DETERMINISM_MODE` 后，直接调用原生 `storage_lookup_admit_insert` 会选择 [storage_placement.cuh](../corelib/dynamicemb/src/table_operation/storage_placement.cuh) 的有序放置实现。调用方无需传入模式参数。输入为按表去重后的 key，调用方持有独占访问权。该分支支持无准入器、预先计算的 mask 和内置频率准入 counter。传入自定义 JIT 淘汰函数会在修改表之前报错。训练入口仍由 `select_inclusive_route` 在确定性模式下选择 reference。
 
 - 查找时先锁住所有命中。首个线程读取一次设备 `%globaltimer`，将值写到本次调用独占的 GPU 标量。排序、放置和发布都在同一 stream 上，发布时才读取它。没有跨 block 自旋、额外的取时 kernel 或 D2H 同步。CUDA Graph 每次回放都会重新取时。
 - 采用一次调用一个时间戳，所有表、所有桶的命中和新插入都共享这次时间。按桶读取会让 warp 的执行先后影响时间戳，扩容重排后原本分属不同桶的 key 可能直接竞争。单时间戳策略按 `(timestamp, slot)` 选最小项。默认双列按 `(frequency, timestamp, slot)` 选最小项，频率仍逐 key 累加。自定义分数 ASSIGN 仍逐项写入。跨运行比较淘汰结果和访问顺序，不能断言两次真实时间戳的数值相等。
 - 按全局桶号稳定排序输入位置，命中、拒绝和无容量项用表尾哨兵跳过。每个有效桶只有组首对应的 warp 负责放置，按原输入顺序选取探测路径上首个可用位置。桶满才归约选 victim。本批已锁槽不可再选。最后按原输入顺序保留 victim 并发布所有成功项，失败项沿用原来的负槽号和计数语义。
 - 对 INDIRECT，按表内的桶号、同桶原输入位置分配新行。已分配的 reclaimed 行和 victim 行直接复用。全 GPU 扫描新行标志，复用已失效的桶号缓冲区保存前缀。每表根据排序后的桶号二分定位边界，用表首和表尾的前缀差更新一次行计数，发布时用原计数加表内排名还原行号。SLOT 跳过此步骤。
+
+### 确定性频率准入
+
+内置 `MultiTableFrequencyAdmitter` 和 `MultiTableKVCounter` 使用同一个 `storage_lookup_admit_insert` 接口。调用方仍须保证输入按 (table, key) 去重，并持有表的独占访问权。
+
+1. 在 storage 查找 kernel 中，只有合法的 storage miss 查询 counter，包含 cache hit。counter 按自己的表偏移和桶容量寻址。线程读取旧计数，加本批增量，立即决定是否准入。没有 counter 容量的表只能按本批增量判断。此时不修改 counter 的 key 或 digest，避免与其他线程整段读 digest 冲突。
+2. `update_counter_hits` 回收达到阈值的旧项并减少对应桶的 size，其他命中更新计数并锁住。所有回收都在新项选择槽位前完成，因此输入中较晚释放的槽位也能被较早的新项复用。
+3. 仅未命中 counter 且未达阈值的项带有效 counter 桶号。其余项用尾部哨兵，按全长稳定排序，不回读数量。`reserve_counters` 每桶一个 warp，按原输入顺序依次选择探测路径上首个可达空槽或 reclaimed 槽。满桶按 (计数, 槽号) 取最小的未保护项。本批命中和已放入的新项都受保护。全桶受保护时，剩余未准入项本批无法留存计数。
+4. 随后按 storage 桶号独立排序和放置。两次排序复用输入位置、排序输出与 CUB 工作区。LFU 和 LRU_LFU 命中加本批增量，新准入项写累计值。此时已失效的 counter 桶号数组可保存 storage victim key，避免覆盖累计值。最后的 `publish` 一并解锁 counter 和 storage，包含没有 storage 槽的 counter 项。此流程不增加 D2H 同步，原有 `NO_EVICTION` 回读仍保留。
+
+#### Counter 验证与耗时
+
+EOS `eos0359`，H100 80GB。直接调用原生算子，单表 434,420 个唯一 key，INDIRECT、ACCUMULATE，storage 和 counter 各 2,097,152 槽，桶宽 128，阈值 3。每次回放前恢复快照，CUDA event 只计 Graph 中的算子及其工作计数初始化。每轮回放 70 次去掉前 10 次，取剩余样本中位数，再取三轮中位数。单位为 µs。普通模式对照为同节点编译的 `f6bd9184`。该提交的确定性分支拒绝内置 counter，因此没有对应的旧版确定性数值。
+
+| 本批增量均为 1 | 修改前普通 | 修改后普通 | 修改后确定性 |
+|---|---:|---:|---:|
+| storage 全命中 | 101.78 | 101.87 | 307.57 |
+| 首次计数 | 179.07 | 179.14 | 500.22 |
+| 旧计数 1，继续累计 | 100.46 | 100.64 | 323.68 |
+| 旧计数 2，全部准入 | 242.45 | 243.20 | 590.26 |
+| storage 命中、继续累计、达到阈值各约三分之一 | 193.92 | 193.28 | 444.16 |
+
+普通模式变动为 −0.33% 至 +0.31%。关闭 counter 后，确定性全命中从修改前 197.17 µs 到修改后 197.26 µs，空表插入从 415.98 µs 到 416.58 µs。新版全命中启用 counter 额外耗时 110.31 µs，即使没有任何 counter 请求，仍执行全长哨兵排序和两个处理 kernel。该差值包含整个 counter 分支的开销，不能单独归因给排序。
+
+Placement、路由、segmented unique 分别通过 137、44、46 项测试。额外在 3 张表上组合 SLOT / INDIRECT、ACCUMULATE / LRU_LFU 和 counter 桶宽 48 / 128 / 1024。每组回放 16 批变化输入，逐批和公开的 `MultiTableFrequencyAdmitter.admit` 以及独立整数累计对照，192 批均通过。该对照有充足容量。满桶、保护和同分淘汰由单测单独校验。脚本和结果在本地 `experiments/de-counter-6967553/`。这些数据不代表训练端到端性能。
 
 ### Storage 算子实测
 

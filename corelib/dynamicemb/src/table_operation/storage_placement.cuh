@@ -40,6 +40,14 @@ struct NeedsStorageSlot {
   }
 };
 
+struct CounterView {
+  TableView map;
+  int *sizes;
+  int64_t threshold;
+  // After placement, only keys awaiting publication have a nonnegative slot.
+  int64_t *slots;
+};
+
 // The gate and unique inputs give each installed slot a single writer.
 struct InsertBatch {
   int *sizes;
@@ -64,14 +72,41 @@ namespace ordered {
 namespace cg = cooperative_groups;
 constexpr int kBlock = 128;
 
+// Only storage misses reach this probe. Leave keys and digests unchanged
+// until every thread has finished reading its 16-byte digest segments.
+__device__ bool admit(CounterView c, int64_t i, Key key, int64_t tid,
+                      int64_t hash, int64_t delta, ScoreType *totals,
+                      int64_t *pending) {
+  const auto h = home(c.map, tid, hash);
+  if (h.capacity) {
+    auto b = c.map.table[h.id];
+    int64_t slot = -1, step = 0;
+    if (b.probe(key, slot, step) == Bucket::ProbeResult::Existed) {
+      delta += *b.scores(slot);
+      c.slots[i] = h.id * b.capacity() + slot;
+    } else if (delta < c.threshold) {
+      pending[i] = h.id;
+    }
+  }
+  totals[i] = delta;
+  return delta >= c.threshold;
+}
+
+template <bool HasCounter>
 __global__ void lookup(StorageView st, int64_t n, const Key *keys,
                        const int64_t *tids, const bool *mask, InsertBatch out,
-                       int64_t *buckets, int64_t *positions, ScoreType *now) {
+                       int64_t *buckets, int64_t *positions, ScoreType *now,
+                       CounterView c, int64_t *pending, const ScoreType *freq,
+                       const int64_t *increments) {
   const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= n)
     return;
   if (!i)
     *now = ScorePolicy<ScorePolicyType::GlobalTimer>::get(nullptr, 0);
+  if constexpr (HasCounter) {
+    pending[i] = c.map.table.num_buckets_;
+    c.slots[i] = -1;
+  }
   positions[i] = i;
   buckets[i] = st.map.table.num_buckets_; // non-participants sort last
   out.status[i] = ProbeStatus::Skipped;
@@ -88,14 +123,24 @@ __global__ void lookup(StorageView st, int64_t n, const Key *keys,
       // can match it, and the digest is unchanged until all probes finish.
       reinterpret_cast<Bucket::AtomicKey *>(b.keys(slot))->store(
           Bucket::LockedKey, cuda::memory_order_relaxed);
+      if constexpr (HasCounter) {
+        if (freq)
+          out.saved_scores[i] = freq[i];
+      }
       out.status[i] = ProbeStatus::Hit;
       out.slots[i] = h.id * b.capacity() + slot;
       out.output_rows[i] = st.row_from_flat(tids[i], out.slots[i]);
       return;
     }
   }
-  if (mask && !mask[i])
+  if constexpr (HasCounter) {
+    const int64_t delta = freq ? static_cast<int64_t>(freq[i])
+                               : increments ? increments[i] : 1;
+    if (!admit(c, i, keys[i], tids[i], hash, delta, out.saved_scores, pending))
+      return;
+  } else if (mask && !mask[i]) {
     return;
+  }
   if (!h.capacity) {
     out.status[i] = ProbeStatus::NoCapacity;
     return;
@@ -146,6 +191,59 @@ __device__ int64_t victim(cg::thread_block_tile<32, cg::thread_block> warp,
     }
   }
   return warp.shfl(slot, 0);
+}
+
+// Unique inputs own distinct hits. Finish every release before looking for
+// vacancies, including releases from later inputs in a different block.
+__global__ void update_counter_hits(CounterView c, int64_t n,
+                                    const ScoreType *totals) {
+  const auto i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= n || c.slots[i] < 0)
+    return;
+  const auto flat = c.slots[i], width = c.map.table.bucket_capacity();
+  const auto id = flat / width;
+  auto b = c.map.table[id];
+  auto slot = flat % width;
+  if (static_cast<int64_t>(totals[i]) >= c.threshold) {
+    *b.scores(slot) = 0;
+    *b.digests(slot) = Bucket::reclaimed_digest();
+    *b.keys(slot) = Bucket::ReclaimKey;
+    atomicSub(c.sizes + id, 1);
+    c.slots[i] = -1;
+  } else {
+    *b.scores(slot) = totals[i];
+    *b.keys(slot) = Bucket::LockedKey;
+  }
+}
+
+__global__ void reserve_counters(CounterView c, int64_t n, const Key *keys,
+                                 const ScoreType *totals, const int64_t *buckets,
+                                 const int64_t *order) {
+  auto warp = cg::tiled_partition<32>(cg::this_thread_block());
+  const auto begin = (int64_t(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
+  if (begin >= n)
+    return;
+  const auto id = buckets[begin];
+  if (id == c.map.table.num_buckets_ || (begin && buckets[begin - 1] == id))
+    return;
+  auto b = c.map.table[id];
+  for (auto j = begin; j < n && buckets[j] == id; ++j) {
+    const auto i = order[j];
+    const auto vacancy = first_vacancy(warp, b, Table::hash(keys[i]));
+    auto slot = vacancy >= 0 ? vacancy : victim<SingleScoreComparator>(warp, b);
+    if (slot < 0)
+      break; // All slots are protected for this batch.
+    warp.sync();
+    if (warp.thread_rank() == 0) {
+      if (vacancy >= 0)
+        ++c.sizes[id];
+      *b.keys(slot) = Bucket::LockedKey;
+      *b.digests(slot) = Bucket::key_to_digest(keys[i]);
+      *b.scores(slot) = totals[i];
+      c.slots[i] = id * b.capacity() + slot;
+    }
+    warp.sync();
+  }
 }
 
 template <class Compare>
@@ -237,7 +335,8 @@ __global__ void publish(Table table, int64_t n, const Key *keys,
                         InsertBatch out, const int64_t *full_count,
                         int64_t *full_inputs, int64_t *victim_tids,
                         int64_t *failed_count, const int64_t *order,
-                        const int64_t *prefix, const int64_t *bases) {
+                        const int64_t *prefix, const int64_t *bases,
+                        CounterView c) {
   const auto j = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (j >= n)
     return;
@@ -252,6 +351,11 @@ __global__ void publish(Table table, int64_t n, const Key *keys,
     }
   }
   const auto i = bases ? order[j] : j;
+  if (c.slots && c.slots[i] >= 0) {
+    const auto flat = c.slots[i], width = c.map.table.bucket_capacity();
+    auto slot = flat % width;
+    c.map.table[flat / width].unlock(slot, keys[i]);
+  }
   const auto flat = out.slots[i];
   if (flat < 0)
     return;
@@ -281,7 +385,8 @@ __global__ void publish(Table table, int64_t n, const Key *keys,
 
 inline void run(StorageView storage, const Tensor &tids, const Key *keys,
                 const ScoreType *scores, ScorePolicyType policy,
-                const bool *mask, int64_t num_tables, InsertBatch out,
+                const bool *mask, CounterView c, const int64_t *increments,
+                int64_t num_tables, InsertBatch out,
                 int64_t *full_inputs, int64_t *full_count, int64_t *victim_tids,
                 int64_t *failed_count, bool allow_eviction) {
   const auto n = tids.numel();
@@ -294,13 +399,15 @@ inline void run(StorageView storage, const Tensor &tids, const Key *keys,
   auto ids = at::empty_like(tids);
   auto sorted = at::empty_like(tids);
   auto order = at::empty_like(tids);
-  // Include the sentinel even when the bucket count is a power of two.
-  int bits = 1;
-  for (auto last = map.table.num_buckets_; last >>= 1;)
-    ++bits;
-  auto sort = [&](void *scratch, size_t &bytes) {
+  auto pending = c.slots ? at::empty_like(tids) : Tensor{};
+  auto *counter_ids = c.slots ? pending.data_ptr<int64_t>() : nullptr;
+  auto sort = [&](void *scratch, size_t &bytes, int64_t *input, Table table) {
+    // Include the sentinel even when the bucket count is a power of two.
+    int bits = 1;
+    for (auto last = table.num_buckets_; last >>= 1;)
+      ++bits;
     return cub::DeviceRadixSort::SortPairs(
-        scratch, bytes, ids.data_ptr<int64_t>(), sorted.data_ptr<int64_t>(),
+        scratch, bytes, input, sorted.data_ptr<int64_t>(),
         full_inputs, order.data_ptr<int64_t>(), n, 0, bits, stream);
   };
   auto flags = thrust::make_transform_iterator(
@@ -322,22 +429,46 @@ inline void run(StorageView storage, const Tensor &tids, const Key *keys,
   size_t sort_bytes = 0, select_bytes = 0, scan_bytes = 0;
   if (out.rows)
     C10_CUDA_CHECK(scan(nullptr, scan_bytes));
-  C10_CUDA_CHECK(sort(nullptr, sort_bytes));
+  size_t counter_bytes = 0;
+  if (c.slots)
+    C10_CUDA_CHECK(sort(nullptr, counter_bytes, counter_ids, c.map.table));
+  C10_CUDA_CHECK(sort(nullptr, sort_bytes, ids.data_ptr<int64_t>(), map.table));
   C10_CUDA_CHECK(compact(nullptr, select_bytes));
   auto scratch = at::empty(
-      {static_cast<int64_t>(std::max({sort_bytes, select_bytes, scan_bytes}))},
+      {static_cast<int64_t>(
+          std::max({counter_bytes, sort_bytes, select_bytes, scan_bytes}))},
       tids.options().dtype(at::kByte));
 
-  // The full-bucket queue can hold input positions until the sort is done.
-  lookup<<<blocks, kBlock, 0, stream>>>(
-      storage, n, keys, t, mask, out, ids.data_ptr<int64_t>(), full_inputs, now);
+  // Both stable sorts consume the original positions and share their outputs.
+  constexpr int warps = kBlock / 32;
+  const auto warp_blocks = (n + warps - 1) / warps;
+  auto probe = c.slots ? lookup<true> : lookup<false>;
+  probe<<<blocks, kBlock, 0, stream>>>(
+      storage, n, keys, t, mask, out, ids.data_ptr<int64_t>(), full_inputs, now,
+      c, counter_ids, uses_frequency(policy) ? scores : nullptr, increments);
   DEMB_CUDA_KERNEL_LAUNCH_CHECK();
-  C10_CUDA_CHECK(sort(scratch.data_ptr(), sort_bytes));
+  if (c.slots) {
+    update_counter_hits<<<blocks, kBlock, 0, stream>>>(c, n, out.saved_scores);
+    DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+    C10_CUDA_CHECK(sort(scratch.data_ptr(), counter_bytes, counter_ids,
+                        c.map.table));
+    reserve_counters<<<warp_blocks, kBlock, 0, stream>>>(
+        c, n, keys, out.saved_scores, sorted.data_ptr<int64_t>(),
+        order.data_ptr<int64_t>());
+    DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+    if (uses_frequency(policy)) {
+      // Keep admission totals alive through publication, even when storage
+      // evicts a key. The dead counter bucket IDs can hold the victim keys.
+      scores = out.saved_scores;
+      out.saved_scores = reinterpret_cast<ScoreType *>(counter_ids);
+    }
+  }
+  C10_CUDA_CHECK(sort(scratch.data_ptr(), sort_bytes, ids.data_ptr<int64_t>(),
+                      map.table));
   auto kernel = policy == ScorePolicyType::LruLfu
                     ? reserve<LexFreqTsComparator>
                     : reserve<SingleScoreComparator>;
-  constexpr int warps = kBlock / 32;
-  kernel<<<(n + warps - 1) / warps, kBlock, 0, stream>>>(
+  kernel<<<warp_blocks, kBlock, 0, stream>>>(
       storage, n, keys, t, sorted.data_ptr<int64_t>(), order.data_ptr<int64_t>(),
       out, allow_eviction);
   DEMB_CUDA_KERNEL_LAUNCH_CHECK();
@@ -353,7 +484,7 @@ inline void run(StorageView storage, const Tensor &tids, const Key *keys,
   publish<<<blocks, kBlock, 0, stream>>>(
       map.table, n, keys, t, scores, policy, now, out, full_count, full_inputs,
       victim_tids, failed_count, order.data_ptr<int64_t>(), prefix,
-      out.rows ? bases.data_ptr<int64_t>() : nullptr);
+      out.rows ? bases.data_ptr<int64_t>() : nullptr, c);
   DEMB_CUDA_KERNEL_LAUNCH_CHECK();
 }
 } // namespace ordered
