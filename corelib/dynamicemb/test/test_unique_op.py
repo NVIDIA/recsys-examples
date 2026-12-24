@@ -119,6 +119,39 @@ def test_segmented_unique_warp_reduction(setup_device, monkeypatch, stable, mode
     torch.testing.assert_close(freq[reverse], expected)
 
 
+@pytest.mark.parametrize("dtype", [torch.int64, torch.uint64])
+@pytest.mark.parametrize("mode", ["count", "sum", "min", "max"])
+def test_segmented_unique_block_reduction(setup_device, monkeypatch, dtype, mode):
+    monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
+    # More distinct nodes than shared slots per slice, with duplicates across
+    # warps, a partial final block and the same keys on both sides of a gap.
+    n = 2**20 + 13
+    split = n // 2
+    i = torch.arange(n, device=setup_device)
+    keys = i % 509
+    offsets = torch.tensor([0, split, split, n], device=setup_device)
+    weights = torch.where(i % 3 == 0, 2**40 + i, -(2**39 + i))
+    values = weights[:0] if mode == "count" else weights
+    count, unique, reverse, ends, freq = segmented_unique_cuda(
+        keys.to(dtype), offsets, 3, values, "sum" if mode == "count" else mode
+    )
+    assert count.item() == 1018 and ends.tolist() == [0, 509, 509, 1018]
+    assert torch.equal(unique[:1018].long()[reverse], keys)
+    assert torch.equal(reverse >= 509, i >= split)
+    # Use the input's table and key to compute the reference independently
+    # of both the chain owner and the order of the compacted output.
+    group = keys + (i >= split).long() * 509
+    expected = torch.empty(1018, device=setup_device, dtype=torch.int64)
+    expected.scatter_reduce_(
+        0,
+        group,
+        torch.ones_like(i) if mode == "count" else weights,
+        reduce={"min": "amin", "max": "amax"}.get(mode, "sum"),
+        include_self=False,
+    )
+    assert torch.equal(freq[reverse], expected[group])
+
+
 def test_segmented_unique_basic(setup_device):
     """Test basic segmented unique operation with large input (1M keys)."""
     device = setup_device

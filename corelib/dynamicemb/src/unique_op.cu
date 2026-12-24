@@ -210,7 +210,8 @@ __device__ __forceinline__ int binary_search_upper_bound(const int64_t *arr,
 // scores (see the Python-side contract).
 enum class FreqReduceOp : int { kSum = 0, kMax = 1, kMin = 2 };
 
-static __host__ __forceinline__ int64_t freq_reduce_identity(FreqReduceOp op) {
+static __host__ __device__ __forceinline__ int64_t
+freq_reduce_identity(FreqReduceOp op) {
   switch (op) {
   case FreqReduceOp::kMax:
     return std::numeric_limits<int64_t>::min();
@@ -237,6 +238,40 @@ __device__ __forceinline__ void reduce_into(int64_t *address, int64_t val,
   }
 }
 
+// One direct-mapped slot per hash, reset for each block-sized input slice.
+// Both arrays are initialized before any warp can claim a slot. A successful
+// CAS only publishes its node ID, so other warps can immediately accumulate.
+struct BlockFrequencies {
+  static constexpr int kSlots = 256;
+  static_assert(kSlots <= SHARED_BLOCK_SIZE && (kSlots & (kSlots - 1)) == 0);
+  int nodes[kSlots];
+  union {
+    int counts[kSlots];
+    int64_t values[kSlots];
+  };
+
+  __device__ void init(bool counting, FreqReduceOp op) {
+    const int t = threadIdx.x;
+    if (t < kSlots) {
+      nodes[t] = -1;
+      if (counting)
+        counts[t] = 0;
+      else
+        values[t] = freq_reduce_identity(op);
+    }
+  }
+
+  __device__ int slot(int rep, int i) {
+    // Keep the slots for duplicates. A warp group led by the node owner
+    // contributes directly to global memory, as does a hash collision.
+    if (rep == i)
+      return -1;
+    const int h = (rep ^ (rep >> 10)) & (kSlots - 1);
+    const int old = ::atomicCAS(nodes + h, -1, rep);
+    return old == -1 || old == rep ? h : -1;
+  }
+};
+
 // At most one buffer is active. Unit counts fit in int32 because the input
 // length is bounded by INT_MAX. Weighted reductions keep all 64 bits.
 struct NodeFrequencies {
@@ -250,14 +285,19 @@ struct NodeFrequencies {
   // A chain node identifies (table, key), even across a segment boundary
   // inside a warp. Each participating group issues at most one atomic.
   __device__ void merge(int rep, int i, const int64_t *weights,
-                        FreqReduceOp op) const {
+                        FreqReduceOp op, BlockFrequencies *block = nullptr) const {
     if (!counts && !values)
       return;
     auto group = cg::labeled_partition(cg::coalesced_threads(), rep);
     if (counts) {
       // With implicit ones, both min and max are already one.
-      if (op == FreqReduceOp::kSum && group.thread_rank() == 0)
-        ::atomicAdd(counts + rep, static_cast<int>(group.size()));
+      if (op == FreqReduceOp::kSum && group.thread_rank() == 0) {
+        const int j = block ? block->slot(rep, i) : -1;
+        if (j < 0)
+          ::atomicAdd(counts + rep, static_cast<int>(group.size()));
+        else
+          ::atomicAdd(block->counts + j, static_cast<int>(group.size()));
+      }
       return;
     }
     int64_t value = weights[i];
@@ -271,8 +311,24 @@ struct NodeFrequencies {
       else
         value = cg::reduce(group, value, cg::less<int64_t>());
     }
-    if (group.thread_rank() == 0)
-      reduce_into(values + rep, value, op);
+    if (group.thread_rank() == 0) {
+      const int j = block ? block->slot(rep, i) : -1;
+      if (j < 0)
+        reduce_into(values + rep, value, op);
+      else
+        reduce_into(block->values + j, value, op);
+    }
+  }
+
+  __device__ void flush(const BlockFrequencies &block, FreqReduceOp op) const {
+    const int t = threadIdx.x;
+    if (t < BlockFrequencies::kSlots && block.nodes[t] >= 0) {
+      const int rep = block.nodes[t];
+      if (counts)
+        ::atomicAdd(counts + rep, block.counts[t]);
+      else
+        reduce_into(values + rep, block.values[t], op);
+    }
   }
 };
 
@@ -390,9 +446,7 @@ __global__ void stable_unique_finalize(
 //     no cross-block wait (and thus no co-residency requirement).
 // d_head is int32 and keys live in the reused input array, so the hot table
 // footprint is ~half the open-addressing version -> better L2 residency.
-template <typename KeyType, typename Hasher,
-          KeyType empty_key = std::numeric_limits<KeyType>::max(),
-          int64_t empty_val = std::numeric_limits<int64_t>::max()>
+template <typename KeyType, typename Hasher, bool ReduceInBlock>
 __global__ void __launch_bounds__(SHARED_BLOCK_SIZE)
 segmented_unique_core(
     const KeyType *d_keys, size_t num_keys, int *d_head, int *d_next,
@@ -406,6 +460,11 @@ segmented_unique_core(
   int *s_wc = reinterpret_cast<int *>(smem);                // [num_tables]
   int *s_base = reinterpret_cast<int *>(s_wc + num_tables); // [num_tables]
   int64_t *s_segrange = reinterpret_cast<int64_t *>(s_base + num_tables);
+  BlockFrequencies *block = nullptr;
+  if constexpr (ReduceInBlock) {
+    __shared__ BlockFrequencies local;
+    block = &local;
+  }
   for (int i = tid; i <= num_tables; i += B)
     s_segrange[i] = d_segmented_range[i];
   __syncthreads();
@@ -414,6 +473,8 @@ segmented_unique_core(
        wave += static_cast<size_t>(gridDim.x) * B) {
     for (int t = tid; t < num_tables; t += B)
       s_wc[t] = 0;
+    if constexpr (ReduceInBlock)
+      block->init(freq.counts != nullptr, reduce_op);
     __syncthreads();
 
     const size_t idx = wave + tid;
@@ -429,7 +490,7 @@ segmented_unique_core(
           d_keys, idx, s_segrange + t, d_head, d_next);
       kind = entry.claimed ? 1 : 2;
       rep = entry.node;
-      freq.merge(rep, idx, input_frequencies, reduce_op);
+      freq.merge(rep, idx, input_frequencies, reduce_op, block);
     }
 
     // Claimers in the same table share a single shared-memory atomic.
@@ -445,6 +506,10 @@ segmented_unique_core(
       }
     }
     __syncthreads();
+
+    // The table scan's barriers also guard accumulation and slot reuse.
+    if constexpr (ReduceInBlock)
+      freq.flush(*block, reduce_op);
 
     // One global atomic per table reserves the base for this wave's claims.
     for (int tt = tid; tt < num_tables; tt += B) {
@@ -799,7 +864,14 @@ segmented_unique_cuda(at::Tensor keys, at::Tensor segmented_range,
     const size_t smem_bytes =
         static_cast<size_t>(num_tables) * 2 * sizeof(int) +
         static_cast<size_t>(num_tables + 1) * sizeof(int64_t);
-    auto kernel = segmented_unique_core<KeyType, MurmurHash3_32<KeyType>>;
+    // H100 PowerLaw sweeps: the shared reduction pays off on large, dense
+    // segments. Use only host-visible sizes to keep dispatch asynchronous.
+    const bool block_reduce =
+        enable_freq_counting && num_tables <= 16 && num_keys >= 256 * 1024 &&
+        num_keys >= num_tables * (48 * 1024);
+    using Hasher = MurmurHash3_32<KeyType>;
+    auto kernel = block_reduce ? segmented_unique_core<KeyType, Hasher, true>
+                               : segmented_unique_core<KeyType, Hasher, false>;
     // s_wc/s_base/s_segrange grow with num_tables and exceed the 48KB default
     // dynamic-shared limit past ~3071 tables; opt in (must precede the
     // occupancy query so it accounts for the raised limit).
