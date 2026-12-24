@@ -5,6 +5,7 @@
 #include "inclusive_table_view.cuh"
 #include "jit/evict_comparators.cuh"
 #include "placement_victims.cuh"
+#include "ordered_lookup.cuh"
 #include "ordered_victims.cuh"
 #include <ATen/cuda/CUDAContext.h>
 #include <cub/device/device_scan.cuh>
@@ -89,26 +90,6 @@ struct BucketLayout {
   }
 };
 
-// Only storage misses reach this probe. Leave keys and digests unchanged
-// until every thread has finished reading its 16-byte digest segments.
-__device__ bool admit(CounterView c, int64_t i, Key key, int64_t tid,
-                      int64_t hash, int64_t delta, ScoreType *totals,
-                      BucketLayout layout, int64_t *buckets) {
-  const auto h = home(c.map, tid, hash);
-  if (h.capacity) {
-    auto b = c.map.table[h.id];
-    int64_t slot = -1, step = 0;
-    if (b.probe(key, slot, step) == Bucket::ProbeResult::Existed) {
-      delta += *b.scores(slot);
-      c.slots[i] = h.id * b.capacity() + slot;
-    } else if (delta < c.threshold) {
-      buckets[i] = layout.counter_begin + h.id;
-    }
-  }
-  totals[i] = delta;
-  return delta >= c.threshold;
-}
-
 template <bool HasCounter>
 __global__ void lookup(StorageView st, int64_t n, const Key *keys,
                        const int64_t *tids, const bool *mask, InsertBatch out,
@@ -116,6 +97,21 @@ __global__ void lookup(StorageView st, int64_t n, const Key *keys,
                        CounterView c, BucketLayout layout, const ScoreType *freq,
                        const int64_t *increments) {
   const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  // Keep the warp intact through both probes. Only storage misses submit
+  // a counter query. Neither table changes digests during this kernel.
+  const Key key = i < n ? keys[i] : Bucket::EmptyKey;
+  const bool valid = Bucket::is_valid(key);
+  const auto tid = valid ? tids[i] : 0;
+  const auto hash = Table::hash(key);
+  const auto h = valid ? home(st.map, tid, hash) : Home{};
+  const auto slot = find_slot(st.map.table, h.id, h.capacity, key, hash);
+  Home ch{};
+  int64_t counter_slot = -1;
+  if constexpr (HasCounter) {
+    if (valid && slot < 0)
+      ch = home(c.map, tid, hash);
+    counter_slot = find_slot(c.map.table, ch.id, ch.capacity, key, hash);
+  }
   if (i >= n)
     return;
   if (!i)
@@ -126,33 +122,34 @@ __global__ void lookup(StorageView st, int64_t n, const Key *keys,
   buckets[i] = layout.sentinel;
   out.status[i] = ProbeStatus::Skipped;
   out.slots[i] = out.output_rows[i] = -1;
-  if (!Bucket::is_valid(keys[i]))
+  if (!valid)
     return;
-  const auto hash = Table::hash(keys[i]);
-  const auto h = home(st.map, tids[i], hash);
-  if (h.capacity) {
+  if (slot >= 0) {
+    // Only this input can match the key, but other warps can still read it.
     auto b = st.map.table[h.id];
-    int64_t slot = -1, step = 0;
-    if (b.probe(keys[i], slot, step) == Bucket::ProbeResult::Existed) {
-      // Other threads may still probe these digests. Only this key's owner
-      // can match it, and the digest is unchanged until all probes finish.
-      reinterpret_cast<Bucket::AtomicKey *>(b.keys(slot))->store(
-          Bucket::LockedKey, cuda::memory_order_relaxed);
-      if constexpr (HasCounter) {
-        if (freq)
-          out.saved_scores[i] = freq[i];
-      }
-      out.status[i] = ProbeStatus::Hit;
-      out.slots[i] = h.id * b.capacity() + slot;
-      out.output_rows[i] = st.row_from_flat(tids[i], out.slots[i]);
-      return;
+    reinterpret_cast<Bucket::AtomicKey *>(b.keys(slot))->store(
+        Bucket::LockedKey, cuda::memory_order_relaxed);
+    if constexpr (HasCounter) {
+      if (freq)
+        out.saved_scores[i] = freq[i];
     }
+    out.status[i] = ProbeStatus::Hit;
+    out.slots[i] = h.id * b.capacity() + slot;
+    out.output_rows[i] = st.row_from_flat(tid, out.slots[i]);
+    return;
   }
   if constexpr (HasCounter) {
-    const int64_t delta = freq ? static_cast<int64_t>(freq[i])
-                               : increments ? increments[i] : 1;
-    if (!admit(c, i, keys[i], tids[i], hash, delta, out.saved_scores, layout,
-               buckets))
+    int64_t delta = freq ? static_cast<int64_t>(freq[i])
+                         : increments ? increments[i] : 1;
+    if (counter_slot >= 0) {
+      auto b = c.map.table[ch.id];
+      delta += *b.scores(counter_slot);
+      c.slots[i] = ch.id * b.capacity() + counter_slot;
+    } else if (ch.capacity && delta < c.threshold) {
+      buckets[i] = layout.counter_begin + ch.id;
+    }
+    out.saved_scores[i] = delta;
+    if (delta < c.threshold)
       return;
   } else if (mask && !mask[i]) {
     return;

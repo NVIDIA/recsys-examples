@@ -1232,3 +1232,42 @@ def test_ordered_full_bucket_rank_and_partial_transition(
     assert found[0].item() >= 0 and found[-1].item() == -1
     assert table.bucket_sizes.item() == width
     assert counter.bucket_sizes.item() == cwidth
+
+
+@pytest.mark.parametrize("counter_width", [128, 1024])
+def test_ordered_lookup_digest_collisions_and_wraparound(counter_width, monkeypatch):
+    """Live keys may share the empty digest and span several probe segments."""
+    monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
+    table = make_table(torch.int64)
+    counter = make_table(torch.int64, rows=False, bucket_capacity=counter_width)
+    layout = (_table_layout(counter), counter.bucket_sizes, 3)
+
+    # Start at the last segment of both tables. Select many matches for the
+    # same digest, including keys that share a lane but have different slots.
+    candidates = torch.arange(1 << 21)
+    hashes = murmur3_fmix64(candidates.numpy())
+    empty_digest = (int(murmur3_fmix64(-1)) >> 32) & 255
+    same_digest = ((hashes >> 32) & 255) == empty_digest
+    last = hashes % counter_width >= counter_width - 16
+    keys = candidates[torch.from_numpy(same_digest & last)][:96].cuda()
+    assert keys.numel() == 96
+
+    def place(batch, delta):
+        return lookup_insert(
+            table, batch, torch.zeros_like(batch), False,
+            policy=ScorePolicy.ACCUMULATE, scores=delta, counter=layout,
+        )
+
+    # Storage hits, counter hits and a reserved key share a partial warp.
+    _, slots, _ = place(keys, torch.where(torch.arange(96, device="cuda") < 48, 3, 1))
+    table.erase(keys[:1], torch.zeros_like(keys[:1]))
+    counter.erase(keys[48:49], torch.zeros_like(keys[:1]))
+    query = torch.stack((keys[1:48], keys[49:]), dim=1).flatten()
+    query = torch.cat((query, query.new_tensor([-1])))
+    status, actual, _ = place(query, torch.full_like(query, 2))
+    torch.testing.assert_close(actual[:-1:2], slots[1:48])
+    assert (status[:-1:2] == 1).all() and (status[1::2] >= 2).all()
+    assert status[-1].item() == 0 and actual[-1].item() == -1
+    assert counter.bucket_sizes.sum().item() == 0
+    scores = table.gather_score_blocks(0, actual[1::2].contiguous())
+    assert (scores.long() == 3).all()
