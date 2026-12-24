@@ -1815,10 +1815,18 @@ class KVCounter:
     def __init__(
         self,
         capacity: int,
-        bucket_capacity: int = 1024,
+        bucket_capacity: Optional[int] = None,
         key_type: torch.dtype = torch.int64,
     )
 ```
+
+With the built-in frequency strategy, an omitted `bucket_capacity` inherits
+the local storage's effective bucket width (the HBM tier for hybrid storage).
+Standalone counters and modules without local storage default to 1024.
+An explicit width takes precedence and can differ from the storage width.
+To preserve the previous bucket layout, including when restoring a counter
+checkpoint, pass `bucket_capacity=1024`. Changing the width can change
+capacity rounding and which keys compete for eviction.
 
 ## AdmissionStrategy and MultiTableAdmitter
 

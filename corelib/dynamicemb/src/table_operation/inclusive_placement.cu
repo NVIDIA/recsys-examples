@@ -651,7 +651,7 @@ auto storage_lookup_admit_insert(
       ordered::run(storage, tids, k, sc, policy, mask, c, f, num_tables, insert,
                    full_inputs.data_ptr<int64_t>(), counts + kFullCount,
                    victim_tids, retained ? counts + kCountWords : nullptr,
-                   allow_eviction);
+                   allow_eviction, counts + kCounterCount);
   } else if (n) {
     const int blocks = (n + kBlock - 1) / kBlock;
     auto stream = at::cuda::getCurrentCUDAStream().stream();

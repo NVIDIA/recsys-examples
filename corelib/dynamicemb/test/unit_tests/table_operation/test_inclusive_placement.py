@@ -1156,3 +1156,79 @@ def test_ordered_storage_reclaim_and_no_eviction(monkeypatch):
         lookup_insert(table, keys[:2], tids[:2], False, allow_eviction=False)
     # The hit was unlocked before reporting the failure.
     torch.testing.assert_close(table.slots_of(keys[1:2], tids[1:2]), initial[1:2])
+
+
+@pytest.mark.parametrize(
+    "width,cwidth", [(128, 128), (128, 1024), (48, 256), (1024, 1024)]
+)
+@pytest.mark.parametrize("dual", [False, True])
+def test_ordered_full_bucket_rank_and_partial_transition(
+    width, cwidth, dual, monkeypatch
+):
+    """Fill the last vacancy, protect late hits, then rank nonuniform scores."""
+    monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
+    policy = ScorePolicy.LRU_LFU if dual else ScorePolicy.ACCUMULATE
+
+    def make(size, score_policy):
+        return get_scored_table(
+            capacity=[size],
+            bucket_capacity=size,
+            score_specs=[ScoreSpec(name="count", policy=score_policy)],
+        )
+
+    table = make(width, policy)
+    counter = make(cwidth, ScorePolicy.ACCUMULATE)
+    layout = (_table_layout(counter), counter.bucket_sizes, 5)
+
+    def place(keys, increments, retained=None):
+        return lookup_insert(
+            table,
+            keys,
+            torch.zeros_like(keys),
+            False,
+            policy=policy,
+            scores=increments,
+            counter=layout,
+            retained=retained,
+        )
+
+    resident = torch.arange(width - 1, device="cuda")
+    waiting = torch.arange(cwidth - 1, device="cuda") + width
+    _, slots, _ = place(resident, torch.full_like(resident, 5))
+    place(waiting, torch.ones_like(waiting))
+    pending = counter.slots_of(waiting, torch.zeros_like(waiting))
+    freq = (resident * 13) % 7 + 1
+    stamp = (resident * 11) % 19
+    blocks = torch.stack((stamp, freq), dim=1) if dual else freq[:, None]
+    table.scatter_score_blocks(0, slots, blocks.contiguous())
+    counts = (waiting * 17) % 3 + 1
+    counter.scatter_score_blocks(0, pending, counts[:, None].contiguous())
+
+    # Reserve the first vacancy in each bucket for the first new key.
+    # The last two inputs are hits and are ineligible even with a low score.
+    new = torch.arange(width, device="cuda") + 10000
+    new_waiting = torch.arange(cwidth, device="cuda") + 20000
+    batch = torch.cat((new, new_waiting, resident[:1], waiting[:1]))
+    retained = (torch.empty_like(batch), torch.empty_like(batch))
+    delta = torch.ones_like(batch)
+    delta[:width] = 5
+    status, actual, _ = place(batch, delta, retained)
+
+    def expected_order(values, positions):
+        ranks = [
+            tuple(reversed(row)) + (slot,)
+            for row, slot in zip(values.tolist(), positions.tolist())
+        ]
+        return sorted(range(1, len(ranks)), key=ranks.__getitem__)
+
+    victims = expected_order(blocks, slots)
+    assert status[0].item() == 2 and (status[1:width] == 4).all()
+    assert actual[width - 1].item() == -1
+    torch.testing.assert_close(actual[1 : width - 1], slots[victims])
+    torch.testing.assert_close(retained[0][: width - 2], resident[victims])
+    counter_order = expected_order(counts[:, None], pending)
+    found = counter.slots_of(new_waiting, torch.zeros_like(new_waiting))
+    torch.testing.assert_close(found[1:-1], pending[counter_order])
+    assert found[0].item() >= 0 and found[-1].item() == -1
+    assert table.bucket_sizes.item() == width
+    assert counter.bucket_sizes.item() == cwidth

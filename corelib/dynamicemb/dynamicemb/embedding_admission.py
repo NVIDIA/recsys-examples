@@ -16,6 +16,7 @@
 
 import math
 import warnings
+from copy import copy
 from typing import List, Optional, Tuple
 
 import torch
@@ -46,13 +47,15 @@ class KVCounter:
     Sizes one logical table's share of the counter. The strategy that counts
     carries one of these; when a module materializes that strategy, the shares
     of its tables become a single ``MultiTableKVCounter`` over one fused scored
-    hash table.
+    hash table. An omitted bucket capacity inherits the storage's effective
+    bucket width when the module creates the counter. Standalone counters
+    and modules without local storage keep the historical width of 1024.
     """
 
     def __init__(
         self,
         capacity: int,
-        bucket_capacity: int = 1024,
+        bucket_capacity: Optional[int] = None,
         key_type: torch.dtype = torch.int64,
     ):
         self.capacity = capacity
@@ -91,9 +94,10 @@ class MultiTableKVCounter(Counter):
             ScoreSpec(name=self.score_name_, policy=ScorePolicy.ACCUMULATE)
         ]
         self.score_arg_ = ScoreArg(name=self.score_name_)
+        width = kv_counters[0].bucket_capacity
         self.table_ = get_scored_table(
             capacities,
-            kv_counters[0].bucket_capacity,
+            1024 if width is None else width,
             kv_counters[0].key_type,
             self.score_specs_,
             device,
@@ -224,6 +228,15 @@ class FrequencyAdmissionStrategy(AdmissionStrategy):
         self.threshold = threshold
         self.counter = counter
         self.initializer_args = initializer_args
+
+    def with_storage_bucket_capacity(self, width: int):
+        """Resolve the default without modifying a strategy shared by modules."""
+        if self.counter is None or self.counter.bucket_capacity is not None:
+            return self
+        resolved = copy(self)
+        resolved.counter = copy(self.counter)
+        resolved.counter.bucket_capacity = width
+        return resolved
 
     def get_grouped_key(self):
         # The threshold decides for a whole batch at once, so tables sharing a

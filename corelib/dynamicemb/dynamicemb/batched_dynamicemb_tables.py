@@ -67,6 +67,7 @@ from dynamicemb.dynamicemb_config import (
     score_strategy_has_timestamp_column,
     warning_for_cstm_score,
 )
+from dynamicemb.embedding_admission import FrequencyAdmissionStrategy
 from dynamicemb.initializer import MultiTableInitializer, fp8_out_of_range_risk
 from dynamicemb.key_ownership import OwnershipRule
 from dynamicemb.key_value_table import (
@@ -999,6 +1000,16 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                 "Either every table of a module has an admission strategy or "
                 "none does."
             )
+        # The planner and physical table may have rounded the requested width.
+        # Resolve only built-in frequency counters, once the storage exists.
+        if isinstance(self._storage, (DynamicEmbStorage, HybridStorage)):
+            width = self._bucket_capacity_of(self._storage)
+            table_strategies = [
+                strategy.with_storage_bucket_capacity(width)
+                if type(strategy) is FrequencyAdmissionStrategy
+                else strategy
+                for strategy in table_strategies
+            ]
         self._admitter = type(table_strategies[0]).create_admitter(
             table_strategies, torch.device(f"cuda:{self.device_id}")
         )

@@ -37,13 +37,14 @@ def make_model(
     score_function=None,
     retain=False,
     admission=None,
+    storage_width=WIDTH,
     value_row_mapping=RowMapping.AUTO,
 ):
     option = DynamicEmbTableOptions(
         dim=DIM,
         max_capacity=CAPACITY,
         init_capacity=CAPACITY,
-        bucket_capacity=WIDTH,
+        bucket_capacity=storage_width,
         index_type=torch.int64,
         embedding_dtype=torch.float32,
         device_id=torch.cuda.current_device(),
@@ -545,6 +546,23 @@ def test_device_count_empty_batch():
     assert unique_batch.num_valid.is_cuda and unique_batch.num_valid.item() == 0
     assert sizes.is_cuda and sizes.tolist() == [0, 0]
     assert unique_batch.keys.numel() == reverse.numel() == unique_batch.tids.numel() == 0
+
+
+@pytest.mark.parametrize("explicit", [None, 1024, 48])
+def test_frequency_counter_width_resolved_per_model(explicit):
+    from dynamicemb import FrequencyAdmissionStrategy, KVCounter
+
+    config = KVCounter(capacity=CAPACITY, bucket_capacity=explicit)
+    strategy = FrequencyAdmissionStrategy(threshold=3, counter=config)
+    for width in (128, 256):
+        model = make_model(cache=True, admission=strategy, storage_width=width)
+        expected = width if explicit is None else explicit
+        assert model._admission_counter.table_.bucket_capacity_ == expected
+        assert config.bucket_capacity == explicit
+        assert strategy.counter is config
+
+    standalone = strategy.create_admitter([strategy], torch.device("cuda"))
+    assert standalone.state().table_.bucket_capacity_ == (explicit or 1024)
 
 
 @torch.no_grad()
