@@ -6,6 +6,7 @@
 #include "jit/jit_link.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <cstdlib>
 #include <cub/block/block_reduce.cuh>
 #include <cub/block/block_scan.cuh>
 #include <thrust/iterator/transform_iterator.h>
@@ -561,7 +562,12 @@ auto storage_lookup_admit_insert(
     const OptionalTensor &row_limits, const Tensor &work_counts,
     const OptionalTensor &retry_offsets,
     const std::optional<std::pair<Tensor, Tensor>> &retained,
-    bool allow_eviction, int64_t score_fn_key, bool deterministic) {
+    bool allow_eviction, int64_t score_fn_key) {
+  // Match segmented_unique: presence enables the mode, even for "0".
+  const bool deterministic = std::getenv("DEMB_DETERMINISM_MODE") != nullptr;
+  TORCH_CHECK(!deterministic || (!frequency_admission && score_fn_key == 0),
+              "deterministic storage placement does not yet support a fused "
+              "admission counter or a custom eviction comparator");
   const auto *k = key_vector(keys);
   c10::cuda::CUDAGuard guard(keys.device());
   const auto n = keys.numel(), num_tables = std::get<1>(layout).numel() - 1;
@@ -645,9 +651,6 @@ auto storage_lookup_admit_insert(
     c.pending = {pending.data_ptr<int64_t>(), counts + kCounterCount};
   }
   if (deterministic) {
-    TORCH_CHECK(!frequency_admission && score_fn_key == 0,
-                "deterministic storage placement does not yet support a fused "
-                "admission counter or a custom eviction comparator");
     if (n)
       ordered::run(storage, tids, k, sc, policy, mask, num_tables, insert,
                    full_inputs.data_ptr<int64_t>(), counts + kFullCount,
@@ -1363,13 +1366,13 @@ void bind_inclusive_placement(pybind11::module &m) {
   using namespace dyn_emb::inclusive;
   using pybind11::arg;
   m.def("storage_lookup_admit_insert", &storage_lookup_admit_insert,
+        "Use ordered storage placement when DEMB_DETERMINISM_MODE is set.",
         arg("keys"), arg("tids"), arg("layout"), arg("rows"), arg("scores"),
         arg("policy"), arg("frequency_admission"), arg("increments"),
         arg("admission_mask"), arg("four_lanes"), arg("bucket_sizes"),
         arg("row_counts"), arg("row_limits"), arg("work_counts"),
         arg("retry_offsets") = std::nullopt, arg("retained") = std::nullopt,
-        arg("allow_eviction") = true, arg("score_fn_key") = 0,
-        arg("deterministic") = false);
+        arg("allow_eviction") = true, arg("score_fn_key") = 0);
   m.def("cache_place_and_prepare_rows", &cache_place_and_prepare_rows);
   m.def("cache_lookup_insert_evict",
         &cache_lookup_insert_evict,

@@ -6,7 +6,7 @@
 
 固定分片、表初始状态、输入顺序、随机种子、外部准入决策和流水线调用顺序。每步比较分表的 unique keys、反向映射、整数归约、准入集合、淘汰集合、行归属、pin 计数和状态。按相同顺序分配新行，保证初始化消耗的随机数与 key 对应。时间戳保留实际时间语义，不比较跨次运行的绝对数值。外部时钟驱动的过期操作、用户回调的随机性及浮点梯度归约需要单独约束。
 
-开关沿用环境变量存在性判断，设置为 `0` 也启用。去重在调用时读取开关，cuRAND 的可复现初始化还要求构造前设置开关、固定 PyTorch 种子并初始化分布式进程组。CUDA Graph 在捕获时选择路径，切换需重新捕获。
+`segmented_unique_cuda` 和 `storage_lookup_admit_insert` 每次调用都检查环境变量 `DEMB_DETERMINISM_MODE` 是否存在。设为 `0` 或空字符串也会启用确定性模式，删除变量即可关闭。cuRAND 的可复现初始化还要求构造前设置开关、固定 PyTorch 种子并初始化分布式进程组。CUDA Graph 在捕获时选择路径，切换需重新捕获。
 
 ## 2. 分表去重
 
@@ -63,7 +63,7 @@ CUDA event 计时。每组先预热，舍弃 15 个采样，再取 100 个采样
 
 ### Storage 第一步的实现
 
-[storage_placement.cuh](../corelib/dynamicemb/src/table_operation/storage_placement.cuh) 由原生 `storage_lookup_admit_insert(..., deterministic=True)` 选择。输入为按表去重后的 key，调用方持有独占访问权。可直接使用无准入器或已计算好的 mask。内置 counter 和自定义 JIT 淘汰函数尚未接入，显式选择该分支时会在修改表之前报错。普通模式的选择和算法保持原样。
+设置 `DEMB_DETERMINISM_MODE` 后，直接调用原生 `storage_lookup_admit_insert` 会选择 [storage_placement.cuh](../corelib/dynamicemb/src/table_operation/storage_placement.cuh) 的有序放置实现。调用方无需传入模式参数。输入为按表去重后的 key，调用方持有独占访问权。该分支支持无准入器或预先计算的 mask。传入融合准入 counter 或自定义 JIT 淘汰函数会在修改表之前报错。训练入口仍由 `select_inclusive_route` 在确定性模式下选择 reference。
 
 - 查找时先锁住所有命中。首个线程读取一次设备 `%globaltimer`，将值写到本次调用独占的 GPU 标量。排序、放置和发布都在同一 stream 上，发布时才读取它。没有跨 block 自旋、额外的取时 kernel 或 D2H 同步。CUDA Graph 每次回放都会重新取时。
 - 采用一次调用一个时间戳，所有表、所有桶的命中和新插入都共享这次时间。按桶读取会让 warp 的执行先后影响时间戳，扩容重排后原本分属不同桶的 key 可能直接竞争。单时间戳策略按 `(timestamp, slot)` 选最小项。默认双列按 `(frequency, timestamp, slot)` 选最小项，频率仍逐 key 累加。自定义分数 ASSIGN 仍逐项写入。跨运行比较淘汰结果和访问顺序，不能断言两次真实时间戳的数值相等。

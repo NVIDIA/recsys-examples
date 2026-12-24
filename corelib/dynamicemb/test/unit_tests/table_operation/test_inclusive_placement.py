@@ -36,7 +36,6 @@ def lookup_insert(
     counts=None,
     retained=None,
     allow_eviction=True,
-    deterministic=False,
 ):
     return storage_lookup_admit_insert(
         keys,
@@ -56,7 +55,6 @@ def lookup_insert(
         retained=retained,
         allow_eviction=allow_eviction,
         score_fn_key=table.score_fn_key_,
-        deterministic=deterministic,
     )
 
 
@@ -683,8 +681,12 @@ def test_fixed_storage_rows_are_table_local(four_lanes):
     "four_lanes,deterministic", [(False, False), (True, False), (False, True)]
 )
 def test_allocate_rows_with_interleaved_tables_and_partial_warp(
-    four_lanes, deterministic
+    four_lanes, deterministic, monkeypatch
 ):
+    if deterministic:
+        monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
+    else:
+        monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
     table = get_scored_table(
         capacity=[128] * 3,
         bucket_capacity=128,
@@ -698,9 +700,7 @@ def test_allocate_rows_with_interleaved_tables_and_partial_warp(
     hit = i % 5 == 0
 
     def place(k, t, mask=None):
-        return lookup_insert(
-            table, k, t, four_lanes, mask=mask, deterministic=deterministic
-        )
+        return lookup_insert(table, k, t, four_lanes, mask=mask)
 
     _, _, initial = place(keys[hit], ids[hit])
     mask = i % 7 != 0
@@ -841,9 +841,37 @@ def test_dual_score_unregistered_comparator_leaves_table_unlocked():
     torch.testing.assert_close(table.table_storage_, before)
 
 
+def test_storage_reads_determinism_mode_on_each_call(monkeypatch):
+    table = make_table(torch.int64)
+    counters = make_table(torch.int64, rows=False)
+    keys = torch.arange(8, device="cuda")
+    ids = torch.zeros_like(keys)
+    counter = (_table_layout(counters), counters.bucket_sizes, 2)
+
+    def place():
+        status, _, _ = lookup_insert(
+            table, keys, ids, False, counter=counter, increments=torch.ones_like(keys)
+        )
+        return status
+
+    monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
+    assert (place() == 0).all()
+    # The ordered path must reject a fused counter before either table changes.
+    before = [t.table_storage_.clone() for t in (table, counters)]
+    for value in ("0", ""):
+        monkeypatch.setenv("DEMB_DETERMINISM_MODE", value)
+        with pytest.raises(RuntimeError, match="deterministic storage placement"):
+            place()
+        for t, snapshot in zip((table, counters), before):
+            torch.testing.assert_close(t.table_storage_, snapshot)
+    monkeypatch.delenv("DEMB_DETERMINISM_MODE")
+    assert (place() == 2).all()
+
+
 @pytest.mark.parametrize("policy", [ScorePolicy.GLOBAL_TIMER, ScorePolicy.LRU_LFU])
 @pytest.mark.parametrize("indirect", [False, True])
-def test_ordered_storage_uses_one_batch_timestamp(policy, indirect):
+def test_ordered_storage_uses_one_batch_timestamp(policy, indirect, monkeypatch):
+    monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
     # Interleave two tables, each spanning many buckets and several scan tiles.
     keys = torch.arange(513, device="cuda").repeat_interleave(2)
     tids = torch.arange(2, device="cuda").repeat(513)
@@ -863,7 +891,6 @@ def test_ordered_storage_uses_one_batch_timestamp(policy, indirect):
                 k,
                 t,
                 False,
-                deterministic=True,
                 policy=policy,
                 scores=k + 1 if policy == ScorePolicy.LRU_LFU else None,
             )
@@ -906,7 +933,10 @@ def test_ordered_storage_uses_one_batch_timestamp(policy, indirect):
 
 @pytest.mark.parametrize("width", [48, 128])
 @pytest.mark.parametrize("policy", [ScorePolicy.GLOBAL_TIMER, ScorePolicy.LRU_LFU])
-def test_ordered_storage_protects_late_hit_and_breaks_ties_by_slot(width, policy):
+def test_ordered_storage_protects_late_hit_and_breaks_ties_by_slot(
+    width, policy, monkeypatch
+):
+    monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
     table = get_scored_table(
         capacity=[width],
         bucket_capacity=width,
@@ -921,7 +951,6 @@ def test_ordered_storage_protects_late_hit_and_breaks_ties_by_slot(width, policy
             keys,
             torch.zeros_like(keys),
             False,
-            deterministic=True,
             policy=policy,
             scores=torch.ones_like(keys) if policy == ScorePolicy.LRU_LFU else None,
             **kwargs,
@@ -944,23 +973,20 @@ def test_ordered_storage_protects_late_hit_and_breaks_ties_by_slot(width, policy
     torch.testing.assert_close(table.slots_of(keys, torch.zeros_like(keys)), slots)
 
 
-def test_ordered_storage_reclaim_and_no_eviction():
+def test_ordered_storage_reclaim_and_no_eviction(monkeypatch):
+    monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
     table = make_table(torch.int64)
     keys = torch.arange(129, device="cuda")
     tids = torch.zeros_like(keys)
-    _, initial, initial_rows = lookup_insert(
-        table, keys[:128], tids[:128], False, deterministic=True
-    )
+    _, initial, initial_rows = lookup_insert(table, keys[:128], tids[:128], False)
     table.erase(keys[:1], tids[:1])
     status, slots, rows = lookup_insert(
-        table, keys[-1:], tids[-1:], False, deterministic=True, allow_eviction=False
+        table, keys[-1:], tids[-1:], False, allow_eviction=False
     )
     assert status.item() == 3
     torch.testing.assert_close(slots, initial[:1])
     torch.testing.assert_close(rows, initial_rows[:1])
     with pytest.raises(RuntimeError, match="NO_EVICTION"):
-        lookup_insert(
-            table, keys[:2], tids[:2], False, deterministic=True, allow_eviction=False
-        )
+        lookup_insert(table, keys[:2], tids[:2], False, allow_eviction=False)
     # The hit was unlocked before reporting the failure.
     torch.testing.assert_close(table.slots_of(keys[1:2], tids[1:2]), initial[1:2])
