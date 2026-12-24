@@ -36,6 +36,7 @@ def lookup_insert(
     counts=None,
     retained=None,
     allow_eviction=True,
+    deterministic=False,
 ):
     return storage_lookup_admit_insert(
         keys,
@@ -55,6 +56,7 @@ def lookup_insert(
         retained=retained,
         allow_eviction=allow_eviction,
         score_fn_key=table.score_fn_key_,
+        deterministic=deterministic,
     )
 
 
@@ -677,6 +679,70 @@ def test_fixed_storage_rows_are_table_local(four_lanes):
     torch.testing.assert_close(hits, initial[:128])
 
 
+@pytest.mark.parametrize(
+    "four_lanes,deterministic", [(False, False), (True, False), (False, True)]
+)
+def test_allocate_rows_with_interleaved_tables_and_partial_warp(
+    four_lanes, deterministic
+):
+    table = get_scored_table(
+        capacity=[128] * 3,
+        bucket_capacity=128,
+        use_rows=True,
+        key_type=torch.int64,
+        score_specs=[ScoreSpec(name="count", policy=ScorePolicy.ACCUMULATE)],
+    )
+    # Mix tables, hits, rejected keys and new rows within the same warp.
+    i = torch.arange(211, device="cuda")
+    ids, keys = i % 3, i // 3
+    hit = i % 5 == 0
+
+    def place(k, t, mask=None):
+        return lookup_insert(
+            table, k, t, four_lanes, mask=mask, deterministic=deterministic
+        )
+
+    _, _, initial = place(keys[hit], ids[hit])
+    mask = i % 7 != 0
+    status, slots, rows = place(keys, ids, mask)
+    placed = hit | mask
+    torch.testing.assert_close(status == 1, hit)
+    torch.testing.assert_close(rows[hit], initial)
+    torch.testing.assert_close(rows >= 0, placed)
+    torch.testing.assert_close(rows[placed], table.rows_[slots[placed]])
+    for tid in range(3):
+        local = rows[placed & (ids == tid)]
+        assert table.row_counters_[tid] == local.numel()
+        torch.testing.assert_close(
+            local.sort().values, torch.arange(local.numel(), device="cuda")
+        )
+
+    # No fresh rows on replay, including a reclaimed slot in the last table.
+    before = table.row_counters_.clone()
+    table.erase(keys[2:3], ids[2:3])
+    _, new_slots, new_rows = place(keys, ids, mask)
+    torch.testing.assert_close(new_slots, slots)
+    torch.testing.assert_close(new_rows, rows)
+    torch.testing.assert_close(table.row_counters_, before)
+
+
+@pytest.mark.parametrize("num_tables", [128, 129])
+def test_block_row_allocator_table_limit(num_tables):
+    table = get_scored_table(
+        capacity=[128] * num_tables, bucket_capacity=128, use_rows=True
+    )
+    # The final table exercises the last shared counter or the warp fallback.
+    keys = torch.arange(97, device="cuda").repeat_interleave(2)
+    tids = torch.tensor([0, num_tables - 1], device="cuda").repeat(97)
+    _, slots, rows = lookup_insert(table, keys, tids, False)
+    torch.testing.assert_close(rows, table.rows_[slots])
+    for tid in (0, num_tables - 1):
+        torch.testing.assert_close(
+            rows[tids == tid].sort().values, torch.arange(97, device="cuda")
+        )
+    assert table.row_counters_.tolist() == [97] + [0] * (num_tables - 2) + [97]
+
+
 def test_partial_row_allocator_is_rejected():
     table = make_table(torch.int64)
     table.row_limits_ = None
@@ -773,3 +839,128 @@ def test_dual_score_unregistered_comparator_leaves_table_unlocked():
     with pytest.raises(RuntimeError, match="not registered"):
         lookup_insert(table, keys, ids, True, policy=policy, scores=delta)
     torch.testing.assert_close(table.table_storage_, before)
+
+
+@pytest.mark.parametrize("policy", [ScorePolicy.GLOBAL_TIMER, ScorePolicy.LRU_LFU])
+@pytest.mark.parametrize("indirect", [False, True])
+def test_ordered_storage_uses_one_batch_timestamp(policy, indirect):
+    # Interleave two tables, each spanning many buckets and several scan tiles.
+    keys = torch.arange(513, device="cuda").repeat_interleave(2)
+    tids = torch.arange(2, device="cuda").repeat(513)
+    previous = None
+    for _ in range(3):
+        table = get_scored_table(
+            capacity=[2048, 2048],
+            bucket_capacity=128,
+            use_rows=indirect,
+            key_type=torch.int64,
+            score_specs=[ScoreSpec(name="count", policy=policy)],
+        )
+
+        def place(k, t):
+            status, slots, rows = lookup_insert(
+                table,
+                k,
+                t,
+                False,
+                deterministic=True,
+                policy=policy,
+                scores=k + 1 if policy == ScorePolicy.LRU_LFU else None,
+            )
+            local = slots - t * 2048
+            assert (local >= 0).all() and (local < 2048).all()
+            if not indirect:
+                torch.testing.assert_close(rows, local)
+            blocks = torch.stack(
+                [table.gather_score_blocks(j, local[t == j]).long() for j in range(2)],
+                dim=1,
+            ).flatten(0, 1)
+            assert (blocks[:, 0] == blocks[0, 0]).all() and blocks[0, 0] > 0
+            return status, slots, rows, blocks
+
+        first, initial, initial_rows, before = place(keys, tids)
+        assert (first == 2).all()
+        more = keys + 256
+        status, slots, rows, after = place(more, tids)
+        hit = more < 513
+        assert (status[hit] == 1).all() and (status[~hit] == 2).all()
+        assert after[0, 0] > before[0, 0]
+        torch.testing.assert_close(slots[hit], initial[512:])
+        torch.testing.assert_close(rows[hit], initial_rows[512:])
+        if policy == ScorePolicy.LRU_LFU:
+            torch.testing.assert_close(after[:, 1], (more + 1) * (1 + hit.long()))
+        if indirect:
+            assert table.row_counters_.tolist() == [769, 769]
+            for j in range(2):
+                all_rows = torch.cat(
+                    (initial_rows[tids == j], rows[~hit & (tids == j)])
+                )
+                torch.testing.assert_close(
+                    all_rows.sort().values, torch.arange(769, device="cuda")
+                )
+        result = (initial, initial_rows, slots, rows)
+        if previous is not None:
+            torch.testing.assert_close(result, previous)
+        previous = result
+
+
+@pytest.mark.parametrize("width", [48, 128])
+@pytest.mark.parametrize("policy", [ScorePolicy.GLOBAL_TIMER, ScorePolicy.LRU_LFU])
+def test_ordered_storage_protects_late_hit_and_breaks_ties_by_slot(width, policy):
+    table = get_scored_table(
+        capacity=[width],
+        bucket_capacity=width,
+        use_rows=True,
+        key_type=torch.int64,
+        score_specs=[ScoreSpec(name="count", policy=policy)],
+    )
+
+    def place(keys, **kwargs):
+        return lookup_insert(
+            table,
+            keys,
+            torch.zeros_like(keys),
+            False,
+            deterministic=True,
+            policy=policy,
+            scores=torch.ones_like(keys) if policy == ScorePolicy.LRU_LFU else None,
+            **kwargs,
+        )
+
+    residents = torch.arange(width, device="cuda")
+    _, original, old_rows = place(residents)
+    by_slot = original.argsort()
+    # Every resident has the same timestamp and frequency. Protect slot zero
+    # even though the hit is last, and do not evict any of the new arrivals.
+    keys = torch.cat((residents + width, residents[by_slot[:1]]))
+    retained = (torch.empty_like(keys), torch.empty_like(keys))
+    status, slots, rows = place(keys, retained=retained)
+    assert status.tolist() == [4] * width + [1]
+    assert slots.tolist() == list(range(1, width)) + [-1, 0]
+    torch.testing.assert_close(retained[0][: width - 1], residents[by_slot[1:]])
+    assert retained[1][:width].tolist() == [0] * (width - 1) + [-1]
+    torch.testing.assert_close(rows[: width - 1], old_rows[by_slot[1:]])
+    assert rows[-2].item() == -1
+    torch.testing.assert_close(table.slots_of(keys, torch.zeros_like(keys)), slots)
+
+
+def test_ordered_storage_reclaim_and_no_eviction():
+    table = make_table(torch.int64)
+    keys = torch.arange(129, device="cuda")
+    tids = torch.zeros_like(keys)
+    _, initial, initial_rows = lookup_insert(
+        table, keys[:128], tids[:128], False, deterministic=True
+    )
+    table.erase(keys[:1], tids[:1])
+    status, slots, rows = lookup_insert(
+        table, keys[-1:], tids[-1:], False, deterministic=True, allow_eviction=False
+    )
+    assert status.item() == 3
+    torch.testing.assert_close(slots, initial[:1])
+    torch.testing.assert_close(rows, initial_rows[:1])
+    with pytest.raises(RuntimeError, match="NO_EVICTION"):
+        lookup_insert(
+            table, keys[:2], tids[:2], False, deterministic=True, allow_eviction=False
+        )
+    # The hit was unlocked before reporting the failure.
+    torch.testing.assert_close(table.slots_of(keys[1:2], tids[1:2]), initial[1:2])

@@ -24,6 +24,7 @@ All rights reserved. # SPDX-License-Identifier: Apache-2.0
 
 #include <ATen/cuda/CUDAContext.h>
 #include <cooperative_groups.h>
+#include <cooperative_groups/reduce.h>
 #include <cub/cub.cuh>
 namespace cg = cooperative_groups;
 #ifdef DEMB_USE_PYBIND11
@@ -209,8 +210,6 @@ __device__ __forceinline__ int binary_search_upper_bound(const int64_t *arr,
 // scores (see the Python-side contract).
 enum class FreqReduceOp : int { kSum = 0, kMax = 1, kMin = 2 };
 
-// The value node_freq starts from: the identity of the reduction, so a
-// representative and its duplicates can all reduce into it in any order.
 static __host__ __forceinline__ int64_t freq_reduce_identity(FreqReduceOp op) {
   switch (op) {
   case FreqReduceOp::kMax:
@@ -238,12 +237,50 @@ __device__ __forceinline__ void reduce_into(int64_t *address, int64_t val,
   }
 }
 
-// Both modes start with empty chains and the reduction identity. The fast
-// path counts claims per table. Stable mode starts each input as a candidate
-// first occurrence and eliminates all but one candidate per chain identity.
+// At most one buffer is active. Unit counts fit in int32 because the input
+// length is bounded by INT_MAX. Weighted reductions keep all 64 bits.
+struct NodeFrequencies {
+  int *counts;
+  int64_t *values;
+
+  __device__ int64_t read(int i) const {
+    return counts ? counts[i] : values[i];
+  }
+
+  // A chain node identifies (table, key), even across a segment boundary
+  // inside a warp. Each participating group issues at most one atomic.
+  __device__ void merge(int rep, int i, const int64_t *weights,
+                        FreqReduceOp op) const {
+    if (!counts && !values)
+      return;
+    auto group = cg::labeled_partition(cg::coalesced_threads(), rep);
+    if (counts) {
+      // With implicit ones, both min and max are already one.
+      if (op == FreqReduceOp::kSum && group.thread_rank() == 0)
+        ::atomicAdd(counts + rep, static_cast<int>(group.size()));
+      return;
+    }
+    int64_t value = weights[i];
+    if (group.size() > 1) {
+      if (op == FreqReduceOp::kSum) {
+        // Match the modular addition used by the global atomic.
+        value = cg::reduce(group, static_cast<uint64_t>(value),
+                           cg::plus<uint64_t>());
+      } else if (op == FreqReduceOp::kMax)
+        value = cg::reduce(group, value, cg::greater<int64_t>());
+      else
+        value = cg::reduce(group, value, cg::less<int64_t>());
+    }
+    if (group.thread_rank() == 0)
+      reduce_into(values + rep, value, op);
+  }
+};
+
+// The implicit min and max are always one. All other modes start at
+// their reduction identity, including signed minimum and maximum scores.
 template <bool Stable>
 __global__ void segmented_unique_prepare(
-    int *head, int *next_arr, int64_t *node_freq, int64_t freq_init,
+    int *head, int *next_arr, NodeFrequencies freq, int64_t identity,
     size_t num_buckets, size_t num_keys, int64_t *table_counters,
     int64_t num_tables, int *groups, int *flags) {
   const size_t stride = blockDim.x * gridDim.x;
@@ -256,8 +293,10 @@ __global__ void segmented_unique_prepare(
       groups[i] = static_cast<int>(i);
       flags[i] = 1;
     }
-    if (node_freq)
-      node_freq[i] = freq_init;
+    if (freq.counts)
+      freq.counts[i] = static_cast<int>(identity);
+    if (freq.values)
+      freq.values[i] = identity;
   }
   if constexpr (!Stable) {
     for (size_t i = gtid; i < static_cast<size_t>(num_tables); i += stride)
@@ -281,7 +320,7 @@ template <typename Key>
 __global__ void stable_unique_group(
     const Key *keys, int n, const int64_t *ranges, int num_tables, int *head,
     int *next, int *groups, int *flags, const int64_t *weights,
-    int64_t *node_freq, FreqReduceOp op) {
+    NodeFrequencies freq, FreqReduceOp op) {
   for (int64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n;
        i += blockDim.x * gridDim.x) {
     const int t = binary_search_upper_bound(ranges, num_tables + 1, i);
@@ -299,16 +338,15 @@ __global__ void stable_unique_group(
       const int old = idx < r ? atomicMin(groups + r, idx) : r;
       flags[max(idx, old)] = 0;
     }
-    if (node_freq)
-      reduce_into(node_freq + r, weights ? weights[i] : 1, op);
+    freq.merge(r, i, weights, op);
   }
 }
 
 template <typename Key>
 __global__ void stable_unique_finalize(
     const Key *keys, int n, const int *groups, const int *prefix,
-    const int64_t *node_freq, const int64_t *ranges, int num_tables, Key *out,
-    int64_t *reverse, int64_t *offsets, int64_t *freq) {
+    NodeFrequencies freq, const int64_t *ranges, int num_tables, Key *out,
+    int64_t *reverse, int64_t *offsets, int64_t *output_freq) {
   const int64_t tid = blockIdx.x * blockDim.x + threadIdx.x;
   const int64_t stride = blockDim.x * gridDim.x;
   // The input is grouped by table. Sampling one global inclusive scan at
@@ -325,8 +363,8 @@ __global__ void stable_unique_finalize(
     reverse[i] = rank;
     if (i == pos) {
       out[rank] = keys[i];
-      if (freq)
-        freq[rank] = node_freq[r];
+      if (output_freq)
+        output_freq[rank] = freq.read(r);
     }
   }
 }
@@ -345,9 +383,9 @@ __global__ void stable_unique_finalize(
 //   - the per-table unique counter is PRIVATIZED: claimers warp-aggregate into a
 //     shared per-wave counter s_wc, then ONE global atomicAdd per table per wave
 //     reserves the index range (s_base);
-//   - phase 3: a claimer records its local index in rep_local (compaction
-//     marker) and seeds node_freq; a duplicate records -(rep+1) in rep_local
-//     and adds into the rep's node_freq.  Nothing is published/spun-on here --
+//   - frequency updates are grouped by chain node before the table scan.
+//     A claimer records its local index in rep_local (compaction marker)
+//     and a duplicate records -(rep+1). Nothing is published/spun-on here --
 //     finalize derives every input's global index from rep_local, so there is
 //     no cross-block wait (and thus no co-residency requirement).
 // d_head is int32 and keys live in the reused input array, so the hot table
@@ -358,12 +396,11 @@ template <typename KeyType, typename Hasher,
 __global__ void __launch_bounds__(SHARED_BLOCK_SIZE)
 segmented_unique_core(
     const KeyType *d_keys, size_t num_keys, int *d_head, int *d_next,
-    int64_t *node_freq, int *rep_local, int64_t *table_counters,
+    NodeFrequencies freq, int *rep_local, int64_t *table_counters,
     const int64_t *d_segmented_range, const int64_t *input_frequencies,
     int64_t num_tables, FreqReduceOp reduce_op) {
   const int B = blockDim.x;
   const int tid = threadIdx.x;
-  const bool count_freq = node_freq != nullptr;
 
   extern __shared__ char smem[];
   int *s_wc = reinterpret_cast<int *>(smem);                // [num_tables]
@@ -382,25 +419,22 @@ segmented_unique_core(
     const size_t idx = wave + tid;
     const bool valid = idx < num_keys;
     int t = -1;
-    int64_t input_freq = 1;
     int kind = 0; // 0 none, 1 claim, 2 duplicate
     int rep = -1; // representative node (idx if claim, matched node if dup)
     int rank = 0;
     if (valid) {
       t = binary_search_upper_bound(s_segrange, static_cast<int>(num_tables) + 1,
                                     static_cast<int64_t>(idx));
-      input_freq = input_frequencies ? input_frequencies[idx] : 1;
       const ChainEntry entry = find_or_claim<KeyType, Hasher>(
           d_keys, idx, s_segrange + t, d_head, d_next);
       kind = entry.claimed ? 1 : 2;
       rep = entry.node;
+      freq.merge(rep, idx, input_frequencies, reduce_op);
     }
 
-    // Warp-aggregate the shared per-table counter bump for claimers: lanes
-    // claiming for the SAME table share one shared atomic (label non-claimers
-    // -1 so they form a harmless separate group).
+    // Claimers in the same table share a single shared-memory atomic.
     {
-      const int label = (kind == 1) ? t : -1;
+      const int label = kind == 1 ? t : -1;
       auto active = cg::coalesced_threads();
       auto grp = cg::labeled_partition(active, label);
       if (kind == 1) {
@@ -425,14 +459,10 @@ segmented_unique_core(
       // output_indices publish -- finalize derives every input's global index
       // from rep_local, so duplicates need not spin here.
       rep_local[idx] = s_base[t] + rank;
-      if (count_freq)
-        reduce_into(&node_freq[idx], input_freq, reduce_op);
     } else if (valid && kind == 2) {
       // Duplicate: encode the representative node as -(rep+1); finalize reads
       // rep_local[rep] (the rep's local index, stable) to resolve it.
       rep_local[idx] = -(rep + 1);
-      if (count_freq)
-        reduce_into(&node_freq[rep], input_freq, reduce_op);
     }
     __syncthreads();
   }
@@ -492,7 +522,7 @@ block_offsets_scan(const int64_t *counts, int64_t *s_off, int64_t *s_part,
 //     reused input array) and accumulated frequency to the compacted output.
 template <typename KeyType>
 __global__ void segmented_unique_finalize(
-    const KeyType *d_keys, const int *rep_local, const int64_t *node_freq,
+    const KeyType *d_keys, const int *rep_local, NodeFrequencies freq,
     const int64_t *d_segmented_range, const int64_t *table_counters,
     int64_t num_tables, KeyType *output_keys, int64_t *output_freq,
     int64_t *unique_table_offsets, int64_t *output_indices, size_t num_keys) {
@@ -526,7 +556,7 @@ __global__ void segmented_unique_finalize(
       output_indices[idx] = gidx;
       output_keys[gidx] = d_keys[idx];
       if (output_freq != nullptr)
-        output_freq[gidx] = node_freq[idx];
+        output_freq[gidx] = freq.read(idx);
     } else {
       // Duplicate: r == -(rep+1); the rep's local index is rep_local[rep]
       // (same table -> same base), read-only here so no race.
@@ -674,14 +704,19 @@ segmented_unique_cuda(at::Tensor keys, at::Tensor segmented_range,
   // Per-node accumulated frequency (only when frequency counting is enabled).
   at::Tensor node_freq;
   if (enable_freq_counting)
-    node_freq = at::empty({num_keys}, i64);
+    node_freq = at::empty({num_keys}, has_input_freq ? i64 : i32);
 
   // Allocate compacted output with size num_keys (worst case: all keys unique)
   // Actual count is unique_table_offsets[num_tables], available on device
   at::Tensor unique_keys = at::empty({num_keys}, keys.options());
   at::Tensor output_freq_counters =
       at::empty({enable_freq_counting ? num_keys : 0}, i64);
-  auto *freq = enable_freq_counting ? node_freq.data_ptr<int64_t>() : nullptr;
+  NodeFrequencies freq{
+      enable_freq_counting && !has_input_freq ? node_freq.data_ptr<int>() : nullptr,
+      has_input_freq ? node_freq.data_ptr<int64_t>() : nullptr};
+  const auto identity = !has_input_freq && freq_op != FreqReduceOp::kSum
+                            ? int64_t{1}
+                            : freq_reduce_identity(freq_op);
   const auto *weights =
       has_input_freq ? input_frequencies.data_ptr<int64_t>() : nullptr;
   const auto *ranges = segmented_range.data_ptr<int64_t>();
@@ -692,7 +727,7 @@ segmented_unique_cuda(at::Tensor keys, at::Tensor segmented_range,
     auto flags = output_indices.view(at::kInt);
     segmented_unique_prepare<true><<<grid_size, BLOCK_SIZE, 0, stream>>>(
         head.data_ptr<int>(), next_arr.data_ptr<int>(), freq,
-        freq_reduce_identity(freq_op), num_buckets, num_keys, nullptr, 0, groups,
+        identity, num_buckets, num_keys, nullptr, 0, groups,
         flags.data_ptr<int>());
     DEMB_CUDA_KERNEL_LAUNCH_CHECK();
     dispatch_key_type(key_dtype, [&]<typename Key>() {
@@ -753,7 +788,7 @@ segmented_unique_cuda(at::Tensor keys, at::Tensor segmented_range,
   // Initialize the chaining structures + counters (not key-type dependent).
   segmented_unique_prepare<false><<<grid_size, BLOCK_SIZE, 0, stream>>>(
       head.data_ptr<int>(), next_arr.data_ptr<int>(), freq,
-      freq_reduce_identity(freq_op), num_buckets, num_keys,
+      identity, num_buckets, num_keys,
       table_counters.data_ptr<int64_t>(), num_tables, nullptr, nullptr);
   DEMB_CUDA_KERNEL_LAUNCH_CHECK();
 

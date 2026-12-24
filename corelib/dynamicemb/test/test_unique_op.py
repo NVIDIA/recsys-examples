@@ -91,6 +91,34 @@ def test_segmented_unique_deterministic(setup_device, monkeypatch, dtype, mode):
                 assert reduced[: len(expected_keys)].tolist() == expected_freq
 
 
+@pytest.mark.parametrize("stable", [False, True])
+@pytest.mark.parametrize("mode", ["count", "sum", "min", "max"])
+def test_segmented_unique_warp_reduction(setup_device, monkeypatch, stable, mode):
+    # The first warp spans two tables containing the same keys. The last
+    # warp is partial, and each group contains non-contiguous lanes.
+    if stable:
+        monkeypatch.setenv("DEMB_DETERMINISM_MODE", "ON")
+    else:
+        monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
+    i = torch.arange(1031, device=setup_device)
+    keys = i % 3
+    offsets = torch.tensor([0, 13, 13, i.numel()], device=setup_device)
+    weights = torch.where(i % 2 == 0, 2**35 + i, -(2**36 + i))
+    values = weights[:0] if mode == "count" else weights
+    n, _, reverse, ends, freq = segmented_unique_cuda(
+        keys, offsets, 3, values, "sum" if mode == "count" else mode
+    )
+    assert n.item() == 6 and ends.tolist() == [0, 3, 3, 6]
+    assert freq.dtype == torch.int64
+    expected = torch.empty_like(weights)
+    combine = {"sum": torch.sum, "min": torch.min, "max": torch.max}.get(mode)
+    for table in (i < 13, i >= 13):
+        for key in range(3):
+            mask = table & (keys == key)
+            expected[mask] = mask.sum() if combine is None else combine(weights[mask])
+    torch.testing.assert_close(freq[reverse], expected)
+
+
 def test_segmented_unique_basic(setup_device):
     """Test basic segmented unique operation with large input (1M keys)."""
     device = setup_device
