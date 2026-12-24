@@ -984,6 +984,56 @@ def test_ordered_counter_totals_survive_storage_eviction(policy, monkeypatch):
     assert (counter.slots_of(new, ids[:8]) == -1).all()
 
 
+@pytest.mark.parametrize("policy", [ScorePolicy.ASSIGN, ScorePolicy.LRU_LFU])
+def test_ordered_mixed_bucket_evictions(policy, monkeypatch):
+    monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
+    table = make_table(torch.int64, policy=policy)
+    counter = make_table(torch.int64, rows=False)
+    layout = (_table_layout(counter), counter.bucket_sizes, 5)
+    # Even keys go to the one storage bucket, odd keys to the one counter
+    # bucket. The sentinel is 2 and must not alias storage bucket zero.
+    keys = torch.arange(256, device="cuda")
+
+    def place(batch, retained=None):
+        delta = torch.where(batch % 2 == 0, 5, 1)
+        assign = policy == ScorePolicy.ASSIGN
+        return lookup_insert(
+            table,
+            batch,
+            torch.zeros_like(batch),
+            False,
+            policy=policy,
+            scores=torch.full_like(batch, 17) if assign else delta,
+            increments=delta if assign else None,
+            counter=layout,
+            retained=retained,
+        )
+
+    _, original, original_rows = place(keys)
+    storage_by_slot = keys[::2][original[::2].argsort()]
+    waiting = keys[1::2].contiguous()
+    counter_slots = counter.slots_of(waiting, torch.zeros_like(waiting))
+    counter_by_slot = waiting[counter_slots.argsort()]
+
+    # Protect slot zero in both tables with two late hits. Both buckets run
+    # out of victims on their final request, with different failure semantics.
+    batch = torch.cat((keys + 256, storage_by_slot[:1], counter_by_slot[:1]))
+    retained = (torch.empty_like(batch), torch.empty_like(batch))
+    status, slots, rows = place(batch, retained)
+    assert status.tolist() == [4, 0] * 128 + [1, 0]
+    assert slots[::2].tolist() == list(range(1, 128)) + [-1, 0]
+    assert (slots[1::2] == -1).all() and (rows[1::2] == -1).all()
+    torch.testing.assert_close(rows[:254:2], original_rows[storage_by_slot[1:]])
+    torch.testing.assert_close(retained[0][:127], storage_by_slot[1:])
+    assert retained[1][:128].tolist() == [0] * 127 + [-1]
+    waiting = batch[1::2].contiguous()
+    pending = counter.slots_of(waiting, torch.zeros_like(waiting))
+    torch.testing.assert_close(pending, slots[::2])
+    counts = counter.gather_score_blocks(0, pending[pending >= 0]).long()
+    assert counts.flatten().tolist() == [1] * 127 + [2]
+    assert table.bucket_sizes.item() == counter.bucket_sizes.item() == 128
+
+
 @pytest.mark.parametrize("policy", [ScorePolicy.GLOBAL_TIMER, ScorePolicy.LRU_LFU])
 @pytest.mark.parametrize("indirect", [False, True])
 def test_ordered_storage_uses_one_batch_timestamp(policy, indirect, monkeypatch):
