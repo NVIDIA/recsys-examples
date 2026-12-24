@@ -458,6 +458,75 @@ def test_counter_reclaims_and_protects_hits_across_blocks(
     assert counter.bucket_sizes.item() == width
 
 
+@pytest.mark.parametrize("width", [128, 1024])
+def test_counter_minima_preserve_storage_victims(width, monkeypatch):
+    monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
+    table = make_table(torch.int64)
+    counter = make_table(torch.int64, rows=False, bucket_capacity=width)
+    resident = torch.arange(128, device="cuda")
+    waiting = torch.arange(width, device="cuda") + 128
+    table.insert(resident, torch.zeros_like(resident),
+                 ScoreArg(name="count", value=resident + 1))
+    # Many equal minima, including a protected hit and higher-score neighbors.
+    prior = torch.where(waiting % 2 == 0, 1, 2)
+    counter.insert(waiting, torch.zeros_like(waiting),
+                   ScoreArg(name="count", value=prior))
+
+    fresh = torch.arange(64, device="cuda") + 128 + width
+    keys = torch.cat((fresh, waiting[:1]))
+    tids = torch.zeros_like(keys)
+    retained = (torch.empty_like(keys), torch.empty_like(tids))
+    status, _, _ = lookup_insert(
+        table, keys, tids, False,
+        counter=(_table_layout(counter), counter.bucket_sizes, 3),
+        increments=torch.where(keys % 2 == 0, 1, 3),
+        retained=retained,
+    )
+    torch.testing.assert_close(status >= 2, keys % 2 != 0)
+    torch.testing.assert_close(retained[0][:32].sort().values, resident[:32])
+    assert (retained[1][:32] == 0).all()
+    torch.testing.assert_close(counter.slots_of(keys, tids) >= 0, keys % 2 == 0)
+    keep = waiting[1::2].contiguous()
+    assert (counter.slots_of(keep, torch.zeros_like(keep)) >= 0).all()
+
+
+@pytest.mark.parametrize("width", [48, 128, 256, 1024, 1040])
+@pytest.mark.parametrize("four_lanes", [False, True])
+def test_counter_victims_by_bucket(width, four_lanes, monkeypatch):
+    """Small, large, oversubscribed and inactive buckets in one placement."""
+    monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
+    specs = [ScoreSpec(name="count", policy=ScorePolicy.ACCUMULATE)]
+    table = get_scored_table([128] * 4, 128, score_specs=specs)
+    counter = get_scored_table([width] * 4, width, score_specs=specs)
+    resident = torch.arange(width, device="cuda").repeat_interleave(4)
+    tids = torch.arange(4, device="cuda").repeat(width)
+    counter.insert(resident, tids, ScoreArg(name="count", value=resident + 1))
+
+    # Key zero is the lowest score but must survive as a hit in each table.
+    requests = [3, width // 2, width + 7, 0]
+    fresh = torch.cat([torch.arange(n, device="cuda") for n in requests]) + width
+    fresh_tids = torch.cat(
+        [torch.full((n,), t, device="cuda") for t, n in enumerate(requests)]
+    )
+    keys = torch.cat((fresh, resident[:4]))
+    ids = torch.cat((fresh_tids, tids[:4]))
+    status, _, _ = lookup_insert(
+        table, keys, ids, four_lanes,
+        counter=(_table_layout(counter), counter.bucket_sizes, width + 3),
+    )
+    assert (status == 0).all()
+    const = ScoreArg(name="count", policy=ScorePolicy.CONST)
+    old_counts, found, _ = counter.lookup(resident, tids, const)
+    new_counts, inserted, _ = counter.lookup(fresh, fresh_tids, const)
+    assert (old_counts.long()[resident == 0] == 2).all()
+    assert (new_counts.long()[inserted] == 1).all()
+    for tid, n in enumerate(requests):
+        expected = (resident == 0) | (resident > n)
+        torch.testing.assert_close(found[tids == tid], expected[tids == tid])
+        assert inserted[fresh_tids == tid].sum().item() == min(n, width - 1)
+    assert counter.bucket_sizes.tolist() == [width] * 4
+
+
 @pytest.mark.parametrize("four_lanes", [False, True])
 def test_storage_probability_reserves_only_accepted_misses(four_lanes):
     table = make_table(torch.int64)

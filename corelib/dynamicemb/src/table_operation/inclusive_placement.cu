@@ -12,6 +12,7 @@
 #include <thrust/iterator/transform_iterator.h>
 
 #ifdef DEMB_USE_PYBIND11
+#include "counter_placement.cuh"
 #include "storage_placement.cuh"
 namespace dyn_emb::inclusive {
 namespace {
@@ -444,37 +445,63 @@ auto placement_kernel(bool frequency_admission, bool masked) {
   return storage_lookup_admit_kernel<Policy, Lanes, Admission::Always, BlockRows>;
 }
 
+// Recheck only slots with a sentinel digest. A released counter can be
+// earlier than the failed claim, so restart at the first probe segment.
+// Other retries publish digests concurrently, just as in the fused probe.
+__device__ int64_t claim_counter_vacancy(Bucket b, int64_t offset, int64_t hash) {
+  using Compare = Bucket::VectorComparator;
+  constexpr int stride = Bucket::BufferDim;
+  const auto empty = Bucket::digest_to_vector(Bucket::empty_digest());
+  const auto tomb = Bucket::digest_to_vector(Bucket::reclaimed_digest());
+  auto base = hash % b.capacity() / stride * stride;
+  for (int64_t step = 0; step < b.capacity(); step += stride) {
+    Bucket::DigestVector words[Bucket::NumVectorPerBuffer];
+    Bucket::digest_buffer_to_vector(load_probe_digests<true>(b, base), words);
+#pragma unroll
+    for (int w = 0; w < Bucket::NumVectorPerBuffer; ++w) {
+      auto candidates = Compare::compare(words[w], empty) |
+                        Compare::compare(words[w], tomb);
+      while (candidates) {
+        const auto slot = base + w * Bucket::VectorDim +
+                          Compare::equal_index(candidates);
+        auto r = claim_if_vacant(b, offset, slot);
+        if (r >= 0)
+          return r;
+      }
+    }
+    base = base + stride == b.capacity() ? 0 : base + stride;
+  }
+  return kFull;
+}
+
 __global__ void place_counter_misses(CounterWork c, const Key *keys,
                                      const int64_t *tids,
-                                     const ScoreType *totals) {
-  __shared__ ScoreType scratch[kBlock * 8];
-  auto j = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+                                     const ScoreType *totals,
+                                     CounterEvictions work) {
+  const auto j = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (j >= *c.pending.size)
     return;
-  auto i = c.pending.positions[j], hash = Table::hash(keys[i]);
-  auto h = home(c.map, tids[i], hash);
-  auto b = c.map.table[h.id];
-  const auto offset = h.id * b.capacity();
+  const auto i = c.pending.positions[j], hash = Table::hash(keys[i]);
+  const auto id = home(c.map, tids[i], hash).id;
+  auto b = c.map.table[id];
+  const auto offset = id * b.capacity();
   auto r = c.slots[i];
-  if (r < 0)
-    r = claim_remaining(b, offset, hash);
-  int64_t s;
-  if (r >= 0) {
-    s = r / 2 - offset;
-    atomicAdd(c.sizes + h.id, 1);
-    *b.digests(s) = Bucket::key_to_digest(keys[i]);
-  } else {
-    InsertResult result;
-    insert<1, 8, ScorePolicy<ScorePolicyType::Accumulate>>(
-        b, keys[i], totals[i], c.sizes, h.id, 0, scratch, InsertResult::Init,
-        &s, &result, static_cast<Key *>(nullptr), nullptr, nullptr, 0, 0);
-    if (!isInsertSuccess(result)) {
-      c.slots[i] = -1;
+  if (r < 0) {
+    // The probe released admitted counters. From here on vacancies can
+    // only disappear, so a full bucket will stay full.
+    auto size = cuda::atomic_ref<int, cuda::thread_scope_device>(c.sizes[id]);
+    if (size.load(cuda::memory_order_relaxed) < b.capacity())
+      r = claim_counter_vacancy(b, offset, hash);
+    if (r < 0) {
+      c.slots[i] = work.request(id);
       return;
     }
   }
-  *b.scores(s) = totals[i];
-  c.slots[i] = offset + s;
+  const auto slot = r / 2 - offset;
+  atomicAdd(c.sizes + id, 1);
+  store_digest(b, slot, Bucket::hashcode_to_digest(hash));
+  *b.scores(slot) = totals[i];
+  c.slots[i] = offset + slot;
 }
 
 const Key *key_vector(const Tensor &keys) {
@@ -519,7 +546,8 @@ template <typename Kernel> int victim_grid_size(int64_t n, Kernel kernel) {
 template <ScorePolicyType Policy, bool HasCounter>
 __global__ void publish_placement(Table table, int64_t n, const int64_t *slots,
                                   const ScoreType *scores, CounterWork c,
-                                  const Key *keys, const uint8_t *status) {
+                                  const Key *keys, const uint8_t *status,
+                                  const int64_t *tids, CounterEvictions work) {
   const auto i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= n)
     return;
@@ -539,11 +567,7 @@ __global__ void publish_placement(Table table, int64_t n, const int64_t *slots,
     b.unlock(slot, key);
   }
   if constexpr (HasCounter) {
-    if (c.slots[i] >= 0) {
-      const int64_t flat = c.slots[i], width = c.map.table.bucket_capacity();
-      int64_t slot = flat % width;
-      c.map.table[flat / width].unlock(slot, keys[i]);
-    }
+    work.publish(c, i, keys, tids, scores);
   }
 }
 
@@ -658,6 +682,30 @@ auto storage_lookup_admit_insert(
     auto victim_kernel = map.table.bucket_capacity_ == 128
                              ? replace_single_score_victims<true>
                              : replace_single_score_victims<false>;
+    // Only frequency admission needs the counter work queue. Its first two
+    // words count active buckets and victim slots, followed by per-bucket
+    // request counts that become offsets during victim selection.
+    CounterEvictions evictions{};
+    Tensor counter_counts, active_buckets, counter_victims;
+    const auto width = c.map.table.bucket_capacity_;
+    auto select = width <= CounterBuckets::kThreads
+                      ? select_counter_victims<1>
+                      : select_counter_victims<CounterBuckets::kMaxWidth /
+                                               CounterBuckets::kThreads>;
+    int counter_blocks = 0;
+    if (frequency_admission) {
+      const int64_t buckets = c.map.table.num_buckets_;
+      const auto active = std::min(n, buckets);
+      counter_counts = at::zeros({buckets + 2}, tids.options());
+      active_buckets = at::empty({active}, tids.options());
+      // The storage victim queue is dead after eviction unless retained.
+      counter_victims = retained ? at::empty_like(tids) : full_inputs;
+      auto ptr = counter_counts.data_ptr<int64_t>();
+      evictions = {ptr + 2, active_buckets.data_ptr<int64_t>(), ptr, ptr + 1,
+                   counter_victims.data_ptr<int64_t>()};
+      counter_blocks = std::min<int64_t>(
+          active, 8 * at::cuda::getCurrentDeviceProperties()->multiProcessorCount);
+    }
     // Resolve a custom cubin before any table mutation. The device queue
     // length is unknown here, so cap both launches at one resident wave.
     PlacementLaunch ranked{};
@@ -712,13 +760,17 @@ auto storage_lookup_admit_insert(
       else
         victim_kernel<<<victim_blocks, kBlock, 0, stream>>>(victims);
     }
-    if (frequency_admission) {
+    if (counter_blocks) {
+      auto totals = saved_scores.data_ptr<ScoreType>();
       place_counter_misses<<<blocks, kBlock, 0, stream>>>(
-          c, k, t, saved_scores.data_ptr<ScoreType>());
+          c, k, t, totals, evictions);
+      select<<<counter_blocks, CounterBuckets::kThreads, 0, stream>>>(
+          c.map.table, evictions);
     }
     publish<<<blocks, kBlock, 0, stream>>>(
         map.table, n, slot_indices.data_ptr<int64_t>(),
-        saved_scores.data_ptr<ScoreType>(), c, k, status.data_ptr<uint8_t>());
+        saved_scores.data_ptr<ScoreType>(), c, k, status.data_ptr<uint8_t>(),
+        t, evictions);
     DEMB_CUDA_KERNEL_LAUNCH_CHECK();
   }
   if (n && !allow_eviction) {
