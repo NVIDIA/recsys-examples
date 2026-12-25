@@ -4,11 +4,15 @@
 """CPU-only tests for the HSTU online benchmark."""
 
 import asyncio
+import json
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import numpy as np
+import pytest
 
 AOTI_DIR = Path(__file__).resolve().parents[1] / "inference_aoti"
 if str(AOTI_DIR) not in sys.path:
@@ -124,6 +128,55 @@ def test_failed_responses_are_excluded_from_successes():
     }
     assert summary["failure_fraction"] == 0.75
     assert summary["max_abs_diff"] is None
+
+
+@pytest.mark.parametrize("failure", ["dropped", "timeout", "error", "mismatch"])
+def test_sweep_failure_handling(monkeypatch, tmp_path, failure):
+    batches = [(i, _batch(2 * i)) for i in range(2)]
+    refs = {i: np.zeros(1) for i, _ in batches}
+    workload = ((2, _batch(4)), batches, refs, 6)
+    monkeypatch.setattr(bench, "_load_workload", lambda _: workload)
+    monkeypatch.setattr(bench, "_queue_stats", AsyncMock(return_value=None))
+    sleep = asyncio.sleep
+    monkeypatch.setattr(asyncio, "sleep", lambda seconds: sleep(0))
+
+    async def infer(request_id, **kwargs):
+        if request_id == "hstu-p0-b0":
+            if failure == "timeout":
+                raise asyncio.TimeoutError
+            if failure == "error":
+                raise RuntimeError("inference failed")
+            if failure == "mismatch":
+                return _result(request_id, 1)
+            # Keep the only slot busy until the second arrival is dropped.
+            for _ in range(3):
+                await sleep(0)
+        return _result(request_id, 0)
+
+    def client(**kwargs):
+        return nullcontext(SimpleNamespace(infer=infer))
+
+    monkeypatch.setattr(bench.aio, "InferenceServerClient", client)
+    out = tmp_path / "results"
+    args = bench._parse_args(
+        ["--output_dir", str(out), "--request_rates", "100", "200"]
+    )
+    args.prewarm_fractions = [0.0]
+    args.max_inflight = 1
+    assert asyncio.run(bench._benchmark(args)) == 1
+
+    def read_rows(name):
+        return [json.loads(line) for line in (out / name).read_text().splitlines()]
+
+    points = read_rows("summary.jsonl")
+    expected_rates = [100, 200] if failure == "dropped" else [100]
+    assert [p["request_rate"] for p in points] == expected_rates
+    assert points[0]["status_counts"] == {"ok": 1, failure: 1}
+    assert failure in [row["status"] for row in read_rows("point_0000.jsonl")]
+    if failure == "dropped":
+        assert points[1]["status_counts"] == {"ok": 2}
+    else:
+        assert not (out / "point_0001.jsonl").exists()
 
 
 def test_latency_origins_and_throughput_after_drain():
