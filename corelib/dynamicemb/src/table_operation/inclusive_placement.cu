@@ -828,7 +828,7 @@ __global__ void publish_placement(Table table, int64_t n, const int64_t *slots,
   }
 }
 
-auto storage_lookup_admit_insert(
+auto storage_key_placement(
     const Tensor &keys, const Tensor &tids, const PlacementTable &table,
     const OptionalTensor &rows, const OptionalTensor &scores, ScorePolicyType policy,
     const std::optional<PlacementCounter> &frequency_admission,
@@ -1500,7 +1500,7 @@ __global__ void prepare_placement_rows(const bool *hits, const uint8_t *status,
 }
 
 // Keep the exact lengths with the offsets that produced them. Mixing counts
-// from a different batch could underallocate the outputs of prepare_cache_rows.
+// from a different batch could underallocate the compacted outputs.
 struct CachePlacement {
   Tensor keys, tids, status, rows, hits, slots, old, offsets, host_counts;
   c10::cuda::CUDAStream stream;
@@ -1516,11 +1516,10 @@ struct CachePlacement {
   }
 };
 
-CachePlacement cache_place(const CacheLayout &layout, const Tensor &sizes,
-                           const Tensor &ov_sizes, const Tensor &keys,
-                           const Tensor &tids, const Tensor &status,
-                           const Tensor &rows, bool prefer_sorted,
-                           const Tensor &work_counts) {
+CachePlacement cache_key_placement(
+    const CacheLayout &layout, const Tensor &sizes, const Tensor &ov_sizes,
+    const Tensor &keys, const Tensor &tids, const Tensor &status,
+    const Tensor &rows, bool prefer_sorted, const Tensor &work_counts) {
   const auto dev = keys.device();
   c10::cuda::CUDAGuard guard(dev);
   const int64_t n = keys.numel(), blocks = (n + kBlock - 1) / kBlock;
@@ -1554,16 +1553,17 @@ CachePlacement cache_place(const CacheLayout &layout, const Tensor &sizes,
   return placement;
 }
 
-auto prepare_cache_rows(const CachePlacement &placement, bool can_reject,
-                        bool inplace, bool sequence) {
+auto compact_placement_results(const CachePlacement &placement, bool can_reject,
+                               bool inplace, bool sequence) {
   TORCH_CHECK(placement.synchronized,
-              "Call placement.synchronize() before prepare_cache_rows");
+              "Call placement.synchronize() before compact_placement_results");
   const auto &keys = placement.keys;
   const auto &tids = placement.tids;
   c10::cuda::CUDAGuard guard(keys.device());
   auto stream = at::cuda::getCurrentCUDAStream();
   TORCH_CHECK(stream == placement.stream,
-              "prepare_cache_rows must run on the cache_place stream");
+              "compact_placement_results must run on the "
+              "cache_key_placement stream");
   const int64_t n = keys.numel(), blocks = (n + kBlock - 1) / kBlock;
   auto longs = [&](int64_t count) {
     return at::empty({count}, tids.options());
@@ -1738,7 +1738,7 @@ auto gather_cache_miss_rows(const Tensor &positions, const Tensor &slots,
 void bind_inclusive_placement(pybind11::module &m) {
   using namespace dyn_emb::inclusive;
   using pybind11::arg;
-  m.def("storage_lookup_admit_insert", &storage_lookup_admit_insert,
+  m.def("storage_key_placement", &storage_key_placement,
         "Use ordered storage placement when DEMB_DETERMINISM_MODE is set.",
         arg("keys"), arg("tids"), arg("table"), arg("rows"), arg("scores"),
         arg("policy"), arg("frequency_admission"), arg("increments"),
@@ -1749,8 +1749,8 @@ void bind_inclusive_placement(pybind11::module &m) {
   pybind11::class_<CachePlacement>(m, "CachePlacement")
       .def("synchronize", &CachePlacement::synchronize,
            "Wait for this batch's placement counts, not later stream work.");
-  m.def("cache_place", &cache_place);
-  m.def("prepare_cache_rows", &prepare_cache_rows);
+  m.def("cache_key_placement", &cache_key_placement);
+  m.def("compact_placement_results", &compact_placement_results);
   m.def("cache_lookup_insert_evict",
         &cache_lookup_insert_evict,
         "Publish and pin placements, or release the batch's reservations on refusal. "

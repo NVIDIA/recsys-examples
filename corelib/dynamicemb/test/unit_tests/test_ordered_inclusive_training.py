@@ -172,14 +172,14 @@ def test_ordered_training(monkeypatch, optimizer, mapping, admission, pipeline):
     monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
     monkeypatch.setenv("DYNAMICEMB_PREFETCH_REFILL_STREAM", "1")
     calls = 0
-    native = inclusive_cache_path.storage_lookup_admit_insert
+    native = inclusive_cache_path.storage_key_placement
 
     def observe(*args, **kwargs):
         nonlocal calls
         calls += 1
         return native(*args, **kwargs)
 
-    monkeypatch.setattr(inclusive_cache_path, "storage_lookup_admit_insert", observe)
+    monkeypatch.setattr(inclusive_cache_path, "storage_key_placement", observe)
     first = train(optimizer, mapping, admission, pipeline)
     second = train(optimizer, mapping, admission, pipeline)
     assert calls == 2 * len(BLOCKS)

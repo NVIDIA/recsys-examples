@@ -6,7 +6,7 @@
 
 固定分片、表初始状态、输入顺序、随机种子、外部准入决策和流水线调用顺序。每步比较分表的 unique keys、反向映射、整数归约、准入集合、淘汰集合、行归属、pin 计数和状态。按相同顺序分配新行，保证初始化消耗的随机数与 key 对应。时间戳保留实际时间语义，不比较跨次运行的绝对数值。外部时钟驱动的过期操作、用户回调的随机性及浮点梯度归约需要单独约束。
 
-`segmented_unique_cuda` 和 `storage_lookup_admit_insert` 每次调用都检查环境变量 `DEMB_DETERMINISM_MODE` 是否存在。设为 `0` 或空字符串也会启用确定性模式，删除变量即可关闭。cuRAND 的可复现初始化要求构造前设置开关并固定 PyTorch 种子。分布式进程组已经初始化时，种子还会混入 rank。CUDA Graph 在捕获时选择路径，切换需重新捕获。
+`segmented_unique_cuda` 和 `storage_key_placement` 每次调用都检查环境变量 `DEMB_DETERMINISM_MODE` 是否存在。设为 `0` 或空字符串也会启用确定性模式，删除变量即可关闭。cuRAND 的可复现初始化要求构造前设置开关并固定 PyTorch 种子。分布式进程组已经初始化时，种子还会混入 rank。CUDA Graph 在捕获时选择路径，切换需重新捕获。
 
 ## 2. 分表去重
 

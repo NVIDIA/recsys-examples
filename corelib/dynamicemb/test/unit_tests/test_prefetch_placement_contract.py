@@ -100,13 +100,13 @@ def test_placement_protects_batch_hits(monkeypatch, mapping, tmp_path):
     from dynamicemb.lookup import inclusive_cache_path
 
     calls = []
-    native = inclusive_cache_path.storage_lookup_admit_insert
+    native = inclusive_cache_path.storage_key_placement
 
     def observe(*args, **kwargs):
         calls.append(args[0].numel())
         return native(*args, **kwargs)
 
-    monkeypatch.setattr(inclusive_cache_path, "storage_lookup_admit_insert", observe)
+    monkeypatch.setattr(inclusive_cache_path, "storage_key_placement", observe)
     model = make_model(
         cache=True, score=Score.PRECISE_CUSTOMIZED, retain=True, value_row_mapping=mapping
     )
@@ -238,7 +238,7 @@ def test_custom_admission_sees_only_storage_misses(monkeypatch):
 
     calls = []
     placements = []
-    native = inclusive_cache_path.storage_lookup_admit_insert
+    native = inclusive_cache_path.storage_key_placement
 
     def observe(*args, **kwargs):
         placements.append(args[0].numel())
@@ -249,7 +249,7 @@ def test_custom_admission_sees_only_storage_misses(monkeypatch):
             calls.append(sorted(keys.tolist()))
             return keys != 7
 
-    monkeypatch.setattr(inclusive_cache_path, "storage_lookup_admit_insert", observe)
+    monkeypatch.setattr(inclusive_cache_path, "storage_key_placement", observe)
     model = make_model(
         cache=True, admission=ProbabilisticAdmissionStrategy(probability=1.0)
     )
@@ -399,14 +399,14 @@ def test_mixed_capacity_group_uses_rows_for_every_table(monkeypatch, optimizer):
         learning_rate=0.0,
     )
     calls = []
-    native = placement.storage_lookup_admit_insert
+    native = placement.storage_key_placement
 
     def observe(*args, **kwargs):
         assert args[3] is not None
         calls.append(args[3].numel())
         return native(*args, **kwargs)
 
-    monkeypatch.setattr(placement, "storage_lookup_admit_insert", observe)
+    monkeypatch.setattr(placement, "storage_key_placement", observe)
     for start in [0, 128, 256, 384, 512, 640, 768, 896, 1024, 0]:
         keys = torch.arange(start, start + 128, device="cuda").repeat(2)
         torch.testing.assert_close(
@@ -537,14 +537,14 @@ def test_dual_score_placement_with_counter(monkeypatch):
     from dynamicemb import FrequencyAdmissionStrategy, KVCounter
     from dynamicemb.lookup import inclusive_cache_path
 
-    native = inclusive_cache_path.storage_lookup_admit_insert
+    native = inclusive_cache_path.storage_key_placement
     calls = []
 
     def observe(*args, **kwargs):
         calls.append(args[0].numel())
         return native(*args, **kwargs)
 
-    monkeypatch.setattr(inclusive_cache_path, "storage_lookup_admit_insert", observe)
+    monkeypatch.setattr(inclusive_cache_path, "storage_key_placement", observe)
     model = make_model(
         cache=True,
         score=(Score.TIMESTAMP, Score.LFU),
@@ -578,14 +578,14 @@ def test_dual_score_custom_ranking_protects_batch_hit(monkeypatch, ordered):
         monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
     else:
         monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
-    native = inclusive_cache_path.storage_lookup_admit_insert
+    native = inclusive_cache_path.storage_key_placement
     calls = []
 
     def observe(*args, **kwargs):
         calls.append(args[2].eviction_policy)
         return native(*args, **kwargs)
 
-    monkeypatch.setattr(inclusive_cache_path, "storage_lookup_admit_insert", observe)
+    monkeypatch.setattr(inclusive_cache_path, "storage_key_placement", observe)
     model = make_model(
         cache=True,
         score=(Score.LFU, Score.TIMESTAMP),

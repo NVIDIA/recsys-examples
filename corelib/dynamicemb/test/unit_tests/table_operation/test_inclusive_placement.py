@@ -9,7 +9,7 @@ from dynamicemb.state.key_index_ops import _table_layout
 from dynamicemb_extensions import (
     ScorePolicy,
     new_placement_counts,
-    storage_lookup_admit_insert,
+    storage_key_placement,
 )
 
 
@@ -49,7 +49,7 @@ def lookup_insert(
         if counter_load is not None:
             descriptor = descriptor._replace(sample_load=lambda: counter_load)
         counter = descriptor, threshold
-    return storage_lookup_admit_insert(
+    return storage_key_placement(
         keys,
         ids,
         storage,
@@ -801,7 +801,7 @@ def test_eviction_count_and_launch_for_full_mixed_and_reserved_batches(
 
 
 def test_cache_rows_require_the_placement_wait_and_producer_stream():
-    from dynamicemb_extensions import cache_place, prepare_cache_rows
+    from dynamicemb_extensions import cache_key_placement, compact_placement_results
 
     table = get_scored_table(
         capacity=[1024], bucket_capacity=128, enable_overflow=True
@@ -816,19 +816,19 @@ def test_cache_rows_require_the_placement_wait_and_producer_stream():
     keys = torch.arange(32, device="cuda")
     tids = torch.zeros_like(keys)
     counts = new_placement_counts(tids)
-    placement = cache_place(
+    placement = cache_key_placement(
         layout, table.bucket_sizes, table.overflow_bucket_sizes, keys, tids,
         torch.ones_like(keys, dtype=torch.uint8), keys, False, counts,
     )
     # A later use of the device counters must not change this batch's lengths.
     counts.zero_()
     with pytest.raises(RuntimeError, match="placement.synchronize"):
-        prepare_cache_rows(placement, False, True, False)
+        compact_placement_results(placement, False, True, False)
     placement.synchronize()
     with torch.cuda.stream(torch.cuda.Stream()):
-        with pytest.raises(RuntimeError, match="cache_place stream"):
-            prepare_cache_rows(placement, False, True, False)
-    slots, (reads, _, _), *_ = prepare_cache_rows(placement, False, True, False)
+        with pytest.raises(RuntimeError, match="cache_key_placement stream"):
+            compact_placement_results(placement, False, True, False)
+    slots, (reads, _, _), *_ = compact_placement_results(placement, False, True, False)
     torch.testing.assert_close(reads, keys)
     table.decrement_counter(slots, tids)
 
@@ -841,7 +841,7 @@ def test_cache_rows_require_the_placement_wait_and_producer_stream():
 def test_compacted_exchange_rows_stay_in_input_order(
     n, inplace, sequence, ordered, monkeypatch
 ):
-    from dynamicemb_extensions import cache_place, prepare_cache_rows
+    from dynamicemb_extensions import cache_key_placement, compact_placement_results
 
     if ordered:
         monkeypatch.setenv("DEMB_DETERMINISM_MODE", "")
@@ -868,7 +868,7 @@ def test_compacted_exchange_rows_stay_in_input_order(
     hit = indices % 7 == 0
 
     def place(k, t, state, storage_rows):
-        placement = cache_place(
+        placement = cache_key_placement(
             layout,
             table.bucket_sizes,
             table.overflow_bucket_sizes,
@@ -880,7 +880,7 @@ def test_compacted_exchange_rows_stay_in_input_order(
             new_placement_counts(t, False),
         )
         placement.synchronize()
-        return prepare_cache_rows(placement, True, inplace, sequence)
+        return compact_placement_results(placement, True, inplace, sequence)
 
     warm_keys = keys.view(torch.int64)[hit].view(torch.uint64)
     place(

@@ -48,11 +48,11 @@ from dynamicemb_extensions import (
     EvictStrategy,
     PaddedBufferView,
     ScorePolicy,
-    cache_place,
+    cache_key_placement,
+    compact_placement_results,
     flagged_compact,
     new_placement_counts,
-    prepare_cache_rows,
-    storage_lookup_admit_insert,
+    storage_key_placement,
 )
 
 
@@ -238,10 +238,10 @@ def prefetch_inclusive_cache_path(
         else None
     )
     retain = EvictedItemMode.RETAIN_KEY in backing.evicted_item_mode
-    with torch.cuda.nvtx.range("op:storage_lookup_admit_insert"):
+    with torch.cuda.nvtx.range("op:storage_key_placement"):
         work_counts = new_placement_counts(tids, retain)
         retained = (torch.empty_like(tids), torch.empty_like(tids)) if retain else None
-        status, slot_indices, rows = storage_lookup_admit_insert(
+        status, slot_indices, rows = storage_key_placement(
             keys,
             tids,
             PlacementTable.from_table(table),
@@ -261,8 +261,8 @@ def prefetch_inclusive_cache_path(
             admission.counter.table.invalidate_occupancy()
         del slot_indices
 
-    with torch.cuda.nvtx.range("op:cache_place"):
-        placement = cache_place(
+    with torch.cuda.nvtx.range("op:cache_key_placement"):
+        placement = cache_key_placement(
             cache_layout,
             cmap.bucket_sizes,
             cmap.overflow_bucket_sizes,
@@ -289,7 +289,7 @@ def prefetch_inclusive_cache_path(
     )
     with torch.cuda.nvtx.range("op:wait_placement_counts"):
         placement.synchronize()
-    with torch.cuda.nvtx.range("op:prepare_cache_rows"):
+    with torch.cuda.nvtx.range("op:compact_placement_results"):
         (
             slots,
             (read_rows, miss_slots, miss_tids),
@@ -301,7 +301,7 @@ def prefetch_inclusive_cache_path(
             n_refused,
             n_full,
             n_failed,
-        ) = prepare_cache_rows(
+        ) = compact_placement_results(
             placement,
             admitter is not None or cache._record_cache_metrics,
             inplace,
