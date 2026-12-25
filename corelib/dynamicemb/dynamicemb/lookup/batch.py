@@ -55,7 +55,7 @@ class BatchPlacement:
     non_admitted_positions: Optional[torch.Tensor] = None
     key_map_generation: int = 0
 
-    def for_backward(self) -> "BatchPlacement":
+    def prepare_for_backward(self) -> "BatchPlacement":
         """Drop forward-only inputs without copying keys, slots or value rows."""
         unique_batch = self.unique_batch
         if (

@@ -1108,7 +1108,7 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
 
             ctx.execution = prefetch_state.execution
             ctx.backward_started = False
-            ctx.placement = placement.for_backward() if placement is not None else None
+            ctx.placement = placement.prepare_for_backward() if placement is not None else None
             ctx.unique_batch = (
                 ctx.placement.unique_batch
                 if ctx.placement is not None
