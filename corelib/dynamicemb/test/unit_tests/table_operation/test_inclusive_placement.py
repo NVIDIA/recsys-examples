@@ -4,6 +4,7 @@ import pytest
 import torch
 from dynamicemb.key_ownership import murmur3_fmix64
 from dynamicemb.lookup.inclusive_cache_path import _table_layout
+from dynamicemb.lookup.inclusive_placement import PlacementTable
 from dynamicemb.scored_hashtable import ScoreArg, ScoreSpec, get_scored_table
 from dynamicemb_extensions import (
     ScorePolicy,
@@ -31,32 +32,39 @@ def lookup_insert(
     policy=ScorePolicy.CONST,
     scores=None,
     counter=None,
-    four_lane_counter=False,
+    counter_load=0.0,
     increments=None,
     mask=None,
     counts=None,
     retained=None,
     allow_eviction=True,
 ):
+    # Simulate completed low/high load samples to exercise each specialization.
+    storage = PlacementTable.from_table(table)
+    if four_lanes is not None:
+        storage = storage._replace(sample_load=lambda: float(four_lanes))
+    if counter is not None:
+        ct, threshold = counter
+        descriptor = PlacementTable.from_table(ct)
+        if counter_load is not None:
+            descriptor = descriptor._replace(sample_load=lambda: counter_load)
+        counter = descriptor, threshold
     return storage_lookup_admit_insert(
         keys,
         ids,
-        _table_layout(table),
+        storage,
         table.rows_,
         scores,
         policy,
         counter,
         increments,
         mask,
-        four_lanes,
-        table.bucket_sizes,
         table.row_counters_,
         table.row_limits_,
         new_placement_counts(ids, retained is not None) if counts is None else counts,
         retained=retained,
         allow_eviction=allow_eviction,
         score_fn_key=table.score_fn_key_,
-        four_lane_counter=four_lane_counter,
     )
 
 
@@ -262,7 +270,7 @@ def test_frequency_counter_pending_insert_and_resident_bypass(
     ids = torch.zeros_like(keys)
     ones = torch.ones_like(keys)
     table.insert(keys[:10], ids[:10], ScoreArg(name="count", value=ones[:10]))
-    counter = (_table_layout(counters), counters.bucket_sizes, 3)
+    counter = (counters, 3)
     const = ScoreArg(name="count", policy=ScorePolicy.CONST)
     if ordered:
         monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
@@ -402,7 +410,7 @@ def test_pending_counter_insert_reuses_slot_freed_by_admission(four_lanes):
         keys,
         ids[:3],
         four_lanes,
-        counter=(_table_layout(counter), counter.bucket_sizes, 3),
+        counter=(counter, 3),
         increments=delta,
     )
     assert (status >= 2).tolist() == [False, True, True]
@@ -444,7 +452,7 @@ def test_counter_reclaims_and_protects_hits_across_blocks(
         four_lanes,
         policy=ScorePolicy.ACCUMULATE,
         scores=torch.ones_like(keys),
-        counter=(_table_layout(counter), counter.bucket_sizes, 4),
+        counter=(counter, 4),
     )
     admitted = (keys < width) & (keys % 2 == 0)
     torch.testing.assert_close(status >= 2, admitted)
@@ -480,7 +488,7 @@ def test_counter_minima_preserve_storage_victims(width, monkeypatch):
     retained = (torch.empty_like(keys), torch.empty_like(tids))
     status, _, _ = lookup_insert(
         table, keys, tids, False,
-        counter=(_table_layout(counter), counter.bucket_sizes, 3),
+        counter=(counter, 3),
         increments=torch.where(keys % 2 == 0, 1, 3),
         retained=retained,
     )
@@ -514,7 +522,7 @@ def test_counter_victims_by_bucket(width, four_lanes, monkeypatch):
     ids = torch.cat((fresh_tids, tids[:4]))
     status, _, _ = lookup_insert(
         table, keys, ids, four_lanes,
-        counter=(_table_layout(counter), counter.bucket_sizes, width + 3),
+        counter=(counter, width + 3),
     )
     assert (status == 0).all()
     const = ScoreArg(name="count", policy=ScorePolicy.CONST)
@@ -597,16 +605,21 @@ def test_cooperative_counter_mixed_warps(width, indirect, n, monkeypatch):
         tids[existing],
         ScoreArg(name="count", value=torch.full_like(keys[existing], 2)),
     )
+    # The mixed strategy handles large batches. Prefix whole blocks of
+    # reserved keys to keep the last warp partial and its active keys unique.
+    pad = (32768, 0)
     status, slots, rows = lookup_insert(
         table,
-        keys,
-        tids,
+        torch.nn.functional.pad(keys, pad, value=-1),
+        torch.nn.functional.pad(tids, pad),
         False,
-        counter=(_table_layout(counter), counter.bucket_sizes, 3),
-        four_lane_counter=True,
+        counter=(counter, 3),
+        counter_load=1.0,
         policy=ScorePolicy.ACCUMULATE,
-        scores=delta,
+        scores=torch.nn.functional.pad(delta, pad),
     )
+    assert not status[:-n].any()
+    status, slots, rows = status[-n:], slots[-n:], rows[-n:]
     admitted = ~hit & (existing | (delta == 3))
     torch.testing.assert_close(status == 1, hit)
     torch.testing.assert_close(status >= 2, admitted)
@@ -623,59 +636,60 @@ def test_cooperative_counter_mixed_warps(width, indirect, n, monkeypatch):
     torch.testing.assert_close(counter.slots_of(keys, tids) >= 0, waiting)
 
 
-def test_counter_placement_lane_selection(monkeypatch):
-    from dynamicemb.lookup.inclusive_placement import _placement_lanes
-
-    monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
-    storage = make_table(torch.int64)
+@pytest.mark.parametrize(
+    "width,n,load,ordered,expected",
+    [
+        (64, 1, 0.0, False, []),
+        (128, 1, 0.0, True, []),
+        (128, 32768, 0.90, False, ["storage"]),
+        (128, 32769, 0.90, False, ["storage", "counter"]),
+        (128, 32769, 0.9999, False, ["storage"]),
+        (128, 32768, 0.89, False, ["storage", "counter"]),
+    ],
+)
+def test_placement_samples_only_needed_tables(width, n, load, ordered, expected, monkeypatch):
+    if ordered:
+        monkeypatch.setenv("DEMB_DETERMINISM_MODE", "0")
+    else:
+        monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
+    table = make_table(torch.int64, bucket_capacity=width)
     counter = make_table(torch.int64, rows=False, bucket_capacity=1024)
+    calls = []
 
-    def fill_and_sample(table, count=None):
-        keys = torch.arange(count or table.capacity_, device="cuda")
-        table.insert(
-            keys,
-            torch.zeros_like(keys),
-            ScoreArg(name="count", value=torch.ones_like(keys)),
-        )
-        # Consume any earlier sample before requesting the post-insert count.
-        torch.cuda.synchronize()
-        _placement_lanes(storage, counter, 65536)
-        torch.cuda.synchronize()
+    def storage_sample():
+        calls.append("storage")
+        return load
 
-    assert _placement_lanes(storage, counter, 65536) == (1, 1)
-    fill_and_sample(storage, 120)
-    assert _placement_lanes(storage, counter, 32768) == (4, 4)
-    assert _placement_lanes(storage, counter, 32769) == (1, 1)
-    assert _placement_lanes(storage, None, 32768) == (1, 1)
-    fill_and_sample(counter)
-    assert _placement_lanes(storage, counter, 65536) == (1, 4)
-    assert _placement_lanes(storage, counter, 32769) == (1, 4)
-    assert _placement_lanes(storage, counter, 32768) == (4, 4)
-    assert _placement_lanes(storage, None, 65536) == (1, 1)
-    fill_and_sample(storage)
-    assert _placement_lanes(storage, counter, 65536) == (4, 4)
-    monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
-    assert _placement_lanes(storage, counter, 65536) == (1, 1)
+    def counter_sample():
+        calls.append("counter")
+        return 1.0
+
+    monkeypatch.setattr(table, "sampled_load_factor", storage_sample)
+    monkeypatch.setattr(counter, "sampled_load_factor", counter_sample)
+    keys = torch.full((n,), -1, device="cuda")
+    keys[-1] = 1
+    lookup_insert(
+        table, keys, torch.zeros_like(keys), None, counter=(counter, 3), counter_load=None
+    )
+    assert calls == expected
 
 
-def test_placement_uses_its_own_cutoff_on_the_same_completed_count():
-    from dynamicemb.lookup.inclusive_placement import _FOUR_LANE_PLACEMENT_LOAD
-
+def test_placement_and_lookup_share_completed_load():
     table = make_table(torch.int64)
     keys = torch.arange(128, device="cuda")
     ids = torch.zeros_like(keys)
     score = torch.ones_like(keys)
     table.insert(keys[:-1], ids[:-1], ScoreArg(name="count", value=score[:-1]))
-    assert not table._prefer_four_lane_lookup(_FOUR_LANE_PLACEMENT_LOAD)
+    storage = PlacementTable.from_table(table)
+    assert storage.sample_load() == 0
     torch.cuda.synchronize()
     assert table._prefer_four_lane_lookup()
-    assert not table._prefer_four_lane_lookup(_FOUR_LANE_PLACEMENT_LOAD)
-    assert table._pending_storage_load is None
+    assert storage.sample_load() == 127 / 128
 
     table.insert(keys[-1:], ids[-1:], ScoreArg(name="count", value=score[-1:]))
-    assert not table._prefer_four_lane_lookup(_FOUR_LANE_PLACEMENT_LOAD)
+    assert storage.sample_load() == 127 / 128
     torch.cuda.synchronize()
-    assert table._prefer_four_lane_lookup(_FOUR_LANE_PLACEMENT_LOAD)
+    assert storage.sample_load() == 1.0
 
 
 @pytest.mark.parametrize("vacancies", [0, 5, 16])
@@ -1010,7 +1024,7 @@ def test_storage_reads_determinism_mode_on_each_call(monkeypatch):
     counters = make_table(torch.int64, rows=False)
     keys = torch.arange(8, device="cuda")
     ids = torch.zeros_like(keys)
-    counter = (_table_layout(counters), counters.bucket_sizes, 2)
+    counter = (counters, 2)
     before = [t.table_storage_.clone() for t in (table, counters)]
     for value in (None, "0", "", None):
         if value is None:
@@ -1040,7 +1054,7 @@ def test_ordered_counter_uses_its_own_table_offsets(monkeypatch):
     counter = get_scored_table([144, 0, 240], 48, score_specs=specs)
     keys = torch.arange(32, device="cuda").repeat_interleave(3)
     tids = torch.arange(3, device="cuda").repeat(32)
-    layout = (_table_layout(counter), counter.bucket_sizes, 3)
+    layout = (counter, 3)
 
     def place(delta):
         return lookup_insert(
@@ -1068,7 +1082,7 @@ def test_ordered_counter_eviction_protects_late_hit_and_new_keys(monkeypatch):
     for _ in range(3):
         table = make_table(torch.int64)
         counter = make_table(torch.int64, rows=False)
-        layout = (_table_layout(counter), counter.bucket_sizes, 5)
+        layout = (counter, 5)
 
         def count(batch):
             status, slots, rows = lookup_insert(
@@ -1106,7 +1120,7 @@ def test_ordered_counter_totals_survive_storage_eviction(policy, monkeypatch):
     counter = make_table(torch.int64, rows=False)
     keys = torch.arange(128, device="cuda")
     ids = torch.zeros_like(keys)
-    layout = (_table_layout(counter), counter.bucket_sizes, 5)
+    layout = (counter, 5)
 
     def place(batch, delta, **kwargs):
         return lookup_insert(
@@ -1143,7 +1157,7 @@ def test_ordered_mixed_bucket_evictions(policy, monkeypatch):
     monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
     table = make_table(torch.int64, policy=policy)
     counter = make_table(torch.int64, rows=False)
-    layout = (_table_layout(counter), counter.bucket_sizes, 5)
+    layout = (counter, 5)
     # Even keys go to the one storage bucket, odd keys to the one counter
     # bucket. The sentinel is 2 and must not alias storage bucket zero.
     keys = torch.arange(256, device="cuda")
@@ -1332,7 +1346,7 @@ def test_ordered_full_bucket_rank_and_partial_transition(
 
     table = make(width, policy)
     counter = make(cwidth, ScorePolicy.ACCUMULATE)
-    layout = (_table_layout(counter), counter.bucket_sizes, 5)
+    layout = (counter, 5)
 
     def place(keys, increments, retained=None):
         return lookup_insert(
@@ -1394,7 +1408,7 @@ def test_ordered_lookup_digest_collisions_and_wraparound(counter_width, monkeypa
     monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
     table = make_table(torch.int64)
     counter = make_table(torch.int64, rows=False, bucket_capacity=counter_width)
-    layout = (_table_layout(counter), counter.bucket_sizes, 3)
+    layout = (counter, 3)
 
     # Start at the last segment of both tables. Select many matches for the
     # same digest, including keys that share a lane but have different slots.

@@ -2,9 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Inclusive prefetch with storage lookup, admission, insertion and cache placement."""
 
-import os
 from dataclasses import dataclass
-from typing import NamedTuple, Optional
+from typing import Callable, NamedTuple, Optional
 
 import torch
 from dynamicemb.lookup.batch import EmbeddingBatch
@@ -34,30 +33,16 @@ from dynamicemb_extensions import (
 )
 
 
-# With 128-slot buckets, reservation probes still benefit from one lane on
-# hit-heavy batches near 95% occupancy. Four lanes win near saturation.
-_FOUR_LANE_PLACEMENT_LOAD = 0.9999
+class PlacementTable(NamedTuple):
+    """Native placement metadata. Dispatch queries the load only if needed."""
 
+    layout: tuple
+    bucket_sizes: torch.Tensor
+    sample_load: Callable[[], float]
 
-def _placement_lanes(table, counter, num_keys):
-    """Return the storage and counter lane counts from completed load samples."""
-    if "DEMB_DETERMINISM_MODE" in os.environ:
-        return 1, 1  # Ordered placement selects its own lookup.
-    if table.bucket_capacity_ != 128:
-        return 1, 1
-    # H100 sweeps favor the larger grid for short batches at high load
-    # on either table. Keep the existing storage cutoff without a counter.
-    small = counter is not None and num_keys <= 32768
-    storage_cutoff = 0.90 if small else _FOUR_LANE_PLACEMENT_LOAD
-    if table._prefer_four_lane_lookup(storage_cutoff):
-        return 4, 4
-    if counter is None:
-        return 1, 1
-    if small:
-        return (4, 4) if counter._prefer_four_lane_lookup(0.80) else (1, 1)
-    # Wide counter buckets have long miss chains before saturation.
-    cutoff = 0.875 if counter.bucket_capacity_ >= 512 else 0.95
-    return (1, 4) if counter._prefer_four_lane_lookup(cutoff) else (1, 1)
+    @classmethod
+    def from_table(cls, table: LinearBucketTable):
+        return cls(_table_layout(table), table.bucket_sizes, table.sampled_load_factor)
 
 
 def _retained_victims(buffers, key_dtype, n_full, n_failed):
@@ -81,9 +66,11 @@ def supports_placement(cache, storage):
 
 
 class CounterLayout(NamedTuple):
-    table: tuple
-    bucket_sizes: torch.Tensor
+    table: LinearBucketTable
     threshold: int
+
+    def as_native(self):
+        return PlacementTable.from_table(self.table), self.threshold
 
 
 @dataclass(frozen=True)
@@ -108,10 +95,7 @@ def prepare_admission(backing, unique_batch: EmbeddingBatch, admitter) -> Admiss
         and type(admitter._counter) is MultiTableKVCounter
         and isinstance(admitter._counter.table_, LinearBucketTable)
     ):
-        ct = admitter._counter.table_
-        counter = CounterLayout(_table_layout(ct), ct.bucket_sizes, admitter._threshold)
-        ct._occupied = None
-        ct._storage_load_dirty = True
+        counter = CounterLayout(admitter._counter.table_, admitter._threshold)
         return AdmissionPlan(counter=counter, effective_frequencies=frequencies)
     if type(admitter) is MultiTableProbabilisticAdmitter:
         mask = admitter.admit(unique_batch.keys, unique_batch.tids, frequencies)
@@ -205,7 +189,6 @@ def prefetch_with_placement(
     backing = storage._state
     table = backing.key_index_map
     cmap = cache._state.key_index_map
-    storage_layout = _table_layout(table)
     cache_layout = (
         _table_layout(cmap),
         cmap.overflow_table_storage_,
@@ -227,31 +210,25 @@ def prefetch_with_placement(
     with torch.cuda.nvtx.range("op:storage_lookup_admit_insert"):
         work_counts = new_placement_counts(tids, retain)
         retained = (torch.empty_like(tids), torch.empty_like(tids)) if retain else None
-        storage_lanes, counter_lanes = _placement_lanes(
-            table,
-            admitter._counter.table_ if admission.counter is not None else None,
-            keys.numel(),
-        )
         status, slot_indices, rows = storage_lookup_admit_insert(
             keys,
             tids,
-            storage_layout,
+            PlacementTable.from_table(table),
             table.rows_,
             scores,
             policy,
-            admission.counter,
+            admission.counter.as_native() if admission.counter is not None else None,
             increments,
             admission.mask,
-            storage_lanes == 4,
-            table.bucket_sizes,
             table.row_counters_,
             table.row_limits_,
             work_counts,
             retained=retained,
             allow_eviction=not backing.no_eviction,
             score_fn_key=table.score_fn_key_,
-            four_lane_counter=counter_lanes == 4,
         )
+        if admission.counter is not None:
+            admission.counter.table.invalidate_occupancy()
         del slot_indices
 
     buffers = cache._state.buffers
@@ -365,8 +342,7 @@ def prefetch_with_placement(
     # Cache owns the full value until eviction or flush. A readmitted cache
     # hit already has its trained embedding and optimizer state in its slot.
     if init_entries.numel() or has_backfill:
-        table._occupied = None
-        table._storage_load_dirty = True
+        table.invalidate_occupancy()
     if retain and n_full > n_failed:
         # Cache writeback may report the same victim. pop_evicted_keys
         # deduplicates the retained keys for each table.
@@ -377,6 +353,5 @@ def prefetch_with_placement(
         cache._cache_metrics[1] = keys.numel() - read_rows.numel() - rejected.numel()
         cache._cache_metrics[2] = read_rows.numel()
         cache._cache_metrics[3] = nv
-    if cmap._occupied is not None:
-        cmap._occupied = min(cmap.capacity_, cmap._occupied + read_rows.numel() - nv)
+    cmap.record_cache_insert(read_rows.numel(), nv)
     return slots, rejected if admitter is not None and rejected.numel() else None

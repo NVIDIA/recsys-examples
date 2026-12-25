@@ -30,6 +30,7 @@ from dynamicemb.score.spec import (  # noqa: F401 (re-exported)
     ScoreSpec,
     score_policy_num_scores,
 )
+from dynamicemb.table_load import TableLoadSampler
 from dynamicemb.types import KEY_TYPE, SCORE_TYPE, MemoryType, torch_dtype_to_np_dtype
 from dynamicemb_extensions import (
     ScorePolicy,
@@ -280,8 +281,7 @@ def _changes_occupancy(method):
 
     @functools.wraps(method)
     def wrapper(self, *args, **kwargs):
-        self._occupied = None
-        self._storage_load_dirty = True
+        self.invalidate_occupancy()
         return method(self, *args, **kwargs)
 
     return wrapper
@@ -498,11 +498,7 @@ class LinearBucketTable(ScoredHashTable):
         # See ``nearly_full``.
         self._occupied: Optional[int] = None
         self._full_checked = False
-        # A mutation during a pending count requests another sample. Lookups
-        # use the last completed count while a copy is in flight.
-        self._sampled_storage_count = 0
-        self._storage_load_dirty = True
-        self._pending_storage_load = None
+        self._load_sampler = TableLoadSampler()
 
         # Value rows: one int64 per slot, -1 until a key first occupies it.
         self.use_rows_ = use_rows
@@ -1134,30 +1130,25 @@ class LinearBucketTable(ScoredHashTable):
             ),
         )
 
-    def _prefer_four_lane_lookup(self, min_load: float = 0.95) -> bool:
-        """Compare the latest completed storage count with the caller's cutoff."""
-        if self._storage_load_dirty or self._pending_storage_load is not None:
-            if not torch.cuda.is_current_stream_capturing():
-                self._refresh_storage_count()
-        return (
-            self.capacity_ > 0
-            and self._sampled_storage_count >= min_load * self.capacity_
-        )
+    def invalidate_occupancy(self) -> None:
+        """Mark both occupancy estimates stale after a key mutation."""
+        self._occupied = None
+        self._load_sampler.invalidate()
 
-    def _refresh_storage_count(self) -> None:
-        pending = self._pending_storage_load
-        if pending is not None:
-            ready, host_count = pending
-            if not ready.query():
-                return
-            self._sampled_storage_count = host_count.item()
-            self._pending_storage_load = None
-        if self._storage_load_dirty:
-            self._storage_load_dirty = False
-            host_count = torch.empty((), dtype=torch.int64, device="cpu", pin_memory=True)
-            host_count.copy_(self.bucket_sizes.sum(dtype=torch.int64), non_blocking=True)
-            ready = torch.cuda.current_stream(self.device).record_event()
-            self._pending_storage_load = ready, host_count
+    def record_cache_insert(self, num_keys: int, num_evicted: int) -> None:
+        """Update the cache occupancy estimate without reading the device."""
+        self._load_sampler.invalidate()
+        if self._occupied is not None:
+            # Hits and overflow slots can inflate this estimate. nearly_full()
+            # checks the main table when it first appears to be full.
+            self._occupied = min(self.capacity_, self._occupied + num_keys - num_evicted)
+
+    def sampled_load_factor(self) -> float:
+        """Return the last completed main-table load, initially zero, without waiting."""
+        return self._load_sampler.sample(self.bucket_sizes, self.capacity_)
+
+    def _prefer_four_lane_lookup(self) -> bool:
+        return self.sampled_load_factor() >= 0.95
 
     # A lookup or an insert that sorts the batch by bucket and gives a warp the
     # keys of a bucket (src/table_operation/bucket_sorted_lookup.cuh,
@@ -1247,13 +1238,12 @@ class LinearBucketTable(ScoredHashTable):
         score_value, policy = self._parse_score(score)
         num_scores = self.num_scores_
         sorted_insert = self.nearly_full()
-        occupied = self._occupied
 
         if os.environ.get("DEMB_DETERMINISM_MODE") is not None:
             assert (
                 num_scores == 1
             ), "DEMB_DETERMINISM_MODE does not support auxiliary score columns yet."
-            self._occupied = None
+            self.invalidate_occupancy()
             return self._deterministic_insert_and_evict_with_overflow(
                 keys, table_ids, score_value, policy, report_refused=report_refused
             )
@@ -1295,13 +1285,7 @@ class LinearBucketTable(ScoredHashTable):
         )
 
         h_num_evicted = num_evicted.cpu().item()
-        if occupied is not None:
-            # Each key took a free slot or evicted a key (a key that was refused
-            # is counted among the evicted ones). Keys that were in the table
-            # already, or went to the overflow area, make this too much; the
-            # table is read when it comes to look full.
-            slots = self.num_buckets_ * self.bucket_capacity_
-            self._occupied = min(slots, occupied + keys.numel() - h_num_evicted)
+        self.record_cache_insert(keys.numel(), h_num_evicted)
         result = (
             indices,
             h_num_evicted,
