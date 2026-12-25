@@ -15,7 +15,7 @@ All rights reserved. # SPDX-License-Identifier: Apache-2.0
 # limitations under the License.
 ******************************************************************************/
 
-#include "jit/jit_link.h"
+#include "eviction_policy_guard.h"
 #include "bucket_sorted_evict.cuh"
 #include "kernels.cuh"
 #include "ranked_victims.cuh"
@@ -83,7 +83,7 @@ void launch_table_insert_and_evict_kernel(
     int64_t *evicted_table_ids_ptr, int32_t *counter_ptr, cudaStream_t stream,
     Table ovf_table = Table(), int *ovf_bucket_sizes_ptr = nullptr,
     int32_t *ovf_counter_ptr = nullptr,
-    int64_t *ovf_output_offsets_ptr = nullptr, int64_t score_fn_key = 0,
+    int64_t *ovf_output_offsets_ptr = nullptr, const EvictionPolicy *eviction_policy = nullptr,
     int64_t *refused_ptr = nullptr,
     // How the caller wants the victims taken (see below): 1 sorted by bucket, 0
     // as every key scans its bucket, -1 not said.
@@ -95,11 +95,8 @@ void launch_table_insert_and_evict_kernel(
     TORCH_CHECK(!ReportRefusedV,
                 "table_insert_and_evict: the LruLfu insert does not report "
                 "the keys it refuses");
-    // LruLfu (num_scores == 2) routes eviction through the driver-launched cubin
-    // (default Lex cubin when score_fn_key == 0, else the nvJitLink-linked custom
-    // cubin). The scan/insert/overflow logic is the shared insert_and_evict_body;
-    // only victim selection differs (see §11 in the design doc). The surrounding
-    // unlock kernel stays AoT.
+    // The policy selects the ranked comparator. The surrounding unlock
+    // kernel stays in the extension.
     EvictParams p{};
     p.table_storage = table.storage_;
     p.num_buckets = table.num_buckets_;
@@ -128,8 +125,7 @@ void launch_table_insert_and_evict_kernel(
     p.ovf_bucket_sizes = ovf_bucket_sizes_ptr;
     p.ovf_counter = ovf_counter_ptr;
     p.ovf_output_offsets = ovf_output_offsets_ptr;
-    CUfunction fn = demb_get_evict_fn(score_fn_key, EnableOverflowV);
-    demb_launch_evict(fn, p, num_total, stream);
+    eviction_policy->insert_and_evict(p, EnableOverflowV, stream);
   } else {
     using KernelTraits =
         InsertKernelTraits<BLOCK_SIZE, 1, 1, CompactTileSize, 8, PolicyTypeV,
@@ -263,7 +259,7 @@ void table_insert_and_evict_single_score(
     at::Tensor evicted_keys, at::Tensor evicted_indices,
     at::Tensor evicted_scores, at::Tensor evicted_table_ids,
     std::optional<at::Tensor> counter, int64_t num_scores,
-    int64_t score_fn_key, int64_t const *global_caps_ptr) {
+    const EvictionPolicy *eviction_policy, int64_t const *global_caps_ptr) {
 
   auto key_type = get_data_type(keys);
 
@@ -331,7 +327,7 @@ void table_insert_and_evict_single_score(
               score_output_ptr, table_key_slots_, evict_counter_, evicted_keys_,
               evicted_scores_ptr, evicted_indices_, evicted_table_ids_ptr,
               counter_ptr, stream, Table(), nullptr, nullptr, nullptr,
-              score_fn_key);
+              eviction_policy);
         } else {
           launch_table_insert_and_evict_kernel<Table, PolicyTypeV, false, 32>(
               table, table_bucket_offsets_ptr, bucket_sizes_, num_total, keys_,
@@ -339,7 +335,7 @@ void table_insert_and_evict_single_score(
               nullptr, table_key_slots_, evict_counter_, evicted_keys_,
               evicted_scores_ptr, evicted_indices_, evicted_table_ids_ptr,
               counter_ptr, stream, Table(), nullptr, nullptr, nullptr,
-              score_fn_key);
+              eviction_policy);
         }
       } else {
         if (output_score) {
@@ -349,7 +345,7 @@ void table_insert_and_evict_single_score(
               score_output_ptr, table_key_slots_, evict_counter_, evicted_keys_,
               evicted_scores_ptr, evicted_indices_, evicted_table_ids_ptr,
               counter_ptr, stream, Table(), nullptr, nullptr, nullptr,
-              score_fn_key);
+              eviction_policy);
         } else {
           launch_table_insert_and_evict_kernel<Table, PolicyTypeV, false, 1>(
               table, table_bucket_offsets_ptr, bucket_sizes_, num_total, keys_,
@@ -357,7 +353,7 @@ void table_insert_and_evict_single_score(
               nullptr, table_key_slots_, evict_counter_, evicted_keys_,
               evicted_scores_ptr, evicted_indices_, evicted_table_ids_ptr,
               counter_ptr, stream, Table(), nullptr, nullptr, nullptr,
-              score_fn_key);
+              eviction_policy);
         }
       }
     });
@@ -377,7 +373,7 @@ static void table_insert_and_evict_with_counter_and_overflow_single_score(
     at::Tensor evicted_scores, at::Tensor evicted_table_ids, at::Tensor counter,
     at::Tensor ovf_storage, int64_t ovf_bucket_capacity,
     at::Tensor ovf_bucket_sizes, at::Tensor ovf_counter,
-    at::Tensor ovf_output_offsets, int64_t num_scores, int64_t score_fn_key,
+    at::Tensor ovf_output_offsets, int64_t num_scores, const EvictionPolicy *eviction_policy,
     std::optional<at::Tensor> refused, int64_t const *global_caps_ptr,
     int sorted_insert) {
 
@@ -467,7 +463,7 @@ static void table_insert_and_evict_with_counter_and_overflow_single_score(
                 evict_counter_, evicted_keys_, evicted_scores_ptr,
                 evicted_indices_, evicted_table_ids_ptr, counter_ptr, stream,
                 ovf_table, ovf_bucket_sizes_, ovf_counter_ptr,
-                ovf_output_offsets_ptr, score_fn_key, refused_ptr, sorted_insert);
+                ovf_output_offsets_ptr, eviction_policy, refused_ptr, sorted_insert);
           } else {
             launch_table_insert_and_evict_kernel<Table, PolicyTypeV, false, 32,
                                                  true, ReportRefusedV>(
@@ -477,7 +473,7 @@ static void table_insert_and_evict_with_counter_and_overflow_single_score(
                 evicted_keys_, evicted_scores_ptr, evicted_indices_,
                 evicted_table_ids_ptr, counter_ptr, stream, ovf_table,
                 ovf_bucket_sizes_, ovf_counter_ptr, ovf_output_offsets_ptr,
-                score_fn_key, refused_ptr, sorted_insert);
+                eviction_policy, refused_ptr, sorted_insert);
           }
         } else {
           if (output_score) {
@@ -489,7 +485,7 @@ static void table_insert_and_evict_with_counter_and_overflow_single_score(
                 evict_counter_, evicted_keys_, evicted_scores_ptr,
                 evicted_indices_, evicted_table_ids_ptr, counter_ptr, stream,
                 ovf_table, ovf_bucket_sizes_, ovf_counter_ptr,
-                ovf_output_offsets_ptr, score_fn_key, refused_ptr, sorted_insert);
+                ovf_output_offsets_ptr, eviction_policy, refused_ptr, sorted_insert);
           } else {
             launch_table_insert_and_evict_kernel<Table, PolicyTypeV, false, 1,
                                                  true, ReportRefusedV>(
@@ -499,7 +495,7 @@ static void table_insert_and_evict_with_counter_and_overflow_single_score(
                 evicted_keys_, evicted_scores_ptr, evicted_indices_,
                 evicted_table_ids_ptr, counter_ptr, stream, ovf_table,
                 ovf_bucket_sizes_, ovf_counter_ptr, ovf_output_offsets_ptr,
-                score_fn_key, refused_ptr, sorted_insert);
+                eviction_policy, refused_ptr, sorted_insert);
           }
         }
       });
@@ -529,10 +525,12 @@ table_insert_and_evict(at::Tensor table_storage,
                        std::optional<at::Tensor> ovf_bucket_sizes,
                        std::optional<at::Tensor> ovf_counter,
                        std::optional<at::Tensor> ovf_output_offsets,
-                       int64_t num_scores, int64_t score_fn_key,
+                       int64_t num_scores, const EvictionPolicy *eviction_policy,
                        std::optional<at::Tensor> refused,
                        std::optional<at::Tensor> table_global_capacities,
                        std::optional<bool> sorted_insert) {
+  EvictionPolicyGuard guard(eviction_policy, table_storage.device(), num_scores,
+                            policy_type);
 
   bool use_overflow = ovf_storage.has_value() && ovf_storage.value().defined();
   TORCH_CHECK(!refused.has_value() || use_overflow,
@@ -587,7 +585,7 @@ table_insert_and_evict(at::Tensor table_storage,
         score_output, num_evicted, evicted_keys, evicted_indices,
         evicted_scores, evicted_table_ids, counter.value(), ovf_storage.value(),
         ovf_bucket_capacity, ovf_bucket_sizes.value(), ovf_counter.value(),
-        ovf_output_offsets.value(), num_scores, score_fn_key, refused,
+        ovf_output_offsets.value(), num_scores, eviction_policy, refused,
         global_caps_ptr,
         sorted_insert.has_value() ? (*sorted_insert ? 1 : 0) : -1);
   } else {
@@ -595,7 +593,7 @@ table_insert_and_evict(at::Tensor table_storage,
         table_storage, table_bucket_offsets, bucket_capacity, bucket_sizes,
         keys, table_ids, score_input, policy_type, indices, insert_results,
         score_output, num_evicted, evicted_keys, evicted_indices,
-        evicted_scores, evicted_table_ids, counter, num_scores, score_fn_key,
+        evicted_scores, evicted_table_ids, counter, num_scores, eviction_policy,
         global_caps_ptr);
   }
 

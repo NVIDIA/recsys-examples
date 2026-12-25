@@ -644,7 +644,8 @@ __global__ void wide_counter_placement(
 
 // Host metadata only. Query the sampler lazily so an unused table never
 // incurs a bucket reduction or an asynchronous copy for this dispatch.
-using PlacementTable = std::tuple<TableLayout, Tensor, std::function<double()>>;
+using PlacementTable = std::tuple<TableLayout, Tensor, std::function<double()>,
+                                  const EvictionPolicy *>;
 using PlacementCounter = std::pair<PlacementTable, int64_t>;
 
 enum class ProbeStrategy {
@@ -654,7 +655,7 @@ enum class ProbeStrategy {
 ProbeStrategy select_probe_strategy(
     int64_t n, const PlacementTable &storage,
     const std::optional<PlacementCounter> &counter) {
-  const auto &[layout, sizes, storage_load] = storage;
+  const auto &[layout, sizes, storage_load, eviction_policy] = storage;
   if (std::get<2>(layout) != 128)
     return ProbeStrategy::Scalar;
 
@@ -666,7 +667,7 @@ ProbeStrategy select_probe_strategy(
   if (!counter)
     return ProbeStrategy::Scalar;
 
-  const auto &[counter_layout, counter_sizes, counter_load] = counter->first;
+  const auto &[counter_layout, counter_sizes, counter_load, counter_policy] = counter->first;
   if (small)
     return counter_load() >= 0.80 ? ProbeStrategy::CooperativeBoth
                                   : ProbeStrategy::Scalar;
@@ -835,19 +836,22 @@ auto storage_lookup_admit_insert(
     const OptionalTensor &row_limits, const Tensor &work_counts,
     const OptionalTensor &retry_offsets,
     const std::optional<std::pair<Tensor, Tensor>> &retained,
-    bool allow_eviction, int64_t score_fn_key) {
+    bool allow_eviction) {
   // Match segmented_unique: presence enables the mode, even for "0".
   const bool deterministic = std::getenv("DEMB_DETERMINISM_MODE") != nullptr;
   const auto *k = key_vector(keys);
   c10::cuda::CUDAGuard guard(keys.device());
-  const auto &[layout, bucket_sizes, sample_load] = table;
+  const auto &[layout, bucket_sizes, sample_load, eviction_policy] = table;
   const auto n = keys.numel(), num_tables = std::get<1>(layout).numel() - 1;
   const auto dev = keys.device();
   auto map = make_view(layout, dev, num_tables);
   const bool dual = policy == ScorePolicyType::LruLfu;
   TORCH_CHECK(map.table.num_scores_ == score_policy_num_scores(policy),
               "storage score layout does not match the placement policy");
-  TORCH_CHECK(dual || score_fn_key == 0, "custom ranking requires LruLfu");
+  TORCH_CHECK(dual == (eviction_policy != nullptr),
+              "two-column placement requires a matching EvictionPolicy");
+  if (eviction_policy)
+    eviction_policy->check_context();
   auto sizes = vector_on(bucket_sizes, dev, at::kInt, map.table.num_buckets_,
                          "bucket sizes")
                    .data_ptr<int>();
@@ -908,9 +912,10 @@ auto storage_lookup_admit_insert(
   Tensor slots, pending;
   if (frequency_admission) {
     const auto &[counter, threshold] = *frequency_admission;
-    const auto &[cl, sizes, sample_counter_load] = counter;
+    const auto &[cl, sizes, sample_counter_load, counter_policy] = counter;
     c.map = make_view(cl, dev, num_tables);
-    TORCH_CHECK(c.map.table.num_scores_ == 1, "invalid counter score layout");
+    TORCH_CHECK(c.map.table.num_scores_ == 1 && !counter_policy,
+                "invalid counter score layout");
     c.sizes = vector_on(sizes, dev, at::kInt, c.map.table.num_buckets_,
                         "counter sizes")
                   .data_ptr<int>();
@@ -927,7 +932,7 @@ auto storage_lookup_admit_insert(
       ordered::run(storage, tids, k, sc, policy, mask, c, f, num_tables, insert,
                    full_inputs.data_ptr<int64_t>(), counts + kFullCount,
                    victim_tids, retained ? counts + kCountWords : nullptr,
-                   allow_eviction, counts + kCounterCount, score_fn_key);
+                   allow_eviction, counts + kCounterCount, eviction_policy);
   } else if (n) {
     const auto strategy = select_probe_strategy(n, table, frequency_admission);
     const bool four_lanes = strategy == ProbeStrategy::CooperativeBoth;
@@ -966,9 +971,8 @@ auto storage_lookup_admit_insert(
     int victim_blocks = 0;
     if (allow_eviction) {
       if (dual)
-        ranked = demb_prepare_placement(
-            score_fn_key, n,
-            at::cuda::getCurrentDeviceProperties()->multiProcessorCount);
+        ranked = eviction_policy->placement(
+            n, at::cuda::getCurrentDeviceProperties()->multiProcessorCount);
       else
         victim_blocks = victim_grid_size(n, victim_kernel);
     }
@@ -1701,7 +1705,7 @@ void bind_inclusive_placement(pybind11::module &m) {
         arg("admission_mask"),
         arg("row_counts"), arg("row_limits"), arg("work_counts"),
         arg("retry_offsets") = std::nullopt, arg("retained") = std::nullopt,
-        arg("allow_eviction") = true, arg("score_fn_key") = 0);
+        arg("allow_eviction") = true);
   m.def("cache_place_and_prepare_rows", &cache_place_and_prepare_rows);
   m.def("cache_lookup_insert_evict",
         &cache_lookup_insert_evict,

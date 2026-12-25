@@ -64,7 +64,6 @@ def lookup_insert(
         new_placement_counts(ids, retained is not None) if counts is None else counts,
         retained=retained,
         allow_eviction=allow_eviction,
-        score_fn_key=table.score_fn_key_,
     )
 
 
@@ -1015,13 +1014,11 @@ def _ordered_rank(scores, cur_timestamp):
     return -freq if cur_timestamp > scores[1] else freq
 
 
-def _custom_rank_key():
+def _custom_eviction_policy():
     from dynamicemb import DynamicEmbScoreStrategy as Score
-    from dynamicemb.score.jit import register_score_function
+    from dynamicemb.score.jit import make_eviction_policy
 
-    return register_score_function(
-        _ordered_rank, (Score.LFU, Score.TIMESTAMP), *torch.cuda.get_device_capability()
-    )
+    return make_eviction_policy((Score.LFU, Score.TIMESTAMP), _ordered_rank)
 
 
 @pytest.mark.parametrize("requests", [1, 7, 8, 9])
@@ -1036,7 +1033,7 @@ def test_ordered_custom_ties_and_rows(monkeypatch, requests, width, indirect):
         bucket_capacity=width,
         use_rows=indirect,
         score_specs=[ScoreSpec(name="count", policy=policy)],
-        score_fn_key=_custom_rank_key(),
+        eviction_policy=_custom_eviction_policy(),
     )
 
     def place(keys, retained=None):
@@ -1075,15 +1072,13 @@ def test_ordered_custom_ties_and_rows(monkeypatch, requests, width, indirect):
 @pytest.mark.parametrize("indirect", [False, True])
 @pytest.mark.parametrize("custom", [False, True])
 def test_dual_score_placement_victims(width, four_lanes, indirect, custom):
-    score_fn_key = 0
+    eviction_policy = None
     if custom:
         from dynamicemb import DynamicEmbScoreStrategy as Score
-        from dynamicemb.score.jit import register_score_function
+        from dynamicemb.score.jit import make_eviction_policy
 
-        score_fn_key = register_score_function(
-            _prefer_frequent_victim,
-            (Score.LFU, Score.TIMESTAMP),
-            *torch.cuda.get_device_capability(),
+        eviction_policy = make_eviction_policy(
+            (Score.LFU, Score.TIMESTAMP), _prefer_frequent_victim
         )
     policy = ScorePolicy.LRU_LFU
     table = get_scored_table(
@@ -1092,7 +1087,7 @@ def test_dual_score_placement_victims(width, four_lanes, indirect, custom):
         use_rows=indirect,
         key_type=torch.int64,
         score_specs=[ScoreSpec(name="count", policy=policy)],
-        score_fn_key=score_fn_key,
+        eviction_policy=eviction_policy,
     )
     residents = torch.arange(width, device="cuda")
     ids = torch.zeros_like(residents)
@@ -1130,7 +1125,7 @@ def test_dual_score_placement_victims(width, four_lanes, indirect, custom):
     assert after[0, 1] == freq[first] + 7 and (after[1:, 1] == 7).all()
 
 
-def test_dual_score_unregistered_comparator_leaves_table_unlocked():
+def test_dual_score_missing_eviction_policy_leaves_table_unlocked():
     policy = ScorePolicy.LRU_LFU
     table = make_table(torch.int64, policy=policy)
     keys = torch.arange(128, device="cuda")
@@ -1138,30 +1133,27 @@ def test_dual_score_unregistered_comparator_leaves_table_unlocked():
     delta = torch.ones_like(keys)
     lookup_insert(table, keys, ids, True, policy=policy, scores=delta)
     before = table.table_storage_.clone()
-    table.score_fn_key_ = -1
-    with pytest.raises(RuntimeError, match="not registered"):
+    table.eviction_policy_ = None
+    with pytest.raises(RuntimeError, match="matching EvictionPolicy"):
         lookup_insert(table, keys, ids, True, policy=policy, scores=delta)
     torch.testing.assert_close(table.table_storage_, before)
 
 
-def test_unregistered_comparator_preserves_storage_and_counter(monkeypatch):
+def test_missing_eviction_policy_preserves_storage_and_counter(monkeypatch):
     policy = ScorePolicy.LRU_LFU
     table = make_table(torch.int64, policy=policy)
-    table.score_fn_key_ = -1
+    table.eviction_policy_ = None
     counters = make_table(torch.int64, rows=False)
     keys = torch.arange(8, device="cuda")
     ids = torch.zeros_like(keys)
     counter = (counters, 2)
     before = [t.table_storage_.clone() for t in (table, counters)]
-    samples = []
-    monkeypatch.setattr(table, "sampled_load_factor", lambda: samples.append(1) or 0.0)
-    for value in (None, "0", "", None):
-        samples.clear()
+    for value in (None, "0", ""):
         if value is None:
             monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
         else:
             monkeypatch.setenv("DEMB_DETERMINISM_MODE", value)
-        with pytest.raises(RuntimeError, match="not registered"):
+        with pytest.raises(RuntimeError, match="matching EvictionPolicy"):
             lookup_insert(
                 table,
                 keys,
@@ -1171,10 +1163,28 @@ def test_unregistered_comparator_preserves_storage_and_counter(monkeypatch):
                 counter=counter,
                 scores=torch.ones_like(keys),
             )
-        # Only the ordinary path samples the load. Check the mode on each call.
-        assert bool(samples) == (value is None)
         for t, snapshot in zip((table, counters), before):
             torch.testing.assert_close(t.table_storage_, snapshot)
+
+
+def test_bound_eviction_policy_follows_determinism_mode(monkeypatch):
+    table = make_table(torch.int64, policy=ScorePolicy.LRU_LFU)
+    table.eviction_policy_ = _custom_eviction_policy()
+    samples = []
+    monkeypatch.setattr(table, "sampled_load_factor", lambda: samples.append(1) or 0.0)
+    keys = torch.arange(8, device="cuda")
+    for value in (None, "0", "", None):
+        samples.clear()
+        if value is None:
+            monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
+        else:
+            monkeypatch.setenv("DEMB_DETERMINISM_MODE", value)
+        lookup_insert(
+            table, keys, torch.zeros_like(keys), None,
+            policy=ScorePolicy.LRU_LFU, scores=torch.ones_like(keys),
+        )
+        # Only ordinary placement queries the load.
+        assert bool(samples) == (value is None)
 
 
 def test_ordered_counter_uses_its_own_table_offsets(monkeypatch):
@@ -1477,7 +1487,7 @@ def test_ordered_full_bucket_rank_and_partial_transition(
 
     table = make(width, policy)
     if ranking == "custom":
-        table.score_fn_key_ = _custom_rank_key()
+        table.eviction_policy_ = _custom_eviction_policy()
     counter = make(cwidth, ScorePolicy.ACCUMULATE)
     layout = (counter, 5)
 
@@ -1620,3 +1630,45 @@ def test_ordered_rehash_preserves_subsequent_victims_and_rows(monkeypatch, targe
         if previous is not None:
             assert torch.equal(retained[0], previous)
         previous = retained[0]
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two CUDA contexts")
+@pytest.mark.parametrize("ordered", [False, True])
+def test_eviction_policy_is_bound_to_table_device(monkeypatch, ordered):
+    if ordered:
+        monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
+    else:
+        monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
+    policy = ScorePolicy.LRU_LFU
+    tables = []
+    for device in (0, 1):
+        with torch.cuda.device(device):
+            table = get_scored_table(
+                capacity=[128],
+                bucket_capacity=128,
+                score_specs=[ScoreSpec(name="count", policy=policy)],
+                eviction_policy=_custom_eviction_policy(),
+            )
+            assert table.eviction_policy_.device_index == device
+            tables.append(table)
+
+    for device, table in enumerate(tables):
+        keys = torch.arange(128, device=f"cuda:{device}")
+        ids = torch.zeros_like(keys)
+        freq = keys + 1
+        with torch.cuda.device(1 - device):
+            def place(batch, scores):
+                return lookup_insert(
+                    table, batch, ids[: len(batch)], False, policy=policy, scores=scores
+                )
+
+            _, slots, _ = place(keys, freq)
+            before = table.table_storage_.clone()
+            with monkeypatch.context() as patch:
+                patch.setattr(table, "eviction_policy_", tables[1 - device].eviction_policy_)
+                with pytest.raises(RuntimeError, match="another CUDA context"):
+                    place(keys, freq)
+            torch.testing.assert_close(table.table_storage_, before)
+            _, actual, _ = place(keys[:1] + 128, freq[:1])
+            torch.testing.assert_close(actual, slots[-1:])
+            assert torch.cuda.current_device() == 1 - device

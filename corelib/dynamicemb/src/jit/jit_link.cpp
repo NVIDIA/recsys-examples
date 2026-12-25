@@ -23,7 +23,6 @@ All rights reserved. # SPDX-License-Identifier: Apache-2.0
 #include <mutex>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -31,7 +30,6 @@ All rights reserved. # SPDX-License-Identifier: Apache-2.0
 #include <nvJitLink.h>
 
 namespace dyn_emb {
-namespace {
 
 struct EvictModule {
   CUmodule module = nullptr;
@@ -44,23 +42,8 @@ struct EvictModule {
   int placement_blocks_per_sm = 0;
 };
 
-// Source material for a custom score_function, kept device-agnostic so the
-// module can be (re)linked per device. cc is the arch numba compiled the LTO-IR
-// for; all devices in a (homogeneous) process share it.
-struct RegInfo {
-  std::vector<char> ltoir;
-  std::vector<char> cust;
-  int cc_major = 0;
-  int cc_minor = 0;
-};
-
-std::mutex g_mu;
-std::vector<char> g_lex_fatbin;                 // device-agnostic default fatbin
-std::unordered_map<int64_t, RegInfo> g_reg;     // key != 0 -> registration source
-// A CUmodule is bound to the context it was loaded in, so cache one module per
-// (device, key). key 0 == default (Lex). This makes eviction correct when a
-// single process drives more than one GPU (each device gets its own module).
-std::map<std::pair<int, int64_t>, EvictModule> g_mod;
+namespace {
+constexpr int kPlacementThreads = 128;
 
 void cu_check(CUresult r, const char *what) {
   if (r != CUDA_SUCCESS) {
@@ -71,15 +54,9 @@ void cu_check(CUresult r, const char *what) {
   }
 }
 
-int current_device() {
-  CUdevice d;
-  cu_check(cuCtxGetDevice(&d), "cuCtxGetDevice");
-  return static_cast<int>(d);
-}
-
-EvictModule load_from_image(const void *image, const char *ctx) {
+EvictModule load_from_image(const void *image, bool custom) {
   EvictModule m;
-  cu_check(cuModuleLoadData(&m.module, image), ctx);
+  cu_check(cuModuleLoadData(&m.module, image), "cuModuleLoadData(eviction)");
   // If any entry is missing (e.g. a stale/mismatched image), unload the module
   // we just loaded before propagating -- otherwise it leaks. The entry points
   // are named for the EvictParams ABI they were built against
@@ -99,6 +76,16 @@ EvictModule load_from_image(const void *image, const char *ctx) {
                  &m.insert_collect, m.module,
                  DYN_EMB_EVICT_NAME("dyn_emb_insert_collect_entry")),
              "cuModuleGetFunction(insert_collect)");
+    cu_check(cuModuleGetFunction(&m.placement, m.module,
+                                 DYN_EMB_EVICT_NAME("dyn_emb_placement_victims")),
+             "cuModuleGetFunction(placement victims)");
+    cu_check(cuOccupancyMaxActiveBlocksPerMultiprocessor(
+                 &m.placement_blocks_per_sm, m.placement, kPlacementThreads, 0),
+             "cuOccupancyMaxActiveBlocksPerMultiprocessor(placement victims)");
+    if (custom)
+      cu_check(cuModuleGetFunction(&m.ordered_victims, m.module,
+                                   DYN_EMB_EVICT_NAME("dyn_emb_ordered_victims")),
+               "cuModuleGetFunction(ordered victims)");
   } catch (const std::exception &e) {
     cuModuleUnload(m.module);
     throw std::runtime_error(
@@ -111,9 +98,15 @@ EvictModule load_from_image(const void *image, const char *ctx) {
   return m;
 }
 
-EvictModule link_custom(const RegInfo &r) {
+EvictModule link_custom(const std::string &fatbin, const std::string &ltoir,
+                        CUdevice device) {
+  int major, minor;
+  cu_check(cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
+                                device), "cuDeviceGetAttribute(major)");
+  cu_check(cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
+                                device), "cuDeviceGetAttribute(minor)");
   char arch[32];
-  std::snprintf(arch, sizeof(arch), "-arch=sm_%d%d", r.cc_major, r.cc_minor);
+  std::snprintf(arch, sizeof(arch), "-arch=sm_%d%d", major, minor);
   const char *opts[] = {arch, "-lto"};
 
   nvJitLinkHandle handle;
@@ -140,11 +133,11 @@ EvictModule link_custom(const RegInfo &r) {
     nvJitLinkHandle &h;
     ~HandleGuard() { nvJitLinkDestroy(&h); }
   } handle_guard{handle};
-  jl_check(nvJitLinkAddData(handle, NVJITLINK_INPUT_FATBIN, r.cust.data(),
-                            r.cust.size(), "evict_custom"),
+  jl_check(nvJitLinkAddData(handle, NVJITLINK_INPUT_FATBIN, fatbin.data(),
+                            fatbin.size(), "evict_custom"),
            "nvJitLinkAddData(custom fatbin)");
-  jl_check(nvJitLinkAddData(handle, NVJITLINK_INPUT_LTOIR, r.ltoir.data(),
-                            r.ltoir.size(), "user_score_fn"),
+  jl_check(nvJitLinkAddData(handle, NVJITLINK_INPUT_LTOIR, ltoir.data(),
+                            ltoir.size(), "user_score_fn"),
            "nvJitLinkAddData(user ltoir)");
   jl_check(nvJitLinkComplete(handle), "nvJitLinkComplete");
   size_t cubin_size = 0;
@@ -153,102 +146,78 @@ EvictModule link_custom(const RegInfo &r) {
   std::vector<char> cubin(cubin_size);
   jl_check(nvJitLinkGetLinkedCubin(handle, cubin.data()),
            "nvJitLinkGetLinkedCubin");
-  return load_from_image(cubin.data(), "cuModuleLoadData(custom cubin)");
+  return load_from_image(cubin.data(), true);
 }
 
-// Build (or fetch cached) the module for (dev, key) in the CURRENT context.
-// Caller must hold g_mu.
-EvictModule &get_module_locked(int dev, int64_t key) {
-  auto it = g_mod.find({dev, key});
-  if (it != g_mod.end())
-    return it->second;
-  EvictModule m;
-  if (key == 0) {
-    if (g_lex_fatbin.empty())
-      throw std::runtime_error("dynamicemb jit_link: default evict fatbin not "
-                               "set (call demb_set_lex_fatbin first)");
-    m = load_from_image(g_lex_fatbin.data(), "cuModuleLoadData(lex fatbin)");
-  } else {
-    auto r = g_reg.find(key);
-    if (r == g_reg.end())
-      throw std::runtime_error("dynamicemb jit_link: score_function key " +
-                               std::to_string(key) + " not registered");
-    m = link_custom(r->second);
-  }
-  return g_mod.emplace(std::make_pair(dev, key), m).first->second;
+void launch_evict(CUfunction fn, EvictParams &params, CUstream stream) {
+  constexpr int block = 256;
+  if (params.batch <= 0)
+    return;
+  unsigned grid = static_cast<unsigned>((params.batch + block - 1) / block);
+  void *args[] = {&params};
+  cu_check(cuLaunchKernel(fn, grid, 1, 1, block, 1, 1, 0, stream, args, nullptr),
+           "cuLaunchKernel(evict)");
 }
-
 } // namespace
 
-void demb_set_lex_fatbin(const void *lex, size_t lex_size) {
-  std::lock_guard<std::mutex> lk(g_mu);
-  // Set-once: the default (Lex) fatbin bytes are device-agnostic; per-device
-  // modules are loaded lazily from them. Ignore repeat calls so the stored bytes
-  // never diverge. (Python's ensure_lex_fatbin_loaded() is already idempotent.)
-  if (!g_lex_fatbin.empty())
-    return;
-  g_lex_fatbin.assign(static_cast<const char *>(lex),
-                      static_cast<const char *>(lex) + lex_size);
-}
-
-void demb_register_score_function(int64_t key, const void *ltoir,
-                                  size_t ltoir_size, const void *cust,
-                                  size_t cust_size, int cc_major,
-                                  int cc_minor) {
-  if (key == 0)
-    throw std::runtime_error("dynamicemb jit_link: score_function key 0 is "
-                             "reserved for the default evictor");
-  // Table creation can register a callback before the first CUDA tensor.
-  // Materialize the runtime's current context before using the driver API.
-  CUcontext context = nullptr;
-  cu_check(cuCtxGetCurrent(&context), "cuCtxGetCurrent");
-  if (!context) {
+EvictionPolicy::EvictionPolicy(const std::string &fatbin,
+                               const std::string &ltoir) {
+  // Binding can precede the first CUDA tensor on this thread.
+  cu_check(cuCtxGetCurrent(&context_), "cuCtxGetCurrent");
+  if (!context_) {
     const auto err = cudaFree(nullptr);
     if (err != cudaSuccess)
-      throw std::runtime_error(std::string("dynamicemb jit_link: CUDA init failed: ") +
+      throw std::runtime_error(std::string("CUDA init failed: ") +
                                cudaGetErrorString(err));
+    cu_check(cuCtxGetCurrent(&context_), "cuCtxGetCurrent");
   }
-  std::lock_guard<std::mutex> lk(g_mu);
-  RegInfo &r = g_reg[key];
-  if (r.ltoir.empty()) { // first registration of this key: record the source
-    r.ltoir.assign(static_cast<const char *>(ltoir),
-                   static_cast<const char *>(ltoir) + ltoir_size);
-    r.cust.assign(static_cast<const char *>(cust),
-                  static_cast<const char *>(cust) + cust_size);
-    r.cc_major = cc_major;
-    r.cc_minor = cc_minor;
+  cu_check(cuCtxGetDevice(&device_), "cuCtxGetDevice");
+
+  // Numba has already remapped the logical columns in the compiled IR.
+  // Cache by the exact IR and context. Map insertion preserves references.
+  static std::mutex mutex;
+  static std::map<std::pair<CUcontext, std::string>, EvictModule> modules;
+  std::lock_guard<std::mutex> lock(mutex);
+  const auto key = std::make_pair(context_, ltoir);
+  auto it = modules.find(key);
+  if (it == modules.end()) {
+    auto module = ltoir.empty() ? load_from_image(fatbin.data(), false)
+                                : link_custom(fatbin, ltoir, device_);
+    it = modules.emplace(key, module).first;
   }
-  // Eager-build for the current device so the link cost stays at table-creation
-  // time (not the first forward). Other devices link lazily on first use.
-  get_module_locked(current_device(), key);
+  module_ = &it->second;
 }
 
-CUfunction demb_get_evict_fn(int64_t key, bool overflow) {
-  std::lock_guard<std::mutex> lk(g_mu);
-  EvictModule &m = get_module_locked(current_device(), key);
-  return overflow ? m.ovf : m.noovf;
+bool EvictionPolicy::is_custom() const {
+  return module_->ordered_victims != nullptr;
 }
 
-CUfunction demb_get_insert_fn(int64_t key) {
-  std::lock_guard<std::mutex> lk(g_mu);
-  EvictModule &m = get_module_locked(current_device(), key);
-  return m.insert;
+void EvictionPolicy::check_context() const {
+  CUcontext current;
+  cu_check(cuCtxGetCurrent(&current), "cuCtxGetCurrent");
+  if (current != context_)
+    throw std::runtime_error("EvictionPolicy belongs to another CUDA context");
 }
 
-CUfunction demb_get_insert_collect_fn(int64_t key) {
-  std::lock_guard<std::mutex> lk(g_mu);
-  EvictModule &m = get_module_locked(current_device(), key);
-  return m.insert_collect;
+void EvictionPolicy::insert(EvictParams params, CUstream stream) const {
+  launch_evict(params.evicted_counter ? module_->insert_collect : module_->insert,
+               params, stream);
 }
 
-CUfunction demb_get_ordered_victims_fn(int64_t key) {
-  std::lock_guard<std::mutex> lk(g_mu);
-  auto &m = get_module_locked(current_device(), key);
-  if (!m.ordered_victims)
-    cu_check(cuModuleGetFunction(&m.ordered_victims, m.module,
-                                 DYN_EMB_EVICT_NAME("dyn_emb_ordered_victims")),
-             "cuModuleGetFunction(ordered victims)");
-  return m.ordered_victims;
+void EvictionPolicy::insert_and_evict(EvictParams params, bool overflow,
+                                      CUstream stream) const {
+  launch_evict(overflow ? module_->ovf : module_->noovf, params, stream);
+}
+
+PlacementLaunch EvictionPolicy::placement(int64_t batch, int num_sms) const {
+  constexpr int warps = kPlacementThreads / 32;
+  const int resident = module_->placement_blocks_per_sm * num_sms;
+  return {module_->placement, static_cast<int>(std::min<int64_t>(
+                                  resident, (batch + warps - 1) / warps))};
+}
+
+CUfunction EvictionPolicy::ordered_placement() const {
+  return module_->ordered_victims;
 }
 
 void demb_launch_ordered_victims(CUfunction fn, OrderedPlacementVictims params,
@@ -257,39 +226,6 @@ void demb_launch_ordered_victims(CUfunction fn, OrderedPlacementVictims params,
   cu_check(cuLaunchKernel(fn, blocks, 1, 1, threads, 1, 1, 0, stream, args,
                           nullptr),
            "cuLaunchKernel(ordered victims)");
-}
-
-void demb_launch_evict(CUfunction fn, EvictParams params, int64_t batch,
-                       CUstream stream) {
-  constexpr int BLOCK = 256;
-  if (batch <= 0)
-    return;
-  unsigned grid = static_cast<unsigned>((batch + BLOCK - 1) / BLOCK);
-  void *args[] = {&params};
-  cu_check(cuLaunchKernel(fn, grid, 1, 1, BLOCK, 1, 1, 0, stream, args,
-                          nullptr),
-           "cuLaunchKernel(evict)");
-}
-
-namespace {
-constexpr int kPlacementThreads = 128;
-}
-
-PlacementLaunch demb_prepare_placement(int64_t key, int64_t batch, int num_sms) {
-  std::lock_guard<std::mutex> lk(g_mu);
-  auto &m = get_module_locked(current_device(), key);
-  if (!m.placement_blocks_per_sm) {
-    cu_check(cuModuleGetFunction(&m.placement, m.module,
-                                 DYN_EMB_EVICT_NAME("dyn_emb_placement_victims")),
-             "cuModuleGetFunction(placement victims)");
-    cu_check(cuOccupancyMaxActiveBlocksPerMultiprocessor(
-                 &m.placement_blocks_per_sm, m.placement, kPlacementThreads, 0),
-             "cuOccupancyMaxActiveBlocksPerMultiprocessor(placement victims)");
-  }
-  constexpr int warps = kPlacementThreads / 32;
-  const int resident = m.placement_blocks_per_sm * num_sms;
-  return {m.placement, static_cast<int>(std::min<int64_t>(
-                           resident, (batch + warps - 1) / warps))};
 }
 
 void PlacementLaunch::launch(PlacementVictims params, CUstream stream) const {

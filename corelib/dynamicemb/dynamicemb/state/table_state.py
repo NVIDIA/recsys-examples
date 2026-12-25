@@ -174,21 +174,12 @@ def create_table_state(
     # timestamp -- for the compound LruLfu policy).
     incremental_score_name = score_policy.name
 
-    # LruLfu custom eviction: numba-compile + nvJitLink-link the user
-    # score_function and route its inserts to that cubin via score_fn_key. Key 0
-    # (no score_function) selects the default freq->ts Lex evictor (no numba).
-    # The score_function is indexed in logical (tuple) order, so the compiler is
-    # given score_strategy to remap logical->physical.
-    score_fn_key = 0
-    if (
-        score_policy.policy == ScorePolicy.LRU_LFU
-        and base_opt.score_function is not None
-    ):
-        from dynamicemb.score.jit import register_score_function
+    eviction_policy = None
+    if score_policy.policy == ScorePolicy.LRU_LFU:
+        from dynamicemb.score.jit import make_eviction_policy
 
-        cc_major, cc_minor = torch.cuda.get_device_capability(device_idx)
-        score_fn_key = register_score_function(
-            base_opt.score_function, base_opt.score_strategy, cc_major, cc_minor
+        eviction_policy = make_eviction_policy(
+            base_opt.score_strategy, base_opt.score_function, device=device
         )
 
     # NO_EVICTION: the key map starts at twice the value buffer. The two then grow
@@ -233,7 +224,7 @@ def create_table_state(
         score_specs=[score_policy],
         device=device,
         enable_overflow=enable_overflow,
-        score_fn_key=score_fn_key,
+        eviction_policy=eviction_policy,
         use_rows=use_rows,
         global_capacities=global_capacities,
         use_ref_counter=use_ref_counter,

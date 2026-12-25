@@ -582,7 +582,7 @@ def test_dual_score_custom_ranking_protects_batch_hit(monkeypatch, ordered):
     calls = []
 
     def observe(*args, **kwargs):
-        calls.append(kwargs["score_fn_key"])
+        calls.append(args[2].eviction_policy)
         return native(*args, **kwargs)
 
     monkeypatch.setattr(inclusive_cache_path, "storage_lookup_admit_insert", observe)
@@ -599,7 +599,7 @@ def test_dual_score_custom_ranking_protects_batch_hit(monkeypatch, ordered):
     incoming = keys[[0, -1]]
     output = model(*batch(incoming))
     torch.testing.assert_close(output, incoming.float()[:, None].expand(-1, DIM))
-    fn_key = model.tables.key_index_map.score_fn_key_
-    assert fn_key and calls == [fn_key, fn_key]
+    policy = model.tables.key_index_map.eviction_policy_
+    assert policy.is_custom and calls == [policy, policy]
     torch.testing.assert_close(model.tables.pop_evicted_keys(0), keys[[1]])
     torch.testing.assert_close(lookup(model, keys)[5], keys != keys[1])

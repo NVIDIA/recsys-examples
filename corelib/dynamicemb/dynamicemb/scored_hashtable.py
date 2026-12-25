@@ -33,6 +33,7 @@ from dynamicemb.score.spec import (  # noqa: F401 (re-exported)
 from dynamicemb.table_load import TableLoadSampler
 from dynamicemb.types import KEY_TYPE, SCORE_TYPE, MemoryType, torch_dtype_to_np_dtype
 from dynamicemb_extensions import (
+    EvictionPolicy,
     ScorePolicy,
     bucketize_keys,
     device_timestamp,
@@ -297,7 +298,7 @@ class LinearBucketTable(ScoredHashTable):
         bucket_capacity: Optional[int] = None,
         device: torch.device = None,
         enable_overflow: bool = False,
-        score_fn_key: int = 0,
+        eviction_policy: Optional[EvictionPolicy] = None,
         use_rows: bool = False,
         global_capacities: Optional[List[Optional[int]]] = None,
         use_ref_counter: bool = True,
@@ -315,6 +316,8 @@ class LinearBucketTable(ScoredHashTable):
                 ``src/table_operation/types.cuh``). Must be a multiple of the
                 bucket capacity and at least the table's own capacity.
             score_specs: List of ScoreSpec (currently only one is supported).
+            eviction_policy: Bound two-column ranker, shared across rehash.
+                If omitted, two-column tables evict by frequency then timestamp.
             key_type: key data type, torch.int64 or torch.uint64.
             bucket_capacity: number of slots per bucket (default 128).
             device: CUDA device.
@@ -375,16 +378,18 @@ class LinearBucketTable(ScoredHashTable):
             )
             self.score_names_.append(score_spec.name)
 
-        # LruLfu eviction routing: score_fn_key selects the evict cubin
-        # (0 = default Lex; nonzero = a registered custom score_function).
-        self.score_fn_key_ = score_fn_key
-        # LruLfu (num_scores == 2) routes insert-and-evict through the eviction
-        # cubin; ensure the packaged fatbins are loaded into the C++ side before
-        # any eviction. The default (Lex) evictor needs no numba.
-        if len(self.score_types_) > 1:
-            from dynamicemb.score.jit import ensure_lex_fatbin_loaded
+        if len(self.score_types_) == 2:
+            if eviction_policy is None:
+                from dynamicemb.score.jit import make_eviction_policy
 
-            ensure_lex_fatbin_loaded()
+                eviction_policy = make_eviction_policy(device=self.device)
+            else:
+                with torch.cuda.device(self.device):
+                    if eviction_policy.device_index != torch.cuda.current_device():
+                        raise ValueError("EvictionPolicy belongs to another CUDA device")
+        elif eviction_policy is not None:
+            raise ValueError("EvictionPolicy requires a two-column LRU_LFU table")
+        self.eviction_policy_ = eviction_policy
 
         # digest type
         self.digest_type_ = torch.uint8
@@ -831,7 +836,7 @@ class LinearBucketTable(ScoredHashTable):
                 insert_results,
                 score_out,
                 num_scores=num_scores,
-                score_fn_key=self.score_fn_key_,
+                eviction_policy=self.eviction_policy_,
                 table_global_capacities=self.table_global_capacities_,
             )
             rows = self._rows_of(indices, table_ids, True)
@@ -850,7 +855,7 @@ class LinearBucketTable(ScoredHashTable):
             insert_results,
             score_out,
             num_scores=num_scores,
-            score_fn_key=self.score_fn_key_,
+            eviction_policy=self.eviction_policy_,
             table_global_capacities=self.table_global_capacities_,
         )
         rows = self._rows_of(indices, table_ids, True)
@@ -910,7 +915,7 @@ class LinearBucketTable(ScoredHashTable):
             insert_results,
             score_out,
             num_scores=num_scores,
-            score_fn_key=self.score_fn_key_,
+            eviction_policy=self.eviction_policy_,
             table_global_capacities=self.table_global_capacities_,
         )
 
@@ -967,7 +972,7 @@ class LinearBucketTable(ScoredHashTable):
                 policy,
                 self._ref_counter,
                 num_scores=self.num_scores_,
-                score_fn_key=self.score_fn_key_,
+                eviction_policy=self.eviction_policy_,
                 table_global_capacities=self.table_global_capacities_,
             )
         assert bool((slots >= 0).all()), "rehash insert must not reject keys"
@@ -1324,7 +1329,7 @@ class LinearBucketTable(ScoredHashTable):
             ovf_counter=self._ovf_counter,
             ovf_output_offsets=self.overflow_output_offsets_,
             num_scores=num_scores,
-            score_fn_key=self.score_fn_key_,
+            eviction_policy=self.eviction_policy_,
             refused=refused,
             table_global_capacities=self.table_global_capacities_,
             sorted_insert=sorted_insert,
@@ -2527,7 +2532,7 @@ def get_scored_table(
     reduction_type=ReductionType.LINEAR,
     bucket_load_factor=0.5,  # used when probing_type=ProbingType.CHAINED
     enable_overflow: bool = False,
-    score_fn_key: int = 0,
+    eviction_policy: Optional[EvictionPolicy] = None,
     use_rows: bool = False,
     global_capacities: Optional[List[Optional[int]]] = None,
     use_ref_counter: bool = True,
@@ -2540,7 +2545,7 @@ def get_scored_table(
             bucket_capacity=bucket_capacity,
             device=device,
             enable_overflow=enable_overflow,
-            score_fn_key=score_fn_key,
+            eviction_policy=eviction_policy,
             use_rows=use_rows,
             global_capacities=global_capacities,
             use_ref_counter=use_ref_counter,

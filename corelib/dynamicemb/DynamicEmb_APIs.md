@@ -501,6 +501,11 @@ returned score are evicted.
   `score_function` is omitted, eviction uses the default frequency-ranked evictor
   (ties broken by the older timestamp).
 
+The table binds its eviction policy on its CUDA device during construction.
+Inserts and inclusive placement share this policy across table expansion.
+The score update rule remains separate from the eviction ranking. The
+built-in ranking requires no Numba compilation.
+
 **Constraints:** `score_function` is supported **only** for the two-word compound
 `{TIMESTAMP, LFU}` strategy — exactly one `TIMESTAMP` column plus one `LFU` column,
 so `scores` always has **length 2** (`scores[0]`/`scores[1]`). It is **not**

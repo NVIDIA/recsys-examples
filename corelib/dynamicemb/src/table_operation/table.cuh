@@ -65,6 +65,7 @@ All rights reserved. # SPDX-License-Identifier: Apache-2.0
   }
 
 namespace dyn_emb {
+class EvictionPolicy;
 
 // Validates the optional per-logical-table global capacities (int64 CUDA
 // tensor, one entry per table, 0 == "own capacity") and returns its device
@@ -110,7 +111,7 @@ at::Tensor table_insert(at::Tensor table_storage,
                         ScorePolicyType policy_type, std::optional<at::Tensor> counter,
                         std::optional<at::Tensor> insert_results = std::nullopt,
                         std::optional<at::Tensor> score_output = std::nullopt,
-                        int64_t num_scores = 1, int64_t score_fn_key = 0,
+                        int64_t num_scores = 1, const EvictionPolicy *eviction_policy = nullptr,
     std::optional<at::Tensor> table_global_capacities = std::nullopt);
 
 // Plain insert that also retains each evicted victim's (key, table_id). Returns
@@ -124,7 +125,7 @@ table_insert_collect_evicted(
     ScorePolicyType policy_type, std::optional<at::Tensor> counter,
     std::optional<at::Tensor> insert_results = std::nullopt,
     std::optional<at::Tensor> score_output = std::nullopt,
-    int64_t num_scores = 1, int64_t score_fn_key = 0,
+    int64_t num_scores = 1, const EvictionPolicy *eviction_policy = nullptr,
     std::optional<at::Tensor> table_global_capacities = std::nullopt);
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor,
@@ -141,7 +142,7 @@ table_insert_and_evict(
     std::optional<at::Tensor> ovf_bucket_sizes = std::nullopt,
     std::optional<at::Tensor> ovf_counter = std::nullopt,
     std::optional<at::Tensor> ovf_output_offsets = std::nullopt,
-    int64_t num_scores = 1, int64_t score_fn_key = 0,
+    int64_t num_scores = 1, const EvictionPolicy *eviction_policy = nullptr,
     std::optional<at::Tensor> refused = std::nullopt,
     std::optional<at::Tensor> table_global_capacities = std::nullopt,
     // The cache is nearly full (true), or has room (false): how the victims

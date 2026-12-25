@@ -91,6 +91,12 @@ void bind_deterministic_rehash(py::module &m);
 
 void bind_table_operation(py::module &m) {
 
+  py::class_<dyn_emb::EvictionPolicy>(m, "EvictionPolicy")
+      .def(py::init<const std::string &, const std::string &>(),
+           py::arg("fatbin"), py::arg("ltoir") = py::bytes())
+      .def_property_readonly("is_custom", &dyn_emb::EvictionPolicy::is_custom)
+      .def_property_readonly("device_index", &dyn_emb::EvictionPolicy::device_index);
+
   bind_inclusive_placement(m);
   bind_deterministic_rehash(m);
 
@@ -118,7 +124,7 @@ void bind_table_operation(py::module &m) {
         py::arg("table_ids"), py::arg("score_input"), py::arg("policy_type"),
         py::arg("counter"), py::arg("insert_results") = py::none(),
         py::arg("score_output") = py::none(), py::arg("num_scores") = 1,
-        py::arg("score_fn_key") = 0,
+        py::arg("eviction_policy") = py::none(),
         py::arg("table_global_capacities") = py::none());
 
   m.def("table_insert_collect_evicted", &dyn_emb::table_insert_collect_evicted,
@@ -128,7 +134,7 @@ void bind_table_operation(py::module &m) {
         py::arg("table_ids"), py::arg("score_input"), py::arg("policy_type"),
         py::arg("counter"), py::arg("insert_results") = py::none(),
         py::arg("score_output") = py::none(), py::arg("num_scores") = 1,
-        py::arg("score_fn_key") = 0,
+        py::arg("eviction_policy") = py::none(),
         py::arg("table_global_capacities") = py::none());
 
   m.def("table_insert_and_evict", &dyn_emb::table_insert_and_evict,
@@ -142,7 +148,7 @@ void bind_table_operation(py::module &m) {
         py::arg("ovf_bucket_sizes") = py::none(),
         py::arg("ovf_counter") = py::none(),
         py::arg("ovf_output_offsets") = py::none(), py::arg("num_scores") = 1,
-        py::arg("score_fn_key") = 0, py::arg("refused") = py::none(),
+        py::arg("eviction_policy") = py::none(), py::arg("refused") = py::none(),
         py::arg("table_global_capacities") = py::none(),
         py::arg("sorted_insert") = py::none());
 
@@ -254,30 +260,6 @@ void bind_table_operation(py::module &m) {
         py::arg("bucket_capacity"), py::arg("bucket_sizes"), py::arg("rows"),
         py::arg("slot_index"), py::arg("table_id"), py::arg("num_scores"),
         py::arg("key_dtype"));
-
-  // --- LruLfu eviction JIT (see jit_link.h) ---
-  m.def(
-      "demb_set_lex_fatbin",
-      [](py::bytes lex) {
-        std::string lex_s = lex;
-        dyn_emb::demb_set_lex_fatbin(lex_s.data(), lex_s.size());
-      },
-      "Register the packaged default (Lex) LruLfu evict fatbin.",
-      py::arg("lex"));
-  m.def(
-      "demb_register_score_function",
-      [](int64_t key, py::bytes ltoir, py::bytes custom, int cc_major,
-         int cc_minor) {
-        std::string ltoir_s = ltoir, custom_s = custom;
-        dyn_emb::demb_register_score_function(key, ltoir_s.data(),
-                                              ltoir_s.size(), custom_s.data(),
-                                              custom_s.size(), cc_major,
-                                              cc_minor);
-      },
-      "Link a numba user_score_fn LTO-IR into the custom evict fatbin and cache "
-      "it under key.",
-      py::arg("key"), py::arg("ltoir"), py::arg("custom"), py::arg("cc_major"),
-      py::arg("cc_minor"));
 
   py::enum_<dyn_emb::ScorePolicyType>(m, "ScorePolicy")
       .value("CONST", dyn_emb::ScorePolicyType::Const)

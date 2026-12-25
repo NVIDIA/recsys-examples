@@ -479,9 +479,9 @@ inline void run(StorageView storage, const Tensor &tids, const Key *keys,
                 int64_t num_tables, InsertBatch out,
                 int64_t *full_inputs, int64_t *full_count, int64_t *victim_tids,
                 int64_t *failed_count, bool allow_eviction, int64_t *group_count,
-                int64_t score_fn_key) {
-  const auto custom = score_fn_key && allow_eviction
-                          ? demb_get_ordered_victims_fn(score_fn_key)
+                const EvictionPolicy *eviction_policy) {
+  const auto custom = eviction_policy && allow_eviction
+                          ? eviction_policy->ordered_placement()
                           : nullptr;
   const auto n = tids.numel();
   const auto map = storage.map;

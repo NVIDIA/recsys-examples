@@ -43,6 +43,7 @@ from dynamicemb.state.exchange import ExchangeExecutor, ExchangePlan
 from dynamicemb.state.key_index_ops import _find_keys, _table_layout
 from dynamicemb.types import CopyMode, MultiTableAdmitter
 from dynamicemb_extensions import (
+    EvictionPolicy,
     EvictStrategy,
     PaddedBufferView,
     ScorePolicy,
@@ -67,10 +68,16 @@ class PlacementTable(NamedTuple):
     layout: tuple
     bucket_sizes: torch.Tensor
     sample_load: Callable[[], float]
+    eviction_policy: Optional[EvictionPolicy]
 
     @classmethod
     def from_table(cls, table: LinearBucketTable):
-        return cls(_table_layout(table), table.bucket_sizes, table.sampled_load_factor)
+        return cls(
+            _table_layout(table),
+            table.bucket_sizes,
+            table.sampled_load_factor,
+            table.eviction_policy_,
+        )
 
 
 def _retained_victims(buffers, key_dtype, n_full, n_failed):
@@ -247,7 +254,6 @@ def prefetch_inclusive_cache_path(
             work_counts,
             retained=retained,
             allow_eviction=not backing.no_eviction,
-            score_fn_key=table.score_fn_key_,
         )
         if admission.counter is not None:
             admission.counter.table.invalidate_occupancy()
