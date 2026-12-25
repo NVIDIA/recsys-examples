@@ -141,8 +141,20 @@ In the H100 `TestCaching` benchmark (10 FP32 D128 tables, cache footprint ratio
 1,536-byte rows the GPU exchange took 9.40 ms/step and CPU writeback took
 11.20 ms/step. The automatic width limit reflects these two measured layouts.
 
-Explicit inclusive placement (`DEMB_INCLUSIVE_LOOKUP_IMPL=reserve`) can refill
-on a separate CUDA stream. Set `DYNAMICEMB_PREFETCH_REFILL_STREAM=1` before
+Training with an inclusive cache over a single DynamicEmb storage tier uses
+placement by default when the caller holds exclusive access to a unique batch.
+Set `DEMB_DETERMINISM_MODE=1` and call `torch.manual_seed` before constructing
+the model to reproduce key order, admission, slot selection and row assignment.
+Unset the variable to disable this mode. Its presence enables it even when
+set to `0`. Keep the starting layout, input order, RNG usage and prefetch
+schedule fixed. Device timestamps reflect real time. Custom admission callbacks
+must reproduce their decisions, and custom eviction `score_function` callbacks
+are unsupported in ordered placement. Floating-point gradient reductions
+have their own reproducibility constraints.
+
+Use `DEMB_INCLUSIVE_LOOKUP_IMPL=separate` to compare against the reference
+implementation on supported tables. Inclusive placement can refill on a
+separate CUDA stream. Set `DYNAMICEMB_PREFETCH_REFILL_STREAM=1` before
 constructing the tables and pass the consumer's `forward_stream` to `prefetch`
 on the producer stream. Forward waits for its batch's values. The next batch
 can deduplicate and place keys during the transfer. Flush and erase join the refill.

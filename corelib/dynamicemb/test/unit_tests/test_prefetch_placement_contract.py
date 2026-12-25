@@ -104,6 +104,9 @@ def test_backend_and_victim_eligibility(monkeypatch, impl, mapping, tmp_path):
     monkeypatch.delenv("DEMB_INCLUSIVE_LOOKUP_IMPL", raising=False)
     if impl:
         monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", impl)
+    if impl == "separate":
+        # The reference inserts with collect_evicted, unavailable in ordered mode.
+        monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
     calls = []
     native = inclusive_placement.storage_lookup_admit_insert
 
@@ -220,7 +223,9 @@ def test_hbm_direct_rejected_duplicates_are_initialized():
         ("eval", "unsupported table"),
         ("storage_eval", "unsupported table"),
         ("shared", "shared access"),
-        ("deterministic", "deterministic mode"),
+        ("deterministic", None),
+        ("deterministic_dual", None),
+        ("deterministic_reference", "reference selected"),
         ("locked", "locked lookup"),
         ("custom", None),
         ("two_scores", None),
@@ -239,12 +244,18 @@ def test_placement_route_permissions(monkeypatch, option, reason):
         monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
     if option == "cache_override":
         monkeypatch.setenv("DYNAMICEMB_CACHE_EVICT_IMPL", "scan")
-    score = (Score.TIMESTAMP, Score.LFU) if option == "two_scores" else Score.TIMESTAMP
+    if option.startswith("deterministic"):
+        monkeypatch.setenv("DEMB_DETERMINISM_MODE", "0")
+    if option == "deterministic_reference":
+        monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "separate")
+    score = (
+        (Score.TIMESTAMP, Score.LFU)
+        if option in ("two_scores", "deterministic_dual")
+        else Score.TIMESTAMP
+    )
     model = make_model(cache=True, score=score)
     model.cache.training = option != "eval"
     model.tables.training = option != "storage_eval"
-    if option == "deterministic":
-        monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
     if option == "locked":
         monkeypatch.setenv("DYNAMICEMB_CACHE_LOOKUP_LOCKED", "1")
     route = select_inclusive_route(
@@ -608,6 +619,7 @@ def test_dual_score_custom_ranking_protects_batch_hit(monkeypatch):
 
     monkeypatch.delenv("DEMB_INCLUSIVE_LOOKUP_IMPL", raising=False)
     monkeypatch.delenv("DYNAMICEMB_CACHE_EVICT_IMPL", raising=False)
+    monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
     native = inclusive_placement.storage_lookup_admit_insert
     calls = []
 
@@ -632,4 +644,12 @@ def test_dual_score_custom_ranking_protects_batch_hit(monkeypatch):
     fn_key = model.tables.key_index_map.score_fn_key_
     assert fn_key and calls == [fn_key, fn_key]
     torch.testing.assert_close(model.tables.pop_evicted_keys(0), keys[[1]])
+    torch.testing.assert_close(lookup(model, keys)[5], keys != keys[1])
+
+    # Detect unsupported ranking before any submission can change the table.
+    monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
+    with pytest.raises(ValueError, match="custom score_function"):
+        model.prefetch(*batch(keys[-1:]))
+    assert calls == [fn_key, fn_key]
+    assert not model._prefetch_states
     torch.testing.assert_close(lookup(model, keys)[5], keys != keys[1])

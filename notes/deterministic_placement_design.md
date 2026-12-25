@@ -1,12 +1,12 @@
 # DynamicEmb 确定性去重与 Placement 设计
 
-以 `517285fd` 为对照。确定性 `segmented_unique` 已在 `cd0234f6` 提交。当前工作区实现了可单独调用的确定性 storage 算子。端到端路径仍待接通，`select_inclusive_route` 继续在设置 `DEMB_DETERMINISM_MODE` 时选择 reference。
+单层 backing 的 inclusive cache 训练已经接入确定性 Placement。第 8 节记录实际训练入口、验证范围和三条路径的性能。第 2 至 7 节保留各阶段的设计与测量，部分早期实验只切换了 storage 算子。
 
 ## 1. 可验证的约定
 
 固定分片、表初始状态、输入顺序、随机种子、外部准入决策和流水线调用顺序。每步比较分表的 unique keys、反向映射、整数归约、准入集合、淘汰集合、行归属、pin 计数和状态。按相同顺序分配新行，保证初始化消耗的随机数与 key 对应。时间戳保留实际时间语义，不比较跨次运行的绝对数值。外部时钟驱动的过期操作、用户回调的随机性及浮点梯度归约需要单独约束。
 
-`segmented_unique_cuda` 和 `storage_lookup_admit_insert` 每次调用都检查环境变量 `DEMB_DETERMINISM_MODE` 是否存在。设为 `0` 或空字符串也会启用确定性模式，删除变量即可关闭。cuRAND 的可复现初始化还要求构造前设置开关、固定 PyTorch 种子并初始化分布式进程组。CUDA Graph 在捕获时选择路径，切换需重新捕获。
+`segmented_unique_cuda` 和 `storage_lookup_admit_insert` 每次调用都检查环境变量 `DEMB_DETERMINISM_MODE` 是否存在。设为 `0` 或空字符串也会启用确定性模式，删除变量即可关闭。cuRAND 的可复现初始化要求构造前设置开关并固定 PyTorch 种子。分布式进程组已经初始化时，种子还会混入 rank。CUDA Graph 在捕获时选择路径，切换需重新捕获。
 
 ## 2. 分表去重
 
@@ -53,7 +53,7 @@ CUDA event 计时。每组先预热，舍弃 15 个采样，再取 100 个采样
 
 ## 3. Placement 的确定性边界与建议顺序
 
-[现有路由](../corelib/dynamicemb/dynamicemb/lookup/inclusive_cache_path.py) 仍保留确定性回退。[旧插入](../corelib/dynamicemb/dynamicemb/scored_hashtable.py) 的 `_bucketize_and_pad` 按桶和 key 排序，回读活跃桶数、最大桶长度，按最大长度补齐并逐轮插入。老接口对辅助 score 和收集淘汰项有限制。沿用其结果做语义对照，不把逐轮 Python 同步移入新路径。稳定 unique 只固定输入顺序，后续的并发抢槽和淘汰仍需独立处理。
+[现有路由](../corelib/dynamicemb/dynamicemb/lookup/inclusive_cache_path.py) 允许显式选择 reference 做对照。[旧插入](../corelib/dynamicemb/dynamicemb/scored_hashtable.py) 的 `_bucketize_and_pad` 按桶和 key 排序，回读活跃桶数、最大桶长度，按最大长度补齐并逐轮插入。老接口对辅助 score 和收集淘汰项有限制。沿用其结果做语义对照，不把逐轮 Python 同步移入新路径。稳定 unique 只固定输入顺序，后续的并发抢槽和淘汰仍需独立处理。
 
 1. **桶分组**。按全局桶 ID 稳定排序输入位置，保留同桶内首次出现顺序。可参考 `bucket_sorted_evict.cuh` 的分桶，活跃桶边界和数量留在 GPU。避免按全表桶数或最大桶长分配二维数组，检查打包位宽。不同桶可并行，同一桶由一个 warp 或 CTA 决定本批写入顺序。普通模式继续用现有 kernel。
 2. **先保护命中，再准入**。先查全部 storage key 并保护命中。按原 unique 顺序生成 storage miss，包含 cache hit 但 storage miss 的项。自定义准入仅收到这些项，概率准入的随机数按稳定下标分配。counter 按自己的桶分组，先处理命中、累加和准入后移除，再按序插入新计数，满桶按分数和物理槽号决胜。使用累计频次更新对应 LFU 列，保持双 score 的各自策略。
@@ -63,7 +63,7 @@ CUDA event 计时。每组先预热，舍弃 15 个采样，再取 100 个采样
 
 ### Storage 第一步的实现
 
-设置 `DEMB_DETERMINISM_MODE` 后，直接调用原生 `storage_lookup_admit_insert` 会选择 [storage_placement.cuh](../corelib/dynamicemb/src/table_operation/storage_placement.cuh) 的有序放置实现。调用方无需传入模式参数。输入为按表去重后的 key，调用方持有独占访问权。该分支支持无准入器、预先计算的 mask 和内置频率准入 counter。传入自定义 JIT 淘汰函数会在修改表之前报错。训练入口仍由 `select_inclusive_route` 在确定性模式下选择 reference。
+设置 `DEMB_DETERMINISM_MODE` 后，直接调用原生 `storage_lookup_admit_insert` 会选择 [storage_placement.cuh](../corelib/dynamicemb/src/table_operation/storage_placement.cuh) 的有序放置实现。调用方无需传入模式参数。输入为按表去重后的 key，调用方持有独占访问权。该分支支持无准入器、预先计算的 mask 和内置频率准入 counter。传入自定义 JIT 淘汰函数会在修改表之前报错。这一阶段的训练入口仍使用 reference。
 
 - 查找时先锁住所有命中。首个线程读取一次设备 `%globaltimer`，将值写到本次调用独占的 GPU 标量。排序、放置和发布都在同一 stream 上，发布时才读取它。没有跨 block 自旋、额外的取时 kernel 或 D2H 同步。CUDA Graph 每次回放都会重新取时。
 - 采用一次调用一个时间戳，所有表、所有桶的命中和新插入都共享这次时间。按桶读取会让 warp 的执行先后影响时间戳，扩容重排后原本分属不同桶的 key 可能直接竞争。单时间戳策略按 `(timestamp, slot)` 选最小项。默认双列按 `(frequency, timestamp, slot)` 选最小项，频率仍逐 key 累加。自定义分数 ASSIGN 仍逐项写入。跨运行比较淘汰结果和访问顺序，不能断言两次真实时间戳的数值相等。
@@ -121,7 +121,7 @@ EOS `eos0312`，H100 80GB，任务 6967701。对照是同一节点上编译的�
 
 `cuobjdump` 显示两个旧 reserve kernel 均使用 48 个寄存器/线程。合并后有 counter 的单列和双列分别使用 54 和 56 个，静态共享内存、栈和 local memory 均为 0。无 counter 的模板特化仍使用 48 个寄存器/线程。
 
-本轮 placement 139 项、路由 44 项、segmented unique 46 项均通过。192 批 CUDA Graph 回放通过公开准入器和独立整数累计对照。脚本及原始结果在本地 `experiments/de-merge-6967701/`，汇总见 `report.log`。训练入口的确定性路由仍走 reference。
+本轮 placement 139 项、路由 44 项、segmented unique 46 项均通过。192 批 CUDA Graph 回放通过公开准入器和独立整数累计对照。脚本及原始结果在本地 `experiments/de-merge-6967701/`，汇总见 `report.log`。当时训练入口的确定性路由仍走 reference。
 
 #### Counter 桶宽继承与满桶批量淘汰
 
@@ -377,3 +377,62 @@ GPU 1，使用 TestCaching 的 PowerLaw 采样器，种子 724，10 表、1,048,
 - 同一份最终扩展运行 unique 测试 69 项，另开确定性模式复测 segmented_unique 38 项，placement 测试 100 项。Compute Sanitizer synccheck 覆盖 13 个用例，0 个错误。新增用例覆盖跨表同名 key、非连续活跃线程、尾部不足一个 warp、大于 32 位的正负权重，以及第 128、129 张表的行分配。
 - 行分配额外通过 240 次混合检查和 280 次含 128、129、257 表的压力检查，确定性 storage 通过 180 批 CPU 对照及 50 次 CUDA Graph 回放。频次 benchmark 对每个唯一项用 PyTorch scatter_reduce 核对，并按 reverse 展开检查回放结果。
 - 本地实验目录为 `experiments/de-uniq-6965552/`，不纳入版本控制。基线为 base，最终组合构建为 block。两组最终配对结果见 `logs/verify.log` 和 `logs/rfinal.log`，profiling 见 `remote/logs/proffinal.log`，正确性结果见 `logs/suite.log` 和 `logs/verify.log`。本轮未重跑端到端训练。
+
+
+## 8. 确定性 Placement 接入训练入口
+
+### 路由和写回
+
+[select_inclusive_route](../corelib/dynamicemb/dynamicemb/lookup/inclusive_cache_path.py) 在持有独占访问权、输入已经分表去重、cache 与本地单层 storage 都处于训练状态且支持该分数布局时，默认选择 Placement。打开 `DEMB_DETERMINISM_MODE` 后，原生 storage 和 cache 算子各自进入有序实现。普通模式沿用原有分支。仍保留 `DEMB_INCLUSIVE_LOOKUP_IMPL=separate`、显式 cache 实现和加锁查找等选择。自定义准入和自定义淘汰函数是两件事。前者要保证自身决策可复现，后者的 JIT `score_function` 不受有序 Placement 支持，默认路由在扩容和调用准入器前报错。
+
+[确定性扩容](../corelib/dynamicemb/src/table_operation/deterministic_rehash.cu) 要求起始物理布局相同。桶数成整数倍增长时，每个目标桶只来自一个旧桶，按旧槽顺序迁移即可。非整数倍扩容时，分块按目标桶号稳定排序，检查单桶溢出后再发布。训练接口要求会扩容的 storage 使用 INDIRECT，保持已发放的行号。
+
+[写回](../corelib/dynamicemb/dynamicemb/key_value_table.py) 在表访问受保护时查出 backing 行，直接写回完整的 embedding 和优化器状态。查不到的行号为 -1，标量和向量化写入都会跳过它们。缺失项沿用原有的下层转交或淘汰记录。这样 `flush()` 和 `reset_cache_states()` 不再对已有 key 重复插入，也不会触发通用确定性插入对双列 score 和 `collect_evicted` 的限制。通用插入本身的限制保留。
+
+### 怎样比较
+
+- [训练回放](../corelib/dynamicemb/test/unit_tests/test_ordered_inclusive_training.py) 固定 PyTorch 种子，每次重新建表，训练 18 批。覆盖 SGD 和 Adam、SLOT 和 INDIRECT、无准入器、双列分数配频率准入、概率准入。按需调用 forward 或在独立流上连续预取两批后依序 forward 和 backward。每两批排空，比较输出、主桶和 overflow 布局、pin 释放、计数、淘汰 key、分数和行映射。真实时间戳只比较相对顺序和并列关系。最后 flush 并核对 live 行的完整值。
+- 对照实验使用 16 批可控输入，单表 LFU、DEBUG 初始化、充足的 storage 容量，排除满桶淘汰策略和随机初始化对比较的干扰。两种优化器、两种行映射、三种准入配置共 12 组。按 key 比较 reference 和有序 Placement 的输出、成员、频率、最终 embedding 及优化器状态。满桶时 Placement 保护本批命中，不能要求其与 reference 选中相同 victim。
+- 额外用独立进程重复训练，打开 PDL 和原地初始化，第二个进程在每次显式预取的回填流上插入 GPU 延迟。对 12 组 INDIRECT 配置比较状态摘要。逐位复现的结果仅针对本次单卡、固定调度和固定梯度测试。外部回调、跨设备浮点归约和真实时钟驱动的过期不在该保证内。
+
+### 训练与扩容分开测量
+
+EOS `eos0191`，H100 80GB，作业 `6973550`。代码为 `a113190e` 加本节路由和写回修复。各组共用同一份 CUDA 扩展，测试脚本只计数和断言调用路径。显式 reference 设 `DEMB_DETERMINISM_MODE=1` 和 `DEMB_INCLUSIVE_LOOKUP_IMPL=separate`，有序 Placement 只设前者，普通 Placement 两者均不设。
+
+**实际发生 rehash 的训练**。单表、FP32、D128、LFU、桶宽 128、INDIRECT、65,536 行主缓存，storage 从 32,768 槽增长至 1,048,576 槽。每步 16,384 个连续新 key，32 步中第 2、3、5、9、17 步扩容，每轮重建模型。CUDA events 计 forward 和 backward，逐步同步。先预热一轮，随后三轮轮换三种实现的顺序，分别取每轮均值的中位数。单位为 ms/步，各列单独取中位数。
+
+| 优化器 | 路径 | 全部 32 步 | 5 个扩容步 | 27 个未扩容步 |
+|---|---|---:|---:|---:|
+| SGD | reference | 134.942 | 137.119 | 134.447 |
+| SGD | 有序 Placement | 7.069 | 36.994 | 1.527 |
+| SGD | 普通 Placement | 7.725 | 40.407 | 1.652 |
+| Adam | reference | 147.058 | 211.773 | 135.073 |
+| Adam | 有序 Placement | 17.346 | 103.610 | 1.371 |
+| Adam | 普通 Placement | 18.585 | 110.988 | 1.473 |
+
+该场景持续插入新 key，主 cache 只有 64 个桶，同桶请求比下表的大缓存更集中。reference 按同桶最长请求队列逐轮插入，受同桶集中程度影响很大。两条确定性路径共用有序 rehash，二者差值不能归为 rehash 加速。扩容步还包括 host value buffer 增长、分配及整步训练。增长测试和其他 GPU 的建表、测试有时间重叠，不据此断言有序 Placement 一定优于普通 Placement。
+
+### TestCaching 完整训练对照
+
+[仓库 TestCaching](../corelib/dynamicemb/benchmark/benchmark_batched_dynamicemb_tables.py) 取 cache footprint ratio 0.8，关闭 TorchRec，10 张 FP32 D128 表，sequence 模式，LRU，每批 1,048,570 个输入，平均 433,723 个唯一 key。每组重新建表并填充，实际起始负载率 93.47%。SGD 和 Adam 各固定一块 GPU 及所在 NUMA 节点的 CPU，8 个 PyTorch 线程，同一优化器的 6 个配置串行运行。每个配置单轮，表构建不计时。脚本核对训练路径调用 200 次，两个 Placement 配置均调用原生 storage 和 cache 各 200 次，reference 调用这两个算子均为零。
+
+预热列取首轮遍历第 2 至 100 步的训练均值，剔除首次调用，开启命中统计。后面三列为关闭命中统计后重放相同 100 批输入的均值。单位为 ms/步。预热与计时阶段的梯度生成、命中率和初始化量都有变化，预热列单独比较。这里没有外部 dense 计算或独立 prefetch 流。
+
+| 优化器 | 行映射 | 路径 | 预热 | 稳态 forward | 稳态 backward | 稳态训练 |
+|---|---|---|---:|---:|---:|---:|
+| SGD | SLOT | reference | 24.670 | 24.096 | 0.679 | 24.775 |
+| SGD | SLOT | 有序 Placement | 4.807 | 6.590 | 0.682 | 7.273 |
+| SGD | SLOT | 普通 Placement | 5.086 | 6.428 | 0.687 | 7.115 |
+| SGD | INDIRECT | reference | 20.266 | 21.312 | 0.829 | 22.141 |
+| SGD | INDIRECT | 有序 Placement | 4.836 | 4.255 | 0.721 | 4.976 |
+| SGD | INDIRECT | 普通 Placement | 4.923 | 4.048 | 0.684 | 4.733 |
+| Adam | SLOT | reference | 26.528 | 29.484 | 0.993 | 30.477 |
+| Adam | SLOT | 有序 Placement | 5.978 | 12.365 | 0.990 | 13.355 |
+| Adam | SLOT | 普通 Placement | 6.075 | 12.256 | 0.993 | 13.248 |
+| Adam | INDIRECT | reference | 24.129 | 25.601 | 0.992 | 26.593 |
+| Adam | INDIRECT | 有序 Placement | 5.408 | 8.346 | 0.990 | 9.336 |
+| Adam | INDIRECT | 普通 Placement | 5.633 | 8.239 | 0.993 | 9.232 |
+
+稳态下，SGD 的 SLOT 和 INDIRECT 相对确定性 reference 分别加速 3.41×、4.45×，Adam 分别为 2.28×、2.85×。相对普通 Placement，四组每步分别增加 0.158、0.243、0.107、0.104 ms。与 reference 的主要差距在 forward，包含去重、放置与数据交换。两种优化器的 INDIRECT 都快于 SLOT，当前测量不能单独归因到行地址局部性或传输带宽。每组只有一次完整运行，小于几百分点的差异需要多轮复测再判断。
+
+最终回归计 770 项通过，包含不同开关下复测的用例。12 组无淘汰歧义的 reference 对照逐值相同。12 组独立进程延迟回填对照状态摘要相同。原始脚本、结果和校验清单在本地 `experiments/de-detpath-6973550/`，其中 `remote/logs/` 根目录为最终日志，子目录保留诊断过程。最先启动的两组 SLOT reference 加载了写回修复前的代码。该 benchmark 走统一 exchange，计时段不调用修复涉及的 flush 或独立写回。修复后另外重跑了包含 flush 的 reference 正确性对照。

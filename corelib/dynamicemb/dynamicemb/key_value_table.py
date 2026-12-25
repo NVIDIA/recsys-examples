@@ -1948,22 +1948,17 @@ def _write_back_evicted(
     evicted key when storage retains them.
     """
     st = storage._state
-    in_storage = _find_keys(st, keys, table_ids, const_lookup=True)[5]
-    with torch.cuda.nvtx.range("op:flagged_compact"):
-        num_present, present, (present_keys, present_tids) = flagged_compact(
-            in_storage, [keys, table_ids]
-        )
-    with torch.cuda.nvtx.range("op:storage_insert"):
-        if num_present > 0:
-            storage.insert(
-                present_keys,
-                present_tids,
-                _select(values, present, num_present == keys.numel()),
-                preserve_existing=True,
-            )
-        if num_present == keys.numel():
-            return
-        _spill_gone(st, next_tier, keys, table_ids, values, in_storage, num_present)
+    # The table gate protects the rows through the write. Re-inserting a
+    # present key would needlessly invoke eviction and score handling, which
+    # generic deterministic insert cannot do for RETAIN_KEY or dual scores.
+    in_storage, rows = _resolve_writeback_rows(st, keys, table_ids)
+    with torch.cuda.nvtx.range("op:storage_writeback"):
+        # Both scalar and vectorized stores skip negative row indices.
+        st.buffers.store_from_padded(rows, table_ids, values)
+    if next_tier is not None or EvictedItemMode.RETAIN_KEY in st.evicted_item_mode:
+        num_present = int(in_storage.sum())
+        if num_present < keys.numel():
+            _spill_gone(st, next_tier, keys, table_ids, values, in_storage, num_present)
 
 
 def _resolve_writeback_rows(st, keys, table_ids):

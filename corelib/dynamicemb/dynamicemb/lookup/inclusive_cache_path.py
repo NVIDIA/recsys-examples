@@ -241,10 +241,17 @@ def select_inclusive_route(
         reason = "reference selected"
     elif os.getenv("DYNAMICEMB_CACHE_LOOKUP_LOCKED") == "1":
         reason = "locked lookup"
-    elif "DEMB_DETERMINISM_MODE" in os.environ:
-        reason = "deterministic mode"
     elif not supports_placement(cache, storage):
         reason = "unsupported table"
+    elif (
+        "DEMB_DETERMINISM_MODE" in os.environ
+        and storage._state.key_index_map.score_fn_key_
+    ):
+        # Neither backend can rank dual-score victims with a custom function
+        # deterministically. Reject before growth or an admission callback.
+        raise ValueError(
+            "Deterministic inclusive placement does not support a custom score_function"
+        )
     return InclusiveRoute(
         reason is None,
         reason is None and ordered_refill,
@@ -284,7 +291,8 @@ def prefetch_inclusive_cache_path(
 
     Placement protects batch hits before recycling eligible full-bucket rows.
     The separate path defers storage insertion until its source rows are read.
-    Eligible tables default to placement with or without admission.
+    Eligible tables default to placement with or without admission. The native
+    storage and cache ops select ordered placement under DEMB_DETERMINISM_MODE.
     DEMB_INCLUSIVE_LOOKUP_IMPL=separate selects the independent ops.
 
     Returns (slot_indices, non_admitted_positions).
