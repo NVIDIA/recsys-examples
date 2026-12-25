@@ -69,20 +69,14 @@ def test_without_frequencies_each_key_counts_once_and_nothing_is_handed_back():
 
 
 @pytest.mark.parametrize("dtype", [torch.int64, torch.uint64])
-def test_masked_frequency_admission_updates_only_the_candidates(dtype):
+def test_only_submitted_keys_accumulate_and_admitted_keys_leave_the_counter(dtype):
     admitter = _admitter(threshold=3)
     keys = _tensor([1, 2, -5, 4]).view(dtype)
     table_ids = torch.zeros_like(keys, dtype=torch.int64)
-    eligible = _tensor([True, False, True, False], dtype=torch.bool)
-    frequencies = _tensor([2, 3, 3, 3])
+    admitted = admitter.admit(keys[::2].contiguous(), table_ids[:2], _tensor([2, 3]))
+    assert admitted.tolist() == [False, True]
 
-    admitted, _ = admitter._admit_masked(keys, table_ids, eligible, frequencies)
-    assert admitted.tolist() == [False, False, True, False]
-
-    # Key 1 was waiting, key 2 and 4 were skipped, and key -5 was erased
-    # from the counter after it was admitted.
-    admitted, totals = admitter._admit_masked(
-        keys, table_ids, torch.ones_like(eligible), None
-    )
+    totals = torch.ones_like(table_ids)
+    admitted = admitter.admit(keys, table_ids, totals)
     assert totals.tolist() == [3, 1, 1, 1]
     assert admitted.tolist() == [True, False, False, False]

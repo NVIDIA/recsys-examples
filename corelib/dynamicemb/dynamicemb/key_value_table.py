@@ -109,8 +109,6 @@ from dynamicemb.state.key_index_ops import (  # noqa: F401 (re-exported)
 )
 from dynamicemb.state.mixed_dim_buffers import (
     PaddedBuffer,
-    can_exchange_rows,
-    exchange_rows,
     padded_values,
 )
 from dynamicemb.state.table_state import (  # noqa: F401 (re-exported)
@@ -1973,51 +1971,6 @@ def _resolve_writeback_rows(st, keys, table_ids):
         in_storage = torch.empty(0, dtype=torch.bool, device=keys.device)
         write_rows = torch.empty(0, dtype=torch.int64, device=keys.device)
     return in_storage, write_rows
-
-
-def _exchange_with_storage(
-    storage: DynamicEmbStorage,
-    next_tier: Optional[Storage],
-    cache_buffers,
-    read_rows: torch.Tensor,
-    cache_slots: torch.Tensor,
-    cache_tids: torch.Tensor,
-    keys: torch.Tensor,
-    table_ids: torch.Tensor,
-    values: torch.Tensor,
-    *,
-    exchange=exchange_rows,
-) -> None:
-    """Read backing rows directly into cache slots while writing victims back.
-
-    Negative ``read_rows`` skip the cache fill. Victims still present in storage
-    return to their backing rows through the exchange. A key storage no longer
-    has goes to ``next_tier`` as in :func:`_write_back_evicted`.
-    """
-    st = storage._state
-    num_evicted = keys.numel()
-    # Only a tier below, or a storage that keeps its evicted keys, takes a key
-    # storage no longer has; without either, nothing needs to know whether there
-    # is one (and the read of that would stall the host behind the kernel).
-    wants_gone = (
-        next_tier is not None or EvictedItemMode.RETAIN_KEY in st.evicted_item_mode
-    )
-    in_storage, write_rows = _resolve_writeback_rows(st, keys, table_ids)
-    with torch.cuda.nvtx.range("op:exchange_rows"):
-        exchange(
-            st.buffers,
-            cache_buffers,
-            read_rows,
-            cache_tids,
-            cache_slots,
-            write_rows,
-            table_ids,
-            values,
-        )
-    if wants_gone and num_evicted:
-        num_present = int(in_storage.sum())
-        if num_present < num_evicted:
-            _spill_gone(st, next_tier, keys, table_ids, values, in_storage, num_present)
 
 
 def _spill_gone(

@@ -85,9 +85,7 @@ def prefetch(model, keys):
     return model._prefetch_states[-1]
 
 
-@pytest.mark.parametrize("impl", ["separate", "reserve"])
-def test_refused_keys_stop_the_prefetch(monkeypatch, impl):
-    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", impl)
+def test_refused_keys_stop_the_prefetch():
     model = make_model()
     # More new keys than the cache's 4096 slots (bucket + overflow), all distinct.
     keys = torch.arange(1, 6001, dtype=torch.int64, device="cuda")
@@ -99,16 +97,7 @@ def test_refused_keys_stop_the_prefetch(monkeypatch, impl):
     counter = model._cache._state.key_index_map._ref_counter
     assert torch.count_nonzero(counter).item() == 0
 
-    if impl == "reserve":
-        assert not model._prefetch_states
-        return
-    table_ids = torch.zeros_like(keys)
-    found = model._storage.find(keys, table_ids, copy_mode=CopyMode.EMBEDDING)
-    founds, values = found[5], found[7].values
-    # The separate path already installed the initialized storage rows.
-    assert bool(founds.all())
-    expected = (keys % 100000).float()[:, None].expand(-1, DIM)
-    torch.testing.assert_close(values, expected, rtol=0, atol=0)
+    assert not model._prefetch_states
 
 
 def test_a_batch_that_fits_is_not_refused():
@@ -156,8 +145,7 @@ def test_the_insert_counts_the_keys_it_refuses():
     assert len(result) == 6
 
 
-def test_refusal_restores_reservations_and_preserves_an_older_batch_pin(monkeypatch):
-    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
+def test_refusal_restores_reservations_and_preserves_an_older_batch_pin():
     model = make_model()
     resident = torch.arange(1, 65, device="cuda")
     prefetch(model, resident)
@@ -176,9 +164,8 @@ def test_refusal_restores_reservations_and_preserves_an_older_batch_pin(monkeypa
 
 
 def test_cache_publishes_before_exchange_and_orders_next_prefetch(monkeypatch):
-    from dynamicemb.lookup import inclusive_placement as placement
+    from dynamicemb.lookup import inclusive_cache_path as placement
 
-    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
     model = make_model()
     keys = torch.arange(1, CACHE_ROWS + 1, device="cuda")
     tids = torch.zeros_like(keys)
@@ -233,11 +220,10 @@ def test_cache_publishes_before_exchange_and_orders_next_prefetch(monkeypatch):
 
 
 def test_storage_insertion_is_visible_before_cache_lookup(monkeypatch):
-    from dynamicemb.lookup import inclusive_placement as placement
+    from dynamicemb.lookup import inclusive_cache_path as placement
     from dynamicemb.scored_hashtable import ScoreArg
     from dynamicemb_extensions import ScorePolicy
 
-    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
     model = make_model()
     table = model._storage._state.key_index_map
     cache_op = placement.cache_place_and_prepare_rows
@@ -262,9 +248,8 @@ def test_storage_insertion_is_visible_before_cache_lookup(monkeypatch):
 
 @pytest.mark.parametrize("cache_refuses", [False, True])
 def test_early_storage_eviction_propagates_placement_failure(monkeypatch, cache_refuses):
-    from dynamicemb.lookup import inclusive_placement as placement
+    from dynamicemb.lookup import inclusive_cache_path as placement
 
-    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
     model = make_model()
     backing = model._storage._state
     table = backing.key_index_map
@@ -322,7 +307,6 @@ def test_early_storage_eviction_propagates_placement_failure(monkeypatch, cache_
 @pytest.mark.parametrize("supply_buffer", [False, True])
 def test_queued_prefetch_reads_hits_after_previous_backward(monkeypatch, pdl, supply_buffer):
     monkeypatch.setenv("DYNAMICEMB_SEQUENCE_PDL", pdl)
-    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
     model = make_model()
     device = torch.device("cuda", torch.cuda.current_device())
     a = torch.tensor([37], device=device)
@@ -351,10 +335,9 @@ def test_queued_prefetch_reads_hits_after_previous_backward(monkeypatch, pdl, su
 
 @pytest.mark.parametrize("pdl", ["0", "1"])
 def test_inline_sequence_reads_fresh_rows_after_initialization(monkeypatch, pdl):
-    from dynamicemb.lookup import inclusive_placement as placement
+    from dynamicemb.lookup import inclusive_cache_path as placement
 
     monkeypatch.setenv("DYNAMICEMB_SEQUENCE_PDL", pdl)
-    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
     model = make_model()
     known = torch.tensor([11], device="cuda")
     offsets = torch.arange(6, device="cuda")
@@ -394,7 +377,6 @@ def test_inline_sequence_reads_fresh_rows_after_initialization(monkeypatch, pdl)
 def test_explicit_refill_waits_at_forward_and_flush(monkeypatch):
     from dynamicemb.state import mixed_dim_buffers
 
-    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
     monkeypatch.setenv("DYNAMICEMB_PREFETCH_REFILL_STREAM", "1")
     model = make_model()
     keys = torch.tensor([17, 41], device="cuda")
@@ -432,7 +414,6 @@ def test_cpu_refill_compacts_only_storage_hits(monkeypatch):
 
     from dynamicemb.state import host_read, mixed_dim_buffers
 
-    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
     monkeypatch.setenv("DYNAMICEMB_HOST_READ", "cpu")
     monkeypatch.setenv("DYNAMICEMB_SEQUENCE_PDL", "0")
     monkeypatch.setattr(host_read, "gather_cores", lambda device: [min(os.sched_getaffinity(0))])
@@ -466,9 +447,8 @@ def test_cpu_refill_compacts_only_storage_hits(monkeypatch):
 
 
 def test_placement_failure_blocks_old_work_and_maintenance(monkeypatch, tmp_path):
-    from dynamicemb.lookup import inclusive_placement as placement
+    from dynamicemb.lookup import inclusive_cache_path as placement
 
-    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
     model = make_model()
     keys = torch.tensor([17], device="cuda")
     offsets = torch.arange(2, device="cuda")

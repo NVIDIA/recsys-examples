@@ -17,7 +17,7 @@
 import math
 import warnings
 from copy import copy
-from typing import List, Optional, Tuple
+from typing import List, Optional
 
 import torch
 from dynamicemb.initializer import MultiTableInitializer
@@ -319,28 +319,6 @@ class MultiTableFrequencyAdmitter(MultiTableAdmitter):
             self._counter.erase(admitted_keys, admitted_table_ids)
         return admit_mask
 
-    def _admit_masked(
-        self,
-        keys: torch.Tensor,
-        table_ids: torch.Tensor,
-        eligible: torch.Tensor,
-        frequencies: Optional[torch.Tensor],
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Update the built-in counter without compacting its inputs on the host."""
-        if frequencies is None:
-            frequencies = torch.ones_like(table_ids)
-
-        # LinearBucket reserves the all-ones key. Both insert and erase skip it.
-        # Use a signed view so the mask also works for uint64 keys.
-        key_bits = keys.view(torch.int64).masked_fill(~eligible, -1)
-        accumulated = self._counter.add(
-            key_bits.view(keys.dtype), table_ids, frequencies
-        )
-        admitted = eligible & (accumulated >= self._threshold)
-        erased = key_bits.masked_fill(~admitted, -1).view(keys.dtype)
-        self._counter.erase(erased, table_ids)
-        return admitted, accumulated
-
     def state(self) -> Optional[Counter]:
         return self._counter
 
@@ -441,20 +419,6 @@ class MultiTableProbabilisticAdmitter(MultiTableAdmitter):
         # loses a small p outright in 1 - p (at p = 1e-8 it rounds to 1).
         occurrences = frequencies.to(torch.float32).clamp(min=1.0)
         return draws < -torch.expm1(occurrences * self._log_miss)
-
-    def _admit_masked(
-        self,
-        keys: torch.Tensor,
-        table_ids: torch.Tensor,
-        eligible: torch.Tensor,
-        frequencies: Optional[torch.Tensor],
-    ) -> torch.Tensor:
-        """Draw by unique-key position, then apply the device-side eligibility mask."""
-        if self._probability <= 0.0:
-            return torch.zeros_like(eligible)
-        if self._probability >= 1.0:
-            return eligible
-        return eligible & self.admit(keys, table_ids, frequencies)
 
     @property
     def non_admitted_initializer(self):

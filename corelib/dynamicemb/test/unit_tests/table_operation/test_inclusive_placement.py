@@ -3,7 +3,7 @@
 import pytest
 import torch
 from dynamicemb.key_ownership import murmur3_fmix64
-from dynamicemb.lookup.inclusive_placement import PlacementTable
+from dynamicemb.lookup.inclusive_cache_path import PlacementTable
 from dynamicemb.scored_hashtable import ScoreArg, ScoreSpec, get_scored_table
 from dynamicemb.state.key_index_ops import _table_layout
 from dynamicemb_extensions import (
@@ -154,7 +154,7 @@ def test_colliding_storage_misses_wrap_to_first_segment(four_lanes):
     full = (status == 4).nonzero().flatten()
     assert full.numel() == incoming.numel() - 120
     # Eight unprotected residents can be replaced. Filter only the failed jobs.
-    from dynamicemb.lookup.inclusive_placement import _retained_victims
+    from dynamicemb.lookup.inclusive_cache_path import _retained_victims
     from dynamicemb_extensions import compact_placement
     _, _, n_full, n_failed = compact_placement(
         torch.zeros_like(ids, dtype=torch.bool), status, torch.full_like(ids, -1),

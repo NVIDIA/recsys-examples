@@ -27,6 +27,11 @@ from dynamicemb.key_value_table import (
     Storage,
 )
 from dynamicemb.lookup.batch import BatchPlacement, EmbeddingBatch
+from dynamicemb.lookup.inclusive_cache_path import (
+    prefetch_inclusive_cache_path,
+    validate_inclusive_prefetch,
+)
+from dynamicemb.lookup.nine_cache_path import prefetch_nine_cache_path
 from dynamicemb.lookup.prefetch_state import PrefetchState, SequencePrefetch
 from dynamicemb.lookup.row_io import _padded_buffer_view
 from dynamicemb.lookup.unique import deduplicate_batch
@@ -35,11 +40,6 @@ from dynamicemb.state.table_access import table_section
 from dynamicemb.state.table_execution import TableExecution
 from dynamicemb.types import MultiTableAdmitter
 from dynamicemb_extensions import EvictStrategy, get_table_range
-from dynamicemb.lookup.inclusive_cache_path import (
-    prefetch_inclusive_cache_path,
-    select_inclusive_route,
-)
-from dynamicemb.lookup.nine_cache_path import prefetch_nine_cache_path
 
 
 def dynamicemb_prefetch(
@@ -95,33 +95,17 @@ def dynamicemb_prefetch(
             keys=indices, frequencies=frequency_counters, customized_scores=scores
         )
 
-        exclusive = getattr(table_gate, "exclusive_unique", False) is True
-        route = None
         refill_stream = None
         if (
             storage_layout.cache_policy == CachePolicy.INCLUSIVE
             and external_storage is None
-            and isinstance(cache, DynamicEmbCache)
-            and isinstance(storage, DynamicEmbStorage)
         ):
-            route = select_inclusive_route(
-                cache,
-                storage,
-                admitter,
-                exclusive,
-                ordered_refill=(
-                    forward_stream is not None
-                    and getattr(table_gate, "ordered_refill", False) is True
-                    and storage._state.buffers._separate_refill
-                ),
-                inline_sequence=(
-                    prefill_sequence_hits
-                    and forward_stream is None
-                    and sequence_output is not None
-                    and sequence_output.dtype == cache._state.buffers.dtype
-                ),
-            )
-            if route.ordered_refill:
+            validate_inclusive_prefetch(cache, storage, table_gate)
+            if (
+                forward_stream is not None
+                and getattr(table_gate, "ordered_refill", False) is True
+                and storage._state.buffers._separate_refill
+            ):
                 refill_stream = storage._state.buffers.refill_stream()
         if refill_stream is None and hasattr(storage, "collect_table_sizes"):
             storage.collect_table_sizes(non_blocking=True)
@@ -133,7 +117,9 @@ def dynamicemb_prefetch(
         data: Union[EmbeddingBatch, BatchPlacement] = unique_batch
         sequence = (
             SequencePrefetch(sequence_output, reverse_indices)
-            if prefill_sequence_hits and sequence_output is not None
+            if prefill_sequence_hits
+            and forward_stream is None
+            and sequence_output is not None
             else None
         )
 
@@ -172,25 +158,25 @@ def dynamicemb_prefetch(
                         key_scores=unique_batch.customized_scores,
                     )
                 elif external_storage is None:
-                    (
-                        slot_indices,
-                        non_admitted_positions,
-                    ) = prefetch_inclusive_cache_path(
-                        cache_owner,
-                        storage,
-                        unique_batch,
-                        padded_view,
-                        emb_dtype,
-                        initializer,
-                        admitter,
-                        sequence=sequence,
-                        exclusive_unique=exclusive,
-                        # Four batches already queued gives the depth-five schedule.
-                        read_ahead=forward_stream is not None
-                        and pending_prefetches >= 4,
-                        refill_stream=refill_stream,
-                        route=route,
-                    )
+                    with torch.cuda.nvtx.range("_prefetch_inclusive_cache_path"):
+                        (
+                            slot_indices,
+                            non_admitted_positions,
+                        ) = prefetch_inclusive_cache_path(
+                            cache_owner,
+                            storage,
+                            unique_batch,
+                            padded_view,
+                            emb_dtype,
+                            initializer,
+                            admitter,
+                            sequence=sequence,
+                            # Four batches already queued gives the depth-five schedule.
+                            read_ahead=(
+                                forward_stream is not None and pending_prefetches >= 4
+                            ),
+                            refill_stream=refill_stream,
+                        )
                 else:
                     from dynamicemb.batched_dynamicemb_function import (
                         _prefetch_inclusive_cache_path,

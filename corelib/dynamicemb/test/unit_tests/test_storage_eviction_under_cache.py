@@ -1,24 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""A key storage evicts for a new key of the same batch still reads its own row.
-
-A prefetch that brings a key from storage into the cache reads the key's row from
-storage. Storage is not pinned: when its bucket is full, a new key with a higher
-score takes the place of the key with the lowest score, and inherits its row. If
-the new keys of a batch are put into storage before the rows of the keys the cache
-lacks are read, a key of the batch that storage evicts for one of them is read
-back as the new key's value (its embedding and its optimizer state).
-
-Storage here has 512 buckets of 128 slots, and a cache of 4096 slots. Twice as
-many keys as storage holds go through it first, in order of their scores, so that
-every bucket is full and most keys storage holds are not in the cache. A batch of
-keys storage has and the cache lacks, scored lowest, and of new keys scored
-highest follows: each new key evicts the lowest of its bucket, which is one of
-the first more often than not. Every key has to read its own initial value (the
-DEBUG initializer writes ``key % 100000`` in each element, and the learning rate
-is 0).
-"""
+"""Inclusive placement protects batch hits and preserves dirty cache values."""
 
 import os
 import sys
@@ -41,7 +24,9 @@ from dynamicemb import (
 from dynamicemb.batched_dynamicemb_tables import BatchedDynamicEmbeddingTablesV2
 from dynamicemb.embedding_admission import MultiTableFrequencyAdmitter, MultiTableKVCounter
 from dynamicemb.key_ownership import murmur3_fmix64
-from dynamicemb.lookup.inclusive_cache_path import _lookup_and_pin
+from dynamicemb.lookup.batch import EmbeddingBatch
+from dynamicemb.lookup.inclusive_cache_path import prefetch_inclusive_cache_path
+from dynamicemb.lookup.row_io import _padded_buffer_view
 from dynamicemb.scored_hashtable import ScoreArg, ScorePolicy
 from dynamicemb.state.key_index_ops import _find_keys
 from dynamicemb.types import CopyMode
@@ -70,12 +55,9 @@ def build():
     )
 
 
-@pytest.mark.parametrize("impl", ["", "ranked", "sorted", "sorted_thread"])
-def test_a_key_storage_evicts_for_a_new_key_of_the_batch_reads_its_own_row(
-    impl, monkeypatch
-):
-    if impl:
-        monkeypatch.setenv("DYNAMICEMB_CACHE_EVICT_IMPL", impl)
+@pytest.mark.parametrize("lookup_impl", ["scalar", "sorted"])
+def test_storage_hits_survive_higher_scoring_misses(monkeypatch, lookup_impl):
+    monkeypatch.setenv("DYNAMICEMB_CACHE_LOOKUP_IMPL", lookup_impl)
     device = torch.device("cuda", torch.cuda.current_device())
     module = build()
     assert module._cache is not None, "the table has to be bigger than the cache"
@@ -97,12 +79,11 @@ def test_a_key_storage_evicts_for_a_new_key_of_the_batch_reads_its_own_row(
     scores = [1] * RESIDENT + [10**7] * NEW
     train_step(module, batch, device, scores=scores)
 
-    # Whatever of them storage kept reads right the next time too.
+    # The first batch protected its storage hits and installed the new keys.
     train_step(module, batch, device, scores=scores)
 
 
-def test_same_batch_storage_and_cache_victims_retained_once(monkeypatch):
-    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
+def test_same_batch_storage_and_cache_victims_retained_once():
     device = torch.device("cuda", torch.cuda.current_device())
     capacity = 8192
     module = build_de_table(
@@ -182,14 +163,13 @@ def _make_backfill_model(
 @pytest.mark.parametrize("pdl", ["0", "1"])
 @pytest.mark.parametrize("inplace", [False, True])
 def test_fresh_adam_rows_preserve_dirty_victims(monkeypatch, pdl, inplace):
-    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
     monkeypatch.setenv("DYNAMICEMB_SEQUENCE_PDL", pdl)
     monkeypatch.setenv("DYNAMICEMB_INPLACE_FRESH", str(int(inplace)))
     args = DynamicEmbInitializerArgs(mode=DynamicEmbInitializerMode.NORMAL, mean=3, std_dev=0)
     model = _make_backfill_model(cache_rows=2 * BUCKET, initializer_args=args)
     if inplace:
         from dynamicemb.initializer import NormalInitializer
-        from dynamicemb.lookup import inclusive_placement
+        from dynamicemb.lookup import inclusive_cache_path
 
         direct = NormalInitializer.initialize_cache_rows
 
@@ -202,7 +182,7 @@ def test_fresh_adam_rows_preserve_dirty_victims(monkeypatch, pdl, inplace):
         def unexpected_padded(*args):
             pytest.fail("padded initialization on the direct path")
 
-        monkeypatch.setattr(inclusive_placement, "_initialize_rows", unexpected_padded)
+        monkeypatch.setattr(inclusive_cache_path, "_initialize_rows", unexpected_padded)
     cache = model._cache
     old = torch.arange(8 * BUCKET, device="cuda")
     offsets = torch.arange(BUCKET + 1, device="cuda")
@@ -237,8 +217,7 @@ def test_fresh_adam_rows_preserve_dirty_victims(monkeypatch, pdl, inplace):
 
 
 @pytest.mark.parametrize("mapping", [RowMapping.AUTO, RowMapping.INDIRECT])
-def test_adam_preserves_storage_hit_and_its_optimizer_state(monkeypatch, mapping):
-    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
+def test_adam_preserves_storage_hit_and_its_optimizer_state(mapping):
     module = _make_backfill_model(value_row_mapping=mapping)
     storage = module._storage
     backing = storage._state
@@ -304,14 +283,13 @@ class _CountingStrategy(FrequencyAdmissionStrategy):
     "admission", ["none", "frequency", "probability", "custom_counter"]
 )
 def test_readmitted_cache_hit_preserves_value_through_reset(admission, monkeypatch):
-    from dynamicemb.lookup import inclusive_placement
+    from dynamicemb.lookup import inclusive_cache_path
 
     def unexpected_probe(*args):
         pytest.fail("Built-in admission must not run a second storage probe")
 
-    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
     if admission != "custom_counter":
-        monkeypatch.setattr(inclusive_placement, "_custom_admission", unexpected_probe)
+        monkeypatch.setattr(inclusive_cache_path, "_custom_admission", unexpected_probe)
     strategy = None
     frequency = admission in ("frequency", "custom_counter")
     if frequency:
@@ -374,8 +352,7 @@ def test_readmitted_cache_hit_preserves_value_through_reset(admission, monkeypat
     torch.testing.assert_close(restored, cached, rtol=0, atol=0)
 
 
-def test_load_refreshes_resident_cache_rows_before_reset(tmp_path, monkeypatch):
-    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
+def test_load_refreshes_resident_cache_rows_before_reset(tmp_path):
     module = _make_backfill_model()
     # More than one main cache bucket's capacity also exercises overflow slots.
     keys = torch.arange(CACHE_ROWS + 1, device="cuda")
@@ -399,27 +376,20 @@ def test_load_refreshes_resident_cache_rows_before_reset(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "impl,strategy,ordered",
+    "strategy,ordered",
     [
-        ("reserve", FrequencyAdmissionStrategy, False),
-        ("reserve", _CountingStrategy, False),
-        ("separate", FrequencyAdmissionStrategy, False),
-        ("reserve", FrequencyAdmissionStrategy, True),
-        ("separate", FrequencyAdmissionStrategy, True),
+        (FrequencyAdmissionStrategy, False),
+        (_CountingStrategy, False),
+        (FrequencyAdmissionStrategy, True),
     ],
 )
 def test_lfu_insert_inherits_admission_total_without_explicit_frequencies(
-    monkeypatch, impl, strategy, ordered
+    monkeypatch, strategy, ordered
 ):
-    from dynamicemb.batched_dynamicemb_function import _padded_buffer_view
-    from dynamicemb.lookup.batch import EmbeddingBatch
-    from dynamicemb.lookup.inclusive_cache_path import prefetch_inclusive_cache_path
-
     if ordered:
         monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
     else:
         monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
-    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", impl)
     module = _make_backfill_model(
         strategy(threshold=3, counter=KVCounter(capacity=1024))
     )
@@ -433,15 +403,13 @@ def test_lfu_insert_inherits_admission_total_without_explicit_frequencies(
             slots, _ = prefetch_inclusive_cache_path(
                 cache, storage, EmbeddingBatch(keys, tids), _padded_buffer_view(storage),
                 storage.embedding_dtype(), module._initializer, module._admitter,
-                exclusive_unique=True,
             )
             cache.decrement_counter(slots, tids)
             result = _find_keys(storage._state, keys, tids, const_lookup=True)
             assert result[5].item() and result[6].item() == expected_score
 
 
-def test_flush_after_readmission_waits_for_optimizer_update(monkeypatch):
-    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
+def test_flush_after_readmission_waits_for_optimizer_update():
     module = _make_backfill_model()
     keys = torch.tensor([7], dtype=torch.int64, device="cuda")
     offsets = torch.arange(2, dtype=torch.int64, device=keys.device)
@@ -474,9 +442,8 @@ def test_flush_after_readmission_waits_for_optimizer_update(monkeypatch):
 
 @pytest.mark.parametrize("lookup_impl", ["scalar", "sorted"])
 @pytest.mark.parametrize("probability", [0.0, 1e-8, 0.125, 1.0])
-def test_separate_lookup_probability_and_pins(monkeypatch, lookup_impl, probability):
+def test_placement_probability_and_pins(monkeypatch, lookup_impl, probability):
     # Placement keeps the entire warmup batch resident, including overflow.
-    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
     monkeypatch.setenv("DYNAMICEMB_CACHE_LOOKUP_IMPL", lookup_impl)
     module = _make_backfill_model()
     keys = torch.arange(1, 2052, dtype=torch.int64, device="cuda")
@@ -486,7 +453,6 @@ def test_separate_lookup_probability_and_pins(monkeypatch, lookup_impl, probabil
     storage = module._storage
     with torch.no_grad():
         module(keys[:1032], offsets)
-    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "separate")
     assert storage.erase_keys(0, keys[:2]) == 2
     assert cache._state.key_index_map._ovf_counter is not None
     cache.training = storage.training = True
@@ -500,25 +466,33 @@ def test_separate_lookup_probability_and_pins(monkeypatch, lookup_impl, probabil
         torch.manual_seed(17)
         decisions = admitter.admit(keys, tids, increments)
         torch.manual_seed(17)
-        stored, _, hits, slots, admitted, scores = _lookup_and_pin(
-            cache, storage, keys, tids, increments, increments, admitter
-        )
-    torch.testing.assert_close(stored, (keys > 2) & (keys <= 1032))
-    torch.testing.assert_close(hits, keys <= 1032)
-    torch.testing.assert_close(admitted, ~stored & decisions)
-    torch.testing.assert_close(scores, increments)
-    assert cache.cache_metrics[1] == hits.sum()
+        with module._table_gate():
+            slots, rejected = prefetch_inclusive_cache_path(
+                cache, storage, EmbeddingBatch(keys, tids, increments),
+                _padded_buffer_view(storage), storage.embedding_dtype(),
+                module._initializer, admitter,
+            )
+    # Storage consults admission even for the two cache-only keys. Cache
+    # hits stay pinned for forward regardless of the admission decision.
+    resident = (keys > 2) & (keys <= 1032)
+    expected_cache = (keys <= 1032) | decisions
+    stored = _find_keys(storage._state, keys, tids, const_lookup=True)[5]
+    torch.testing.assert_close(stored, resident | decisions)
+    torch.testing.assert_close(slots >= 0, expected_cache)
+    if rejected is None:
+        assert expected_cache.all()
+    else:
+        torch.testing.assert_close(rejected, torch.where(~expected_cache)[0])
+    assert cache.cache_metrics[1] == 1032
     table = cache._state.key_index_map
     pins = table._ref_counter
-    assert pins.sum() == hits.sum()
+    assert pins.sum() == expected_cache.sum()
     assert pins[table.capacity_ :].sum() > 0
     cache.decrement_counter(slots, tids)
     assert not pins.any()
 
 
-@pytest.mark.parametrize("impl", ["reserve", "separate"])
-def test_prefetch_updates_each_original_key_once(monkeypatch, impl):
-    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", impl)
+def test_prefetch_updates_each_original_key_once(monkeypatch):
     monkeypatch.setenv("DYNAMICEMB_CACHE_LOOKUP_IMPL", "sorted")
     module = _make_backfill_model(cache_rows=17 * 1024)
     keys = torch.arange(1, 602, device="cuda")
@@ -546,9 +520,7 @@ def test_prefetch_updates_each_original_key_once(monkeypatch, impl):
         assert not module._cache._state.key_index_map._ref_counter.any()
 
 
-@pytest.mark.parametrize("impl", ["reserve", "separate"])
-def test_frequency_admission_in_a_full_counter_bucket(monkeypatch, impl):
-    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", impl)
+def test_frequency_admission_in_a_full_counter_bucket(monkeypatch):
     monkeypatch.setenv("DYNAMICEMB_CACHE_LOOKUP_IMPL", "sorted")
     monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
     strategy = FrequencyAdmissionStrategy(
@@ -584,11 +556,9 @@ def test_frequency_admission_in_a_full_counter_bucket(monkeypatch, impl):
     assert counter.bucket_sizes.tolist() == [127]
 
 
-@pytest.mark.parametrize("impl", ["reserve", "separate"])
-def test_placement_obeys_probability_decisions_for_mixed_hits(monkeypatch, impl):
+def test_placement_obeys_probability_decisions_for_mixed_hits(monkeypatch):
     from dynamicemb.embedding_admission import MultiTableProbabilisticAdmitter
 
-    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", impl)
     model = _make_backfill_model(ProbabilisticAdmissionStrategy(0.33))
     model.set_record_cache_metrics(True)
     keys = torch.arange(256, device="cuda")

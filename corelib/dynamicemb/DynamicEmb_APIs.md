@@ -2070,9 +2070,9 @@ The size of the table is finite, but the set of keys during training may be infi
 
 dynamicemb supports caching hot embeddings on GPU memory, and you can prefetch keys from host to device like torchrec. Caching and prefetch work for both sequence mode (`NONE`) and pooling modes (`SUM`/`MEAN`). See `test_prefetch_flush_in_cache` in [test prefetch](./test/test_batched_dynamic_embedding_tables_v2.py) for usage examples.
 
-Local inclusive training defaults to placement with or without admission when
-the table and lookup settings support it. Placement protects this batch's hits
-and newly placed keys. With `NO_EVICTION`, an admitted key that cannot fit
+Local inclusive training uses placement with or without admission.
+Placement protects this batch's hits and newly placed keys. With
+`NO_EVICTION`, an admitted key that cannot fit
 after the growth check fails the batch before cache placement. Existing keys
 are preserved. Other inserts in the same batch may already have succeeded,
 so restore a valid checkpoint before continuing.
@@ -2084,15 +2084,14 @@ are present in storage. LFU inserts use the cumulative counts returned through
 `frequencies`. Built-in probability admission and frequency admission with the
 built-in KV counter skip the extra lookup.
 
-Eligible training tables use placement by default, including tables with
-two LRU/LFU score columns. With `DEMB_DETERMINISM_MODE` set, placement
-uses deterministic ordering and rejects a custom `score_function`.
+The built-in table access gate gives placement exclusive access to each
+deduplicated batch. A custom gate must provide the same ordering and declare
+`exclusive_unique = True`. Prefetch checks this before growing the table or
+running admission.
 
-Leave `DEMB_INCLUSIVE_LOOKUP_IMPL` unset for automatic selection. Set it
-to `reserve` to request placement on supported tables even when a cache
-eviction implementation is specified, or `separate` to select the reference
-implementation. Other values raise `ValueError`. Only placement protects the
-current batch's keys during full-bucket eviction.
+Placement supports single scores and the combined LRU/LFU policy. Setting
+`DEMB_DETERMINISM_MODE` enables deterministic ordering. In this mode, prefetch
+rejects a custom `score_function` before changing the table.
 
 ## External storage
 

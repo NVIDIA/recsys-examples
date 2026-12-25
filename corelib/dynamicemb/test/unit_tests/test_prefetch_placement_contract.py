@@ -94,27 +94,19 @@ def lookup(model, keys):
     )
 
 
-@pytest.mark.parametrize("impl", [None, "separate", "reserve"])
 @pytest.mark.parametrize("mapping", [RowMapping.AUTO, RowMapping.INDIRECT])
 @torch.no_grad()
-def test_backend_and_victim_eligibility(monkeypatch, impl, mapping, tmp_path):
-    from dynamicemb.lookup import inclusive_placement
+def test_placement_protects_batch_hits(monkeypatch, mapping, tmp_path):
+    from dynamicemb.lookup import inclusive_cache_path
 
-    monkeypatch.delenv("DYNAMICEMB_CACHE_EVICT_IMPL", raising=False)
-    monkeypatch.delenv("DEMB_INCLUSIVE_LOOKUP_IMPL", raising=False)
-    if impl:
-        monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", impl)
-    if impl == "separate":
-        # The reference inserts with collect_evicted, unavailable in ordered mode.
-        monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
     calls = []
-    native = inclusive_placement.storage_lookup_admit_insert
+    native = inclusive_cache_path.storage_lookup_admit_insert
 
     def observe(*args, **kwargs):
         calls.append(args[0].numel())
         return native(*args, **kwargs)
 
-    monkeypatch.setattr(inclusive_placement, "storage_lookup_admit_insert", observe)
+    monkeypatch.setattr(inclusive_cache_path, "storage_lookup_admit_insert", observe)
     model = make_model(
         cache=True, score=Score.PRECISE_CUSTOMIZED, retain=True, value_row_mapping=mapping
     )
@@ -128,8 +120,8 @@ def test_backend_and_victim_eligibility(monkeypatch, impl, mapping, tmp_path):
     incoming = keys[[0, -1]]
     out = model(*batch(incoming), scores=torch.tensor([1, 1000], device="cuda"))
     torch.testing.assert_close(out, incoming.float()[:, None].expand(-1, DIM))
-    assert calls == ([] if impl == "separate" else [WIDTH, 2])
-    victim = 0 if impl == "separate" else 1
+    assert calls == [WIDTH, 2]
+    victim = 1
     model.flush()
     expected = torch.ones_like(keys, dtype=torch.bool)
     expected[victim] = False
@@ -150,13 +142,8 @@ def test_backend_and_victim_eligibility(monkeypatch, impl, mapping, tmp_path):
 
 @pytest.mark.parametrize("retain", [False, True])
 @pytest.mark.parametrize("factor", [1, 2])
-@pytest.mark.parametrize("impl", [None, "reserve"])
 @torch.no_grad()
-def test_no_eviction_cannot_replace_a_resident(monkeypatch, retain, factor, impl):
-    monkeypatch.delenv("DYNAMICEMB_CACHE_EVICT_IMPL", raising=False)
-    monkeypatch.delenv("DEMB_INCLUSIVE_LOOKUP_IMPL", raising=False)
-    if impl:
-        monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", impl)
+def test_no_eviction_cannot_replace_a_resident(retain, factor):
     model = make_model(cache=True, score=Score.NO_EVICTION, retain=retain)
     keys = colliders(model, factor)
     model(*batch(keys[:-1]))
@@ -181,9 +168,7 @@ def test_no_eviction_cannot_replace_a_resident(monkeypatch, retain, factor, impl
 
 
 @torch.no_grad()
-def test_default_no_eviction_cannot_replace_a_resident_for_backfill(monkeypatch):
-    monkeypatch.delenv("DEMB_INCLUSIVE_LOOKUP_IMPL", raising=False)
-    monkeypatch.delenv("DYNAMICEMB_CACHE_EVICT_IMPL", raising=False)
+def test_default_no_eviction_cannot_replace_a_resident_for_backfill():
     model = make_model(cache=True, score=Score.NO_EVICTION)
     keys = colliders(model)
     cached = keys[-1:]
@@ -214,80 +199,46 @@ def test_hbm_direct_rejected_duplicates_are_initialized():
     assert not lookup(model, keys[:1])[5].any()
 
 
-@pytest.mark.parametrize("impl", ["fused", "prefetch", "invalid"])
-def test_unknown_inclusive_lookup_rejected_before_placement(monkeypatch, impl):
-    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", impl)
+@pytest.mark.parametrize("ordered", [False, True])
+def test_inclusive_prefetch_requires_exclusive_access_before_growth(monkeypatch, ordered):
+    if ordered:
+        monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
+    else:
+        monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
     model = make_model(cache=True)
-    keys = torch.arange(8, device="cuda")
-    with pytest.raises(ValueError, match="DEMB_INCLUSIVE_LOOKUP_IMPL"):
-        model.prefetch(*batch(keys))
+    table = model.cache._state.key_index_map
+    keys = torch.arange(1, table.capacity_ + 9, device="cuda")
+    with monkeypatch.context() as patch:
+        gate = model._table_gate
+        patch.setattr(model, "_table_gate", lambda: gate())
+        patch.setattr(model.tables, "expand_if_need", lambda *_: pytest.fail("growth"))
+        with pytest.raises(ValueError, match="exclusive access"):
+            model.prefetch(*batch(keys))
+    assert not model._prefetch_states
     assert not lookup(model, keys)[5].any()
+    assert not table._ref_counter.any()
 
-
-@pytest.mark.parametrize(
-    "option,reason",
-    [
-        ("explicit", None),
-        ("default", None),
-        ("cache_override", "reference selected"),
-        ("eval", "unsupported table"),
-        ("storage_eval", "unsupported table"),
-        ("shared", "shared access"),
-        ("deterministic", None),
-        ("deterministic_dual", None),
-        ("deterministic_reference", "reference selected"),
-        ("locked", "locked lookup"),
-        ("custom", None),
-        ("two_scores", None),
-    ],
-)
-def test_placement_route_permissions(monkeypatch, option, reason):
-    from dynamicemb.embedding_admission import MultiTableProbabilisticAdmitter
-    from dynamicemb.lookup.inclusive_cache_path import select_inclusive_route
-
-    class CustomAdmitter(MultiTableProbabilisticAdmitter):
-        pass
-
-    monkeypatch.delenv("DEMB_INCLUSIVE_LOOKUP_IMPL", raising=False)
-    monkeypatch.delenv("DYNAMICEMB_CACHE_EVICT_IMPL", raising=False)
-    if option == "explicit":
-        monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
-    if option == "cache_override":
-        monkeypatch.setenv("DYNAMICEMB_CACHE_EVICT_IMPL", "scan")
-    if option.startswith("deterministic"):
-        monkeypatch.setenv("DEMB_DETERMINISM_MODE", "0")
-    if option == "deterministic_reference":
-        monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "separate")
-    score = (
-        (Score.TIMESTAMP, Score.LFU)
-        if option in ("two_scores", "deterministic_dual")
-        else Score.TIMESTAMP
-    )
-    model = make_model(cache=True, score=score)
-    model.cache.training = option != "eval"
-    model.tables.training = option != "storage_eval"
-    if option == "locked":
-        monkeypatch.setenv("DYNAMICEMB_CACHE_LOOKUP_LOCKED", "1")
-    route = select_inclusive_route(
-        model.cache,
-        model.tables,
-        CustomAdmitter(1.0) if option == "custom" else None,
-        option != "shared",
-        ordered_refill=True,
-    )
-    assert route.fallback_reason == reason
-    assert route.placement == route.ordered_refill == (reason is None)
-    assert not route.gather_sequence
+    # Reusing the same instance with its original gate places the eight
+    # keys beyond the main bucket in overflow.
+    model.prefetch(*batch(keys))
+    slots = model._prefetch_states[0].placement.slots
+    assert (slots >= 0).all() and slots.unique().numel() == keys.numel()
+    assert table.overflow_bucket_sizes.sum().item() == 8
+    assert table._ref_counter.sum().item() == keys.numel()
+    out = model(*batch(keys))
+    torch.testing.assert_close(out, keys.float()[:, None].expand(-1, DIM))
+    out.sum().backward()
+    assert not table._ref_counter.any()
 
 
 @torch.no_grad()
 def test_custom_admission_sees_only_storage_misses(monkeypatch):
     from dynamicemb.embedding_admission import MultiTableProbabilisticAdmitter
-    from dynamicemb.lookup import inclusive_placement
+    from dynamicemb.lookup import inclusive_cache_path
 
     calls = []
     placements = []
-    native = inclusive_placement.storage_lookup_admit_insert
+    native = inclusive_cache_path.storage_lookup_admit_insert
 
     def observe(*args, **kwargs):
         placements.append(args[0].numel())
@@ -298,8 +249,7 @@ def test_custom_admission_sees_only_storage_misses(monkeypatch):
             calls.append(sorted(keys.tolist()))
             return keys != 7
 
-    monkeypatch.delenv("DEMB_INCLUSIVE_LOOKUP_IMPL", raising=False)
-    monkeypatch.setattr(inclusive_placement, "storage_lookup_admit_insert", observe)
+    monkeypatch.setattr(inclusive_cache_path, "storage_lookup_admit_insert", observe)
     model = make_model(
         cache=True, admission=ProbabilisticAdmissionStrategy(probability=1.0)
     )
@@ -319,7 +269,7 @@ def test_custom_admission_sees_only_storage_misses(monkeypatch):
 @torch.no_grad()
 def test_custom_initializer_keeps_placement_and_uses_padded_rows(monkeypatch):
     from dynamicemb.initializer import NormalInitializer
-    from dynamicemb.lookup import inclusive_placement as placement
+    from dynamicemb.lookup import inclusive_cache_path as placement
 
     calls = []
 
@@ -328,7 +278,6 @@ def test_custom_initializer_keeps_placement_and_uses_padded_rows(monkeypatch):
             calls.append(keys.numel())
             return debug(buffer, keys, table_ids, indices)
 
-    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
     model = make_model(cache=True)
     debug = model._initializer
     model._initializer = CustomInitializer(
@@ -393,11 +342,9 @@ def test_exchange_plan_filters_both_source_and_destination(monkeypatch, cpu, val
 
 
 @torch.no_grad()
-def test_no_eviction_conflict_survives_actual_growth(monkeypatch):
+def test_no_eviction_conflict_survives_actual_growth():
     from dynamicemb.state.table_state import NO_EVICTION_LOAD_FACTOR
 
-    monkeypatch.delenv("DEMB_INCLUSIVE_LOOKUP_IMPL", raising=False)
-    monkeypatch.delenv("DYNAMICEMB_CACHE_EVICT_IMPL", raising=False)
     model = make_model(cache=True, score=Score.NO_EVICTION)
     capacity = model.tables.key_index_map.capacity(0)
     keys = colliders(model, 2)
@@ -423,9 +370,8 @@ def test_no_eviction_conflict_survives_actual_growth(monkeypatch):
 @pytest.mark.parametrize("optimizer", [EmbOptimType.SGD, EmbOptimType.ADAM])
 @torch.no_grad()
 def test_mixed_capacity_group_uses_rows_for_every_table(monkeypatch, optimizer):
-    from dynamicemb.lookup import inclusive_placement as placement
+    from dynamicemb.lookup import inclusive_cache_path as placement
 
-    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
     options = [
         DynamicEmbTableOptions(
             dim=DIM,
@@ -505,7 +451,7 @@ def test_unique_batch_keeps_table_local_counts_and_max_scores(keep_num_valid):
 @torch.no_grad()
 def test_effective_frequencies_preserve_batch_increments(resident):
     from dynamicemb.lookup.batch import EmbeddingBatch
-    from dynamicemb.lookup.inclusive_placement import (
+    from dynamicemb.lookup.inclusive_cache_path import (
         prepare_admission,
         prepare_placement_score,
     )
@@ -589,16 +535,16 @@ def test_frequency_counter_width_resolved_per_model(explicit):
 @torch.no_grad()
 def test_dual_score_placement_with_counter(monkeypatch):
     from dynamicemb import FrequencyAdmissionStrategy, KVCounter
-    from dynamicemb.lookup import inclusive_placement
+    from dynamicemb.lookup import inclusive_cache_path
 
-    native = inclusive_placement.storage_lookup_admit_insert
+    native = inclusive_cache_path.storage_lookup_admit_insert
     calls = []
 
     def observe(*args, **kwargs):
         calls.append(args[0].numel())
         return native(*args, **kwargs)
 
-    monkeypatch.setattr(inclusive_placement, "storage_lookup_admit_insert", observe)
+    monkeypatch.setattr(inclusive_cache_path, "storage_lookup_admit_insert", observe)
     model = make_model(
         cache=True,
         score=(Score.TIMESTAMP, Score.LFU),
@@ -625,19 +571,17 @@ def _evict_highest_frequency(scores, cur_timestamp):
 
 @torch.no_grad()
 def test_dual_score_custom_ranking_protects_batch_hit(monkeypatch):
-    from dynamicemb.lookup import inclusive_placement
+    from dynamicemb.lookup import inclusive_cache_path
 
-    monkeypatch.delenv("DEMB_INCLUSIVE_LOOKUP_IMPL", raising=False)
-    monkeypatch.delenv("DYNAMICEMB_CACHE_EVICT_IMPL", raising=False)
     monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
-    native = inclusive_placement.storage_lookup_admit_insert
+    native = inclusive_cache_path.storage_lookup_admit_insert
     calls = []
 
     def observe(*args, **kwargs):
         calls.append(kwargs["score_fn_key"])
         return native(*args, **kwargs)
 
-    monkeypatch.setattr(inclusive_placement, "storage_lookup_admit_insert", observe)
+    monkeypatch.setattr(inclusive_cache_path, "storage_lookup_admit_insert", observe)
     model = make_model(
         cache=True,
         score=(Score.LFU, Score.TIMESTAMP),
