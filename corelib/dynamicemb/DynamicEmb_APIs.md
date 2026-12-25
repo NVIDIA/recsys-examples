@@ -2084,9 +2084,15 @@ are present in storage. LFU inserts use the cumulative counts returned through
 `frequencies`. Built-in probability admission and frequency admission with the
 built-in KV counter skip the extra lookup.
 
-`DEMB_INCLUSIVE_LOOKUP_IMPL=separate` selects the reference implementation.
-Deterministic mode and two score columns also use fallback paths. The placement
-guarantee for full buckets applies only to placement.
+Eligible training tables use placement by default, including tables with
+two LRU/LFU score columns. With `DEMB_DETERMINISM_MODE` set, placement
+uses deterministic ordering and rejects a custom `score_function`.
+
+Leave `DEMB_INCLUSIVE_LOOKUP_IMPL` unset for automatic selection. Set it
+to `reserve` to request placement on supported tables even when a cache
+eviction implementation is specified, or `separate` to select the reference
+implementation. Other values raise `ValueError`. Only placement protects the
+current batch's keys during full-bucket eviction.
 
 ## External storage
 

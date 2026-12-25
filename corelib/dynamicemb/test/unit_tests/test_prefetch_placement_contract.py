@@ -214,6 +214,16 @@ def test_hbm_direct_rejected_duplicates_are_initialized():
     assert not lookup(model, keys[:1])[5].any()
 
 
+@pytest.mark.parametrize("impl", ["fused", "prefetch", "invalid"])
+def test_unknown_inclusive_lookup_rejected_before_placement(monkeypatch, impl):
+    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", impl)
+    model = make_model(cache=True)
+    keys = torch.arange(8, device="cuda")
+    with pytest.raises(ValueError, match="DEMB_INCLUSIVE_LOOKUP_IMPL"):
+        model.prefetch(*batch(keys))
+    assert not lookup(model, keys)[5].any()
+
+
 @pytest.mark.parametrize(
     "option,reason",
     [

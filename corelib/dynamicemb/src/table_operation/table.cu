@@ -86,13 +86,11 @@ std::vector<at::Tensor> tensor_partition(at::Tensor input,
 
 namespace py = pybind11;
 
-void bind_inclusive_lookup(py::module &m);
 void bind_inclusive_placement(py::module &m);
 void bind_deterministic_rehash(py::module &m);
 
 void bind_table_operation(py::module &m) {
 
-  bind_inclusive_lookup(m);
   bind_inclusive_placement(m);
   bind_deterministic_rehash(m);
 

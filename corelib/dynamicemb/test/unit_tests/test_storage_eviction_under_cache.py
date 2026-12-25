@@ -399,30 +399,27 @@ def test_load_refreshes_resident_cache_rows_before_reset(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "impl,strategy",
+    "impl,strategy,ordered",
     [
-        ("reserve", FrequencyAdmissionStrategy),
-        ("reserve", _CountingStrategy),
-        ("separate", FrequencyAdmissionStrategy),
-        ("fused", FrequencyAdmissionStrategy),
-        ("prefetch", FrequencyAdmissionStrategy),
-        ("deterministic", FrequencyAdmissionStrategy),
+        ("reserve", FrequencyAdmissionStrategy, False),
+        ("reserve", _CountingStrategy, False),
+        ("separate", FrequencyAdmissionStrategy, False),
+        ("reserve", FrequencyAdmissionStrategy, True),
+        ("separate", FrequencyAdmissionStrategy, True),
     ],
 )
 def test_lfu_insert_inherits_admission_total_without_explicit_frequencies(
-    monkeypatch, impl, strategy
+    monkeypatch, impl, strategy, ordered
 ):
     from dynamicemb.batched_dynamicemb_function import _padded_buffer_view
     from dynamicemb.lookup.batch import EmbeddingBatch
     from dynamicemb.lookup.inclusive_cache_path import prefetch_inclusive_cache_path
 
-    if impl == "deterministic":
+    if ordered:
         monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
     else:
         monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
-    monkeypatch.setenv(
-        "DEMB_INCLUSIVE_LOOKUP_IMPL", "separate" if impl == "deterministic" else impl
-    )
+    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", impl)
     module = _make_backfill_model(
         strategy(threshold=3, counter=KVCounter(capacity=1024))
     )
@@ -475,14 +472,11 @@ def test_flush_after_readmission_waits_for_optimizer_update(monkeypatch):
     torch.testing.assert_close(restored[:, :DIM], actual, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize(
-    "inclusive_impl,lookup_impl",
-    [("fused", "scalar"), ("fused", "sorted"), ("prefetch", "sorted")],
-)
+@pytest.mark.parametrize("lookup_impl", ["scalar", "sorted"])
 @pytest.mark.parametrize("probability", [0.0, 1e-8, 0.125, 1.0])
-def test_fused_lookup_matches_separate_probability_and_pins(
-    monkeypatch, inclusive_impl, lookup_impl, probability
-):
+def test_separate_lookup_probability_and_pins(monkeypatch, lookup_impl, probability):
+    # Placement keeps the entire warmup batch resident, including overflow.
+    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "reserve")
     monkeypatch.setenv("DYNAMICEMB_CACHE_LOOKUP_IMPL", lookup_impl)
     module = _make_backfill_model()
     keys = torch.arange(1, 2052, dtype=torch.int64, device="cuda")
@@ -492,6 +486,7 @@ def test_fused_lookup_matches_separate_probability_and_pins(
     storage = module._storage
     with torch.no_grad():
         module(keys[:1032], offsets)
+    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "separate")
     assert storage.erase_keys(0, keys[:2]) == 2
     assert cache._state.key_index_map._ovf_counter is not None
     cache.training = storage.training = True
@@ -502,67 +497,58 @@ def test_fused_lookup_matches_separate_probability_and_pins(
     admitter = strategy.create_admitter([strategy], keys.device)
     cache.set_record_cache_metrics(True)
     with torch.random.fork_rng(devices=[keys.device.index]):
-        monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "separate")
         torch.manual_seed(17)
-        expected = _lookup_and_pin(
+        decisions = admitter.admit(keys, tids, increments)
+        torch.manual_seed(17)
+        stored, _, hits, slots, admitted, scores = _lookup_and_pin(
             cache, storage, keys, tids, increments, increments, admitter
         )
-        counter = cache._state.key_index_map._ref_counter
-        expected_pins = counter.clone()
-        assert expected_pins[cache._state.key_index_map.capacity_ :].sum() > 0
-        cache.decrement_counter(expected[3], tids)
-
-        monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", inclusive_impl)
-        torch.manual_seed(17)
-        actual = _lookup_and_pin(
-            cache, storage, keys, tids, increments, increments, admitter
-        )
-        for fused_value, separate_value in zip(actual, expected):
-            torch.testing.assert_close(fused_value, separate_value, rtol=0, atol=0)
-        torch.testing.assert_close(counter, expected_pins)
-        assert cache.cache_metrics[1] == actual[2].sum()
-        cache.decrement_counter(actual[3], tids)
+    torch.testing.assert_close(stored, (keys > 2) & (keys <= 1032))
+    torch.testing.assert_close(hits, keys <= 1032)
+    torch.testing.assert_close(admitted, ~stored & decisions)
+    torch.testing.assert_close(scores, increments)
+    assert cache.cache_metrics[1] == hits.sum()
+    table = cache._state.key_index_map
+    pins = table._ref_counter
+    assert pins.sum() == hits.sum()
+    assert pins[table.capacity_ :].sum() > 0
+    cache.decrement_counter(slots, tids)
+    assert not pins.any()
 
 
-@pytest.mark.parametrize("schedule", ["striped", "short_first"])
-def test_prefetch_storage_schedule_updates_each_original_key_once(monkeypatch, schedule):
-    # Short cache chunks span several blocks, and the last storage task is partial.
+@pytest.mark.parametrize("impl", ["reserve", "separate"])
+def test_prefetch_updates_each_original_key_once(monkeypatch, impl):
+    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", impl)
+    monkeypatch.setenv("DYNAMICEMB_CACHE_LOOKUP_IMPL", "sorted")
     module = _make_backfill_model(cache_rows=17 * 1024)
     keys = torch.arange(1, 602, device="cuda")
     resident = keys[keys % 4 != 0]
     with torch.no_grad():
         module(resident, torch.arange(resident.numel() + 1, device=keys.device))
-    cache, storage = module._cache, module._storage
-    cache.training = storage.training = True
-    monkeypatch.setenv("DYNAMICEMB_CACHE_LOOKUP_IMPL", "sorted")
-    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", "prefetch")
-    monkeypatch.setenv("DEMB_PREFETCH_STORAGE_SCHEDULE", schedule)
+    storage = module._storage
 
     for size in (1, 31, 32, 33, 225, keys.numel()):
         query = keys[:size]
         tids = torch.zeros_like(query)
         increments = query % 7 + 1
-        _, _, _, _, _, hits, before, rows = _find_keys(
+        _, _, _, _, _, hits, before, _ = _find_keys(
             storage._state, query, tids, const_lookup=True, compact_missing=False
         )
-        actual_hits, actual_rows, cache_hits, slots, _, _ = _lookup_and_pin(
-            cache, storage, query, tids, increments, increments, None
-        )
-        torch.testing.assert_close(actual_hits, query % 4 != 0)
-        torch.testing.assert_close(actual_rows, rows)
-        torch.testing.assert_close(cache_hits, hits)
-        cache.decrement_counter(slots, tids)
-        after = _find_keys(
+        expected = torch.where(hits, before.long(), 0) + increments
+        offsets = torch.arange(size + 1, device=query.device)
+        module.prefetch(query, offsets, frequency_counters=increments)
+        module(query, offsets, frequency_counters=increments).sum().backward()
+        _, _, _, _, _, found, after, _ = _find_keys(
             storage._state, query, tids, const_lookup=True, compact_missing=False
-        )[6]
-        torch.testing.assert_close(
-            after.long()[hits], before.long()[hits] + increments[hits]
         )
+        assert found.all()
+        torch.testing.assert_close(after.long(), expected)
+        assert not module._cache._state.key_index_map._ref_counter.any()
 
 
-@pytest.mark.parametrize("inclusive_impl", ["fused", "prefetch"])
-def test_fused_frequency_admission_in_a_full_counter_bucket(monkeypatch, inclusive_impl):
-    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", inclusive_impl)
+@pytest.mark.parametrize("impl", ["reserve", "separate"])
+def test_frequency_admission_in_a_full_counter_bucket(monkeypatch, impl):
+    monkeypatch.setenv("DEMB_INCLUSIVE_LOOKUP_IMPL", impl)
     monkeypatch.setenv("DYNAMICEMB_CACHE_LOOKUP_IMPL", "sorted")
     monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
     strategy = FrequencyAdmissionStrategy(
@@ -578,22 +564,21 @@ def test_fused_frequency_admission_in_a_full_counter_bucket(monkeypatch, inclusi
 
     keys = torch.tensor([1000], dtype=torch.int64, device="cuda")
     tids = torch.zeros_like(keys)
-    for increment, total, accepted in [(1, 1, False), (255, 256, True)]:
+    offsets = torch.arange(2, device=keys.device)
+    score = ScoreArg(admitter.state().score_name_, policy=ScorePolicy.CONST)
+    for increment, accepted in [(1, False), (255, True)]:
         frequencies = torch.full_like(keys, increment)
-        *_, admitted, scores = _lookup_and_pin(
-            module._cache,
-            module._storage,
-            keys,
-            tids,
-            frequencies,
-            frequencies,
-            admitter,
-        )
-        assert admitted.tolist() == [accepted]
-        assert scores.tolist() == [total]
+        module.prefetch(keys, offsets, frequency_counters=frequencies)
+        module(keys, offsets, frequency_counters=frequencies).sum().backward()
+        result = _find_keys(module._storage._state, keys, tids, const_lookup=True)
+        assert result[5].item() == accepted
+        if accepted:
+            assert result[6].item() == 256
+        else:
+            totals, present, _ = counter.lookup(keys, tids, score)
+            assert present.item() and totals.item() == 1
 
     # The new key evicted the lowest counter, then left on admission.
-    score = ScoreArg(admitter.state().score_name_, policy=ScorePolicy.CONST)
     removed = torch.tensor([1, 1000], dtype=torch.int64, device="cuda")
     assert not counter.lookup(removed, torch.zeros_like(removed), score)[1].any()
     assert counter.bucket_sizes.tolist() == [127]

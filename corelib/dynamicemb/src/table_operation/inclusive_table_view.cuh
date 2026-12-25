@@ -14,8 +14,6 @@ using Table = LinearBucketTable<Bucket>;
 using TableLayout =
     std::tuple<Tensor, Tensor, int64_t, int64_t, OptionalTensor>;
 using CacheLayout = std::tuple<TableLayout, Tensor, int64_t, Tensor, Tensor>;
-using FrequencyAdmission = std::tuple<TableLayout, Tensor, int64_t>;
-using ProbabilityAdmission = std::tuple<double, double, OptionalTensor>;
 
 struct TableView {
   Table table;
@@ -30,12 +28,6 @@ struct StorageView {
   __device__ int64_t row_from_flat(int64_t tid, int64_t flat) const {
     return rows ? rows[flat]
                 : flat - map.offsets[tid] * map.table.bucket_capacity();
-  }
-
-  __device__ int64_t row(int64_t tid, int64_t slot) const {
-    if (slot < 0 || !rows)
-      return slot;
-    return rows[map.offsets[tid] * map.table.bucket_capacity() + slot];
   }
 };
 

@@ -3,9 +3,9 @@
 import pytest
 import torch
 from dynamicemb.key_ownership import murmur3_fmix64
-from dynamicemb.lookup.inclusive_cache_path import _table_layout
 from dynamicemb.lookup.inclusive_placement import PlacementTable
 from dynamicemb.scored_hashtable import ScoreArg, ScoreSpec, get_scored_table
+from dynamicemb.state.key_index_ops import _table_layout
 from dynamicemb_extensions import (
     ScorePolicy,
     new_placement_counts,

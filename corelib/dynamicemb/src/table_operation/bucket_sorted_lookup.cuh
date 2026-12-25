@@ -53,7 +53,7 @@ using bucket_sorted_evict::kLanes;
 using bucket_sorted_evict::kThreads;
 
 // One warp for each chunk of at most kLanes keys of one bucket.
-template <bool PrefetchCandidate = false, typename Table>
+template <bool PrefetchCandidate, typename Table>
 __device__ __forceinline__ int64_t warp_probe(
     const Table &table,
     typename Table::KeyType const *__restrict__ input_keys,

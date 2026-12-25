@@ -24,7 +24,6 @@ from dynamicemb.lookup.batch import EmbeddingBatch
 from dynamicemb.lookup.initialization import _initialize_rows
 from dynamicemb.lookup.prefetch_state import SequencePrefetch
 from dynamicemb.lookup.row_io import _load_storage_values
-from dynamicemb.state.key_index_ops import _table_layout
 from dynamicemb.embedding_admission import (
     MultiTableFrequencyAdmitter,
     MultiTableKVCounter,
@@ -38,7 +37,6 @@ from dynamicemb.key_value_table import (
     _find_keys,
     _select,
     _write_back_evicted,
-    get_find_score_arg,
     score_source,
 )
 from dynamicemb.state.exchange import ExchangeExecutor
@@ -49,7 +47,6 @@ from dynamicemb_extensions import (
     PaddedBufferView,
     compact_cache_lookup,
     flagged_compact,
-    inclusive_lookup,
 )
 
 
@@ -116,82 +113,6 @@ def _lookup_and_pin(
 ):
     backing = storage._state
     scores_are_frequencies = backing.evict_strategy == EvictStrategy.KLfu
-    # Large batches regress with the fused probe. Keep it opt-in for profiling.
-    lookup_impl = os.environ.get("DEMB_INCLUSIVE_LOOKUP_IMPL")
-    use_fused = lookup_impl in ("fused", "prefetch") and cache.training
-    frequency_admission = probability_admission = None
-    if use_fused and admitter is not None:
-        if (
-            type(admitter) is MultiTableFrequencyAdmitter
-            and type(admitter._counter) is MultiTableKVCounter
-            and "DEMB_DETERMINISM_MODE" not in os.environ
-        ):
-            counter = admitter._counter.table_
-            frequency_admission = (
-                _table_layout(counter),
-                counter.bucket_sizes,
-                admitter._threshold,
-            )
-            counter._occupied = None
-        elif (
-            type(admitter) is MultiTableProbabilisticAdmitter
-            and torch.get_default_dtype() == torch.float32
-        ):
-            p = admitter._probability
-            draws = (
-                torch.rand(keys.numel(), device=keys.device) if 0.0 < p < 1.0 else None
-            )
-            probability_admission = (p, admitter._log_miss or 0.0, draws)
-
-    if use_fused and (
-        admitter is None
-        or frequency_admission is not None
-        or probability_admission is not None
-    ):
-        key_map = cache._state.key_index_map
-        storage_map = backing.key_index_map
-        lookup_score, lookup_policy = storage_map._parse_score(
-            get_find_score_arg(backing, keys.numel(), keys.device, score_input)
-        )
-        with torch.cuda.nvtx.range("op:inclusive_lookup"):
-            (
-                st_founds,
-                st_slots,
-                founds,
-                cache_slots,
-                admitted,
-                admitted_scores,
-            ) = inclusive_lookup(
-                keys,
-                table_ids,
-                _table_layout(storage_map),
-                storage_map.rows_,
-                lookup_score,
-                lookup_policy,
-                (
-                    _table_layout(key_map),
-                    key_map.overflow_table_storage_,
-                    key_map.overflow_bucket_capacity_,
-                    key_map.overflow_output_offsets_,
-                    key_map._ref_counter,
-                ),
-                key_map.nearly_full(),
-                frequencies,
-                frequency_admission,
-                probability_admission,
-                frequency_admission is not None and scores_are_frequencies,
-                lookup_impl == "prefetch",
-            )
-        cache.record_lookup_metrics(founds)
-        return (
-            st_founds,
-            st_slots,
-            founds,
-            cache_slots,
-            admitted,
-            (score_input if admitted_scores is None else admitted_scores),
-        )
-
     with torch.cuda.nvtx.range("op:storage_find"):
         (_, _, _, _, _, st_founds, _, st_slots) = _find_keys(
             backing, keys, table_ids, score_input=score_input,
@@ -232,6 +153,11 @@ def select_inclusive_route(
     from dynamicemb.lookup.inclusive_placement import supports_placement
 
     impl = os.getenv("DEMB_INCLUSIVE_LOOKUP_IMPL")
+    if impl not in (None, "reserve", "separate"):
+        raise ValueError(
+            f"Unknown DEMB_INCLUSIVE_LOOKUP_IMPL={impl!r}. "
+            "Use 'reserve', 'separate', or unset the variable."
+        )
     # An explicit cache eviction implementation opts out of automatic placement.
     automatic = impl is None and not os.getenv("DYNAMICEMB_CACHE_EVICT_IMPL")
     reason = None
