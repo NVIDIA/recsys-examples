@@ -490,6 +490,40 @@ def test_counter_reclaims_and_protects_hits_across_blocks(
     assert counter.bucket_sizes.item() == width
 
 
+@pytest.mark.parametrize("indirect", [False, True])
+def test_wide_counter_reuses_released_slots(indirect, monkeypatch):
+    """All misses observe a full counter before admission frees any slots."""
+    monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
+    table = make_table(torch.int64, rows=indirect)
+    specs = [ScoreSpec(name="count", policy=ScorePolicy.ACCUMULATE)]
+    counter = get_scored_table([1024], 1024, score_specs=specs)
+    resident = torch.arange(1024, device="cuda")
+    prior = torch.where(resident < 64, 2, 1)
+    counter.insert(resident, torch.zeros_like(resident), ScoreArg(name="count", value=prior))
+
+    # Force the large-batch dispatch. The 64 new keys need exactly the slots
+    # released by the first 64 residents crossing the admission threshold.
+    keys = torch.cat((resident[:64] + 1024, resident))
+    query = torch.nn.functional.pad(keys, (32768, 0), value=-1)
+    status, slots, rows = lookup_insert(
+        table, query, torch.zeros_like(query), False,
+        policy=ScorePolicy.ACCUMULATE, scores=torch.ones_like(query),
+        counter=(counter, 3), counter_load=1.0, allow_eviction=False,
+        retained=(torch.empty_like(query), torch.empty_like(query)),
+    )
+    admitted = (query >= 0) & (query < 64)
+    torch.testing.assert_close(status >= 2, admitted)
+    torch.testing.assert_close(slots >= 0, admitted)
+    torch.testing.assert_close(rows >= 0, admitted)
+    assert (slots[~admitted] == -1).all() and (rows[~admitted] == -1).all()
+    const = ScoreArg(name="count", policy=ScorePolicy.CONST)
+    scores, found, _ = counter.lookup(keys, torch.zeros_like(keys), const)
+    torch.testing.assert_close(found, keys >= 64)
+    expected = torch.where(keys >= 1024, 1, 2)
+    torch.testing.assert_close(scores.long()[found], expected[found])
+    assert counter.bucket_sizes.item() == 1024
+
+
 @pytest.mark.parametrize("width", [128, 1024])
 def test_counter_minima_preserve_storage_victims(width, monkeypatch):
     monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)

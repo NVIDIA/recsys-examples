@@ -109,6 +109,28 @@ __device__ Probe probe(Bucket b, Key key, int64_t hash) {
   return p;
 }
 
+// A tile votes once per window, even if a lane read multiple segments.
+// Keep the earliest vacancy across windows. A hit or a true empty slot
+// terminates the probe at the first such segment in probe order.
+template <int Lanes>
+__device__ __forceinline__ bool finish_probe_window(
+    const cg::thread_block_tile<Lanes, cg::thread_block> &tile, Probe &p,
+    bool full, int hit, int stop, int vacant, bool reclaimed) {
+  const auto events = tile.ballot(hit >= 0 || stop >= 0);
+  if (!full && p.vacant < 0) {
+    const auto vacancies = tile.ballot(vacant >= 0);
+    if (vacancies) {
+      const int owner = __ffs(vacancies) - 1;
+      p.vacant = tile.shfl(vacant, owner);
+      p.original = tile.shfl(int(reclaimed), owner) ? Bucket::ReclaimKey
+                                                    : Bucket::EmptyKey;
+    }
+  }
+  if (events)
+    p.hit = tile.shfl(hit, __ffs(events) - 1);
+  return events != 0;
+}
+
 // Four lanes examine four successive 16-digest segments in probe order.
 // A hit wins within its segment. Earlier empty segments terminate the search.
 template <int Lanes>
@@ -152,20 +174,9 @@ __device__ Probe placement_probe(
           }
         }
       }
-      unsigned events = tile.ballot(hit >= 0 || stop >= 0);
-      if (!full && p.vacant < 0) {
-        unsigned vacancies = tile.ballot(vacant >= 0);
-        if (vacancies) {
-          int owner = __ffs(vacancies) - 1;
-          p.vacant = tile.shfl(vacant, owner);
-          p.original = tile.shfl(int(reclaimed), owner) ? Bucket::ReclaimKey
-                                                        : Bucket::EmptyKey;
-        }
-      }
-      if (events) {
-        p.hit = tile.shfl(hit, __ffs(events) - 1);
+      if (finish_probe_window<Lanes>(tile, p, full, hit, stop, vacant,
+                                     reclaimed))
         break;
-      }
     }
     return p;
   }
@@ -335,14 +346,122 @@ __device__ Probe cooperative_counter_probe(CounterWork c, Key key, int64_t hash,
   return result;
 }
 
-template <ScorePolicyType Policy, int Lanes, Admission Mode, bool CooperativeCounter>
+// For a wide counter, separate read-only lookup from both mutations.
+// A storage miss temporarily owns its unused slot and row outputs. Keep a
+// positive code for hits and a negative code for vacancies, with a low
+// bit for the sentinel the later CAS must verify. Zero means a full miss.
+__device__ int64_t encode_probe(Probe p) {
+  return p.hit >= 0 ? p.hit + 1
+                    : -(2 * (p.vacant + 1) + (p.original == Bucket::ReclaimKey));
+}
+
+__device__ Probe consume_probe(int64_t &code) {
+  Probe p;
+  if (code > 0) {
+    p.hit = code - 1;
+  } else if (code < 0) {
+    p.vacant = -code / 2 - 1;
+    if (code & 1)
+      p.original = Bucket::ReclaimKey;
+  }
+  code = -1;
+  return p;
+}
+
+constexpr int kWideCounter = 1024;
+constexpr int kCounterLanes = 8;
+
+// Each tile probes 256 digests per round. Load both vectors before
+// following any candidate key. Preserve the first terminating segment
+// and the earliest usable vacancy, including across the wraparound.
+__device__ Probe probe_wide_counter(
+    const cg::thread_block_tile<kCounterLanes, cg::thread_block> &tile,
+    Bucket b, Key key, int64_t hash, bool full) {
+  constexpr int stride = Bucket::BufferDim;
+  constexpr int span = 2 * stride;
+  constexpr int mask = kWideCounter - 1;
+  static_assert(kWideCounter % (span * kCounterLanes) == 0);
+  const auto target = Bucket::digest_to_vector(Bucket::hashcode_to_digest(hash));
+  const auto empty = Bucket::digest_to_vector(Bucket::empty_digest());
+  const auto tomb = Bucket::digest_to_vector(Bucket::reclaimed_digest());
+  const int first = ((hash & mask) & ~(stride - 1)) + span * tile.thread_rank();
+  Probe p;
+#pragma unroll 1
+  for (int step = 0; step < kWideCounter; step += kCounterLanes * span) {
+    const int base = first + step;
+    uint4 data[2];
+    unsigned matches[2];
+#pragma unroll
+    for (int j = 0; j < 2; ++j)
+      data[j] = load_probe_digests<false>(b, (base + j * stride) & mask);
+#pragma unroll
+    for (int j = 0; j < 2; ++j)
+      matches[j] = ordered::digest_matches(data[j], target);
+    int hit = -1, stop = -1, vacant = -1;
+    bool reclaimed = false;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      const int segment = (base + j * stride) & mask;
+      if (hit < 0 && stop < 0) {
+        hit = ordered::verify_matches(b, key, matches[j], segment);
+        if (!full && hit < 0) {
+          stop = b.find_in_segment(data[j], segment, empty, Bucket::EmptyKey);
+          if (p.vacant < 0 && vacant < 0) {
+            const int t = b.find_in_segment(data[j], segment, tomb, Bucket::ReclaimKey);
+            reclaimed = t >= 0 && (stop < 0 || t < stop);
+            vacant = reclaimed ? t : stop;
+          }
+        }
+      }
+    }
+    if (finish_probe_window<kCounterLanes>(tile, p, full, hit, stop, vacant,
+                                         reclaimed))
+      break;
+  }
+  return p;
+}
+
+__global__ void lookup_wide_counters(CounterWork counter, const Key *keys,
+                                     const int64_t *tids, int64_t *probes,
+                                     Queue misses) {
+  auto tile = cg::tiled_partition<kCounterLanes>(cg::this_thread_block());
+  const auto pos =
+      (int64_t(blockIdx.x) * blockDim.x + threadIdx.x) / kCounterLanes;
+  if (pos >= *misses.size)
+    return;
+  const auto i = misses.positions[pos];
+  const auto key = keys[i];
+  const auto hash = Table::hash(key);
+  const auto ch = home(counter.map, tids[i], hash);
+  if (!ch.capacity)
+    return;
+  // No counter key, digest or size changes until the apply kernel.
+  const int count = tile.thread_rank() == 0 ? counter.sizes[ch.id] : 0;
+  auto p = probe_wide_counter(tile, counter.map.table[ch.id], key, hash,
+                              tile.shfl(count, 0) == kWideCounter);
+  if (tile.thread_rank() == 0)
+    probes[i] = encode_probe(p);
+}
+
+enum class ProbePhase { Fused, CollectMisses, ApplyAdmission };
+
+template <ScorePolicyType Policy, int Lanes, Admission Mode, bool CooperativeCounter,
+          ProbePhase Phase = ProbePhase::Fused>
 __device__ __forceinline__ void probe_one(
     StorageView st, CounterWork counter, int64_t n, const Key *keys,
     const int64_t *tids, ScoreType *scores, const int64_t *freq,
     const bool *admission_mask, InsertBatch insert, Queue diagnostics,
-    RowRequest *request) {
+    RowRequest *request, Queue misses = {}) {
   const auto tile = cg::tiled_partition<Lanes>(cg::this_thread_block());
-  const int64_t i = (int64_t(blockIdx.x) * blockDim.x + threadIdx.x) / Lanes;
+  constexpr bool apply = Phase == ProbePhase::ApplyAdmission;
+  static_assert(Phase == ProbePhase::Fused ||
+                (Mode == Admission::Frequency && Lanes == 1 && !CooperativeCounter));
+  const int64_t pos = (int64_t(blockIdx.x) * blockDim.x + threadIdx.x) / Lanes;
+  if constexpr (apply) {
+    if (pos >= *misses.size)
+      return;
+  }
+  const auto i = apply ? misses.positions[pos] : pos;
   // Mixed-width probes borrow the entire warp, including its tail.
   if (!CooperativeCounter && i >= n)
     return;
@@ -358,7 +477,7 @@ __device__ __forceinline__ void probe_one(
         total = freq ? freq[i] : 1;
     }
   }
-  if (leader && i < n) {
+  if (!apply && leader && i < n) {
     insert.status[i] = ProbeStatus::Skipped;
     insert.slots[i] = -1;
     insert.output_rows[i] = -1;
@@ -371,7 +490,9 @@ __device__ __forceinline__ void probe_one(
   const auto tid = valid ? tids[i] : 0;
   const auto h = valid ? home(st.map, tid, hash) : Home{};
   Probe p;
-  if (h.capacity) {
+  if constexpr (apply) {
+    p = consume_probe(insert.slots[i]);
+  } else if (h.capacity) {
     auto b = st.map.table[h.id];
     p = placement_probe<Lanes>(tile, b, key, hash, insert.sizes, h.id);
     if (p.hit >= 0) {
@@ -397,6 +518,12 @@ __device__ __forceinline__ void probe_one(
     }
   }
 
+  if constexpr (Phase == ProbePhase::CollectMisses) {
+    insert.slots[i] = encode_probe(p);
+    misses.push(i);
+    return;
+  }
+
   bool accepted = true;
   if constexpr (Mode == Admission::Frequency) {
     const bool miss = valid && p.hit < 0;
@@ -410,7 +537,9 @@ __device__ __forceinline__ void probe_one(
     }
     if (ch.capacity) {
       auto b = counter.map.table[ch.id];
-      if constexpr (!CooperativeCounter)
+      if constexpr (apply)
+        cp = consume_probe(insert.output_rows[i]);
+      else if constexpr (!CooperativeCounter)
         cp = placement_probe<Lanes>(tile, b, key, hash, counter.sizes, ch.id);
       if (!leader)
         return;
@@ -502,12 +631,24 @@ __global__ void storage_lookup_admit_kernel(
   }
 }
 
+template <ScorePolicyType Policy, ProbePhase Phase>
+__global__ void wide_counter_placement(
+    StorageView st, CounterWork counter, int64_t n, const Key *keys,
+    const int64_t *tids, ScoreType *scores, const int64_t *freq,
+    InsertBatch insert, Queue diagnostics, Queue misses) {
+  probe_one<Policy, 1, Admission::Frequency, false, Phase>(
+      st, counter, n, keys, tids, scores, freq, nullptr, insert, diagnostics,
+      nullptr, misses);
+}
+
 // Host metadata only. Query the sampler lazily so an unused table never
 // incurs a bucket reduction or an asynchronous copy for this dispatch.
 using PlacementTable = std::tuple<TableLayout, Tensor, std::function<double()>>;
 using PlacementCounter = std::pair<PlacementTable, int64_t>;
 
-enum class ProbeStrategy { Scalar, CooperativeCounter, CooperativeBoth };
+enum class ProbeStrategy {
+  Scalar, CooperativeCounter, CooperativeBoth, SplitCounter
+};
 
 ProbeStrategy select_probe_strategy(
     int64_t n, const PlacementTable &storage,
@@ -530,8 +671,11 @@ ProbeStrategy select_probe_strategy(
                                   : ProbeStrategy::Scalar;
   // Wide buckets develop long miss chains before saturation.
   const double cutoff = std::get<2>(counter_layout) >= 512 ? 0.875 : 0.95;
-  return counter_load() >= cutoff ? ProbeStrategy::CooperativeCounter
-                                  : ProbeStrategy::Scalar;
+  if (counter_load() < cutoff)
+    return ProbeStrategy::Scalar;
+  return std::get<2>(counter_layout) == kWideCounter
+             ? ProbeStrategy::SplitCounter
+             : ProbeStrategy::CooperativeCounter;
 }
 
 template <ScorePolicyType Policy, int Lanes, bool BlockRows = false>
@@ -848,16 +992,31 @@ auto storage_lookup_admit_insert(
       const bool has_counter = frequency_admission.has_value();
       publish = has_counter ? publish_placement<P, true>
                             : publish_placement<P, false>;
-      // Four lanes per key leave only 32 requests per block. Use warp
-      // reservations there and when the table count exceeds shared scratch.
-      const bool masked = mask != nullptr;
-      auto kernel = four_lanes ? placement_kernel<P, 4>(strategy, has_counter, masked)
-                               : placement_kernel<P, 1>(strategy, has_counter, masked);
-      if (!four_lanes && row_data && num_tables <= kBlock)
-        kernel = placement_kernel<P, 1, true>(strategy, has_counter, masked);
-      const int grid = (n * (four_lanes ? 4 : 1) + kBlock - 1) / kBlock;
-      kernel<<<grid, kBlock, 0, stream>>>(storage, c, n, k, t, sc, f, mask,
-                                          insert, diagnostics);
+      if (strategy == ProbeStrategy::SplitCounter) {
+        // CUB overwrites this queue and its count after admission. Its
+        // length stays on device, so size each launch for at most n misses.
+        Queue misses{full_inputs.data_ptr<int64_t>(), counts + kFullCount};
+        wide_counter_placement<P, ProbePhase::CollectMisses>
+            <<<blocks, kBlock, 0, stream>>>(storage, c, n, k, t, sc, f,
+                                            insert, diagnostics, misses);
+        const auto grid = (n * kCounterLanes + kBlock - 1) / kBlock;
+        lookup_wide_counters<<<grid, kBlock, 0, stream>>>(
+            c, k, t, insert.output_rows, misses);
+        wide_counter_placement<P, ProbePhase::ApplyAdmission>
+            <<<blocks, kBlock, 0, stream>>>(storage, c, n, k, t, sc, f,
+                                            insert, diagnostics, misses);
+      } else {
+        // Four lanes per key leave only 32 requests per block. Use warp
+        // reservations there and when the table count exceeds shared scratch.
+        const bool masked = mask != nullptr;
+        auto kernel = four_lanes ? placement_kernel<P, 4>(strategy, has_counter, masked)
+                                 : placement_kernel<P, 1>(strategy, has_counter, masked);
+        if (!four_lanes && row_data && num_tables <= kBlock)
+          kernel = placement_kernel<P, 1, true>(strategy, has_counter, masked);
+        const int grid = (n * (four_lanes ? 4 : 1) + kBlock - 1) / kBlock;
+        kernel<<<grid, kBlock, 0, stream>>>(storage, c, n, k, t, sc, f, mask,
+                                            insert, diagnostics);
+      }
     });
     C10_CUDA_CHECK(compact(scratch.data_ptr(), scratch_bytes));
     if (allow_eviction) {
