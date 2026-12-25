@@ -359,13 +359,15 @@ def test_lru_lfu_storage_dump_load_roundtrip(current_device, tmp_path, score_str
     torch.testing.assert_close(_read_score_blocks(dst, keys, tids), expected)
 
 
-def test_lru_lfu_storage_rehash_preserves_frequency(current_device):
+@pytest.mark.parametrize("ordered", [False, True])
+def test_lru_lfu_storage_rehash_preserves_frequency(current_device, monkeypatch, ordered):
     """Growing the table (_expand_tables_impl re-hashes keys into more buckets)
     must preserve both LruLfu score words -- a single-value re-insert would reset
     the frequency to 0."""
     device = torch.cuda.current_device()
     dim = 8
     bc = 128
+    monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
     # Start with a single bucket, leave room to grow.
     storage = _lru_lfu_storage(dim=dim, max_capacity=8 * bc, init_capacity=bc)
     n = 80
@@ -378,14 +380,17 @@ def test_lru_lfu_storage_rehash_preserves_frequency(current_device):
     before = _read_score_blocks(storage, keys, tids)
     assert torch.all(before[:, 1] == freq_ref)
 
-    # Rehash: grow the single logical table to 8 buckets; keys re-hash and are
-    # re-inserted, and copy_score_blocks must carry both words across.
-    _expand_tables_impl(storage._state, [True], [8 * bc])
-
-    after = _read_score_blocks(storage, keys, tids)
-    assert torch.equal(
-        after, before
-    ), "rehash must preserve both score words (timestamp + frequency)"
+    if ordered:
+        monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
+    original_slots = storage.key_index_map.slots_of(keys, tids)
+    original_rows = storage.key_index_map.rows_[original_slots].clone()
+    # Exercise both a split and a resize where several old buckets feed one.
+    for count in (4, 7, 8):
+        _expand_tables_impl(storage._state, [True], [count * bc])
+        after = _read_score_blocks(storage, keys, tids)
+        assert torch.equal(after, before)
+        slots = storage.key_index_map.slots_of(keys, tids)
+        assert torch.equal(storage.key_index_map.rows_[slots], original_rows)
 
 
 # ---------------------------------------------------------------------------

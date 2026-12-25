@@ -20,8 +20,13 @@ from dynamicemb.scored_hashtable import ScoreArg, ScorePolicy
     "score_strategy",
     [DynamicEmbScoreStrategy.TIMESTAMP, DynamicEmbScoreStrategy.STEP],
 )
-def test_expansion_value_capacity(on_host, max_capacity, score_strategy):
+@pytest.mark.parametrize("ordered", [False, True])
+def test_expansion_value_capacity(on_host, max_capacity, score_strategy, ordered, monkeypatch):
     """Every slot in an expanded key map must have a writable value row."""
+    if ordered:
+        monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
+    else:
+        monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
     device = torch.device("cuda", torch.cuda.current_device())
     option = DynamicEmbTableOptions(
         dim=128,

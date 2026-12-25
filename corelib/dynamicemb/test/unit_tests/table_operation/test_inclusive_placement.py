@@ -1504,3 +1504,47 @@ def test_ordered_lookup_digest_collisions_and_wraparound(counter_width, monkeypa
     assert counter.bucket_sizes.sum().item() == 0
     scores = table.gather_score_blocks(0, actual[1::2].contiguous())
     assert (scores.long() == 3).all()
+
+
+@pytest.mark.parametrize("target", [3, 4])
+def test_ordered_rehash_preserves_subsequent_victims_and_rows(monkeypatch, target):
+    monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
+    width = 128
+    policy = ScorePolicy.LRU_LFU
+
+    def table(buckets):
+        return get_scored_table(
+            capacity=[width * buckets],
+            bucket_capacity=width,
+            use_rows=True,
+            score_specs=[ScoreSpec(name="count", policy=policy)],
+        )
+
+    # Fill a single child. All scores tie after one ordered call, so victim
+    # order is determined solely by the slots assigned during rehash.
+    candidates = torch.arange(8192)
+    hashes = murmur3_fmix64(candidates.numpy()) & ((1 << 63) - 1)
+    group = candidates[torch.from_numpy(hashes % (target * width) < width)].cuda()
+    residents = group[:width]
+    ids = torch.zeros_like(residents)
+    old = table(2)
+    lookup_insert(old, residents, ids, None, policy=policy, scores=torch.ones_like(ids))
+    queries = group[width : width + 16]
+    tids = torch.zeros_like(queries)
+    previous = None
+    for _ in range(3):
+        new = table(target)
+        new.rehash_ordered_from(old, 0)
+        expected = new.keys_.view(torch.long)[0, :16].clone()
+        victim_rows = new.rows_[:16].clone()
+        retained = (torch.empty_like(queries), torch.empty_like(tids))
+        _, slots, rows = lookup_insert(
+            new, queries, tids, None, policy=policy,
+            scores=torch.full_like(tids, 2), retained=retained,
+        )
+        assert torch.equal(slots, torch.arange(16, device="cuda"))
+        assert torch.equal(rows, victim_rows)
+        assert torch.equal(retained[0], expected)
+        if previous is not None:
+            assert torch.equal(retained[0], previous)
+        previous = retained[0]

@@ -49,6 +49,7 @@ from dynamicemb_extensions import (
     table_lookup,
     table_partition,
     table_place_reclaimed_rows,
+    table_rehash_ordered,
     table_resolve_rows,
     table_restore_reclaimed_slots,
     table_scatter_keys_at_slots,
@@ -1012,6 +1013,51 @@ class LinearBucketTable(ScoredHashTable):
         assert self.use_rows_
         counter = self.row_counters_[table_id]
         self.row_counters_[table_id] = torch.clamp(counter, min=num_rows)
+
+    def _rehash_region(
+        self, table_id: int
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+        """Return the byte storage, row and optional pin slices of one table."""
+        start = int(self.table_bucket_offsets_cpu_[table_id]) * self.bucket_capacity_
+        end = start + self.per_table_capacity_[table_id]
+        stride = sum(self.fields_byte_)
+        return (
+            self.table_storage_[start * stride : end * stride],
+            self.rows_[start:end] if self.use_rows_ else None,
+            self._ref_counter[start:end] if self._ref_counter is not None else None,
+        )
+
+    @_changes_occupancy
+    def rehash_ordered_from(
+        self, other: "LinearBucketTable", table_id: int
+    ) -> Optional[torch.Tensor]:
+        """Migrate one table into a fresh map, returning a move plan only for SLOT."""
+        if (
+            self.enable_overflow_
+            or other.enable_overflow_
+            or self.use_rows_ != other.use_rows_
+            or self.bucket_capacity_ != other.bucket_capacity_
+            or self.num_scores_ != other.num_scores_
+        ):
+            raise ValueError("rehash requires matching storage layouts")
+        old_global = other.global_capacities_[table_id]
+        if old_global == self.per_table_capacity_[table_id]:
+            old_global = 0  # no folding when the new map spans the whole table
+        if old_global != self.global_capacities_[table_id]:
+            raise ValueError("rehash requires the same global bucket map")
+        start = int(self.table_bucket_offsets_cpu_[table_id])
+        end = start + self.per_table_num_buckets_[table_id]
+        moved = table_rehash_ordered(
+            other._rehash_region(table_id),
+            self._rehash_region(table_id),
+            self.bucket_sizes[start:end],
+            self.bucket_capacity_,
+            self.num_scores_,
+            self.global_capacities_[table_id],
+        )
+        if self.use_rows_:
+            self.row_counters_[table_id].copy_(other.row_counters_[table_id])
+        return moved
 
     def carry_rows_from(self, other: "LinearBucketTable", table_id: int) -> None:
         """Finish a rehash of ``table_id`` from ``other``, after its live keys
