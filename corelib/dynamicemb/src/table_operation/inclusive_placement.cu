@@ -553,13 +553,22 @@ auto placement_kernel(ProbeStrategy strategy, bool frequency_admission,
 // Recheck only slots with a sentinel digest. A released counter can be
 // earlier than the failed claim, so restart at the first probe segment.
 // Other retries publish digests concurrently, just as in the fused probe.
-__device__ int64_t claim_counter_vacancy(Bucket b, int64_t offset, int64_t hash) {
+__device__ int64_t claim_counter_vacancy(Bucket b, int64_t offset, int64_t hash,
+                                         int &bucket_size) {
   using Compare = Bucket::VectorComparator;
   constexpr int stride = Bucket::BufferDim;
+  constexpr int kRecheckInterval = 128;
+  static_assert(kRecheckInterval % stride == 0);
+  cuda::atomic_ref<int, cuda::thread_scope_device> size(bucket_size);
   const auto empty = Bucket::digest_to_vector(Bucket::empty_digest());
   const auto tomb = Bucket::digest_to_vector(Bucket::reclaimed_digest());
   auto base = hash % b.capacity() / stride * stride;
   for (int64_t step = 0; step < b.capacity(); step += stride) {
+    // All releases finished in the probe kernel. A bucket that fills during
+    // this scan stays full, so we can stop even before wrapping around.
+    if (step % kRecheckInterval == 0 &&
+        size.load(cuda::memory_order_relaxed) >= b.capacity())
+      return kFull;
     Bucket::DigestVector words[Bucket::NumVectorPerBuffer];
     Bucket::digest_buffer_to_vector(load_probe_digests<true>(b, base), words);
 #pragma unroll
@@ -592,11 +601,7 @@ __global__ void place_counter_misses(CounterWork c, const Key *keys,
   const auto offset = id * b.capacity();
   auto r = c.slots[i];
   if (r < 0) {
-    // The probe released admitted counters. From here on vacancies can
-    // only disappear, so a full bucket will stay full.
-    auto size = cuda::atomic_ref<int, cuda::thread_scope_device>(c.sizes[id]);
-    if (size.load(cuda::memory_order_relaxed) < b.capacity())
-      r = claim_counter_vacancy(b, offset, hash);
+    r = claim_counter_vacancy(b, offset, hash, c.sizes[id]);
     if (r < 0) {
       c.slots[i] = work.request(id);
       return;

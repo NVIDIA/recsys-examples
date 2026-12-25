@@ -393,7 +393,7 @@ def test_reservation_prefers_reclaimed_before_first_empty(four_lanes):
     assert slots.item() == previous.item() and status.item() == 3
 
 
-@pytest.mark.parametrize("width", [128, 1024])
+@pytest.mark.parametrize("width", [128, 272, 1024])
 @pytest.mark.parametrize("four_lanes", [False, True])
 def test_counter_reservations_count_once_across_retries(width, four_lanes, monkeypatch):
     monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
@@ -401,7 +401,8 @@ def test_counter_reservations_count_once_across_retries(width, four_lanes, monke
     specs = [ScoreSpec(name="count", policy=ScorePolicy.ACCUMULATE)]
     counter = get_scored_table([width], width, score_specs=specs)
     # All keys start in the last segment. Direct reservations compete for
-    # the same slots and retries must wrap around to fill the bucket.
+    # the same slots and retries must wrap around to fill the bucket. Width
+    # 272 also leaves one last segment after the 256th digest.
     candidates = torch.arange(width * width // 8, device="cpu")
     home = murmur3_fmix64(candidates.numpy()) % width
     keys = candidates[torch.from_numpy(home >= width - 16)][:width].cuda()
