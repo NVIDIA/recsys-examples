@@ -31,6 +31,7 @@ def lookup_insert(
     policy=ScorePolicy.CONST,
     scores=None,
     counter=None,
+    four_lane_counter=False,
     increments=None,
     mask=None,
     counts=None,
@@ -55,6 +56,7 @@ def lookup_insert(
         retained=retained,
         allow_eviction=allow_eviction,
         score_fn_key=table.score_fn_key_,
+        four_lane_counter=four_lane_counter,
     )
 
 
@@ -571,6 +573,89 @@ def test_read_rows_only_for_storage_hits():
     )
     assert destinations.tolist() == [10, 11, 12] and tables.tolist() == [0, 0, 1]
     assert read_rows.tolist() == [rows[0].item(), -1, -1]
+
+
+@pytest.mark.parametrize("width", [48, 128, 1024])
+@pytest.mark.parametrize("indirect", [False, True])
+@pytest.mark.parametrize("n", [1, 7, 8, 9, 31, 32, 33, 129, 257])
+def test_cooperative_counter_mixed_warps(width, indirect, n, monkeypatch):
+    """Borrow hit and tail lanes without changing the original key owner."""
+    monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
+    specs = [ScoreSpec(name="count", policy=ScorePolicy.ACCUMULATE)]
+    table = get_scored_table([512] * 3, 128, score_specs=specs, use_rows=indirect)
+    counter = get_scored_table([width * 8, 0, width * 8], width, score_specs=specs)
+    ids = torch.arange(n, device="cuda")
+    tids = ids % 3
+    keys = ids // 3
+    hit = ids % 7 == 2
+    existing = (~hit) & (tids != 1) & (ids % 5 == 0)
+    delta = torch.where(ids % 4 == 1, 3, 1)
+    if n > 2:
+        table.insert(keys[hit], tids[hit], ScoreArg(name="count", value=delta[hit]))
+    counter.insert(
+        keys[existing],
+        tids[existing],
+        ScoreArg(name="count", value=torch.full_like(keys[existing], 2)),
+    )
+    status, slots, rows = lookup_insert(
+        table,
+        keys,
+        tids,
+        False,
+        counter=(_table_layout(counter), counter.bucket_sizes, 3),
+        four_lane_counter=True,
+        policy=ScorePolicy.ACCUMULATE,
+        scores=delta,
+    )
+    admitted = ~hit & (existing | (delta == 3))
+    torch.testing.assert_close(status == 1, hit)
+    torch.testing.assert_close(status >= 2, admitted)
+    # Placement reports flat physical slots. slots_of returns local indices.
+    local = table.slots_of(keys, tids)
+    base = table.table_bucket_offsets_[tids] * table.bucket_capacity_
+    torch.testing.assert_close(slots, torch.where(local >= 0, base + local, -1))
+    torch.testing.assert_close(rows >= 0, hit | admitted)
+    const = ScoreArg(name="count", policy=ScorePolicy.CONST)
+    values, found, _ = table.lookup(keys, tids, const)
+    expected = delta + 2 * existing.long() + delta * hit
+    torch.testing.assert_close(values.long()[found], expected[found])
+    waiting = (tids != 1) & ~hit & ~admitted
+    torch.testing.assert_close(counter.slots_of(keys, tids) >= 0, waiting)
+
+
+def test_counter_placement_lane_selection(monkeypatch):
+    from dynamicemb.lookup.inclusive_placement import _placement_lanes
+
+    monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
+    storage = make_table(torch.int64)
+    counter = make_table(torch.int64, rows=False, bucket_capacity=1024)
+
+    def fill_and_sample(table, count=None):
+        keys = torch.arange(count or table.capacity_, device="cuda")
+        table.insert(
+            keys,
+            torch.zeros_like(keys),
+            ScoreArg(name="count", value=torch.ones_like(keys)),
+        )
+        # Consume any earlier sample before requesting the post-insert count.
+        torch.cuda.synchronize()
+        _placement_lanes(storage, counter, 65536)
+        torch.cuda.synchronize()
+
+    assert _placement_lanes(storage, counter, 65536) == (1, 1)
+    fill_and_sample(storage, 120)
+    assert _placement_lanes(storage, counter, 32768) == (4, 4)
+    assert _placement_lanes(storage, counter, 32769) == (1, 1)
+    assert _placement_lanes(storage, None, 32768) == (1, 1)
+    fill_and_sample(counter)
+    assert _placement_lanes(storage, counter, 65536) == (1, 4)
+    assert _placement_lanes(storage, counter, 32769) == (1, 4)
+    assert _placement_lanes(storage, counter, 32768) == (4, 4)
+    assert _placement_lanes(storage, None, 65536) == (1, 1)
+    fill_and_sample(storage)
+    assert _placement_lanes(storage, counter, 65536) == (4, 4)
+    monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
+    assert _placement_lanes(storage, counter, 65536) == (1, 1)
 
 
 def test_placement_uses_its_own_cutoff_on_the_same_completed_count():

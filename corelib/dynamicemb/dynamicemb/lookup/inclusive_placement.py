@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Inclusive prefetch with storage lookup, admission, insertion and cache placement."""
 
+import os
 from dataclasses import dataclass
 from typing import NamedTuple, Optional
 
@@ -36,6 +37,27 @@ from dynamicemb_extensions import (
 # With 128-slot buckets, reservation probes still benefit from one lane on
 # hit-heavy batches near 95% occupancy. Four lanes win near saturation.
 _FOUR_LANE_PLACEMENT_LOAD = 0.9999
+
+
+def _placement_lanes(table, counter, num_keys):
+    """Return the storage and counter lane counts from completed load samples."""
+    if "DEMB_DETERMINISM_MODE" in os.environ:
+        return 1, 1  # Ordered placement selects its own lookup.
+    if table.bucket_capacity_ != 128:
+        return 1, 1
+    # H100 sweeps favor the larger grid for short batches at high load
+    # on either table. Keep the existing storage cutoff without a counter.
+    small = counter is not None and num_keys <= 32768
+    storage_cutoff = 0.90 if small else _FOUR_LANE_PLACEMENT_LOAD
+    if table._prefer_four_lane_lookup(storage_cutoff):
+        return 4, 4
+    if counter is None:
+        return 1, 1
+    if small:
+        return (4, 4) if counter._prefer_four_lane_lookup(0.80) else (1, 1)
+    # Wide counter buckets have long miss chains before saturation.
+    cutoff = 0.875 if counter.bucket_capacity_ >= 512 else 0.95
+    return (1, 4) if counter._prefer_four_lane_lookup(cutoff) else (1, 1)
 
 
 def _retained_victims(buffers, key_dtype, n_full, n_failed):
@@ -205,8 +227,10 @@ def prefetch_with_placement(
     with torch.cuda.nvtx.range("op:storage_lookup_admit_insert"):
         work_counts = new_placement_counts(tids, retain)
         retained = (torch.empty_like(tids), torch.empty_like(tids)) if retain else None
-        four_lanes = table.bucket_capacity_ == 128 and table._prefer_four_lane_lookup(
-            _FOUR_LANE_PLACEMENT_LOAD
+        storage_lanes, counter_lanes = _placement_lanes(
+            table,
+            admitter._counter.table_ if admission.counter is not None else None,
+            keys.numel(),
         )
         status, slot_indices, rows = storage_lookup_admit_insert(
             keys,
@@ -218,7 +242,7 @@ def prefetch_with_placement(
             admission.counter,
             increments,
             admission.mask,
-            four_lanes,
+            storage_lanes == 4,
             table.bucket_sizes,
             table.row_counters_,
             table.row_limits_,
@@ -226,6 +250,7 @@ def prefetch_with_placement(
             retained=retained,
             allow_eviction=not backing.no_eviction,
             score_fn_key=table.score_fn_key_,
+            four_lane_counter=counter_lanes == 4,
         )
         del slot_indices
 

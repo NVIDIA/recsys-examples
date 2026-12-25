@@ -288,7 +288,53 @@ __device__ void finish_storage_insert(Bucket b, int64_t bucket, int64_t tid,
 
 enum class Admission { Always, Mask, Frequency };
 
-template <ScorePolicyType Policy, int Lanes, Admission Mode>
+// Every lane participates, including storage hits and lanes past the end.
+// A group of four threads takes one miss per round. The original owner
+// keeps its storage probe and performs the admission update exactly once.
+__device__ Probe cooperative_counter_probe(CounterWork c, Key key, int64_t hash,
+                                            Home ch) {
+  constexpr unsigned all = 0xffffffffu;
+  const int lane = threadIdx.x % 32;
+  const int base = threadIdx.x - lane;
+  const bool search = ch.capacity != 0;
+  const unsigned misses = __ballot_sync(all, search);
+  __shared__ int owners[kBlock];
+  __shared__ int64_t hits[kBlock], vacancies[kBlock];
+  auto tile = cg::tiled_partition<4>(cg::this_thread_block());
+  if (search)
+    owners[base + __popc(misses & ((1u << lane) - 1))] = lane;
+  __syncwarp();
+  // Eight tiles per warp. Shuffle sources must participate even after
+  // their own request has completed.
+  const int count = __popc(misses);
+  for (int j = 0; j < count; j += 8) {
+    const int rank = j + lane / 4;
+    const int owner = rank < count ? owners[base + rank] : 0;
+    const auto q = __shfl_sync(all, key, owner);
+    const auto h = __shfl_sync(all, hash, owner);
+    const auto id = __shfl_sync(all, ch.id, owner);
+    if (rank < count) {
+      auto probe = placement_probe<4>(tile, c.map.table[id], q, h, c.sizes, id);
+      if (tile.thread_rank() == 0) {
+        hits[base + owner] = probe.hit;
+        // As in claim(), the low bit distinguishes reclaimed slots.
+        vacancies[base + owner] =
+            2 * probe.vacant + (probe.original == Bucket::ReclaimKey);
+      }
+    }
+  }
+  __syncwarp();
+  Probe result;
+  if (search) {
+    result.hit = hits[threadIdx.x];
+    const auto vacant = vacancies[threadIdx.x];
+    result.vacant = vacant / 2;
+    result.original = (vacant & 1) ? Bucket::ReclaimKey : Bucket::EmptyKey;
+  }
+  return result;
+}
+
+template <ScorePolicyType Policy, int Lanes, Admission Mode, bool CooperativeCounter>
 __device__ __forceinline__ void probe_one(
     StorageView st, CounterWork counter, int64_t n, const Key *keys,
     const int64_t *tids, ScoreType *scores, const int64_t *freq,
@@ -296,29 +342,33 @@ __device__ __forceinline__ void probe_one(
     RowRequest *request) {
   const auto tile = cg::tiled_partition<Lanes>(cg::this_thread_block());
   const int64_t i = (int64_t(blockIdx.x) * blockDim.x + threadIdx.x) / Lanes;
-  if (i >= n)
+  // Mixed-width probes borrow the entire warp, including its tail.
+  if (!CooperativeCounter && i >= n)
     return;
   const bool leader = tile.thread_rank() == 0;
-  const Key key = keys[i];
+  const Key key = i < n ? keys[i] : Bucket::EmptyKey;
+  const bool valid = Bucket::is_valid(key);
   int64_t total = 0;
   if constexpr (Mode == Admission::Frequency) {
-    if constexpr (uses_frequency(Policy))
-      total = scores[i];
-    else
-      total = freq ? freq[i] : 1;
+    if (i < n) {
+      if constexpr (uses_frequency(Policy))
+        total = scores[i];
+      else
+        total = freq ? freq[i] : 1;
+    }
   }
-  if (leader) {
+  if (leader && i < n) {
     insert.status[i] = ProbeStatus::Skipped;
     insert.slots[i] = -1;
     insert.output_rows[i] = -1;
     if constexpr (Mode == Admission::Frequency)
       counter.slots[i] = -1;
   }
-  if (!Bucket::is_valid(key))
+  if (!CooperativeCounter && !valid)
     return;
   const auto hash = Table::hash(key);
-  const auto tid = tids[i];
-  const auto h = home(st.map, tid, hash);
+  const auto tid = valid ? tids[i] : 0;
+  const auto h = valid ? home(st.map, tid, hash) : Home{};
   Probe p;
   if (h.capacity) {
     auto b = st.map.table[h.id];
@@ -341,16 +391,26 @@ __device__ __forceinline__ void probe_one(
                            Policy == ScorePolicyType::Assign)
           *b.scores(p.hit) = ScorePolicy<Policy>::get(scores, i);
       }
-      return;
+      if constexpr (!CooperativeCounter)
+        return;
     }
   }
 
   bool accepted = true;
   if constexpr (Mode == Admission::Frequency) {
-    const auto ch = home(counter.map, tid, hash);
+    const bool miss = valid && p.hit < 0;
+    const auto ch = miss ? home(counter.map, tid, hash) : Home{};
+    Probe cp;
+    if constexpr (CooperativeCounter) {
+      static_assert(Lanes == 1);
+      cp = cooperative_counter_probe(counter, key, hash, ch);
+      if (!miss)
+        return;
+    }
     if (ch.capacity) {
       auto b = counter.map.table[ch.id];
-      auto cp = placement_probe<Lanes>(tile, b, key, hash, counter.sizes, ch.id);
+      if constexpr (!CooperativeCounter)
+        cp = placement_probe<Lanes>(tile, b, key, hash, counter.sizes, ch.id);
       if (!leader)
         return;
       const int64_t offset = ch.id * b.capacity();
@@ -420,15 +480,16 @@ __device__ __forceinline__ void probe_one(
   }
 }
 
-template <ScorePolicyType Policy, int Lanes, Admission Mode, bool BlockRows>
+template <ScorePolicyType Policy, int Lanes, Admission Mode, bool BlockRows,
+          bool CooperativeCounter = false>
 __global__ void storage_lookup_admit_kernel(
     StorageView st, CounterWork counter, int64_t n, const Key *keys,
     const int64_t *tids, ScoreType *scores, const int64_t *freq,
     const bool *admission_mask, InsertBatch insert, Queue diagnostics) {
   RowRequest request;
-  probe_one<Policy, Lanes, Mode>(st, counter, n, keys, tids, scores, freq,
-                                 admission_mask, insert, diagnostics,
-                                 BlockRows ? &request : nullptr);
+  probe_one<Policy, Lanes, Mode, CooperativeCounter>(
+      st, counter, n, keys, tids, scores, freq, admission_mask, insert,
+      diagnostics, BlockRows ? &request : nullptr);
   if constexpr (BlockRows) {
     const auto i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     allocate_block_rows(insert, i, request.flat, request.tid);
@@ -436,7 +497,13 @@ __global__ void storage_lookup_admit_kernel(
 }
 
 template <ScorePolicyType Policy, int Lanes, bool BlockRows = false>
-auto placement_kernel(bool frequency_admission, bool masked) {
+auto placement_kernel(bool frequency_admission, bool masked,
+                      bool four_lane_counter = false) {
+  if constexpr (Lanes == 1) {
+    if (frequency_admission && four_lane_counter)
+      return storage_lookup_admit_kernel<Policy, 1, Admission::Frequency,
+                                         BlockRows, true>;
+  }
   if (frequency_admission)
     return storage_lookup_admit_kernel<Policy, Lanes, Admission::Frequency,
                                        BlockRows>;
@@ -580,7 +647,7 @@ auto storage_lookup_admit_insert(
     const OptionalTensor &row_limits, const Tensor &work_counts,
     const OptionalTensor &retry_offsets,
     const std::optional<std::pair<Tensor, Tensor>> &retained,
-    bool allow_eviction, int64_t score_fn_key) {
+    bool allow_eviction, int64_t score_fn_key, bool four_lane_counter) {
   // Match segmented_unique: presence enables the mode, even for "0".
   const bool deterministic = std::getenv("DEMB_DETERMINISM_MODE") != nullptr;
   TORCH_CHECK(!deterministic || score_fn_key == 0,
@@ -739,10 +806,12 @@ auto storage_lookup_admit_insert(
       // Four lanes per key leave only 32 requests per block. Use warp
       // reservations there and when the table count exceeds shared scratch.
       const bool masked = mask != nullptr;
-      auto kernel = four_lanes ? placement_kernel<P, 4>(has_counter, masked)
-                               : placement_kernel<P, 1>(has_counter, masked);
+      auto kernel =
+          four_lanes ? placement_kernel<P, 4>(has_counter, masked)
+                     : placement_kernel<P, 1>(has_counter, masked, four_lane_counter);
       if (!four_lanes && row_data && num_tables <= kBlock)
-        kernel = placement_kernel<P, 1, true>(has_counter, masked);
+        kernel = placement_kernel<P, 1, true>(has_counter, masked,
+                                               four_lane_counter);
       const int grid = (n * (four_lanes ? 4 : 1) + kBlock - 1) / kBlock;
       kernel<<<grid, kBlock, 0, stream>>>(storage, c, n, k, t, sc, f, mask,
                                           insert, diagnostics);
@@ -1420,7 +1489,8 @@ void bind_inclusive_placement(pybind11::module &m) {
         arg("admission_mask"), arg("four_lanes"), arg("bucket_sizes"),
         arg("row_counts"), arg("row_limits"), arg("work_counts"),
         arg("retry_offsets") = std::nullopt, arg("retained") = std::nullopt,
-        arg("allow_eviction") = true, arg("score_fn_key") = 0);
+        arg("allow_eviction") = true, arg("score_fn_key") = 0,
+        arg("four_lane_counter") = false);
   m.def("cache_place_and_prepare_rows", &cache_place_and_prepare_rows);
   m.def("cache_lookup_insert_evict",
         &cache_lookup_insert_evict,
