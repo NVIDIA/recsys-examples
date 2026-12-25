@@ -19,6 +19,7 @@ from typing import (
     ContextManager,
     Iterator,
     List,
+    NamedTuple,
     Optional,
     Sequence,
     Tuple,
@@ -145,6 +146,15 @@ from torch import Tensor
 # ---------------------------------------------------------------------------
 
 
+class CacheMetrics(NamedTuple):
+    """Counts for one cache placement. Rejected misses are not insertions."""
+
+    num_unique: int
+    num_hits: int
+    num_inserted: int
+    num_evicted: int
+
+
 class DynamicEmbCache:
     def __init__(
         self,
@@ -211,8 +221,7 @@ class DynamicEmbCache:
 
     def record_lookup_metrics(self, founds: torch.Tensor) -> None:
         if self._record_cache_metrics:
-            self._cache_metrics[0] = founds.numel()
-            self._cache_metrics[1] = founds.sum().item()
+            self._record_lookup_counts(founds.numel(), founds.sum().item())
 
     def insert_and_evict(
         self,
@@ -229,12 +238,24 @@ class DynamicEmbCache:
             keys, table_ids, score_arg, report_refused=report_refused
         )
         if self._record_cache_metrics:
-            self._cache_metrics[2] = keys.numel()
-            self._cache_metrics[3] = result[1]  # num_evicted
+            self._record_insert_counts(keys.numel(), result[1])
         return result
 
     def reset(self) -> None:
         self._state.key_index_map.reset()
+
+    def record_metrics(self, metrics: CacheMetrics) -> None:
+        """Update the existing CPU tensor so readers can keep it across batches."""
+        self._record_lookup_counts(metrics.num_unique, metrics.num_hits)
+        self._record_insert_counts(metrics.num_inserted, metrics.num_evicted)
+
+    def _record_lookup_counts(self, num_unique: int, num_hits: int) -> None:
+        self._cache_metrics[0] = num_unique
+        self._cache_metrics[1] = num_hits
+
+    def _record_insert_counts(self, num_inserted: int, num_evicted: int) -> None:
+        self._cache_metrics[2] = num_inserted
+        self._cache_metrics[3] = num_evicted
 
     @property
     def cache_metrics(self) -> Optional[torch.Tensor]:

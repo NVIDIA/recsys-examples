@@ -196,8 +196,12 @@ def test_fresh_adam_rows_preserve_dirty_victims(monkeypatch, pdl, inplace):
     assert (before[:, DIM:] != 0).any()
 
     fresh = old[-BUCKET:] + BUCKET
+    cache.set_record_cache_metrics(True)
+    metrics = cache.cache_metrics
     with torch.no_grad():
         out = model(fresh, offsets)
+    assert metrics is cache.cache_metrics
+    assert metrics[:3].tolist() == [BUCKET, 0, BUCKET]
     _, found, new_slots = cache.lookup(fresh, tids[:BUCKET])
     assert found.all()
     new = cache._state.buffers.load_to_padded(new_slots, tids[:BUCKET], CopyMode.VALUE)
@@ -208,6 +212,10 @@ def test_fresh_adam_rows_preserve_dirty_victims(monkeypatch, pdl, inplace):
     evicted = ~cache.lookup(keys, torch.zeros_like(keys))[1]
     assert evicted.any()
     victims = keys[evicted]
+    # Standalone lookups update only the first two counts.
+    assert metrics[:4].tolist() == [
+        keys.numel(), keys.numel() - victims.numel(), BUCKET, victims.numel()
+    ]
     victim_tids = torch.zeros_like(victims)
     backing = model._storage._state
     result = _find_keys(backing, victims, victim_tids, const_lookup=True)
@@ -483,7 +491,9 @@ def test_placement_probability_and_pins(monkeypatch, lookup_impl, probability):
         assert expected_cache.all()
     else:
         torch.testing.assert_close(rejected, torch.where(~expected_cache)[0])
-    assert cache.cache_metrics[1] == 1032
+    assert cache.cache_metrics[:3].tolist() == [
+        keys.numel(), 1032, expected_cache.sum().item() - 1032
+    ]
     table = cache._state.key_index_map
     pins = table._ref_counter
     assert pins.sum() == expected_cache.sum()

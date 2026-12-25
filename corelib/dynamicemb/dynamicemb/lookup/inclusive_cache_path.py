@@ -27,6 +27,7 @@ from dynamicemb.embedding_admission import (
 )
 from dynamicemb.initializer import MultiTableInitializer, NormalInitializer
 from dynamicemb.key_value_table import (
+    CacheMetrics,
     DynamicEmbCache,
     DynamicEmbStorage,
     _resolve_writeback_rows,
@@ -377,9 +378,13 @@ def prefetch_inclusive_cache_path(
         gone, gone_tids = _retained_victims(retained, keys.dtype, n_full, n_failed)
         _append_evicted(backing, gone, gone_tids, torch.tensor(gone.numel()))
     if cache._record_cache_metrics:
-        cache._cache_metrics[0] = keys.numel()
-        cache._cache_metrics[1] = keys.numel() - read_rows.numel() - rejected.numel()
-        cache._cache_metrics[2] = read_rows.numel()
-        cache._cache_metrics[3] = nv
+        cache.record_metrics(
+            CacheMetrics(
+                num_unique=keys.numel(),
+                num_hits=keys.numel() - read_rows.numel() - rejected.numel(),
+                num_inserted=read_rows.numel(),
+                num_evicted=nv,
+            )
+        )
     cmap.record_cache_insert(read_rows.numel(), nv)
     return slots, rejected if admitter is not None and rejected.numel() else None
