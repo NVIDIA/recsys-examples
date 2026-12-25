@@ -28,10 +28,14 @@ DIM = 8
 BLOCKS = (*range(16), 0, 1)
 
 
+def _evict_frequent(scores, cur_timestamp):
+    return -float(scores[1])
+
+
 def make_model(optimizer, mapping, admission):
     strategy = None
     score = Score.LFU
-    if admission == "counter":
+    if admission in ("counter", "custom"):
         score = (Score.TIMESTAMP, Score.LFU)
         strategy = FrequencyAdmissionStrategy(
             threshold=2, counter=KVCounter(capacity=2048, bucket_capacity=1024)
@@ -52,6 +56,7 @@ def make_model(optimizer, mapping, admission):
         admit_strategy=strategy,
         value_row_mapping=mapping,
         score_strategy=score,
+        score_function=_evict_frequent if admission == "custom" else None,
         evicted_item_mode=EvictedItemMode.RETAIN_KEY,
         initializer_args=DynamicEmbInitializerArgs(
             mode=DynamicEmbInitializerMode.NORMAL, mean=0.0, std_dev=0.1
@@ -161,7 +166,7 @@ def train(optimizer, mapping, admission, pipeline):
 
 @pytest.mark.parametrize("optimizer", [EmbOptimType.SGD, EmbOptimType.ADAM])
 @pytest.mark.parametrize("mapping", [RowMapping.SLOT, RowMapping.INDIRECT])
-@pytest.mark.parametrize("admission", [None, "counter", "probability"])
+@pytest.mark.parametrize("admission", [None, "counter", "custom", "probability"])
 @pytest.mark.parametrize("pipeline", [False, True])
 def test_ordered_training(monkeypatch, optimizer, mapping, admission, pipeline):
     monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")

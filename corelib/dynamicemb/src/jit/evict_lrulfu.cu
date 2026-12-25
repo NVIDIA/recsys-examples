@@ -37,6 +37,7 @@ All rights reserved. # SPDX-License-Identifier: Apache-2.0
 #include "evict_comparators.cuh"
 #include "table_operation/kernels.cuh"
 #include "table_operation/placement_victims.cuh"
+#include "table_operation/ordered_custom_victims.cuh"
 
 namespace dyn_emb {
 
@@ -150,6 +151,12 @@ DYN_EMB_EVICT_SYM(dyn_emb_placement_victims)(PlacementVictims p) {
     inclusive::replace_storage_victims<EvictComparator, true>(p);
   else
     inclusive::replace_storage_victims<EvictComparator, false>(p);
+}
+
+extern "C" __global__ void
+DYN_EMB_EVICT_SYM(dyn_emb_ordered_victims)(OrderedPlacementVictims p) {
+  if constexpr (std::is_same_v<EvictComparator, UserFnComparator>)
+    inclusive::ordered::replace_custom_victims(p);
 }
 
 } // namespace dyn_emb

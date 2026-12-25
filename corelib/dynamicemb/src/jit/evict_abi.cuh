@@ -34,11 +34,12 @@ All rights reserved. # SPDX-License-Identifier: Apache-2.0
 //       the evicted_* and ovf_* fields are unused / may be null).
 //   dyn_emb_insert_collect_entry(EvictParams) -- insert and retain victim keys
 //   dyn_emb_placement_victims(PlacementVictims) -- reserve full-bucket victims
+//   dyn_emb_ordered_victims(OrderedPlacementVictims) -- one owner per bucket
 #pragma once
 
 #include <cstdint>
 
-// Bump the ABI version whenever either parameter layout changes. The
+// Bump the ABI version whenever a parameter layout changes. The
 // cubin's entry points carry it in their names, so an image built against
 // another layout does not export the names the launcher asks for, and the
 // load raises (load_from_image, jit_link.cpp). Without it a stale fatbin
@@ -59,6 +60,23 @@ All rights reserved. # SPDX-License-Identifier: Apache-2.0
 #define DYN_EMB_EVICT_NAME(base) base "_abi" DYN_EMB_STR(DYN_EMB_EVICT_ABI)
 
 namespace dyn_emb {
+
+// Each start points at the first request without a vacancy in one storage
+// bucket. The owner assigns victims in input order before row allocation.
+struct OrderedPlacementVictims {
+  uint8_t *storage;
+  uint64_t num_buckets;
+  int64_t width;
+  const int64_t *offsets;
+  const int64_t *rows;
+  const int64_t *starts, *count;
+  const int64_t *buckets, *order, *tids;
+  int64_t n;
+  const uint64_t *now;
+  int64_t *slots, *output_rows;
+  uint8_t *status;
+  uint64_t *displaced;
+};
 
 // Per-warp replacement of already-probed full buckets. The queue length
 // stays on the device. The caller publishes keys only after this pass.

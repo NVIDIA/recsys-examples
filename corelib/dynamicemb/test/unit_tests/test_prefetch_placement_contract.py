@@ -570,10 +570,14 @@ def _evict_highest_frequency(scores, cur_timestamp):
 
 
 @torch.no_grad()
-def test_dual_score_custom_ranking_protects_batch_hit(monkeypatch):
+@pytest.mark.parametrize("ordered", [False, True])
+def test_dual_score_custom_ranking_protects_batch_hit(monkeypatch, ordered):
     from dynamicemb.lookup import inclusive_cache_path
 
-    monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
+    if ordered:
+        monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
+    else:
+        monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
     native = inclusive_cache_path.storage_lookup_admit_insert
     calls = []
 
@@ -598,12 +602,4 @@ def test_dual_score_custom_ranking_protects_batch_hit(monkeypatch):
     fn_key = model.tables.key_index_map.score_fn_key_
     assert fn_key and calls == [fn_key, fn_key]
     torch.testing.assert_close(model.tables.pop_evicted_keys(0), keys[[1]])
-    torch.testing.assert_close(lookup(model, keys)[5], keys != keys[1])
-
-    # Detect unsupported ranking before any submission can change the table.
-    monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
-    with pytest.raises(ValueError, match="custom score_function"):
-        model.prefetch(*batch(keys[-1:]))
-    assert calls == [fn_key, fn_key]
-    assert not model._prefetch_states
     torch.testing.assert_close(lookup(model, keys)[5], keys != keys[1])

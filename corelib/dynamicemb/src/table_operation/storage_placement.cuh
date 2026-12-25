@@ -4,6 +4,7 @@
 
 #include "inclusive_table_view.cuh"
 #include "jit/evict_comparators.cuh"
+#include "jit/jit_link.h"
 #include "placement_victims.cuh"
 #include "ordered_lookup.cuh"
 #include "ordered_victims.cuh"
@@ -24,8 +25,6 @@ __device__ inline Home home(TableView map, int64_t tid, int64_t hash) {
   return h;
 }
 
-// All statuses from Empty onwards represent an admitted storage miss.
-enum ProbeStatus : uint8_t { Skipped, Hit, Empty, Reclaimed, Full, NoCapacity };
 __host__ __device__ inline bool is_admitted(uint8_t status) {
   return status >= ProbeStatus::Empty;
 }
@@ -71,9 +70,7 @@ struct InsertBatch {
 // Deterministic storage placement. The gate excludes independent writers and
 // inputs are unique by (table, key). Only the bucket owner chooses new slots.
 namespace ordered {
-namespace cg = cooperative_groups;
 constexpr int kBlock = 128;
-using Warp = cg::thread_block_tile<32, cg::thread_block>;
 
 // An input can request at most one new slot. Storage bucket IDs stay unchanged
 // for the per-table row scan. Counter requests follow, then inactive inputs.
@@ -179,31 +176,6 @@ __device__ int64_t first_vacancy(Warp warp, Bucket b, int64_t hash) {
   return -1;
 }
 
-template <class Compare>
-__device__ int64_t victim(Warp warp, Bucket b, int32_t *pins = nullptr) {
-  auto best = Compare::worst();
-  int64_t slot = -1;
-  for (int64_t s = warp.thread_rank(); s < b.capacity(); s += 32) {
-    if (b.is_locked(s) || pinned(pins, s))
-      continue;
-    const auto rank = Compare{}.rank(b.scores(s), 0);
-    if (Compare::less(rank, best)) {
-      best = rank;
-      slot = s;
-    }
-  }
-  for (int step = 16; step; step /= 2) {
-    const auto other = warp.shfl_down(best, step);
-    const auto pos = warp.shfl_down(slot, step);
-    if (Compare::less(other, best) ||
-        (!Compare::less(best, other) && pos >= 0 && pos < slot)) {
-      best = other;
-      slot = pos;
-    }
-  }
-  return warp.shfl(slot, 0);
-}
-
 // Unique inputs own distinct hits. Finish every release before looking for
 // vacancies, including releases from later inputs in a different block.
 __global__ void update_counter_hits(CounterView c, int64_t n,
@@ -226,16 +198,6 @@ __global__ void update_counter_hits(CounterView c, int64_t n,
     *b.keys(slot) = Bucket::LockedKey;
   }
 }
-
-// The warp at the first position of each group owns the whole bucket.
-struct BucketGroup {
-  const int64_t *buckets, *order;
-  int64_t begin, n, id;
-
-  __device__ bool contains(int64_t j) const {
-    return j < n && buckets[j] == id;
-  }
-};
 
 __device__ void place_counter(CounterView c, Bucket b, int64_t id, int64_t slot,
                               int64_t i, Key key, ScoreType total) {
@@ -265,6 +227,10 @@ __device__ void place_storage(StorageView st, Bucket b, int64_t id, int64_t slot
   out.output_rows[i] = st.row_from_flat(tids[i], out.slots[i]);
 }
 
+// Custom ranking is linked into a separate cubin. The bucket owner passes
+// it the remaining range only after all reachable vacancies have been taken.
+struct DeferRanking {};
+
 // Vacancies must be filled in probe order. Once none remain, all later
 // requests compete for the same fixed set of unprotected victims.
 template <class Compare, bool Counter>
@@ -278,12 +244,17 @@ __device__ void reserve_bucket(Warp warp, BucketGroup group, int64_t id,
     const auto vacancy = first_vacancy(warp, b, Table::hash(keys[i]));
     auto slot = vacancy;
     if (slot < 0 && evict) {
-      if (queue.starts && b.capacity() <= FullBuckets::kMaxWidth &&
-          group.contains(j + FullBuckets::kMinRequests - 1)) {
+      if constexpr (std::is_same_v<Compare, DeferRanking>) {
         queue.enqueue(j);
         return;
+      } else {
+        if (queue.starts && b.capacity() <= FullBuckets::kMaxWidth &&
+            group.contains(j + FullBuckets::kMinRequests - 1)) {
+          queue.enqueue(j);
+          return;
+        }
+        slot = victim<Compare>(warp, b);
       }
-      slot = victim<Compare>(warp, b);
     }
     if (Counter && slot < 0)
       return;
@@ -306,7 +277,7 @@ __global__ void reserve(StorageView st, CounterView c, BucketLayout layout,
                         int64_t n, const Key *keys, const int64_t *tids,
                         const int64_t *buckets, const int64_t *order,
                         InsertBatch out, Key *displaced, bool evict,
-                        FullBuckets queue) {
+                        FullBuckets queue, FullBuckets storage_queue) {
   auto warp = cg::tiled_partition<32>(cg::this_thread_block());
   const auto begin = (int64_t(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
   if (begin >= n)
@@ -323,8 +294,11 @@ __global__ void reserve(StorageView st, CounterView c, BucketLayout layout,
       return;
     }
   }
+  // Built-in ranking without a counter stays entirely in the owning warp.
+  constexpr bool use_queue = HasCounter || std::is_same_v<Compare, DeferRanking>;
   reserve_bucket<Compare, false>(warp, group, id, st, c, keys, tids, out,
-                                 displaced, evict, HasCounter ? queue : FullBuckets{});
+                                 displaced, evict,
+                                 use_queue ? storage_queue : FullBuckets{});
 }
 
 template <class Compare> auto reserve_kernel(bool has_counter) {
@@ -504,7 +478,11 @@ inline void run(StorageView storage, const Tensor &tids, const Key *keys,
                 const bool *mask, CounterView c, const int64_t *increments,
                 int64_t num_tables, InsertBatch out,
                 int64_t *full_inputs, int64_t *full_count, int64_t *victim_tids,
-                int64_t *failed_count, bool allow_eviction, int64_t *group_count) {
+                int64_t *failed_count, bool allow_eviction, int64_t *group_count,
+                int64_t score_fn_key) {
+  const auto custom = score_fn_key && allow_eviction
+                          ? demb_get_ordered_victims_fn(score_fn_key)
+                          : nullptr;
   const auto n = tids.numel();
   const auto map = storage.map;
   const auto stream = at::cuda::getCurrentCUDAStream().stream();
@@ -571,17 +549,36 @@ inline void run(StorageView storage, const Tensor &tids, const Key *keys,
     DEMB_CUDA_KERNEL_LAUNCH_CHECK();
   }
   C10_CUDA_CHECK(sort(scratch.data_ptr(), sort_bytes));
-  auto kernel = policy == ScorePolicyType::LruLfu
-                    ? reserve_kernel<LexFreqTsComparator>(c.slots != nullptr)
-                    : reserve_kernel<SingleScoreComparator>(c.slots != nullptr);
+  auto kernel = reserve_kernel<SingleScoreComparator>(c.slots != nullptr);
+  if (custom)
+    kernel = reserve_kernel<DeferRanking>(c.slots != nullptr);
+  else if (policy == ScorePolicyType::LruLfu)
+    kernel = reserve_kernel<LexFreqTsComparator>(c.slots != nullptr);
   // Reuse the unsorted IDs between the sort and the INDIRECT row scan.
   const bool rank = c.slots && n >= FullBuckets::kMinRequests;
   const FullBuckets queue{rank ? ids.data_ptr<int64_t>() : nullptr, group_count};
+  // Sort has consumed full_inputs. Its next use is DeviceSelect, which
+  // overwrites full_count. Both buffers are available for the custom queue.
+  const FullBuckets storage_queue =
+      custom ? FullBuckets{full_inputs, full_count} : queue;
   constexpr int warps = kBlock / 32;
   kernel<<<(n + warps - 1) / warps, kBlock, 0, stream>>>(
       storage, c, layout, n, keys, t, sorted.data_ptr<int64_t>(),
-      order.data_ptr<int64_t>(), out, displaced, allow_eviction, queue);
+      order.data_ptr<int64_t>(), out, displaced, allow_eviction, queue,
+      storage_queue);
   DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+  if (custom) {
+    OrderedPlacementVictims params{
+        map.table.storage_, map.table.num_buckets_, map.table.bucket_capacity_,
+        map.offsets, storage.rows, full_inputs, full_count,
+        sorted.data_ptr<int64_t>(), order.data_ptr<int64_t>(), t, n, now,
+        out.slots, out.output_rows, out.status, displaced};
+    const auto grid = std::min<int64_t>(
+        std::min<int64_t>(n, storage_buckets),
+        8 * at::cuda::getCurrentDeviceProperties()->multiProcessorCount);
+    demb_launch_ordered_victims(custom, params, std::max<int64_t>(grid, 1),
+                                FullBuckets::kThreads, stream);
+  }
   if (rank) {
     auto replace = replacement_kernel(map.table.bucket_capacity_,
                                       c.map.table.bucket_capacity_);

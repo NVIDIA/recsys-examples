@@ -15,7 +15,6 @@
 
 """Inclusive cache prefetch with a single backing storage tier."""
 
-import os
 from dataclasses import dataclass
 from typing import Callable, NamedTuple, Optional, Tuple
 
@@ -60,10 +59,6 @@ def validate_inclusive_prefetch(cache, storage, table_gate) -> None:
         raise ValueError("Inclusive prefetch requires exclusive access to the unique batch")
     if not cache.training or not storage.training:
         raise ValueError("Inclusive prefetch requires cache and storage in training mode")
-    if "DEMB_DETERMINISM_MODE" in os.environ and storage._state.key_index_map.score_fn_key_:
-        raise ValueError(
-            "Deterministic inclusive placement does not support a custom score_function"
-        )
 
 
 class PlacementTable(NamedTuple):

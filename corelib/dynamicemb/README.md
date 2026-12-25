@@ -149,9 +149,11 @@ the model to reproduce key order, admission, slot selection and row assignment.
 Unset the variable to disable this mode. Its presence enables it even when
 set to `0`. Keep the starting layout, input order, RNG usage and prefetch
 schedule fixed. Device timestamps reflect real time. Custom admission callbacks
-must reproduce their decisions, and custom eviction `score_function` callbacks
-are unsupported in ordered placement. Floating-point gradient reductions
-have their own reproducibility constraints.
+must reproduce their decisions. Ordered placement supports a custom
+`score_function` for combined LRU/LFU storage. Each batch shares one device
+timestamp. Equal ranks evict in ascending slot order. A callback that depends
+on elapsed time may rank keys differently across runs. Floating-point
+gradient reductions have their own reproducibility constraints.
 
 Inclusive placement can refill on a separate CUDA stream. Set
 `DYNAMICEMB_PREFETCH_REFILL_STREAM=1` before

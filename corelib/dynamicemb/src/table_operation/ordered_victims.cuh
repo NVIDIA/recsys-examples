@@ -2,10 +2,18 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include "inclusive_table_view.cuh"
+#include "types.cuh"
+#include <cooperative_groups.h>
 #include <cub/block/block_radix_sort.cuh>
 
-namespace dyn_emb::inclusive::ordered {
+namespace dyn_emb::inclusive {
+// All statuses from Empty onwards represent an admitted storage miss.
+enum ProbeStatus : uint8_t { Skipped, Hit, Empty, Reclaimed, Full, NoCapacity };
+
+namespace ordered {
+namespace cg = cooperative_groups;
+using Warp = cg::thread_block_tile<32, cg::thread_block>;
+using Bucket = LinearBucket<uint64_t>;
 
 // The group owner hands off its remaining requests only after the bucket
 // fills. No two entries can refer to the same bucket. Queue order is immaterial.
@@ -27,6 +35,42 @@ struct FullBuckets {
 __device__ inline bool pinned(int32_t *pins, int64_t slot) {
   return pins && cuda::atomic_ref<int32_t, cuda::thread_scope_device>(pins[slot])
                      .load(cuda::memory_order_relaxed) != 0;
+}
+
+// The warp at the first position of each group owns the whole bucket.
+struct BucketGroup {
+  const int64_t *buckets, *order;
+  int64_t begin, n, id;
+
+  __device__ bool contains(int64_t j) const {
+    return j < n && buckets[j] == id;
+  }
+};
+
+template <class Compare>
+__device__ int64_t victim(Warp warp, Bucket b, int32_t *pins = nullptr,
+                          uint64_t now = 0) {
+  auto best = Compare::worst();
+  int64_t slot = -1;
+  for (int64_t s = warp.thread_rank(); s < b.capacity(); s += 32) {
+    if (b.is_locked(s) || pinned(pins, s))
+      continue;
+    const auto rank = Compare{}.rank(b.scores(s), now);
+    if (Compare::less(rank, best)) {
+      best = rank;
+      slot = s;
+    }
+  }
+  for (int step = 16; step; step /= 2) {
+    const auto other = warp.shfl_down(best, step);
+    const auto pos = warp.shfl_down(slot, step);
+    if (Compare::less(other, best) ||
+        (!Compare::less(best, other) && pos >= 0 && pos < slot)) {
+      best = other;
+      slot = pos;
+    }
+  }
+  return warp.shfl(slot, 0);
 }
 
 // The blocked input order is slot order. Stable radix passes give exactly the
@@ -70,4 +114,5 @@ template <int Items> struct VictimOrder {
   }
 };
 
-} // namespace dyn_emb::inclusive::ordered
+} // namespace ordered
+} // namespace dyn_emb::inclusive

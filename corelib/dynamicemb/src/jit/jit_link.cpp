@@ -27,6 +27,7 @@ All rights reserved. # SPDX-License-Identifier: Apache-2.0
 #include <utility>
 #include <vector>
 
+#include <cuda_runtime_api.h>
 #include <nvJitLink.h>
 
 namespace dyn_emb {
@@ -39,6 +40,7 @@ struct EvictModule {
   CUfunction insert = nullptr;
   CUfunction insert_collect = nullptr;
   CUfunction placement = nullptr;
+  CUfunction ordered_victims = nullptr;
   int placement_blocks_per_sm = 0;
 };
 
@@ -196,6 +198,16 @@ void demb_register_score_function(int64_t key, const void *ltoir,
   if (key == 0)
     throw std::runtime_error("dynamicemb jit_link: score_function key 0 is "
                              "reserved for the default evictor");
+  // Table creation can register a callback before the first CUDA tensor.
+  // Materialize the runtime's current context before using the driver API.
+  CUcontext context = nullptr;
+  cu_check(cuCtxGetCurrent(&context), "cuCtxGetCurrent");
+  if (!context) {
+    const auto err = cudaFree(nullptr);
+    if (err != cudaSuccess)
+      throw std::runtime_error(std::string("dynamicemb jit_link: CUDA init failed: ") +
+                               cudaGetErrorString(err));
+  }
   std::lock_guard<std::mutex> lk(g_mu);
   RegInfo &r = g_reg[key];
   if (r.ltoir.empty()) { // first registration of this key: record the source
@@ -227,6 +239,24 @@ CUfunction demb_get_insert_collect_fn(int64_t key) {
   std::lock_guard<std::mutex> lk(g_mu);
   EvictModule &m = get_module_locked(current_device(), key);
   return m.insert_collect;
+}
+
+CUfunction demb_get_ordered_victims_fn(int64_t key) {
+  std::lock_guard<std::mutex> lk(g_mu);
+  auto &m = get_module_locked(current_device(), key);
+  if (!m.ordered_victims)
+    cu_check(cuModuleGetFunction(&m.ordered_victims, m.module,
+                                 DYN_EMB_EVICT_NAME("dyn_emb_ordered_victims")),
+             "cuModuleGetFunction(ordered victims)");
+  return m.ordered_victims;
+}
+
+void demb_launch_ordered_victims(CUfunction fn, OrderedPlacementVictims params,
+                                 int blocks, int threads, CUstream stream) {
+  void *args[] = {&params};
+  cu_check(cuLaunchKernel(fn, blocks, 1, 1, threads, 1, 1, 0, stream, args,
+                          nullptr),
+           "cuLaunchKernel(ordered victims)");
 }
 
 void demb_launch_evict(CUfunction fn, EvictParams params, int64_t batch,

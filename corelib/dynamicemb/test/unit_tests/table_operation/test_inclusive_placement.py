@@ -1009,6 +1009,68 @@ def _prefer_frequent_victim(scores, cur_timestamp):
     return -float(scores[0])
 
 
+def _ordered_rank(scores, cur_timestamp):
+    # Use both logical columns. Passing a dummy timestamp reverses the ranking.
+    freq = float(scores[0])
+    return -freq if cur_timestamp > scores[1] else freq
+
+
+def _custom_rank_key():
+    from dynamicemb import DynamicEmbScoreStrategy as Score
+    from dynamicemb.score.jit import register_score_function
+
+    return register_score_function(
+        _ordered_rank, (Score.LFU, Score.TIMESTAMP), *torch.cuda.get_device_capability()
+    )
+
+
+@pytest.mark.parametrize("requests", [1, 7, 8, 9])
+@pytest.mark.parametrize("width", [48, 128, 1024])
+@pytest.mark.parametrize("indirect", [False, True])
+def test_ordered_custom_ties_and_rows(monkeypatch, requests, width, indirect):
+    # The eighth request switches from repeated minima to stable block sort.
+    monkeypatch.setenv("DEMB_DETERMINISM_MODE", "0")
+    policy = ScorePolicy.LRU_LFU
+    table = get_scored_table(
+        capacity=[width, width],
+        bucket_capacity=width,
+        use_rows=indirect,
+        score_specs=[ScoreSpec(name="count", policy=policy)],
+        score_fn_key=_custom_rank_key(),
+    )
+
+    def place(keys, retained=None):
+        return lookup_insert(
+            table,
+            keys,
+            torch.ones_like(keys),
+            None,
+            policy=policy,
+            scores=torch.ones_like(keys),
+            retained=retained,
+        )
+
+    keys = torch.arange(width, device="cuda")
+    _, original, rows = place(keys)
+    # Ties span lanes. The best candidate is pinned by the last batch input.
+    frequency = (keys * 13) % 4 + 1
+    table.scatter_score_blocks(1, original - width, torch.stack((keys, frequency), 1))
+    positions = original.tolist()
+    order = sorted(range(width), key=lambda i: (-(i * 13 % 4), positions[i]))
+    incoming = torch.cat((keys[:requests] + width, keys[order[:1]]))
+    retained = (torch.empty_like(incoming), torch.empty_like(incoming))
+    status, slots, writes = place(incoming, retained)
+    victims = order[1 : requests + 1]
+    assert status.tolist() == [4] * requests + [1]
+    torch.testing.assert_close(retained[0][:requests], keys[victims])
+    assert retained[1][:requests].tolist() == [1] * requests
+    torch.testing.assert_close(slots[:-1], original[victims])
+    torch.testing.assert_close(writes[:-1], rows[victims])
+    assert slots[-1] == original[order[0]]
+    local = table.slots_of(incoming, torch.ones_like(incoming))
+    torch.testing.assert_close(local, slots - width)
+
+
 @pytest.mark.parametrize("width,four_lanes", [(48, False), (128, False), (128, True)])
 @pytest.mark.parametrize("indirect", [False, True])
 @pytest.mark.parametrize("custom", [False, True])
@@ -1082,7 +1144,7 @@ def test_dual_score_unregistered_comparator_leaves_table_unlocked():
     torch.testing.assert_close(table.table_storage_, before)
 
 
-def test_storage_reads_determinism_mode_on_each_call(monkeypatch):
+def test_unregistered_comparator_preserves_storage_and_counter(monkeypatch):
     policy = ScorePolicy.LRU_LFU
     table = make_table(torch.int64, policy=policy)
     table.score_fn_key_ = -1
@@ -1091,23 +1153,26 @@ def test_storage_reads_determinism_mode_on_each_call(monkeypatch):
     ids = torch.zeros_like(keys)
     counter = (counters, 2)
     before = [t.table_storage_.clone() for t in (table, counters)]
+    samples = []
+    monkeypatch.setattr(table, "sampled_load_factor", lambda: samples.append(1) or 0.0)
     for value in (None, "0", "", None):
+        samples.clear()
         if value is None:
             monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
-            error = "not registered"
         else:
             monkeypatch.setenv("DEMB_DETERMINISM_MODE", value)
-            error = "deterministic storage placement"
-        with pytest.raises(RuntimeError, match=error):
+        with pytest.raises(RuntimeError, match="not registered"):
             lookup_insert(
                 table,
                 keys,
                 ids,
-                False,
+                None,
                 policy=policy,
                 counter=counter,
                 scores=torch.ones_like(keys),
             )
+        # Only the ordinary path samples the load. Check the mode on each call.
+        assert bool(samples) == (value is None)
         for t, snapshot in zip((table, counters), before):
             torch.testing.assert_close(t.table_storage_, snapshot)
 
@@ -1394,12 +1459,13 @@ def test_ordered_storage_reclaim_and_no_eviction(monkeypatch):
 @pytest.mark.parametrize(
     "width,cwidth", [(128, 128), (128, 1024), (48, 256), (1024, 1024)]
 )
-@pytest.mark.parametrize("dual", [False, True])
+@pytest.mark.parametrize("ranking", ["single", "dual", "custom"])
 def test_ordered_full_bucket_rank_and_partial_transition(
-    width, cwidth, dual, monkeypatch
+    width, cwidth, ranking, monkeypatch
 ):
     """Fill the last vacancy, protect late hits, then rank nonuniform scores."""
     monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
+    dual = ranking != "single"
     policy = ScorePolicy.LRU_LFU if dual else ScorePolicy.ACCUMULATE
 
     def make(size, score_policy):
@@ -1410,6 +1476,8 @@ def test_ordered_full_bucket_rank_and_partial_transition(
         )
 
     table = make(width, policy)
+    if ranking == "custom":
+        table.score_fn_key_ = _custom_rank_key()
     counter = make(cwidth, ScorePolicy.ACCUMULATE)
     layout = (counter, 5)
 
@@ -1454,6 +1522,10 @@ def test_ordered_full_bucket_rank_and_partial_transition(
         ]
         return sorted(range(1, len(ranks)), key=ranks.__getitem__)
 
+    if ranking == "custom":
+        # The storage callback ignores timestamps when breaking frequency ties.
+        # Counter eviction still uses its own ascending counts.
+        blocks = -freq[:, None]
     victims = expected_order(blocks, slots)
     assert status[0].item() == 2 and (status[1:width] == 4).all()
     assert actual[width - 1].item() == -1

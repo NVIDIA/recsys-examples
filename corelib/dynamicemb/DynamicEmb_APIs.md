@@ -490,7 +490,9 @@ returned score are evicted.
   above). For `(TIMESTAMP, LFU)`: `scores[0]` is the last-access timestamp (device
   nanosecond timer) and `scores[1]` is the access frequency; for `(LFU, TIMESTAMP)`
   the two are swapped.
-- `cur_timestamp` is the current device nanosecond timer at eviction time.
+- `cur_timestamp` is a device nanosecond timestamp. Deterministic local
+  inclusive placement reads it once per batch and uses the same timestamp
+  for eviction decisions and score updates.
 - The function is compiled to device code with **numba-cuda**, so it must be
   numba-compilable: index `scores` with **integer constants** only, and return a
   numeric value (the return is treated as `float64`, so an integer expression is
@@ -2090,8 +2092,13 @@ deduplicated batch. A custom gate must provide the same ordering and declare
 running admission.
 
 Placement supports single scores and the combined LRU/LFU policy. Setting
-`DEMB_DETERMINISM_MODE` enables deterministic ordering. In this mode, prefetch
-rejects a custom `score_function` before changing the table.
+`DEMB_DETERMINISM_MODE` enables deterministic ordering. With a custom
+`score_function`, storage evicts eligible keys by ascending callback result,
+breaking ties by physical slot. Protected keys remain in place and admission
+counters keep their own frequency ordering. Reproducing the same victims
+across runs requires the callback to produce the same ranking. A function
+that uses elapsed device time can change the ranking even for identical
+input batches.
 
 ## External storage
 

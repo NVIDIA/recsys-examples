@@ -838,9 +838,6 @@ auto storage_lookup_admit_insert(
     bool allow_eviction, int64_t score_fn_key) {
   // Match segmented_unique: presence enables the mode, even for "0".
   const bool deterministic = std::getenv("DEMB_DETERMINISM_MODE") != nullptr;
-  TORCH_CHECK(!deterministic || score_fn_key == 0,
-              "deterministic storage placement does not support a custom "
-              "eviction comparator");
   const auto *k = key_vector(keys);
   c10::cuda::CUDAGuard guard(keys.device());
   const auto &[layout, bucket_sizes, sample_load] = table;
@@ -930,7 +927,7 @@ auto storage_lookup_admit_insert(
       ordered::run(storage, tids, k, sc, policy, mask, c, f, num_tables, insert,
                    full_inputs.data_ptr<int64_t>(), counts + kFullCount,
                    victim_tids, retained ? counts + kCountWords : nullptr,
-                   allow_eviction, counts + kCounterCount);
+                   allow_eviction, counts + kCounterCount, score_fn_key);
   } else if (n) {
     const auto strategy = select_probe_strategy(n, table, frequency_admission);
     const bool four_lanes = strategy == ProbeStrategy::CooperativeBoth;

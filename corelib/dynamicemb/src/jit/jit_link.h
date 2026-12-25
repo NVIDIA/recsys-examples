@@ -76,4 +76,9 @@ struct PlacementLaunch {
 };
 PlacementLaunch demb_prepare_placement(int64_t key, int64_t batch, int num_sms);
 
+// Resolve before lookup so an invalid registration cannot leave keys locked.
+CUfunction demb_get_ordered_victims_fn(int64_t key);
+void demb_launch_ordered_victims(CUfunction fn, OrderedPlacementVictims params,
+                                 int blocks, int threads, CUstream stream);
+
 } // namespace dyn_emb
