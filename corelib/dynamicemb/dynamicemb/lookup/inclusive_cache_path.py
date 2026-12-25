@@ -48,9 +48,10 @@ from dynamicemb_extensions import (
     EvictStrategy,
     PaddedBufferView,
     ScorePolicy,
-    cache_place_and_prepare_rows,
+    cache_place,
     flagged_compact,
     new_placement_counts,
+    prepare_cache_rows,
     storage_lookup_admit_insert,
 )
 
@@ -260,6 +261,20 @@ def prefetch_inclusive_cache_path(
             admission.counter.table.invalidate_occupancy()
         del slot_indices
 
+    with torch.cuda.nvtx.range("op:cache_place"):
+        placement = cache_place(
+            cache_layout,
+            cmap.bucket_sizes,
+            cmap.overflow_bucket_sizes,
+            keys,
+            tids,
+            status,
+            rows,
+            cmap.nearly_full(),
+            work_counts,
+        )
+
+    # Decide how to fill the rows while the placement counts travel to the CPU.
     buffers = cache._state.buffers
     inplace = (
         buffers._inplace_fresh
@@ -272,7 +287,9 @@ def prefetch_inclusive_cache_path(
         and admitter is None
         and sequence.output.dtype == buffers.dtype
     )
-    with torch.cuda.nvtx.range("op:cache_place_and_prepare_rows"):
+    with torch.cuda.nvtx.range("op:wait_placement_counts"):
+        placement.synchronize()
+    with torch.cuda.nvtx.range("op:prepare_cache_rows"):
         (
             slots,
             (read_rows, miss_slots, miss_tids),
@@ -284,20 +301,13 @@ def prefetch_inclusive_cache_path(
             n_refused,
             n_full,
             n_failed,
-        ) = cache_place_and_prepare_rows(
-            cache_layout,
-            cmap.bucket_sizes,
-            cmap.overflow_bucket_sizes,
-            keys,
-            tids,
-            status,
-            rows,
-            cmap.nearly_full(),
-            work_counts,
+        ) = prepare_cache_rows(
+            placement,
             admitter is not None or cache._record_cache_metrics,
             inplace,
             gather_sequence,
         )
+    del placement
     if n_refused:
         raise RuntimeError(
             f"The cache could not place {n_refused} keys of this batch. All candidate slots "

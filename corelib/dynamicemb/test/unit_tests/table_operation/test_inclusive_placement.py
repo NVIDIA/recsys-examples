@@ -800,6 +800,39 @@ def test_eviction_count_and_launch_for_full_mixed_and_reserved_batches(
     torch.testing.assert_close(kept_scores.long()[kept], residents[kept])
 
 
+def test_cache_rows_require_the_placement_wait_and_producer_stream():
+    from dynamicemb_extensions import cache_place, prepare_cache_rows
+
+    table = get_scored_table(
+        capacity=[1024], bucket_capacity=128, enable_overflow=True
+    )
+    layout = (
+        _table_layout(table),
+        table.overflow_table_storage_,
+        table.overflow_bucket_capacity_,
+        table.overflow_output_offsets_,
+        table._ref_counter,
+    )
+    keys = torch.arange(32, device="cuda")
+    tids = torch.zeros_like(keys)
+    counts = new_placement_counts(tids)
+    placement = cache_place(
+        layout, table.bucket_sizes, table.overflow_bucket_sizes, keys, tids,
+        torch.ones_like(keys, dtype=torch.uint8), keys, False, counts,
+    )
+    # A later use of the device counters must not change this batch's lengths.
+    counts.zero_()
+    with pytest.raises(RuntimeError, match="placement.synchronize"):
+        prepare_cache_rows(placement, False, True, False)
+    placement.synchronize()
+    with torch.cuda.stream(torch.cuda.Stream()):
+        with pytest.raises(RuntimeError, match="cache_place stream"):
+            prepare_cache_rows(placement, False, True, False)
+    slots, (reads, _, _), *_ = prepare_cache_rows(placement, False, True, False)
+    torch.testing.assert_close(reads, keys)
+    table.decrement_counter(slots, tids)
+
+
 @pytest.mark.parametrize(
     "n,inplace,sequence",
     [(0, True, True), (129, False, False), (33027, False, True), (33027, True, True)],
@@ -808,7 +841,7 @@ def test_eviction_count_and_launch_for_full_mixed_and_reserved_batches(
 def test_compacted_exchange_rows_stay_in_input_order(
     n, inplace, sequence, ordered, monkeypatch
 ):
-    from dynamicemb_extensions import cache_place_and_prepare_rows
+    from dynamicemb_extensions import cache_place, prepare_cache_rows
 
     if ordered:
         monkeypatch.setenv("DEMB_DETERMINISM_MODE", "")
@@ -835,7 +868,7 @@ def test_compacted_exchange_rows_stay_in_input_order(
     hit = indices % 7 == 0
 
     def place(k, t, state, storage_rows):
-        return cache_place_and_prepare_rows(
+        placement = cache_place(
             layout,
             table.bucket_sizes,
             table.overflow_bucket_sizes,
@@ -845,10 +878,9 @@ def test_compacted_exchange_rows_stay_in_input_order(
             storage_rows,
             False,
             new_placement_counts(t, False),
-            True,
-            inplace,
-            sequence,
         )
+        placement.synchronize()
+        return prepare_cache_rows(placement, True, inplace, sequence)
 
     warm_keys = keys.view(torch.int64)[hit].view(torch.uint64)
     place(

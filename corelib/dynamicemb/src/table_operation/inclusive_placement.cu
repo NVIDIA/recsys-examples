@@ -5,6 +5,7 @@
 #include "inclusive_table_view.cuh"
 #include "jit/jit_link.h"
 #include <ATen/cuda/CUDAContext.h>
+#include <ATen/cuda/CUDAEvent.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <cstdlib>
 #include <cub/block/block_reduce.cuh>
@@ -1498,13 +1499,28 @@ __global__ void prepare_placement_rows(const bool *hits, const uint8_t *status,
   }
 }
 
-auto cache_place_and_prepare_rows(const CacheLayout &layout,
-                                  const Tensor &sizes, const Tensor &ov_sizes,
-                                  const Tensor &keys, const Tensor &tids,
-                                  const Tensor &status, const Tensor &rows,
-                                  bool prefer_sorted, const Tensor &work_counts,
-                                  bool can_reject, bool inplace,
-                                  bool sequence) {
+// Keep the exact lengths with the offsets that produced them. Mixing counts
+// from a different batch could underallocate the outputs of prepare_cache_rows.
+struct CachePlacement {
+  Tensor keys, tids, status, rows, hits, slots, old, offsets, host_counts;
+  c10::cuda::CUDAStream stream;
+  at::cuda::CUDAEvent ready;
+  bool synchronized = false;
+
+  void synchronize() {
+    {
+      pybind11::gil_scoped_release release;
+      ready.synchronize();
+    }
+    synchronized = true;
+  }
+};
+
+CachePlacement cache_place(const CacheLayout &layout, const Tensor &sizes,
+                           const Tensor &ov_sizes, const Tensor &keys,
+                           const Tensor &tids, const Tensor &status,
+                           const Tensor &rows, bool prefer_sorted,
+                           const Tensor &work_counts) {
   const auto dev = keys.device();
   c10::cuda::CUDAGuard guard(dev);
   const int64_t n = keys.numel(), blocks = (n + kBlock - 1) / kBlock;
@@ -1521,16 +1537,40 @@ auto cache_place_and_prepare_rows(const CacheLayout &layout,
   auto [hits, slots, old, refused] = cache_lookup_impl(
       layout, sizes, ov_sizes, keys, tids, status, prefer_sorted,
       work_counts.narrow(0, kRefusedCount, 1), packed_ptr);
-  auto stream = at::cuda::getCurrentCUDAStream().stream();
+  auto stream = at::cuda::getCurrentCUDAStream();
   auto offsets = longs(kLists * blocks);
-  placement_block_offsets<<<kLists, kScanThreads, 0, stream>>>(
+  placement_block_offsets<<<kLists, kScanThreads, 0, stream.stream()>>>(
       packed_ptr, blocks, offsets.data_ptr<int64_t>(),
       work_counts.data_ptr<int64_t>());
   DEMB_CUDA_KERNEL_LAUNCH_CHECK();
 
-  // One readback supplies the exact output shapes and all placement failures.
-  auto host = work_counts.cpu();
+  // The pinned allocator tracks the asynchronous copy even on early exit.
+  auto host = at::empty_like(
+      work_counts, work_counts.options().device(at::kCPU).pinned_memory(true));
+  host.copy_(work_counts, /*non_blocking=*/true);
+  CachePlacement placement{keys, tids, status, rows, hits, slots, old,
+                           offsets, host, stream};
+  placement.ready.record(stream);
+  return placement;
+}
+
+auto prepare_cache_rows(const CachePlacement &placement, bool can_reject,
+                        bool inplace, bool sequence) {
+  TORCH_CHECK(placement.synchronized,
+              "Call placement.synchronize() before prepare_cache_rows");
+  const auto &keys = placement.keys;
+  const auto &tids = placement.tids;
+  c10::cuda::CUDAGuard guard(keys.device());
+  auto stream = at::cuda::getCurrentCUDAStream();
+  TORCH_CHECK(stream == placement.stream,
+              "prepare_cache_rows must run on the cache_place stream");
+  const int64_t n = keys.numel(), blocks = (n + kBlock - 1) / kBlock;
+  auto longs = [&](int64_t count) {
+    return at::empty({count}, tids.options());
+  };
+  const auto &host = placement.host_counts;
   const auto *counts = host.data_ptr<int64_t>();
+  const bool retain = host.numel() == kCountWords + 1;
   // On refusal finish_cache_plan has released reservations. Do not read values.
   auto length = [&](WorkList list) {
     return counts[kRefusedCount] ? int64_t(0) : counts[int(list)];
@@ -1561,15 +1601,15 @@ auto cache_place_and_prepare_rows(const CacheLayout &layout,
         can_reject ? rejected.data_ptr<int64_t>() : nullptr,
         ready.numel() ? ready.data_ptr<int64_t>() : nullptr,
         pending.data_ptr<int64_t>()};
-    prepare_placement_rows<<<blocks, kBlock, 0, stream>>>(
-        hits.data_ptr<bool>(), status.data_ptr<uint8_t>(), key_vector(old),
-        slots.data_ptr<int64_t>(), rows.data_ptr<int64_t>(),
-        tids.data_ptr<int64_t>(), key_vector(keys), n,
-        offsets.data_ptr<int64_t>(), outputs);
+    prepare_placement_rows<<<blocks, kBlock, 0, stream.stream()>>>(
+        placement.hits.data_ptr<bool>(), placement.status.data_ptr<uint8_t>(),
+        key_vector(placement.old), placement.slots.data_ptr<int64_t>(),
+        placement.rows.data_ptr<int64_t>(), tids.data_ptr<int64_t>(),
+        key_vector(keys), n, placement.offsets.data_ptr<int64_t>(), outputs);
     DEMB_CUDA_KERNEL_LAUNCH_CHECK();
   }
   return std::make_tuple(
-      slots, std::make_tuple(read_rows, miss_slots, miss_tids),
+      placement.slots, std::make_tuple(read_rows, miss_slots, miss_tids),
       std::make_tuple(victim_keys, victim_slots, victim_tids),
       std::make_tuple(init_entries, init_keys, init_tids), rejected,
       std::make_tuple(ready, pending), counts[int(WorkList::Backfill)] != 0,
@@ -1706,7 +1746,11 @@ void bind_inclusive_placement(pybind11::module &m) {
         arg("row_counts"), arg("row_limits"), arg("work_counts"),
         arg("retry_offsets") = std::nullopt, arg("retained") = std::nullopt,
         arg("allow_eviction") = true);
-  m.def("cache_place_and_prepare_rows", &cache_place_and_prepare_rows);
+  pybind11::class_<CachePlacement>(m, "CachePlacement")
+      .def("synchronize", &CachePlacement::synchronize,
+           "Wait for this batch's placement counts, not later stream work.");
+  m.def("cache_place", &cache_place);
+  m.def("prepare_cache_rows", &prepare_cache_rows);
   m.def("cache_lookup_insert_evict",
         &cache_lookup_insert_evict,
         "Publish and pin placements, or release the batch's reservations on refusal. "
