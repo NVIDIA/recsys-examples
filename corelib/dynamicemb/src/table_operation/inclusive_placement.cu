@@ -15,6 +15,7 @@
 #include <pybind11/functional.h>
 #include "counter_placement.cuh"
 #include "storage_placement.cuh"
+#include "cache_placement.cuh"
 namespace dyn_emb::inclusive {
 namespace {
 constexpr int kBlock = 128;
@@ -1236,7 +1237,8 @@ __device__ void finish_cache_slot(int64_t i, CacheView c, int *sizes,
                                   int *overflow_sizes, const int64_t *tids,
                                   int64_t n, const bool *hits,
                                   const int64_t *slots, const Key *keys,
-                                  const Key *old, const int64_t *refused) {
+                                  const Key *old, const int64_t *refused,
+                                  const ScoreType *batch_time) {
   if (i >= n || slots[i] < 0)
     return;
   const auto tid = tids[i], slot = slots[i];
@@ -1254,11 +1256,15 @@ __device__ void finish_cache_slot(int64_t i, CacheView c, int *sizes,
       b.unlock(s, old[i]);
     return;
   }
-  if (hits[i])
+  if (hits[i]) {
+    // Ordered lookup deferred the timestamp until every reservation succeeded.
+    if (batch_time)
+      *b.scores(s) = *batch_time;
     return;
+  }
   if (!Bucket::is_valid(old[i]))
     atomicAdd((overflow ? overflow_sizes : sizes) + id, 1);
-  *b.scores(s) = Timer::get(nullptr, i);
+  *b.scores(s) = batch_time ? *batch_time : Timer::get(nullptr, i);
   *b.digests(s) = Bucket::key_to_digest(keys[i]);
   atomicAdd(pin, 1);
   b.unlock(s, keys[i]);
@@ -1270,10 +1276,10 @@ finish_cache_plan(CacheView cache, int *sizes, int *overflow_sizes,
                   const int64_t *tids, int64_t n, const bool *hits,
                   const int64_t *slots, const Key *keys, const Key *old,
                   const int64_t *refused, const uint8_t *status,
-                  uint64_t *block_counts) {
+                  uint64_t *block_counts, const ScoreType *batch_time) {
   const int64_t i = int64_t(blockIdx.x) * kBlock + threadIdx.x;
   finish_cache_slot(i, cache, sizes, overflow_sizes, tids, n, hits, slots, keys,
-                    old, refused);
+                    old, refused, batch_time);
   if constexpr (CountWork) {
     // Hits, refusals and the partial final block all participate in the reduction.
     using Reduce = cub::BlockReduce<uint64_t, kBlock>;
@@ -1333,9 +1339,15 @@ auto cache_lookup_impl(const CacheLayout &layout, const Tensor &sizes,
     auto dest = slots.data_ptr<int64_t>();
     auto old_data = reinterpret_cast<Key *>(old.data_ptr());
     auto failures = refused.data_ptr<int64_t>();
+    Tensor timestamp;
+    ScoreType *batch_time = nullptr;
     bucket_sorted_evict::SortedBatch batch;
-    if (bucket_sorted_lookup::use_sorted_lookup(c.map.table, prefer_sorted,
-                                                n) &&
+    if (std::getenv("DEMB_DETERMINISM_MODE") != nullptr) {
+      timestamp = at::empty({1}, tids.options().dtype(at::kUInt64));
+      batch_time = timestamp.data_ptr<ScoreType>();
+      ordered::cache::run(c, sz, tids, k, st, {found, dest, old_data, failures},
+                          batch_time);
+    } else if (bucket_sorted_lookup::use_sorted_lookup(c.map.table, prefer_sorted, n) &&
         bucket_sorted_evict::sort_batch_by_bucket(
             c.map.table, c.map.offsets, k, ids, n, true, stream, batch)) {
       auto scores = at::empty_like(tids);
@@ -1381,7 +1393,8 @@ auto cache_lookup_impl(const CacheLayout &layout, const Tensor &sizes,
     auto finish =
         block_counts ? finish_cache_plan<true> : finish_cache_plan<false>;
     finish<<<blocks, kBlock, 0, stream>>>(c, sz, osz, ids, n, found, dest, k,
-                                          old_data, failures, st, block_counts);
+                                          old_data, failures, st, block_counts,
+                                          batch_time);
     DEMB_CUDA_KERNEL_LAUNCH_CHECK();
   }
   return std::make_tuple(hits, slots, old, refused);

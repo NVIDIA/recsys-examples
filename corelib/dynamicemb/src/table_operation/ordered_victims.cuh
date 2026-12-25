@@ -22,6 +22,13 @@ struct FullBuckets {
   }
 };
 
+// Cache backward can release an earlier batch's pin on another stream.
+// Storage has no pins and excludes its protected keys with LockedKey.
+__device__ inline bool pinned(int32_t *pins, int64_t slot) {
+  return pins && cuda::atomic_ref<int32_t, cuda::thread_scope_device>(pins[slot])
+                     .load(cuda::memory_order_relaxed) != 0;
+}
+
 // The blocked input order is slot order. Stable radix passes give exactly the
 // same victims as repeated minimum reductions, including ties. Locked slots
 // and the comparator's worst value sort last and have no assignable slot.
@@ -30,7 +37,7 @@ template <int Items> struct VictimOrder {
   using Scratch = typename Sort::TempStorage;
   int slots[Items];
 
-  __device__ void rank(Bucket b, Scratch &scratch) {
+  __device__ void rank(Bucket b, Scratch &scratch, int32_t *pins = nullptr) {
     const bool dual = b.num_scores() == 2;
     const auto first = *b.scores(0);
     const auto first_freq = dual ? *b.scores(0, 1) : 0;
@@ -39,7 +46,7 @@ template <int Items> struct VictimOrder {
 #pragma unroll
     for (int j = 0; j < Items; ++j) {
       int64_t s = threadIdx.x * Items + j;
-      bool valid = s < b.capacity() && !b.is_locked(s);
+      bool valid = s < b.capacity() && !b.is_locked(s) && !pinned(pins, s);
       const auto score = valid ? *b.scores(s) : UINT64_MAX;
       const auto freq = dual && valid ? *b.scores(s, 1) : UINT64_MAX;
       valid = score != UINT64_MAX || freq != UINT64_MAX;

@@ -80,6 +80,11 @@ struct Ranking {
 struct VictimList {
   int *slots;
   ScoreType *scores;
+
+  __device__ void put(int rank, int slot, ScoreType score) const {
+    slots[rank] = slot;
+    scores[rank] = score;
+  }
 };
 
 // Whether the ranking kernels can read the table at all: the layout they read.
@@ -110,7 +115,7 @@ inline bool use_ranked_victims(int64_t num_inserts, int64_t num_buckets,
 // per thread (so that a stable sort keeps slot order among equal scores); the
 // score of a slot that cannot be evicted is kNoVictim, which sorts last.
 //
-// The goal is the kRankedPerBucket lowest (score, slot) pairs. A cache's scores
+// Select the first `wanted` pairs in (score, slot) order. Cache scores
 // are timestamps, so they are clustered, and three ways to rank are tried from
 // the cheapest to the general one. Each of the first two returns false, to every
 // thread of the block, when the bucket's scores do not suit it.
@@ -118,22 +123,21 @@ inline bool use_ranked_victims(int64_t num_inserts, int64_t num_buckets,
 using Scores = ScoreType[kSlotsPerThread];
 using Slots = int[kSlotsPerThread];
 
-// Writes the victim of rank `rank` if the caller wants it (the first `wanted`
-// ranks).
-__device__ inline void put_victim(const VictimList &list, int wanted, int rank,
+// The ordinary path records a list for later claims. An ordered bucket
+// already knows the input at each rank and can reserve that slot directly.
+template <class Output>
+__device__ inline void put_victim(const Output &list, int wanted, int rank,
                                   int slot, ScoreType score) {
-  if (rank < wanted) {
-    list.slots[rank] = slot;
-    list.scores[rank] = score;
-  }
+  if (rank < wanted)
+    list.put(rank, slot, score);
 }
 
 // 1. The window. The oldest slots are close together in score, so take those
 // within the lowest 3/64 of the bucket's score span (the window) and sort only
-// them, with one warp. If the window holds kRankedPerBucket or more slots, every
-// slot older than the k-th of them is in it, so its first kRankedPerBucket are
-// the bucket's. Too few slots (the scores are spread out) or more than a warp
-// sorts (many are alike): false. The window is sorted by (score, slot), the slot
+// them, with one warp. When the window contains at least the requested number
+// of slots, its first `wanted` entries are also the first in the whole bucket.
+// Fall back if there are too few entries or more than a warp can sort.
+// The window is sorted by (score, slot), the slot
 // in the low bits of the key, the order the plain scan finds ties in.
 struct ScoreRange {
   ScoreType lowest, highest;
@@ -144,8 +148,9 @@ struct MergeScoreRange {
   }
 };
 
+template <class Output>
 __device__ inline bool rank_by_window(const Scores &scores, const Slots &slots,
-                               const VictimList &list, int wanted) {
+                                      const Output &list, int wanted) {
   constexpr int kLanes = 32;  // the warp that sorts the window
   constexpr int kPerLane = 4; // window entries per lane
   constexpr int kWindowCapacity = kLanes * kPerLane;
@@ -231,8 +236,9 @@ struct MergeScoreBits {
   }
 };
 
+template <class Output>
 __device__ inline bool rank_by_varying_bits(const Scores &scores, Slots &slots,
-                                     const VictimList &list, int wanted) {
+                                            const Output &list, int wanted) {
   using Merge = cub::BlockReduce<ScoreBits, kThreads>;
   using NarrowSort =
       cub::BlockRadixSort<uint32_t, kThreads, kSlotsPerThread, int>;
@@ -285,8 +291,9 @@ __device__ inline bool rank_by_varying_bits(const Scores &scores, Slots &slots,
 }
 
 // 3. The general case: sort all the 64-bit scores of the bucket.
+template <class Output>
 __device__ inline void rank_by_full_sort(Scores &scores, Slots &slots,
-                                  const VictimList &list, int wanted) {
+                                         const Output &list, int wanted) {
   using FullSort =
       cub::BlockRadixSort<ScoreType, kThreads, kSlotsPerThread, int>;
   __shared__ typename FullSort::TempStorage temp;
@@ -294,6 +301,17 @@ __device__ inline void rank_by_full_sort(Scores &scores, Slots &slots,
 #pragma unroll
   for (int j = 0; j < kSlotsPerThread; ++j)
     put_victim(list, wanted, j * kThreads + threadIdx.x, slots[j], scores[j]);
+}
+
+// Both the snapshot and ordered placement rank in physical slot order.
+// The caller masks ineligible slots with kNoVictim before entering.
+template <class Output>
+__device__ inline void rank_scores(Scores &scores, Slots &slots,
+                                   const Output &list, int wanted) {
+  if (rank_by_window(scores, slots, list, wanted) ||
+      rank_by_varying_bits(scores, slots, list, wanted))
+    return;
+  rank_by_full_sort(scores, slots, list, wanted);
 }
 
 // The block's `wanted` (at most kBucketSlots) evictable slots of the
@@ -326,10 +344,7 @@ __device__ void rank_bucket(const Table &table, int64_t bucket_id,
     scores[j] = evictable ? *bucket.reduction_score(slot) : kNoVictim;
   }
 
-  if (rank_by_window(scores, slots, list, wanted) ||
-      rank_by_varying_bits(scores, slots, list, wanted))
-    return;
-  rank_by_full_sort(scores, slots, list, wanted);
+  rank_scores(scores, slots, list, wanted);
 }
 
 // One block per bucket, the ranking of every bucket into the global lists.

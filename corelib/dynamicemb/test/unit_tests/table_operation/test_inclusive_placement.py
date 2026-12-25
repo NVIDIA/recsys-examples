@@ -805,8 +805,16 @@ def test_eviction_count_and_launch_for_full_mixed_and_reserved_batches(
     "n,inplace,sequence",
     [(0, True, True), (129, False, False), (33027, False, True), (33027, True, True)],
 )
-def test_compacted_exchange_rows_stay_in_input_order(n, inplace, sequence):
+@pytest.mark.parametrize("ordered", [False, True])
+def test_compacted_exchange_rows_stay_in_input_order(
+    n, inplace, sequence, ordered, monkeypatch
+):
     from dynamicemb_extensions import cache_place_and_prepare_rows
+
+    if ordered:
+        monkeypatch.setenv("DEMB_DETERMINISM_MODE", "")
+    else:
+        monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
 
     table = get_scored_table(
         capacity=[65536, 65536],

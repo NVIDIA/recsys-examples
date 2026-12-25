@@ -180,11 +180,11 @@ __device__ int64_t first_vacancy(Warp warp, Bucket b, int64_t hash) {
 }
 
 template <class Compare>
-__device__ int64_t victim(Warp warp, Bucket b) {
+__device__ int64_t victim(Warp warp, Bucket b, int32_t *pins = nullptr) {
   auto best = Compare::worst();
   int64_t slot = -1;
   for (int64_t s = warp.thread_rank(); s < b.capacity(); s += 32) {
-    if (b.is_locked(s))
+    if (b.is_locked(s) || pinned(pins, s))
       continue;
     const auto rank = Compare{}.rank(b.scores(s), 0);
     if (Compare::less(rank, best)) {
