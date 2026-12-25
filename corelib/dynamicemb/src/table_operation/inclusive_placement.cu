@@ -120,7 +120,7 @@ __device__ Probe placement_probe(
   } else {
     constexpr int stride = Bucket::BufferDim;
     const int width = b.capacity();
-    // Storage can grow and the counter can shrink during the probe. All
+    // Counter reservations and admissions can change the size either way. All
     // lanes must agree on whether to enter the vacancy ballot below.
     int size = 0;
     if (tile.thread_rank() == 0)
@@ -433,8 +433,13 @@ __device__ __forceinline__ void probe_one(
           counter.slots[i] = offset + cp.hit;
         }
       } else if (total < counter.threshold) {
-        counter.slots[i] =
+        const auto r =
             cp.vacant < 0 ? kFull : claim(b, offset, cp.vacant, cp.original);
+        // Count locked reservations now so retries see the remaining capacity
+        // as soon as the probe kernel finishes.
+        if (r >= 0)
+          atomicAdd(counter.sizes + ch.id, 1);
+        counter.slots[i] = r;
         counter.pending.push(i);
       }
     }
@@ -596,9 +601,9 @@ __global__ void place_counter_misses(CounterWork c, const Key *keys,
       c.slots[i] = work.request(id);
       return;
     }
+    atomicAdd(c.sizes + id, 1);
   }
   const auto slot = r / 2 - offset;
-  atomicAdd(c.sizes + id, 1);
   store_digest(b, slot, Bucket::hashcode_to_digest(hash));
   *b.scores(slot) = totals[i];
   c.slots[i] = offset + slot;

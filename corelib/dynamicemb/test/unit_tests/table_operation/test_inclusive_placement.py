@@ -393,6 +393,27 @@ def test_reservation_prefers_reclaimed_before_first_empty(four_lanes):
     assert slots.item() == previous.item() and status.item() == 3
 
 
+@pytest.mark.parametrize("width", [128, 1024])
+@pytest.mark.parametrize("four_lanes", [False, True])
+def test_counter_reservations_count_once_across_retries(width, four_lanes, monkeypatch):
+    monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
+    table = make_table(torch.int64)
+    specs = [ScoreSpec(name="count", policy=ScorePolicy.ACCUMULATE)]
+    counter = get_scored_table([width], width, score_specs=specs)
+    # All keys start in the last segment. Direct reservations compete for
+    # the same slots and retries must wrap around to fill the bucket.
+    candidates = torch.arange(width * width // 8, device="cpu")
+    home = murmur3_fmix64(candidates.numpy()) % width
+    keys = candidates[torch.from_numpy(home >= width - 16)][:width].cuda()
+    ids = torch.zeros_like(keys)
+    for start, end in [(0, width - 1), (width - 1, width)]:
+        lookup_insert(
+            table, keys[start:end], ids[start:end], four_lanes, counter=(counter, 3)
+        )
+        assert counter.bucket_sizes.item() == end
+        assert (counter.slots_of(keys[:end], ids[:end]) >= 0).all()
+
+
 @pytest.mark.parametrize("four_lanes", [False, True])
 def test_pending_counter_insert_reuses_slot_freed_by_admission(four_lanes):
     table, counter = make_table(torch.int64), make_table(torch.int64, rows=False)
@@ -634,6 +655,7 @@ def test_cooperative_counter_mixed_warps(width, indirect, n, monkeypatch):
     torch.testing.assert_close(values.long()[found], expected[found])
     waiting = (tids != 1) & ~hit & ~admitted
     torch.testing.assert_close(counter.slots_of(keys, tids) >= 0, waiting)
+    assert counter.bucket_sizes.sum().item() == waiting.sum().item()
 
 
 @pytest.mark.parametrize(
