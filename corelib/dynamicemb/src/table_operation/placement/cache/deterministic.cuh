@@ -2,10 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include "ranked_victims.cuh"
-#include "storage_placement.cuh"
+#include "table_operation/ranked_victims.cuh"
+#include "../ordered_probe.cuh"
+#include <ATen/cuda/CUDAContext.h>
+#include <cub/device/device_radix_sort.cuh>
+#include <cub/device/device_select.cuh>
+#include <thrust/iterator/counting_iterator.h>
 
-namespace dyn_emb::inclusive::ordered::cache {
+namespace dyn_emb::placement::ordered::cache {
 
 // A miss stays pending until either a main bucket or its table's overflow
 // reserves a slot. A skipped miss and an invalid key never enter either list.
@@ -335,4 +339,4 @@ inline void run(CacheView c, const int *sizes, const Tensor &tids,
   }
 }
 
-} // namespace dyn_emb::inclusive::ordered::cache
+} // namespace dyn_emb::placement::ordered::cache

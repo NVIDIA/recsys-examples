@@ -1,12 +1,20 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 // SPDX-License-Identifier: Apache-2.0
 
-#include "inclusive_table_view.cuh"
+#include "table_view.cuh"
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <cooperative_groups.h>
 
-namespace dyn_emb::inclusive::rehash {
+namespace dyn_emb::rehash {
+using table::Bucket;
+using table::OptionalTensor;
+using table::Table;
+using table::Tensor;
+using table::make_table;
+using table::table_capacity;
+using table::vector_on;
+
 namespace cg = cooperative_groups;
 using Warp = cg::thread_block_tile<32, cg::thread_block>;
 constexpr int kThreads = 256;
@@ -320,9 +328,9 @@ static OptionalTensor rehash_table(const Region &source, const Region &destinati
   DEMB_CUDA_KERNEL_LAUNCH_CHECK();
   return moved;
 }
-} // namespace dyn_emb::inclusive::rehash
+} // namespace dyn_emb::rehash
 
 void bind_deterministic_rehash(pybind11::module &m) {
-  m.def("table_rehash_ordered", &dyn_emb::inclusive::rehash::rehash_table,
+  m.def("table_rehash_ordered", &dyn_emb::rehash::rehash_table,
         "Rehash one storage table into an empty region in old slot order.");
 }

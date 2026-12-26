@@ -21,7 +21,7 @@ HBM-direct 和带外部 PS 的 inclusive 路径恢复为 [上游实现](../corel
 - 将 NVIDIA `b0345f96` 的 `corelib/dynamicemb` 变更与当前 `efca914f` 合并到工作树。包含 EBC、pooled、初始化器、2D replica sync、测试及相关文档。未合并仓库其他目录。三个冲突点为表入口、dump 和单测清单。
 - [prefetch.py](../corelib/dynamicemb/dynamicemb/lookup/prefetch.py) 负责批次编排，包括选路、去重、扩容及就绪事件。当时 HBM-direct 和外部 PS 各自独立成文件。去重、初始化、行读写和批次状态各自独立，训练和 eval 仍共享需要的 helper。
 - [本地入口](../corelib/dynamicemb/dynamicemb/lookup/inclusive_cache_path.py) 保留默认选择规则，显式预取不提前 gather。reference 从 storage 查找起的实现与原分支逐字相同。[placement](../corelib/dynamicemb/dynamicemb/lookup/inclusive_placement.py) 在表访问保护下先保留 victim 值，再解析目的行。[ExchangeExecutor](../corelib/dynamicemb/dynamicemb/state/exchange.py) 只接收 buffer、行、快照和可选工作。原地初始化条件不影响索引后端选择。
-- [CUDA placement](../corelib/dynamicemb/src/table_operation/inclusive_placement.cu) 以 flat slot 为输入，在同一处解析固定表内 slot 或独立 row。未提供完整行分配器会被拒绝。允许淘汰时保护本批命中和已经安置的 key，禁淘汰时不运行 victim 替换。无独占许可时，实验性 readonly 查找回退到常规查找。
+- [CUDA placement](../corelib/dynamicemb/src/table_operation/placement/storage/storage_key_placement.cu) 以 flat slot 为输入，在同一处解析固定表内 slot 或独立 row。未提供完整行分配器会被拒绝。允许淘汰时保护本批命中和已经安置的 key，禁淘汰时不运行 victim 替换。无独占许可时，实验性 readonly 查找回退到常规查找。
 
 ## 正确性
 

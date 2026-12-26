@@ -16,6 +16,7 @@ All rights reserved. # SPDX-License-Identifier: Apache-2.0
 ******************************************************************************/
 
 #include "jit/jit_link.h"
+#include "placement/bindings.h"
 #include "table.cuh"
 
 namespace dyn_emb {
@@ -86,7 +87,6 @@ std::vector<at::Tensor> tensor_partition(at::Tensor input,
 
 namespace py = pybind11;
 
-void bind_inclusive_placement(py::module &m);
 void bind_deterministic_rehash(py::module &m);
 
 void bind_table_operation(py::module &m) {
@@ -97,7 +97,9 @@ void bind_table_operation(py::module &m) {
       .def_property_readonly("is_custom", &dyn_emb::EvictionPolicy::is_custom)
       .def_property_readonly("device_index", &dyn_emb::EvictionPolicy::device_index);
 
-  bind_inclusive_placement(m);
+  dyn_emb::placement::bind_storage_key_placement(m);
+  dyn_emb::placement::bind_cache_key_placement(m);
+  dyn_emb::placement::bind_compact_placement_results(m);
   bind_deterministic_rehash(m);
 
   m.def("tensor_partition", &dyn_emb::tensor_partition,

@@ -4,9 +4,9 @@
 
 #include "jit/evict_abi.cuh"
 #include "jit/evict_comparators.cuh"
-#include "ordered_victims.cuh"
+#include "../victim_selection.cuh"
 
-namespace dyn_emb::inclusive::ordered {
+namespace dyn_emb::placement::ordered {
 
 // Each bucket has one owner. Lock the chosen slot until ordered publication,
 // just as for a vacancy. Retained keys are compacted later in input order.
@@ -59,7 +59,7 @@ __device__ void rank_custom_bucket(const OrderedPlacementVictims &p,
 }
 
 __device__ inline void replace_custom_victims(const OrderedPlacementVictims &p) {
-  const LinearBucketTable<Bucket> table(p.storage, p.num_buckets, p.width, 2);
+  const Table table(p.storage, p.num_buckets, p.width, 2);
   auto warp = cg::tiled_partition<32>(cg::this_thread_block());
   for (int64_t q = blockIdx.x; q < *p.count; q += gridDim.x) {
     const auto begin = p.starts[q];
@@ -85,4 +85,4 @@ __device__ inline void replace_custom_victims(const OrderedPlacementVictims &p) 
   }
 }
 
-} // namespace dyn_emb::inclusive::ordered
+} // namespace dyn_emb::placement::ordered

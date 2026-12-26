@@ -6,14 +6,9 @@
 #include <cooperative_groups.h>
 #include <cub/block/block_radix_sort.cuh>
 
-namespace dyn_emb::inclusive {
-// All statuses from Empty onwards represent an admitted storage miss.
-enum ProbeStatus : uint8_t { Skipped, Hit, Empty, Reclaimed, Full, NoCapacity };
-
-namespace ordered {
+namespace dyn_emb::placement {
 namespace cg = cooperative_groups;
 using Warp = cg::thread_block_tile<32, cg::thread_block>;
-using Bucket = LinearBucket<uint64_t>;
 
 // The group owner hands off its remaining requests only after the bucket
 // fills. No two entries can refer to the same bucket. Queue order is immaterial.
@@ -114,5 +109,4 @@ template <int Items> struct VictimOrder {
   }
 };
 
-} // namespace ordered
-} // namespace dyn_emb::inclusive
+} // namespace dyn_emb::placement

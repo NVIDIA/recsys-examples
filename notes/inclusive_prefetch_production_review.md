@@ -23,9 +23,11 @@
 
 ## 2. 优先处理的发现
 
+> 以下评审保留当时的行为描述。CUDA placement 链接指向重组后的对应模块，原始行号和实现可在 `d1046116` 的 `table_operation/inclusive_placement.cu` 和 `inclusive_table_view.cuh` 中核对。
+
 ### P1　NO_EVICTION 在桶满时仍可能换出旧 key
 
-[物理布局](../corelib/dynamicemb/dynamicemb/score/strategy.py#L229-L245)中，NO_EVICTION 单独使用和叠加 CUSTOMIZED 都占一个 score word。[选择器](../corelib/dynamicemb/dynamicemb/lookup/inclusive_placement.py#L42-L56)因此会放行符合其他条件的表。[扩容](../corelib/dynamicemb/dynamicemb/state/expansion.py#L321-L373)按表估计容量。即使全表负载低，同一桶仍可能已经装满。[首次探测](../corelib/dynamicemb/src/table_operation/inclusive_placement.cu#L373-L397)会产生 Full，随后[无条件发射替换 kernel](../corelib/dynamicemb/src/table_operation/inclusive_placement.cu#L694-L733)，[选中未保护的最小 score 后发布新 key](../corelib/dynamicemb/src/table_operation/inclusive_placement.cu#L520-L571)。此处没有禁止淘汰的策略参数。
+[物理布局](../corelib/dynamicemb/dynamicemb/score/strategy.py#L229-L245)中，NO_EVICTION 单独使用和叠加 CUSTOMIZED 都占一个 score word。[选择器](../corelib/dynamicemb/dynamicemb/lookup/inclusive_placement.py#L42-L56)因此会放行符合其他条件的表。[扩容](../corelib/dynamicemb/dynamicemb/state/expansion.py#L321-L373)按表估计容量。即使全表负载低，同一桶仍可能已经装满。[首次探测](../corelib/dynamicemb/src/table_operation/placement/storage/probe.cuh)会产生 Full，随后[无条件发射替换 kernel](../corelib/dynamicemb/src/table_operation/placement/storage/storage_key_placement.cu)，[选中未保护的最小 score 后发布新 key](../corelib/dynamicemb/src/table_operation/placement/storage/eviction.cuh)。此处没有禁止淘汰的策略参数。
 
 构造 128 槽的桶，表共至少 8 桶。分多批写入哈希到同一桶的 129 个不同 key，避免触发表级扩容，第 129 个 key 单独提交。检查 storage 成员、flush 后导出以及重载后的值。只读一次 cache 可能掩盖丢失。并测默认、reserve 和上游，确认既有路径是否也有此限制。
 
@@ -39,7 +41,7 @@
 
 ### P1　固定表合并后会静默失去 placement
 
-当前 [StorageView::row](../corelib/dynamicemb/src/table_operation/inclusive_table_view.cuh#L24-L34) 已能处理空 rows，但[首次分配](../corelib/dynamicemb/src/table_operation/inclusive_placement.cu#L274-L293)、[victim 复用](../corelib/dynamicemb/src/table_operation/inclusive_placement.cu#L552-L572)和[绑定参数](../corelib/dynamicemb/src/table_operation/inclusive_placement.cu#L623-L671)仍依赖 rows 和 allocator。沿用上游布局后，正常选择器会回退，连依赖该选择的独立 refill 也不会启用。直接删除 Python 检查会触发绑定校验或错误寻址。
+当前 [StorageView::row](../corelib/dynamicemb/src/table_operation/placement/views.cuh) 已能处理空 rows，但[首次分配](../corelib/dynamicemb/src/table_operation/placement/storage/row_allocator.cuh)、[victim 复用](../corelib/dynamicemb/src/table_operation/placement/storage/eviction.cuh)和[绑定参数](../corelib/dynamicemb/src/table_operation/placement/storage/storage_key_placement.cu)仍依赖 rows 和 allocator。沿用上游布局后，正常选择器会回退，连依赖该选择的独立 refill 也不会启用。直接删除 Python 检查会触发绑定校验或错误寻址。
 
 固定表采用表内 slot，公式为 `flat_slot - table_bucket_offsets[tid] * bucket_capacity`。可增长组保留 `rows[flat_slot]` 和行分配器。hit、empty、reclaimed、victim 四条路径共用同一策略。cache overflow 和 pin 另按 cache 布局寻址。至少用第二张表的非零偏移、混合可增长组、erase 后复用和多批跨 rehash 验证。
 
@@ -47,8 +49,8 @@
 
 - [路由选择](../corelib/dynamicemb/dynamicemb/lookup/inclusive_cache_path.py#L230-L247)同时受准入、锁、确定性和 cache eviction 环境变量影响。[提前选流](../corelib/dynamicemb/dynamicemb/batched_dynamicemb_function.py#L1059-L1076)和[实际执行](../corelib/dynamicemb/dynamicemb/lookup/inclusive_cache_path.py#L296-L310)分开判断。当前有 refill stream 就隐含已选择 placement。指定 reserve 也可能无提示回退。
 - [CUDA 调优分支](../corelib/dynamicemb/src/table_operation/lookup.cu#L481-L505)中的 readonly_keys 需要排除并发写者。Const 只表达当前调用的读意图。并发许可应来自表访问协议，环境变量只能在安全集合内选算法。
-- [保护分数](../corelib/dynamicemb/src/table_operation/inclusive_placement.cu#L228-L233)使用 UINT64_MAX，归约只接受更小的值。若导入的合法 score 可以取该值，普通行会与本批保护行混淆。先核对各写入及加载入口的有效范围，再统一保留值或采用独立保护标志。这是边界风险。
-- [计数回读](../corelib/dynamicemb/src/table_operation/inclusive_placement.cu#L1207-L1225)已合并多个输出长度，但 [unique 长度](../corelib/dynamicemb/dynamicemb/batched_dynamicemb_function.py#L168-L176)、[保留 victim 的数量](../corelib/dynamicemb/dynamicemb/key_value_table.py#L1978-L1984)等仍会让 CPU 等待。当前不应标为全异步或可完整捕获 CUDA Graph。
+- [保护分数](../corelib/dynamicemb/src/table_operation/placement/types.cuh)使用 UINT64_MAX，归约只接受更小的值。若导入的合法 score 可以取该值，普通行会与本批保护行混淆。先核对各写入及加载入口的有效范围，再统一保留值或采用独立保护标志。这是边界风险。
+- [计数回读](../corelib/dynamicemb/src/table_operation/placement/cache/cache_key_placement.cu)已合并多个输出长度，但 [unique 长度](../corelib/dynamicemb/dynamicemb/batched_dynamicemb_function.py#L168-L176)、[保留 victim 的数量](../corelib/dynamicemb/dynamicemb/key_value_table.py#L1978-L1984)等仍会让 CPU 等待。当前不应标为全异步或可完整捕获 CUDA Graph。
 
 ## 3. 哪些代码还在使用
 
@@ -75,7 +77,7 @@
 | `_load_storage_values`、旧版 staged 写入、局部 `fused` 开关 | 随上述两个分支一起清理 | 这里 fused 指 exchange 搬运。等宽并不代表所有行都能原地初始化，普通 padded 初始化仍需保留 |
 | [cache 拒绝后的 insert_new_into_storage](../corelib/dynamicemb/dynamicemb/lookup/inclusive_cache_path.py#L519-L522) | 统一失败契约后去掉这次额外写入 | 失败后表不可继续训练。原[拒绝测试](../corelib/dynamicemb/test/unit_tests/test_cache_refused_insert.py#L88-L111)要求 separate 仍写 backing，须同步调整断言，保留失败封锁和清理测试 |
 | `_lookup_and_pin` 的 fused / prefetch、storage pipeline4/8/16 | 从默认构建隔离，核查 benchmark 依赖后再删 | 仍可由开关选中。保留当前生产用 1/4 lane 和 cache sorted 路径 |
-| [cache_lookup_insert_evict、compact_placement、gather_cache_miss_rows](../corelib/dynamicemb/src/table_operation/inclusive_placement.cu#L1384-L1403) | 优先迁移测试，之后移出正式绑定或限测试构建 | 仓库跟踪的 Python 文件中只有 [test_inclusive_placement.py](../corelib/dynamicemb/test/unit_tests/table_operation/test_inclusive_placement.py) 调用。正式入口是 cache_place_and_prepare_rows。共享的 cache_lookup_impl 和测试覆盖要保留，并确认仓库外用户 |
+| [cache_lookup_insert_evict、compact_placement、gather_cache_miss_rows](../corelib/dynamicemb/src/table_operation/placement/README.md) | 优先迁移测试，之后移出正式绑定或限测试构建 | 仓库跟踪的 Python 文件中只有 [test_inclusive_placement.py](../corelib/dynamicemb/test/unit_tests/table_operation/test_inclusive_placement.py) 调用。正式入口是 cache_place_and_prepare_rows。共享的 cache_lookup_impl 和测试覆盖要保留，并确认仓库外用户 |
 | `_write_back_evicted`、`_spill_gone`、`_retained_victims` | 保留，统一写回与保留规则 | flush 仍使用第一项。后两项分别发现 cache victim 已离开 backing、storage 主动换出，有交集也有各自独有的 key |
 | `slot_indices`、`status`、`rows` | 区分对外返回和 kernel 内部工作区 | Python 丢弃 storage slot_indices，内部仍要靠它恢复 score。可缩小公开返回值，不能据此省掉内部存储 |
 

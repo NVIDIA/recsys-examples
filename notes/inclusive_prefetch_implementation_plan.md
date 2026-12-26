@@ -101,7 +101,7 @@ BatchedDynamicEmbeddingTablesV2._prefetch
 
 ### C. 原生支持固定表和可增长表
 
-在 [inclusive_table_view.cuh](../corelib/dynamicemb/src/table_operation/inclusive_table_view.cuh) 和 [inclusive_placement.cu](../corelib/dynamicemb/src/table_operation/inclusive_placement.cu) 收拢行寻址。按整个 storage group 选择策略，命中、首次插入、reclaimed 复用、victim 替换四处共用同一规则。
+在 [placement/views.cuh](../corelib/dynamicemb/src/table_operation/placement/views.cuh) 和 [storage/storage_key_placement.cu](../corelib/dynamicemb/src/table_operation/placement/storage/storage_key_placement.cu) 收拢行寻址。按整个 storage group 选择策略，命中、首次插入、reclaimed 复用、victim 替换四处共用同一规则。
 
 `DynamicEmbTableOptions.value_row_mapping` 默认取 `RowMapping.AUTO`。分片和容量调整后，若组内任一表可能扩容或禁止淘汰，整组使用 `INDIRECT`，其余使用 `SLOT`。固定表也可显式选 `INDIRECT`。当 rehash 改变 key 的 slot，独立的 row 编号保持不变，已经预取的批次仍能访问同一行。显式 `SLOT` 与扩容或禁止淘汰冲突时在建表阶段报错。
 
@@ -148,6 +148,8 @@ BatchedDynamicEmbeddingTablesV2._prefetch
 
 ## 5. 实施前评审与待决定事项
 
+> 以下评审保留当时的行为描述。CUDA placement 链接指向重组后的对应模块，原始行号和实现可在 `d1046116` 的 `table_operation/inclusive_placement.cu` 和 `inclusive_table_view.cuh` 中核对。
+
 **建议保留单入口、两个索引后端和共享搬运的方向。阶段 A 可以开始，本地 inclusive 在阶段 B、D 和 F 各有一项需要先定下来的正确性约束。** 另有一项 HBM-direct 输出漏写问题，建议在 D 阶段迁移前单独修复，见 5.4。以下均为评审建议，未改变前文的实施范围或默认行为。
 
 本次以 `efca914f` 为准。[批次接管与首错](../corelib/dynamicemb/dynamicemb/state/table_execution.py#L39)、[按批等待和无梯度释放](../corelib/dynamicemb/dynamicemb/batched_dynamicemb_tables.py#L1405)、[有序回填](../corelib/dynamicemb/dynamicemb/state/table_access.py#L132)已经存在。迁移时保留这三处责任和[已有验证](table_execution_validation.md)，避免再引入一套计数、事件或失败状态。
@@ -156,7 +158,7 @@ BatchedDynamicEmbeddingTablesV2._prefetch
 
 #### P1 · B 阶段要在 cache 发布前处理 NO_EVICTION 冲突
 
-第 99、107 行的同桶用例和局部重试方向合理，但需要说明谁发现失败、何时重试，以及如何保留第一次准入结果。现有 [storage 算子](../corelib/dynamicemb/src/table_operation/inclusive_placement.cu#L716)在一次调用中完成探测、替换、恢复分数及更新 counter。Python 拿到结果时，替换可能已经发生。[Full 计数回读](../corelib/dynamicemb/src/table_operation/inclusive_placement.cu#L1197)又晚于 cache 查找与安置。关闭 retain 时，返回的失败数为 0 也不能证明全部安置成功。
+第 99、107 行的同桶用例和局部重试方向合理，但需要说明谁发现失败、何时重试，以及如何保留第一次准入结果。现有 [storage 算子](../corelib/dynamicemb/src/table_operation/placement/storage/storage_key_placement.cu)在一次调用中完成探测、替换、恢复分数及更新 counter。Python 拿到结果时，替换可能已经发生。[Full 计数回读](../corelib/dynamicemb/src/table_operation/placement/cache/cache_key_placement.cu)又晚于 cache 查找与安置。关闭 retain 时，返回的失败数为 0 也不能证明全部安置成功。
 
 - 由 storage 写入策略在替换前禁止淘汰。区分“已经准入但尚未安置”和“被拒绝准入”。若在主机上决定扩容，明确如何在 cache 发布前得到待处理集合，并单列这条路径的同步成本。普通可淘汰表保持原回读次数。
 - 重试只消费未安置位置及已算好的插入分数。禁止重跑准入、概率抽样或命中更新。先恢复旧 map 的临时分数，再重建 map 和布局。重试应有上限，持续冲突时由现有 `submission()` 保存首错。
@@ -165,7 +167,7 @@ BatchedDynamicEmbeddingTablesV2._prefetch
 
 #### P1 · D 阶段先统一有效读行的定义，再共用 ExchangeExecutor
 
-第 82–86、131 行只约定了负源行跳过读取。[placement](../corelib/dynamicemb/src/table_operation/inclusive_placement.cu#L1146)从搬运列表排除了拒绝项。[reference](../corelib/dynamicemb/dynamicemb/lookup/inclusive_cache_path.py#L558)保留所有 cache miss，拒绝项的目标 slot 为 −1。当前 [submit](../corelib/dynamicemb/dynamicemb/state/exchange.py#L64) 用 `rows.numel() - num_fresh` 计算 CPU 读取长度，只适用于前一种列表。
+第 82–86、131 行只约定了负源行跳过读取。[placement](../corelib/dynamicemb/src/table_operation/placement/compact/worklists.cuh)从搬运列表排除了拒绝项。[reference](../corelib/dynamicemb/dynamicemb/lookup/inclusive_cache_path.py#L558)保留所有 cache miss，拒绝项的目标 slot 为 −1。当前 [submit](../corelib/dynamicemb/dynamicemb/state/exchange.py#L64) 用 `rows.numel() - num_fresh` 计算 CPU 读取长度，只适用于前一种列表。
 
 | 同批有一条 backing 命中、一条 fresh、一条拒绝 | read_rows | 目标 slots | 推算读取数 | 有效读取数 |
 |---|---|---|---:|---:|
@@ -180,7 +182,7 @@ BatchedDynamicEmbeddingTablesV2._prefetch
 
 #### P1 · F 阶段切换默认前明确两个后端允许的淘汰差异
 
-第 56–61、102 行允许同分时选择不同 victim。还存在分数不相同的情况。设同一满桶中 A 和 B 的分数最低，本批命中 A 并将其分数设为 1，B 为 2，同时插入高分新 key C。[reference](../corelib/dynamicemb/test/unit_tests/test_storage_eviction_under_cache.py#L88)允许在读完 A 后复用其 backing 行。[placement](../corelib/dynamicemb/src/table_operation/inclusive_placement.cu#L325)保护本批命中行，替换时会跳过 A。即使当前输出相同，后续 backing 成员、retained keys 和 checkpoint 仍可能不同。
+第 56–61、102 行允许同分时选择不同 victim。还存在分数不相同的情况。设同一满桶中 A 和 B 的分数最低，本批命中 A 并将其分数设为 1，B 为 2，同时插入高分新 key C。[reference](../corelib/dynamicemb/test/unit_tests/test_storage_eviction_under_cache.py#L88)允许在读完 A 后复用其 backing 行。[placement](../corelib/dynamicemb/src/table_operation/placement/storage/probe.cuh)保护本批命中行，替换时会跳过 A。即使当前输出相同，后续 backing 成员、retained keys 和 checkpoint 仍可能不同。
 
 **建议** 先决定默认切换是否必须保持相同的 victim 候选集合。若必须，先对齐保护规则。若允许不同，注明每个策略可淘汰哪些 key、哪些值只保证当前批可见，以及切换时是否允许沿用旧表。显式区分“仅 cache 驻留”和“已恢复 backing 成员关系”。当前[本地 flush](../corelib/dynamicemb/dynamicemb/key_value_table.py#L2020)不会重新插入已离开 storage 的 key，[reset](../corelib/dynamicemb/dynamicemb/batched_dynamicemb_tables.py#L1190)随后会清空 cache。不能把仅 cache 驻留的临时值当成可恢复的快照。
 
@@ -210,7 +212,7 @@ BatchedDynamicEmbeddingTablesV2._prefetch
 
 1. **A 阶段先记录现状。** 新选择函数在 D 阶段才出现。A 先对现有调用做参数化路径观测，D 再将同一组期望用于新选择函数。区分请求的后端、实际后端和实际搬运方式。
 2. **B 阶段拆开验收上游合并、禁止淘汰和分布式维护。** [模型目录准备](../corelib/dynamicemb/dynamicemb/dump_load.py#L187)之外，[表级目录创建](../corelib/dynamicemb/dynamicemb/batched_dynamicemb_tables.py#L1994)也在分片 barrier 前。覆盖第二张表单 rank 失败、非写入副本和空 rank。列出父组、写入组、分片组各自的 collective 顺序，避免非写入副本在父组等待时写入方提前退出。
-3. **C 阶段固定行寻址接口。** [现有 row 函数](../corelib/dynamicemb/src/table_operation/inclusive_table_view.cuh#L29)接收表内 slot，而 [victim 路径](../corelib/dynamicemb/src/table_operation/inclusive_placement.cu#L558)持有 flat slot。命名区分两种输入，只在一处减表偏移。测试第二张表和固定、可增长混合组，检查索引、实际路径和 allocator 分配。
+3. **C 阶段固定行寻址接口。** [现有 row 函数](../corelib/dynamicemb/src/table_operation/placement/views.cuh)接收表内 slot，而 [victim 路径](../corelib/dynamicemb/src/table_operation/placement/storage/eviction.cuh)持有 flat slot。命名区分两种输入，只在一处减表偏移。测试第二张表和固定、可增长混合组，检查索引、实际路径和 allocator 分配。
 4. **D 阶段先移共享依赖，再移分派，最后改传输接口。** 源码依赖扫描还发现 [NINE 的 _bool_item](../corelib/dynamicemb/dynamicemb/lookup/nine_cache_path.py#L21)、[外部路径的 _admit_new_cache_keys](../corelib/dynamicemb/dynamicemb/batched_dynamicemb_function.py#L682)、[eval 复用的 segmented_unique](../corelib/dynamicemb/dynamicemb/batched_dynamicemb_function.py#L1318) 和 [_padded_buffer_view](../corelib/dynamicemb/dynamicemb/batched_dynamicemb_function.py#L1562)。给这些 helper 指定归属，并在 E 删除 staged 路径前为 `_load_storage_values` 安排过渡位置。测试独立 import，再静态检查函数内部的反向 import。要求 lookup 不导入 autograd，state 不导入索引后端，两个本地后端互不导入。
 5. **E 阶段隔离实验入口前先明确访问许可。** [readonly_keys](../corelib/dynamicemb/src/table_operation/lookup.cu#L481)目前可由环境变量与 Const 选择。Const 无法证明其他流没有写者。缺少排除写者的许可时回退，并测试无 gate、自定义 guard 和并发 erase。删除旧绑定和改变拒绝后的写入行为分别提交。
 6. **F 阶段区分已有能力和新增能力。** [现有 placement 选择](../corelib/dynamicemb/dynamicemb/lookup/inclusive_placement.py#L42)没有要求 NormalInitializer，[原地初始化条件](../corelib/dynamicemb/dynamicemb/lookup/inclusive_placement.py#L143)才有此限制。自定义 initializer 先做保留能力回归。自定义准入则按[公开 admit 契约](../corelib/dynamicemb/dynamicemb/types.py#L604)验证只回调真实 miss 一次、累计频率写回及子类重写生效，避免新增必选抽象方法。

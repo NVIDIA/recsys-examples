@@ -15,6 +15,8 @@ All rights reserved. # SPDX-License-Identifier: Apache-2.0
 # limitations under the License.
 ******************************************************************************/
 
+#pragma once
+
 #include "../check.h"
 #include "torch_utils.h"
 #include "types.cuh"

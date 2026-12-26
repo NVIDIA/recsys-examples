@@ -2,32 +2,27 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include "bucket_lookup_pipeline.cuh"
-#include "inclusive_table_view.cuh"
+#include "digest.cuh"
+#include "views.cuh"
+#include "victim_selection.cuh"
 
-namespace dyn_emb::inclusive::ordered {
+namespace dyn_emb::placement::ordered {
+constexpr int kBlock = 128;
 
-// VectorComparator puts each match in the low bit of its byte. Interleave
-// the four words so a match in byte b of word w sets bit 8*b+w. The upper
-// nibble of each byte is free for a second vector.
-__device__ __forceinline__ uint32_t digest_matches(uint4 v, uint32_t target) {
-  using Compare = Bucket::VectorComparator;
-  return Compare::compare(v.x, target) | (Compare::compare(v.y, target) << 1) |
-         (Compare::compare(v.z, target) << 2) |
-         (Compare::compare(v.w, target) << 3);
-}
+// An input can request at most one new slot. Storage bucket IDs stay unchanged
+// for the per-table row scan. Counter requests follow, then inactive inputs.
+struct BucketLayout {
+  int64_t counter_begin;
+  int64_t sentinel;
 
-__device__ __forceinline__ int verify_matches(Bucket b, Key key, uint32_t bits,
-                                               int base, int distance = 0) {
-  while (bits) {
-    const int bit = __ffs(bits) - 1;
-    const int slot = base + bit / 8 + (bit % 4) * 4 + ((bit & 4) ? distance : 0);
-    if (bucket_sorted_lookup::pipeline::read_key(b, slot) == key)
-      return slot;
-    bits &= bits - 1;
+  __host__ int sort_bits() const {
+    // Include the sentinel, even when it is a power of two.
+    int bits = 1;
+    for (auto last = sentinel; last >>= 1;)
+      ++bits;
+    return bits;
   }
-  return -1;
-}
+};
 
 // Read all eight vectors before chasing the candidate keys.
 __device__ __forceinline__ int find_in_128(Bucket b, Key key, uint32_t target) {
@@ -104,4 +99,21 @@ __device__ __forceinline__ int64_t find_slot(Table table, int64_t id, bool activ
   return search ? find_in_128(table[id], key, target) : hit;
 }
 
-} // namespace dyn_emb::inclusive::ordered
+// The first vacancy in cyclic probe order is always reachable. Until the
+// bucket is full, an empty slot must never be skipped for a later tombstone.
+__device__ inline int64_t first_vacancy(Warp warp, Bucket b, int64_t hash) {
+  const int64_t width = b.capacity();
+  const auto first = hash % width / Bucket::BufferDim * Bucket::BufferDim;
+  for (int64_t j = 0; j < width; j += 32) {
+    const auto step = j + warp.thread_rank();
+    auto s = first + step;
+    if (s >= width)
+      s -= width;
+    const auto key = step < width ? *b.keys(s) : Bucket::LockedKey;
+    auto vacant = warp.ballot(key == Bucket::EmptyKey || key == Bucket::ReclaimKey);
+    if (vacant)
+      return warp.shfl(s, __ffs(vacant) - 1);
+  }
+  return -1;
+}
+} // namespace dyn_emb::placement::ordered

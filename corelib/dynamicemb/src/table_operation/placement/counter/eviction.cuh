@@ -2,11 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include "storage_placement.cuh"
+#include "../victim_selection.cuh"
+#include "../views.cuh"
 #include <cub/block/block_reduce.cuh>
 #include <cub/block/block_scan.cuh>
 
-namespace dyn_emb::inclusive {
+namespace dyn_emb::placement {
 namespace {
 
 // Only requests that exhausted the reachable vacancies need an eviction.
@@ -47,7 +48,7 @@ struct CounterEvictions {
   }
 };
 
-using CounterBuckets = ordered::FullBuckets;
+using CounterBuckets = FullBuckets;
 
 struct MinimumScore {
   __device__ ScoreType operator()(ScoreType a, ScoreType b) const {
@@ -99,7 +100,7 @@ template <int Items>
 __global__ void select_counter_victims(Table table, CounterEvictions work) {
   auto warp = cooperative_groups::tiled_partition<32>(
       cooperative_groups::this_thread_block());
-  using Order = ordered::VictimOrder<Items>;
+  using Order = VictimOrder<Items>;
   __shared__ typename Order::Scratch scratch;
   __shared__ int64_t begin, count;
   for (int64_t j = blockIdx.x; j < *work.bucket_count; j += gridDim.x) {
@@ -122,7 +123,7 @@ __global__ void select_counter_victims(Table table, CounterEvictions work) {
     if (wide || count < CounterBuckets::kMinRequests) {
       if (threadIdx.x < 32) {
         for (int64_t rank = 0; rank < count; ++rank) {
-          auto slot = ordered::victim<SingleScoreComparator>(warp, b);
+          auto slot = victim<SingleScoreComparator>(warp, b);
           warp.sync();
           if (warp.thread_rank() == 0) {
             work.victims[begin + rank] = slot;
@@ -147,4 +148,4 @@ __global__ void select_counter_victims(Table table, CounterEvictions work) {
 }
 
 } // namespace
-} // namespace dyn_emb::inclusive
+} // namespace dyn_emb::placement

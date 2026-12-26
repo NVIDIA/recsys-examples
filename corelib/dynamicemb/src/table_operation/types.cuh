@@ -639,4 +639,10 @@ template <typename BucketType_> struct LinearBucketTable {
   int64_t const *__restrict__ global_capacities_;
 };
 
+namespace table {
+using Key = uint64_t;
+using Bucket = LinearBucket<Key>;
+using Table = LinearBucketTable<Bucket>;
+} // namespace table
+
 } // namespace dyn_emb

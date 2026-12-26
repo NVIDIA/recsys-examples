@@ -2,12 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include "inclusive_table_view.cuh"
+#include "types.cuh"
 #include "jit/evict_comparators.cuh"
 #include "jit/jit_link.h"
-#include "placement_victims.cuh"
-#include "ordered_lookup.cuh"
-#include "ordered_victims.cuh"
+#include "../ordered_probe.cuh"
 #include <ATen/cuda/CUDAContext.h>
 #include <cub/device/device_scan.cuh>
 #include <cub/device/device_radix_sort.cuh>
@@ -15,78 +13,10 @@
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/iterator/transform_iterator.h>
 
-namespace dyn_emb::inclusive {
-struct Home {
-  int64_t id, first, capacity;
-};
-__device__ inline Home home(TableView map, int64_t tid, int64_t hash) {
-  Home h{};
-  map.table.home_bucket(map.offsets, tid, hash, &h.id, &h.first, &h.capacity);
-  return h;
-}
-
-__host__ __device__ inline bool is_admitted(uint8_t status) {
-  return status >= ProbeStatus::Empty;
-}
-__host__ __device__ constexpr bool uses_frequency(ScorePolicyType policy) {
-  return policy == ScorePolicyType::Accumulate ||
-         policy == ScorePolicyType::LruLfu;
-}
-
-struct NeedsStorageSlot {
-  bool require_storage;
-  __host__ __device__ bool operator()(uint8_t state) const {
-    return state == ProbeStatus::Full ||
-           (require_storage && state == ProbeStatus::NoCapacity);
-  }
-};
-
-struct CounterView {
-  TableView map;
-  int *sizes;
-  int64_t threshold;
-  // After placement, only keys awaiting publication have a nonnegative slot.
-  int64_t *slots;
-};
-
-// The gate and unique inputs give each installed slot a single writer.
-struct InsertBatch {
-  int *sizes;
-  int64_t *rows, *row_counts;
-  const int64_t *row_limits;
-  ScoreType *saved_scores;
-  int64_t *output_rows;
-  int64_t *slots;
-  uint8_t *status;
-
-  __device__ void record(int64_t i, ProbeStatus state, int64_t slot,
-                         ScoreType score) const {
-    status[i] = static_cast<uint8_t>(state);
-    slots[i] = slot;
-    saved_scores[i] = score;
-  }
-};
-
+namespace dyn_emb::placement {
 // Deterministic storage placement. The gate excludes independent writers and
 // inputs are unique by (table, key). Only the bucket owner chooses new slots.
 namespace ordered {
-constexpr int kBlock = 128;
-
-// An input can request at most one new slot. Storage bucket IDs stay unchanged
-// for the per-table row scan. Counter requests follow, then inactive inputs.
-struct BucketLayout {
-  int64_t counter_begin;
-  int64_t sentinel;
-
-  __host__ int sort_bits() const {
-    // Include the sentinel, even when it is a power of two.
-    int bits = 1;
-    for (auto last = sentinel; last >>= 1;)
-      ++bits;
-    return bits;
-  }
-};
-
 template <bool HasCounter>
 __global__ void lookup(StorageView st, int64_t n, const Key *keys,
                        const int64_t *tids, const bool *mask, InsertBatch out,
@@ -156,24 +86,6 @@ __global__ void lookup(StorageView st, int64_t n, const Key *keys,
     return;
   }
   buckets[i] = h.id;
-}
-
-// The first vacancy in cyclic probe order is always reachable. Until the
-// bucket is full, an empty slot must never be skipped for a later tombstone.
-__device__ int64_t first_vacancy(Warp warp, Bucket b, int64_t hash) {
-  const int64_t width = b.capacity();
-  const auto first = hash % width / Bucket::BufferDim * Bucket::BufferDim;
-  for (int64_t j = 0; j < width; j += 32) {
-    const auto step = j + warp.thread_rank();
-    auto s = first + step;
-    if (s >= width)
-      s -= width;
-    const auto key = step < width ? *b.keys(s) : Bucket::LockedKey;
-    auto vacant = warp.ballot(key == Bucket::EmptyKey || key == Bucket::ReclaimKey);
-    if (vacant)
-      return warp.shfl(s, __ffs(vacant) - 1);
-  }
-  return -1;
 }
 
 // Unique inputs own distinct hits. Finish every release before looking for
@@ -607,4 +519,4 @@ inline void run(StorageView storage, const Tensor &tids, const Key *keys,
   DEMB_CUDA_KERNEL_LAUNCH_CHECK();
 }
 } // namespace ordered
-} // namespace dyn_emb::inclusive
+} // namespace dyn_emb::placement

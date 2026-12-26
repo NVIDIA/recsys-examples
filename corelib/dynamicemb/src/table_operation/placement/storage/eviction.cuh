@@ -3,35 +3,23 @@
 #pragma once
 
 #include "jit/evict_abi.cuh"
-#include "types.cuh"
+#include "../types.cuh"
 #include <cooperative_groups.h>
 #include <type_traits>
 
-namespace dyn_emb::inclusive {
-
-struct SingleScoreComparator {
-  // Preserve single-score eviction semantics for a real UINT64_MAX score.
-  using Rank = uint64_t;
-  __device__ static Rank worst() { return UINT64_MAX; }
-  __device__ static bool less(Rank a, Rank b) { return a < b; }
-  __device__ Rank rank(const uint64_t *scores, uint64_t) const {
-    return scores[0];
-  }
-};
+namespace dyn_emb::placement {
 
 // Only full buckets reach this pass. The probe has locked every hit and
 // reservation. Until publication a resident can only become LockedKey, and
 // neither score word changes. A failed candidate stays invalid for all retries.
 template <typename Comparator, bool Cache128>
 __device__ void replace_storage_victims(const PlacementVictims &p) {
-  using Bucket = LinearBucket<uint64_t>;
   using Rank = typename Comparator::Rank;
   namespace cg = cooperative_groups;
   const auto tile = cg::tiled_partition<32>(cg::this_thread_block());
   const int lane = tile.thread_rank();
   const int width = Cache128 ? 128 : p.bucket_capacity;
-  const LinearBucketTable<Bucket> table(p.storage, p.num_buckets, width,
-                                        p.num_scores);
+  const Table table(p.storage, p.num_buckets, width, p.num_scores);
   const auto count = *p.full_count;
   for (int64_t j = (int64_t(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
        j < count; j += int64_t(gridDim.x) * blockDim.x / 32) {
@@ -125,4 +113,4 @@ __device__ void replace_storage_victims(const PlacementVictims &p) {
   }
 }
 
-} // namespace dyn_emb::inclusive
+} // namespace dyn_emb::placement

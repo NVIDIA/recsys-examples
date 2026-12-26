@@ -3,50 +3,27 @@
 #pragma once
 
 #include "table.cuh"
-#include "types.cuh"
+#include <optional>
 
-namespace dyn_emb::inclusive {
+namespace dyn_emb::table {
 using Tensor = at::Tensor;
 using OptionalTensor = std::optional<Tensor>;
-using Key = uint64_t;
-using Bucket = LinearBucket<Key>;
-using Table = LinearBucketTable<Bucket>;
 using TableLayout =
     std::tuple<Tensor, Tensor, int64_t, int64_t, OptionalTensor>;
-using CacheLayout = std::tuple<TableLayout, Tensor, int64_t, Tensor, Tensor>;
 
 struct TableView {
   Table table;
   const int64_t *offsets = nullptr;
 };
 
-struct StorageView {
-  TableView map;
-  const int64_t *rows;
-
-  // Physical slots span the fused group. Values are addressed per table.
-  __device__ int64_t row_from_flat(int64_t tid, int64_t flat) const {
-    return rows ? rows[flat]
-                : flat - map.offsets[tid] * map.table.bucket_capacity();
-  }
+struct Home {
+  int64_t id, first, capacity;
 };
-
-struct CacheView {
-  TableView map;
-  Table overflow;
-  const int64_t *overflow_offsets;
-  int32_t *pins;
-
-  __device__ void pin(int64_t tid, int64_t slot) const {
-    const auto main_capacity = overflow_offsets[tid];
-    const int64_t flat =
-        slot < main_capacity
-            ? map.offsets[tid] * map.table.bucket_capacity() + slot
-            : map.table.capacity() + tid * overflow.bucket_capacity() +
-                  (slot - main_capacity);
-    atomicAdd(pins + flat, 1);
-  }
-};
+__device__ inline Home home(TableView map, int64_t tid, int64_t hash) {
+  Home h{};
+  map.table.home_bucket(map.offsets, tid, hash, &h.id, &h.first, &h.capacity);
+  return h;
+}
 
 inline const Tensor &vector_on(const Tensor &t, const c10::Device &device,
                                at::ScalarType dtype, int64_t length,
@@ -54,7 +31,7 @@ inline const Tensor &vector_on(const Tensor &t, const c10::Device &device,
   TORCH_CHECK(t.device() == device && t.scalar_type() == dtype &&
                   t.dim() == 1 && t.is_contiguous() &&
                   (length < 0 || t.numel() == length),
-              "invalid inclusive lookup ", name);
+              "invalid table tensor for ", name);
   return t;
 }
 
@@ -85,5 +62,4 @@ inline TableView make_view(const TableLayout &layout, const c10::Device &device,
                      global_capacities_ptr(global, offsets)),
           offsets.data_ptr<int64_t>()};
 }
-
-} // namespace dyn_emb::inclusive
+} // namespace dyn_emb::table
