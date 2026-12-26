@@ -161,28 +161,10 @@ def _make_backfill_model(
 
 
 @pytest.mark.parametrize("pdl", ["0", "1"])
-@pytest.mark.parametrize("inplace", [False, True])
-def test_fresh_adam_rows_preserve_dirty_victims(monkeypatch, pdl, inplace):
+def test_fresh_adam_rows_preserve_dirty_victims(monkeypatch, pdl):
     monkeypatch.setenv("DYNAMICEMB_SEQUENCE_PDL", pdl)
-    monkeypatch.setenv("DYNAMICEMB_INPLACE_FRESH", str(int(inplace)))
     args = DynamicEmbInitializerArgs(mode=DynamicEmbInitializerMode.NORMAL, mean=3, std_dev=0)
     model = _make_backfill_model(cache_rows=2 * BUCKET, initializer_args=args)
-    if inplace:
-        from dynamicemb.initializer import NormalInitializer
-        from dynamicemb.lookup import inclusive_cache_path
-
-        direct = NormalInitializer.initialize_cache_rows
-
-        def delayed_direct(*args):
-            torch.cuda._sleep(2_000_000)
-            return direct(*args)
-
-        monkeypatch.setattr(NormalInitializer, "initialize_cache_rows", delayed_direct)
-
-        def unexpected_padded(*args):
-            pytest.fail("padded initialization on the direct path")
-
-        monkeypatch.setattr(inclusive_cache_path, "_initialize_rows", unexpected_padded)
     cache = model._cache
     old = torch.arange(8 * BUCKET, device="cuda")
     offsets = torch.arange(BUCKET + 1, device="cuda")

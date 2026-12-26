@@ -25,7 +25,7 @@ from dynamicemb.embedding_admission import (
     MultiTableKVCounter,
     MultiTableProbabilisticAdmitter,
 )
-from dynamicemb.initializer import MultiTableInitializer, NormalInitializer
+from dynamicemb.initializer import MultiTableInitializer
 from dynamicemb.key_value_table import (
     CacheMetrics,
     DynamicEmbCache,
@@ -36,7 +36,6 @@ from dynamicemb.key_value_table import (
 from dynamicemb.lookup.batch import EmbeddingBatch
 from dynamicemb.lookup.initialization import _initialize_rows
 from dynamicemb.lookup.prefetch_state import SequencePrefetch
-from dynamicemb.optimizer import AdamDynamicEmbeddingOptimizer, SGDDynamicEmbeddingOptimizer
 from dynamicemb.scored_hashtable import LinearBucketTable
 from dynamicemb.score.args import ScoreArg, get_find_score_arg, score_source
 from dynamicemb.state.evicted_items import _append_evicted
@@ -285,14 +284,8 @@ def prefetch_inclusive_cache_path(
             work_counts,
         )
 
-    # Decide how to fill the rows while the placement counts travel to the CPU.
+    # Decide whether to gather early while the counts travel to the CPU.
     buffers = cache._state.buffers
-    init_in_place = (
-        buffers._inplace_fresh
-        and buffers.dtype == emb_dtype == torch.float32
-        and type(initializer) is NormalInitializer
-        and type(cache._state.optimizer) in (SGDDynamicEmbeddingOptimizer, AdamDynamicEmbeddingOptimizer)
-    )
     prefill_sequence = (
         sequence is not None
         and admitter is None
@@ -305,7 +298,7 @@ def prefetch_inclusive_cache_path(
             cache_slots,
             (miss_read_rows, miss_slots, miss_tids),
             (victim_keys, victim_slots, victim_tids),
-            (init_indices, init_keys, init_tids),
+            (init_slots, init_keys, init_tids),
             non_admitted_positions,
             (ready_slots, pending_slots),
             has_readmitted_hits,
@@ -315,7 +308,6 @@ def prefetch_inclusive_cache_path(
         ) = compact_placement_results(
             cache_placement,
             admitter is not None or cache._record_cache_metrics,
-            init_in_place,
             prefill_sequence,
         )
     del cache_placement
@@ -327,22 +319,13 @@ def prefetch_inclusive_cache_path(
         )
     num_cache_victims = victim_slots.numel()
     num_cache_inserts = miss_read_rows.numel()
-    num_fresh = init_indices.numel()
+    num_fresh = init_slots.numel()
     if num_cache_inserts:
         initialize = None
         if num_fresh:
 
-            def initialize_rows(pdl=False):
+            def initialize_rows():
                 with torch.cuda.nvtx.range("op:initialize_cache_rows"):
-                    # In-place initialization indexes the unique inputs. Padded
-                    # initialization gets their keys, table IDs and cache slots.
-                    if init_in_place:
-                        init_positions = init_indices
-                        initializer.initialize_cache_rows(
-                            buffers, init_positions, cache_slots, tids, pdl
-                        )
-                        return
-                    init_slots = init_indices
                     initialized_rows = _initialize_rows(
                         cache._state,
                         initializer,
@@ -383,7 +366,6 @@ def prefetch_inclusive_cache_path(
             write_tids=victim_tids,
             write_values=victim_values,
             initialize=initialize,
-            init_in_place=init_in_place,
             sequence=sequence_args,
         )
         ExchangeExecutor(buffers).submit(

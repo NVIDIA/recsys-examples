@@ -1347,6 +1347,8 @@ All three variants passed the same 128 H100 placement, cache and buffer tests, i
 
 ### In-place fresh initialization and exchange overlap
 
+> Historical experiment. The [paired initialization measurements](cache_initialization.md) document why the in-place kernel and its switch were removed. Padded initialization still supports overlap with exchange.
+
 ![Bulk exchange, fresh initialization and sequence gather on H100, batch 85](inplace_sequence_overlap.png)
 
 Each row shows one schedule. The auxiliary stream gathers hits and fresh rows together after initialization. Combined PDL gathers the same rows on the producer once the host observes initialization completion. Split PDL launches a hit-only gather on the producer and a fresh-only gather after initialization on the auxiliary stream. The horizontal axis starts at bulk exchange launch on the GPU. The victim snapshot precedes this interval and the gather of backing-filled rows follows it.
@@ -1386,6 +1388,8 @@ With the split PDL schedule, growth forward changed from 3.232 to 3.598 ms on SG
 All four PDL schedule settings passed the same 133 H100 tests. These included delayed direct initialization, full-value dirty-victim preservation, mixed-width per-table normal parameters and RNG progression. The harness, traces and raw samples are in `/lustre/fsw/coreai_devtech_all/jiashuy/cache-inplace-20261216a` on EOS.
 
 ### Chaining exchange, in-place initialization and sequence gather through PDL
+
+> The three-kernel chain described below was [retired with in-place initialization](cache_initialization.md). The two-kernel PDL exchange and gather remain available.
 
 On EOS H100 `eos0357`, `DYNAMICEMB_PDL_COMBINED_WAIT=chain` with `DYNAMICEMB_INPLACE_FRESH=1` and `DYNAMICEMB_SEQUENCE_PDL=1` places the three kernels consecutively on the producer stream. The victim snapshot precedes exchange. Exchange triggers initialization at entry. After writing fresh slots and Adam moments, every init thread fences its global stores, the CTA rendezvous completes, and the CTA triggers the combined hit+fresh gather. Init waits for exchange and gather waits for init at their respective tails. Backing-filled rows are gathered later. Replay without fresh rows takes the existing two-kernel PDL path.
 

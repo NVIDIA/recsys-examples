@@ -19,7 +19,7 @@ BatchedDynamicEmbeddingTablesV2._prefetch
           ├─ prefetch_inclusive_cache_path
           │   ├─ prepare_admission → storage_key_placement
           │   ├─ cache_key_placement → 异步回读计数
-          │   ├─ 选择初始化与提前 gather 策略 → 等待计数 → compact_placement_results
+          │   ├─ 判断是否提前 gather → 等待计数 → compact_placement_results
           │   └─ 按需保存 victim、解析写回行、提交 exchange 和初始化
           └─ 发布 batch_ready
   └─ PrefetchState 入队 → forward 等待本批 → backward 更新并释放 pin
@@ -113,7 +113,7 @@ EOS H100 上的边界检查确认，显式传入保留值时，placement 会跳�
 
 ### D–F. 统一本地训练路径
 
-- [x] 将批次、准入、行寻址和传输分开。保留自定义 initializer 的 padded 路径和自定义准入器的真实 miss 回调。
+- [x] 将批次、准入、行寻址和传输分开。所有 initializer 先生成 padded 行再写入 cache，保留自定义准入器的真实 miss 回调。见[原地初始化的性能对照与移除原因](cache_initialization.md)。
 - [x] [确定性调度](deterministic_placement_design.md)、双 score 和自定义 score 函数都由 placement 支持。删除旧融合实验入口及本地 reference 回退。带外部 PS 的入口维持原实现。
 - [x] 在独占访问保护下解析写回目的地，验证拒绝、零读取、仅重新准入、后台失败及跨批写回。用固定分数检查受保护的命中项、连续 pop、flush、reset、重载和重新访问。
 

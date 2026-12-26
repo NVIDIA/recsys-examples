@@ -11,7 +11,7 @@ struct PlacementOutputs {
   int64_t *miss_read_rows, *miss_slots, *miss_tids;
   Key *victim_keys;
   int64_t *victim_slots, *victim_tids;
-  int64_t *init_indices, *init_tids;
+  int64_t *init_slots, *init_tids;
   Key *init_keys;
   int64_t *non_admitted_positions, *ready_slots, *pending_slots;
 };
@@ -49,15 +49,9 @@ __global__ void compact_placement_worklists(const bool *hits, const uint8_t *sta
   }
   if (!hit && is_admitted(state)) {
     const auto j = worklist_offset(WorkList::Initialize, offsets, local);
-    if (out.init_keys) {
-      auto *init_slots = out.init_indices;
-      init_slots[j] = slot;
-      out.init_tids[j] = tids[i];
-      out.init_keys[j] = keys[i];
-    } else {
-      auto *init_positions = out.init_indices;
-      init_positions[j] = i;
-    }
+    out.init_slots[j] = slot;
+    out.init_tids[j] = tids[i];
+    out.init_keys[j] = keys[i];
   }
   if (Bucket::is_valid(previous)) {
     const auto j = worklist_offset(WorkList::Victim, offsets, local);

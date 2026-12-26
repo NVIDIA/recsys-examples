@@ -12,7 +12,7 @@
 namespace dyn_emb::placement {
 namespace {
 auto compact_placement_results(const CachePlacement &placement, bool can_reject,
-                               bool init_in_place, bool prefill_sequence) {
+                               bool prefill_sequence) {
   TORCH_CHECK(placement.synchronized,
               "Call placement.synchronize() before compact_placement_results");
   const auto &keys = placement.keys;
@@ -41,9 +41,8 @@ auto compact_placement_results(const CachePlacement &placement, bool can_reject,
        miss_tids = longs(num_inserts);
   auto victim_keys = at::empty({num_victims}, keys.options());
   auto victim_slots = longs(num_victims), victim_tids = longs(num_victims);
-  auto init_indices = longs(num_fresh),
-       init_tids = longs(init_in_place ? 0 : num_fresh);
-  auto init_keys = at::empty({init_in_place ? 0 : num_fresh}, keys.options());
+  auto init_slots = longs(num_fresh), init_tids = longs(num_fresh);
+  auto init_keys = at::empty({num_fresh}, keys.options());
   auto non_admitted_positions = longs(can_reject ? length(WorkList::Rejected) : 0);
   auto ready_slots = longs(prefill_sequence && num_inserts ? n : 0),
        pending_slots = at::empty_like(ready_slots);
@@ -55,9 +54,9 @@ auto compact_placement_results(const CachePlacement &placement, bool can_reject,
         reinterpret_cast<Key *>(victim_keys.data_ptr()),
         victim_slots.data_ptr<int64_t>(),
         victim_tids.data_ptr<int64_t>(),
-        init_indices.data_ptr<int64_t>(),
+        init_slots.data_ptr<int64_t>(),
         init_tids.data_ptr<int64_t>(),
-        init_in_place ? nullptr : reinterpret_cast<Key *>(init_keys.data_ptr()),
+        reinterpret_cast<Key *>(init_keys.data_ptr()),
         can_reject ? non_admitted_positions.data_ptr<int64_t>() : nullptr,
         ready_slots.numel() ? ready_slots.data_ptr<int64_t>() : nullptr,
         pending_slots.data_ptr<int64_t>()};
@@ -71,7 +70,7 @@ auto compact_placement_results(const CachePlacement &placement, bool can_reject,
   return std::make_tuple(
       placement.slots, std::make_tuple(miss_read_rows, miss_slots, miss_tids),
       std::make_tuple(victim_keys, victim_slots, victim_tids),
-      std::make_tuple(init_indices, init_keys, init_tids), non_admitted_positions,
+      std::make_tuple(init_slots, init_keys, init_tids), non_admitted_positions,
       std::make_tuple(ready_slots, pending_slots), counts[int(WorkList::Backfill)] != 0,
       counts[kRefusedCount], counts[kUnplacedCount],
       retain ? counts[kCountWords] : int64_t(0));

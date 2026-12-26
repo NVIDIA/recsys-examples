@@ -283,13 +283,10 @@ def test_custom_initializer_keeps_placement_and_uses_padded_rows(monkeypatch):
     model._initializer = CustomInitializer(
         DynamicEmbInitializerArgs(mode=DynamicEmbInitializerMode.NORMAL)
     )
-    monkeypatch.setattr(model.cache._state.buffers, "_inplace_fresh", True)
     submit = placement.ExchangeExecutor.submit
 
     def observe(self, backing, plan, **kwargs):
-        assert (
-            plan.initialize and not plan.init_in_place and plan.num_backing_reads == 0
-        )
+        assert plan.initialize is not None and plan.num_backing_reads == 0
         calls.append("padded")
         return submit(self, backing, plan, **kwargs)
 
@@ -334,9 +331,7 @@ def test_exchange_plan_filters_both_source_and_destination(monkeypatch, cpu, val
 
     monkeypatch.setattr(mixed_dim_buffers, "exchange_rows", transfer)
     backing = SimpleNamespace(_reader_for=reader, _background_writeback=False)
-    plan = ExchangePlan(
-        rows, slots, tids, valid, empty, empty, empty, None, False, None
-    )
+    plan = ExchangePlan(rows, slots, tids, valid, empty, empty, empty, None, None)
     ExchangeExecutor(SimpleNamespace()).submit(
         backing, plan, read_ahead=True, refill_stream=None
     )

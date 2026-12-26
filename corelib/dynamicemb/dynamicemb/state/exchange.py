@@ -23,8 +23,7 @@ class ExchangePlan:
     write_rows: torch.Tensor
     write_tids: torch.Tensor
     write_values: torch.Tensor
-    initialize: Optional[Callable]
-    init_in_place: bool
+    initialize: Optional[Callable[[], None]]
     sequence: Optional[Tuple[torch.Tensor, ...]]
 
 
@@ -48,17 +47,7 @@ class ExchangeExecutor:
         self, backing: io.MixedDimBuffers, plan: ExchangePlan, *, read_ahead, refill_stream
     ):
         rows, slots, tids = plan.read_rows, plan.slots, plan.tids
-        initialize_pdl = None
-        if (
-            plan.initialize
-            and plan.init_in_place
-            and self.cache._combined_wait == "chain"
-        ):
-            initialize_pdl = partial(plan.initialize, True)
-
-        with self.sequence_exchange(
-            plan.sequence, initialize=plan.initialize, initialize_pdl=initialize_pdl
-        ) as exchange:
+        with self.sequence_exchange(plan.sequence, initialize=plan.initialize) as exchange:
             if plan.sequence is None or not self.cache._sequence_pdl:
                 num_backing_reads = plan.num_backing_reads
                 host_reader = backing._reader_for(
@@ -85,22 +74,11 @@ class ExchangeExecutor:
                 )
 
     @contextmanager
-    def sequence_exchange(self, sequence, *, initialize=None, initialize_pdl=None):
+    def sequence_exchange(self, sequence, *, initialize=None):
         """Submit the exchange, then initialize fresh slots before gathering them."""
         if sequence is not None and self.cache._sequence_pdl:
             if initialize is None:
                 yield partial(io.exchange_rows, sequence=sequence, pdl_sequence=True)
-                return
-            if initialize_pdl is not None:
-                # The three launches are adjacent on the producer stream.
-                # Native code selects ordinary init if no PDL exchange launches.
-                yield partial(
-                    io.exchange_rows,
-                    sequence=sequence,
-                    pdl_sequence=True,
-                    prepare_sequence=initialize,
-                    initialize_after_exchange_trigger=initialize_pdl,
-                )
                 return
             producer_stream = torch.cuda.current_stream(self.cache.device)
             sequence_stream = self.cache._sequence_reader()

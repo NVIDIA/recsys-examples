@@ -840,23 +840,22 @@ def test_cache_rows_require_the_placement_wait_and_producer_stream():
     # A later use of the device counters must not change this batch's lengths.
     counts.zero_()
     with pytest.raises(RuntimeError, match="placement.synchronize"):
-        compact_placement_results(placement, False, True, False)
+        compact_placement_results(placement, False, False)
     placement.synchronize()
     with torch.cuda.stream(torch.cuda.Stream()):
         with pytest.raises(RuntimeError, match="cache_key_placement stream"):
-            compact_placement_results(placement, False, True, False)
-    slots, (reads, _, _), *_ = compact_placement_results(placement, False, True, False)
+            compact_placement_results(placement, False, False)
+    slots, (reads, _, _), *_ = compact_placement_results(placement, False, False)
     torch.testing.assert_close(reads, keys)
     table.decrement_counter(slots, tids)
 
 
 @pytest.mark.parametrize(
-    "n,inplace,sequence",
-    [(0, True, True), (129, False, False), (33027, False, True), (33027, True, True)],
+    "n,sequence", [(0, True), (129, False), (33027, False), (33027, True)]
 )
 @pytest.mark.parametrize("ordered", [False, True])
 def test_compacted_exchange_rows_stay_in_input_order(
-    n, inplace, sequence, ordered, monkeypatch
+    n, sequence, ordered, monkeypatch
 ):
     from dynamicemb_extensions import cache_key_placement, compact_placement_results
 
@@ -897,7 +896,7 @@ def test_compacted_exchange_rows_stay_in_input_order(
             new_placement_counts(t, False),
         )
         placement.synchronize()
-        return compact_placement_results(placement, True, inplace, sequence)
+        return compact_placement_results(placement, True, sequence)
 
     warm_keys = keys.view(torch.int64)[hit].view(torch.uint64)
     place(
@@ -917,14 +916,10 @@ def test_compacted_exchange_rows_stay_in_input_order(
     ):
         torch.testing.assert_close(actual, expected)
     torch.testing.assert_close(rejected, indices[~hit & (status == 0)])
-    torch.testing.assert_close(init[0], indices[fresh] if inplace else slots[fresh])
-    if inplace:
-        assert init[1].numel() == init[2].numel() == 0
-    else:
-        torch.testing.assert_close(
-            init[1].view(torch.int64), keys.view(torch.int64)[fresh]
-        )
-        torch.testing.assert_close(init[2], tids[fresh])
+    init_slots, init_keys, init_tids = init
+    torch.testing.assert_close(init_slots, slots[fresh])
+    torch.testing.assert_close(init_keys.view(torch.int64), keys.view(torch.int64)[fresh])
+    torch.testing.assert_close(init_tids, tids[fresh])
     if sequence and n:
         ready = hit | fresh
         torch.testing.assert_close(split[0], torch.where(ready, slots, -1))

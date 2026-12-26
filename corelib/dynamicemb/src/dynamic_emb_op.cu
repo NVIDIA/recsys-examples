@@ -1056,8 +1056,7 @@ std::function<void()> exchange_flat_table_rows(
     c10::optional<at::Tensor> seq_slots, c10::optional<at::Tensor> seq_tids,
     c10::optional<at::Tensor> seq_reverse, c10::optional<at::Tensor> seq_out,
     const std::vector<at::Tensor> &host_tables, int64_t region_bytes,
-    bool defer_host_writeback, bool pdl_sequence, std::function<void()> prepare_sequence,
-    std::function<void()> initialize_after_exchange_trigger) {
+    bool defer_host_writeback, bool pdl_sequence, std::function<void()> prepare_sequence) {
   int64_t num_read_entries = read_rows.size(0);
   int64_t num_write_entries = write_rows.size(0);
   TORCH_CHECK(region_bytes > 0 && (region_bytes & (region_bytes - 1)) == 0,
@@ -1192,10 +1191,7 @@ std::function<void()> exchange_flat_table_rows(
   });
   DEMB_CUDA_KERNEL_LAUNCH_CHECK();
   if (pdl) {
-    if (initialize_after_exchange_trigger)
-      initialize_after_exchange_trigger();
-    else if (prepare_sequence)
-      prepare_sequence();
+    if (prepare_sequence) prepare_sequence();
     load_from_flat_table_impl<1, true>(cache_view, *seq_slots, seq_tids->data_ptr<int64_t>(),
                                        0, *seq_out, seq_reverse, c10::nullopt, kPdlGatherBlocks);
   }
@@ -1436,8 +1432,7 @@ void bind_dyn_emb_op(py::module &m) {
         py::arg("host_tables") = std::vector<at::Tensor>{},
         py::arg("region_bytes") = kDefaultExchangeRegionBytes,
         py::arg("defer_host_writeback") = false, py::arg("pdl_sequence") = false,
-        py::arg("prepare_sequence") = py::none(),
-        py::arg("initialize_after_exchange_trigger") = py::none());
+        py::arg("prepare_sequence") = py::none());
 
   m.def("select_insert_failed_values", &select_insert_failed_values,
         "select_insert_failed_values", py::arg("indices"),

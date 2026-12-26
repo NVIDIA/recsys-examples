@@ -145,7 +145,6 @@ class MixedDimBuffers:
         self.device = device
         self._sequence_pdl = os.getenv("DYNAMICEMB_SEQUENCE_PDL") == "1"
         self._combined_wait = os.getenv("DYNAMICEMB_PDL_COMBINED_WAIT", "host")
-        self._inplace_fresh = os.getenv("DYNAMICEMB_INPLACE_FRESH") == "1"
         self._sequence_stream = None
         self.kind = kind
         self.num_tables = len(emb_dims)
@@ -515,7 +514,6 @@ def exchange_rows(
     region_bytes: Optional[int] = None,
     pdl_sequence: bool = False,
     prepare_sequence: Optional[Callable[[], None]] = None,
-    initialize_after_exchange_trigger: Optional[Callable[[], None]] = None,
     writebacks: Optional[List[Callable[[], None]]] = None,
 ) -> None:
     """Copy ``storage`` rows ``read_rows`` into ``cache`` rows
@@ -540,9 +538,6 @@ def exchange_rows(
     Every nonnegative sequence slot must then be disjoint from the cache fill
     destinations. Its value must be ready before the gather starts. The optional
     prepare_sequence callback establishes this dependency just before its launch.
-    When an exchange actually triggers PDL, initialize_after_exchange_trigger
-    can replace prepare_sequence with a kernel that publishes fresh rows and
-    triggers the gather. Without a bulk exchange, prepare_sequence runs normally.
     """
     background = background_writeback and storage._background_writeback
     storage_view = storage._row_io_view()  # Join any older victim writes before reading.
@@ -565,8 +560,6 @@ def exchange_rows(
             defer_host_writeback=background or writebacks is not None,
             pdl_sequence=pdl_sequence,
             **({"prepare_sequence": prepare_sequence} if prepare_sequence is not None else {}),
-            **({"initialize_after_exchange_trigger": initialize_after_exchange_trigger}
-               if initialize_after_exchange_trigger is not None else {}),
             **({"region_bytes": region_bytes} if region_bytes is not None else {}),
         )
     finally:
