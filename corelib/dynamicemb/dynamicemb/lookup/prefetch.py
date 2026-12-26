@@ -35,6 +35,7 @@ from dynamicemb.lookup.nine_cache_path import prefetch_nine_cache_path
 from dynamicemb.lookup.prefetch_state import PrefetchState, SequencePrefetch
 from dynamicemb.lookup.row_io import _padded_buffer_view
 from dynamicemb.lookup.unique import deduplicate_batch
+from dynamicemb.optimizer import BaseDynamicEmbeddingOptimizer
 from dynamicemb.state.storage_layout import CachePolicy, StorageLayout
 from dynamicemb.state.table_access import table_section
 from dynamicemb.state.table_execution import TableExecution
@@ -59,6 +60,7 @@ def dynamicemb_prefetch(
     table_gate: Optional[Callable[[], ContextManager]] = None,
     sequence_output: Optional[torch.Tensor] = None,
     *,
+    optimizer: BaseDynamicEmbeddingOptimizer,
     prefill_sequence: bool = False,
     pending_prefetches: int = 0,
     execution: Optional[TableExecution] = None,
@@ -87,9 +89,6 @@ def dynamicemb_prefetch(
     with torch.cuda.nvtx.range("dynamicemb_prefetch"):
         num_tables = feature_offsets.numel() - 1
         assert num_tables != 0
-        emb_dtype = storage.embedding_dtype()
-        padded_view = _padded_buffer_view(storage)
-
         native_evict_strategy = (
             EvictStrategy(evict_strategy.value) if evict_strategy else None
         )
@@ -151,9 +150,8 @@ def dynamicemb_prefetch(
                         storage,
                         unique_batch.keys,
                         unique_batch.tids,
-                        padded_view,
-                        emb_dtype,
                         initializer,
+                        optimizer,
                         native_evict_strategy,
                         unique_batch.frequencies,
                         admitter,
@@ -165,12 +163,11 @@ def dynamicemb_prefetch(
                             slot_indices,
                             non_admitted_positions,
                         ) = prefetch_inclusive_cache_path(
+                            unique_batch,
                             cache_owner,
                             storage,
-                            unique_batch,
-                            padded_view,
-                            emb_dtype,
                             initializer,
+                            optimizer,
                             admitter,
                             sequence=sequence_prefetch,
                             # Four batches already queued gives the depth-five schedule.
@@ -192,9 +189,8 @@ def dynamicemb_prefetch(
                         storage,
                         unique_batch.keys,
                         unique_batch.tids,
-                        padded_view,
-                        emb_dtype,
                         initializer,
+                        optimizer,
                         native_evict_strategy,
                         unique_batch.frequencies,
                         admitter,
@@ -221,7 +217,7 @@ def dynamicemb_prefetch(
                     hbm,
                     unique_batch.keys,
                     unique_batch.tids,
-                    padded_view,
+                    _padded_buffer_view(hbm),
                     initializer,
                     native_evict_strategy,
                     unique_batch.frequencies,

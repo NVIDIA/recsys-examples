@@ -34,8 +34,9 @@ from dynamicemb.key_value_table import (
     _spill_gone,
 )
 from dynamicemb.lookup.batch import EmbeddingBatch
-from dynamicemb.lookup.initialization import _initialize_rows
+from dynamicemb.lookup.initialization import create_initialized_rows
 from dynamicemb.lookup.prefetch_state import SequencePrefetch
+from dynamicemb.optimizer import BaseDynamicEmbeddingOptimizer
 from dynamicemb.scored_hashtable import LinearBucketTable
 from dynamicemb.score.args import ScoreArg, get_find_score_arg, score_source
 from dynamicemb.state.evicted_items import _append_evicted
@@ -45,7 +46,6 @@ from dynamicemb.types import CopyMode, MultiTableAdmitter
 from dynamicemb_extensions import (
     EvictionPolicy,
     EvictStrategy,
-    PaddedBufferView,
     ScorePolicy,
     cache_key_placement,
     compact_placement_results,
@@ -195,12 +195,11 @@ def prepare_placement_score(
 
 
 def prefetch_inclusive_cache_path(
+    unique_batch: EmbeddingBatch,
     cache: DynamicEmbCache,
     storage: DynamicEmbStorage,
-    unique_batch: EmbeddingBatch,
-    padded_view: PaddedBufferView,
-    emb_dtype: torch.dtype,
     initializer: MultiTableInitializer,
+    optimizer: BaseDynamicEmbeddingOptimizer,
     admitter: Optional[MultiTableAdmitter],
     sequence: Optional[SequencePrefetch] = None,
     *,
@@ -324,21 +323,20 @@ def prefetch_inclusive_cache_path(
         initialize = None
         if num_fresh:
 
-            def initialize_rows():
+            def initialize_cache_rows():
                 with torch.cuda.nvtx.range("op:initialize_cache_rows"):
-                    initialized_rows = _initialize_rows(
-                        cache._state,
+                    initialized_rows = create_initialized_rows(
+                        buffers,
                         initializer,
+                        optimizer,
                         init_keys,
                         init_tids,
-                        padded_view,
-                        emb_dtype,
                     )
                     buffers.store_from_padded(
                         init_slots, init_tids, initialized_rows.values
                     )
 
-            initialize = initialize_rows
+            initialize = initialize_cache_rows
 
         sequence_args = None
         if prefill_sequence:

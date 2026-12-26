@@ -141,9 +141,9 @@ class PaddedBuffer:
     def state(self) # values[:, max_emb_dim:], a writable view
 ```
 
-- Functions that make rows (`_initialize_rows`, the HBM-direct and cache paths) take a `PaddedBufferView` and return a `PaddedBuffer`; backward updates from `ctx.unique_values.view` and `.values`, so it no longer rebuilds the view from the storage.
+- For new cache rows, `create_initialized_rows` uses the cached `buffers.padded_buffer_view()` and `buffers.dtype` to allocate a `PaddedBuffer`. The initializer fills the embeddings and the supplied optimizer resets any state.
 - Resetting the optimizer state is not a method of `PaddedBuffer`: each caller does `if buf.has_state: optimizer.reset_optimizer_states(buf.state(), [indices=...], emb_dims=view.emb_dims[table_ids])`.
-- `_padded_buffer_view(storage)` (in `batched_dynamicemb_function.py`) builds the view once per batch from `storage.embedding_dims(on_device=True)`, `max_embedding_dim()`, `max_value_dim()` and `all_dims_vec4()`.
+- HBM-direct prefetch uses `_padded_buffer_view(storage)` in `lookup/row_io.py` to build the view from `storage.embedding_dims(on_device=True)`, `max_embedding_dim()`, `max_value_dim()` and `all_dims_vec4()`.
 
 `find` of our own storages (`DynamicEmbStorage`, `HybridStorage`) returns the found rows as a `PaddedBuffer`: the padding was always there, hidden in the shape. They, and `DynamicEmbCache`, no longer inherit from `Storage` / `Cache`, which now name only the interface of an external store, whose `find` still returns a tensor. A caller that takes either kind reads the rows through `padded_values(rows)` (`PaddedBuffer` -> `.values`, a tensor as it is) or wraps a tensor in a `PaddedBuffer` with its own view (the generic forward).
 

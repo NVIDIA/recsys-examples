@@ -345,7 +345,7 @@ def test_inline_sequence_reads_fresh_rows_after_initialization(monkeypatch, pdl)
     backing = torch.tensor([31], device="cuda")
     model._storage.insert(backing, torch.zeros_like(backing),
                           torch.full((1, DIM), -31.0, device="cuda"))
-    initialize = placement._initialize_rows
+    initialize = placement.create_initialized_rows
     producer = torch.cuda.current_stream()
 
     def delayed_initialize(*args):
@@ -353,7 +353,7 @@ def test_inline_sequence_reads_fresh_rows_after_initialization(monkeypatch, pdl)
         torch.cuda._sleep(20_000_000)
         return initialize(*args)
 
-    monkeypatch.setattr(placement, "_initialize_rows", delayed_initialize)
+    monkeypatch.setattr(placement, "create_initialized_rows", delayed_initialize)
     buffers = model._cache._state.buffers
     gather = buffers.gather_emb_by_entry
     pending = []

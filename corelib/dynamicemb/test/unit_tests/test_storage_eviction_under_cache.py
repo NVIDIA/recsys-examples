@@ -26,7 +26,6 @@ from dynamicemb.embedding_admission import MultiTableFrequencyAdmitter, MultiTab
 from dynamicemb.key_ownership import murmur3_fmix64
 from dynamicemb.lookup.batch import EmbeddingBatch
 from dynamicemb.lookup.inclusive_cache_path import prefetch_inclusive_cache_path
-from dynamicemb.lookup.row_io import _padded_buffer_view
 from dynamicemb.scored_hashtable import ScoreArg, ScorePolicy
 from dynamicemb.state.key_index_ops import _find_keys
 from dynamicemb.types import CopyMode
@@ -158,6 +157,27 @@ def _make_backfill_model(
         optimizer=EmbOptimType.ADAM,
         learning_rate=0.1,
     )
+
+
+@torch.no_grad()
+def test_prefetch_initializes_adam_rows_without_table_state_optimizer(monkeypatch):
+    args = DynamicEmbInitializerArgs(mode=DynamicEmbInitializerMode.NORMAL, mean=3, std_dev=0)
+    model = _make_backfill_model(initializer_args=args)
+    keys = torch.tensor([5, 7, 5], device="cuda")
+    offsets = torch.arange(keys.numel() + 1, device=keys.device)
+    with monkeypatch.context() as patch:
+        patch.delattr(model.cache._state, "optimizer")
+        patch.delattr(model.tables._state, "optimizer")
+        model.prefetch(keys, offsets)
+
+    output = model(keys, offsets)
+    torch.testing.assert_close(output, torch.full_like(output, 3.0))
+    tids = torch.zeros_like(keys)
+    _, found, slots = model.cache.lookup(keys, tids)
+    assert found.all()
+    rows = model.cache._state.buffers.load_to_padded(slots, tids, CopyMode.VALUE)
+    assert rows.shape[1] == 3 * DIM
+    assert torch.count_nonzero(rows[:, DIM:]) == 0
 
 
 @pytest.mark.parametrize("pdl", ["0", "1"])
@@ -391,8 +411,8 @@ def test_lfu_insert_inherits_admission_total_without_explicit_frequencies(
     with module._table_gate():
         for expected_score in (3, 4):
             slots, _ = prefetch_inclusive_cache_path(
-                cache, storage, EmbeddingBatch(keys, tids), _padded_buffer_view(storage),
-                storage.embedding_dtype(), module._initializer, module._admitter,
+                EmbeddingBatch(keys, tids), cache, storage,
+                module._initializer, module.optimizer, module._admitter,
             )
             cache.decrement_counter(slots, tids)
             result = _find_keys(storage._state, keys, tids, const_lookup=True)
@@ -458,9 +478,8 @@ def test_placement_probability_and_pins(monkeypatch, lookup_impl, probability):
         torch.manual_seed(17)
         with module._table_gate():
             slots, rejected = prefetch_inclusive_cache_path(
-                cache, storage, EmbeddingBatch(keys, tids, increments),
-                _padded_buffer_view(storage), storage.embedding_dtype(),
-                module._initializer, admitter,
+                EmbeddingBatch(keys, tids, increments), cache, storage,
+                module._initializer, module.optimizer, admitter,
             )
     # Storage consults admission even for the two cache-only keys. Cache
     # hits stay pinned for forward regardless of the admission decision.

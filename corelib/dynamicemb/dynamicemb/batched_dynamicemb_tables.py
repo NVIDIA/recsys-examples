@@ -1604,6 +1604,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             self._evict_strategy,
             frequency_counters,
             self._admitter,
+            optimizer=self._optimizer,
             external_storage=self._external_storage,
             scores=scores,
             table_gate=self._table_gate,

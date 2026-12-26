@@ -18,7 +18,7 @@
 from typing import Optional, Tuple
 
 import torch
-from dynamicemb.lookup.initialization import _initialize_rows
+from dynamicemb.lookup.initialization import create_initialized_rows
 from dynamicemb.lookup.unique import _bool_item
 from dynamicemb.initializer import MultiTableInitializer
 from dynamicemb.key_value_table import (
@@ -27,9 +27,10 @@ from dynamicemb.key_value_table import (
     _select,
     score_source,
 )
+from dynamicemb.optimizer import BaseDynamicEmbeddingOptimizer
 from dynamicemb.state.mixed_dim_buffers import padded_values
 from dynamicemb.types import CopyMode, MultiTableAdmitter
-from dynamicemb_extensions import EvictStrategy, PaddedBufferView, flagged_compact
+from dynamicemb_extensions import EvictStrategy, flagged_compact
 
 
 def prefetch_nine_cache_path(
@@ -37,9 +38,8 @@ def prefetch_nine_cache_path(
     storage: Storage,
     unique_keys: torch.Tensor,
     unique_table_ids: torch.Tensor,
-    padded_view: PaddedBufferView,
-    emb_dtype: torch.dtype,
     initializer: MultiTableInitializer,
+    optimizer: BaseDynamicEmbeddingOptimizer,
     evict_strategy: Optional[EvictStrategy],
     accumulated_frequency: Optional[torch.Tensor],
     admitter: Optional[MultiTableAdmitter],
@@ -153,13 +153,8 @@ def prefetch_nine_cache_path(
                 admitted, [miss_keys, miss_tids]
             )
         if num_adm > 0:
-            values[adm_rows] = _initialize_rows(
-                state,
-                initializer,
-                adm_keys,
-                adm_tids,
-                padded_view,
-                emb_dtype,
+            values[adm_rows] = create_initialized_rows(
+                state.buffers, initializer, optimizer, adm_keys, adm_tids
             ).values
 
         # 6. The score a key enters the cache with. An LFU key the store has comes

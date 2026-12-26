@@ -8,7 +8,7 @@
 
 这里的 fresh 指 cache 未命中、需要为新准入的 key 创建值的行。已有 backing 值的行由 exchange 回填。cache 命中且重新准入的 key 继续使用 cache 中的最新值。
 
-- [保留的实现](../corelib/dynamicemb/dynamicemb/lookup/inclusive_cache_path.py)由 compact 输出目标槽、key 和表 ID。`_initialize_rows` 生成包含 embedding 和优化器状态的临时行，`store_from_padded` 将它们写到目标槽。没有 fresh 行时跳过这两步。
+- [保留的实现](../corelib/dynamicemb/dynamicemb/lookup/inclusive_cache_path.py)由 compact 输出目标槽、key 和表 ID。`create_initialized_rows` 生成包含 embedding 和优化器状态的临时行，`store_from_padded` 将它们写到目标槽。没有 fresh 行时跳过这两步。
 - 旧实验仅支持 FP32、内置 NORMAL 和 SGD 或 Adam。compact 输出唯一输入中的位置。一个 CUDA kernel 间接取得表 ID 和目标槽，直接写入 embedding，并在 Adam 下清零两组状态。移除了该 kernel、绑定、`DYNAMICEMB_INPLACE_FRESH` 和专用的 `exchange → init → gather` PDL 链。旧的 `DYNAMICEMB_PDL_COMBINED_WAIT=chain` 不再选择专用调度。
 - [调度器](../corelib/dynamicemb/dynamicemb/state/exchange.py)保留双流和可选的 exchange 与 gather 之间的 PDL。覆盖旧槽前先保存 victim 的值和优化器状态。辅助流可在 exchange 期间初始化新行。提前 gather 必须等新行写完，只收集命中和新初始化的行。依赖 backing 的行要等回填完成。显式 prefetch 不提前 gather。
 

@@ -38,7 +38,7 @@ from dynamicemb.key_value_table import (
 )
 from dynamicemb.lookup.batch import BatchPlacement, EmbeddingBatch
 from dynamicemb.lookup.embedding_layout import EmbeddingLayout
-from dynamicemb.lookup.initialization import _initialize_rows
+from dynamicemb.lookup.initialization import create_initialized_rows
 from dynamicemb.lookup.prefetch import dynamicemb_prefetch  # noqa: F401 - legacy import
 from dynamicemb.lookup.prefetch_state import PrefetchState, SequencePrefetch  # noqa: F401
 from dynamicemb.lookup.row_io import _load_storage_values, _padded_buffer_view
@@ -264,9 +264,8 @@ def _prefetch_inclusive_cache_path(
     storage: DynamicEmbStorage,
     unique_keys: torch.Tensor,
     unique_table_ids: torch.Tensor,
-    padded_view: PaddedBufferView,
-    emb_dtype: torch.dtype,
     initializer: MultiTableInitializer,
+    optimizer: BaseDynamicEmbeddingOptimizer,
     evict_strategy: Optional[EvictStrategy],
     accumulated_frequency: Optional[torch.Tensor],
     admitter: Optional[MultiTableAdmitter],
@@ -406,13 +405,8 @@ def _prefetch_inclusive_cache_path(
                 admitted, [miss_keys, miss_tids]
             )
         if num_adm > 0:
-            values[adm_rows] = _initialize_rows(
-                state,
-                initializer,
-                adm_keys,
-                adm_tids,
-                padded_view,
-                emb_dtype,
+            values[adm_rows] = create_initialized_rows(
+                state.buffers, initializer, optimizer, adm_keys, adm_tids
             ).values
         with torch.cuda.nvtx.range("op:flagged_compact"):
             num_st, into_storage, (st_keys, st_tids, st_score_input) = flagged_compact(

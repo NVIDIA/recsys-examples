@@ -4,21 +4,21 @@
 
 import torch
 from dynamicemb.initializer import MultiTableInitializer
-from dynamicemb.state.mixed_dim_buffers import PaddedBuffer
-from dynamicemb_extensions import PaddedBufferView
+from dynamicemb.optimizer import BaseDynamicEmbeddingOptimizer
+from dynamicemb.state.mixed_dim_buffers import MixedDimBuffers, PaddedBuffer
 
 
-def _initialize_rows(
-    state,
+def create_initialized_rows(
+    buffers: MixedDimBuffers,
     initializer: MultiTableInitializer,
+    optimizer: BaseDynamicEmbeddingOptimizer,
     keys: torch.Tensor,
     table_ids: torch.Tensor,
-    padded_view: PaddedBufferView,
-    emb_dtype: torch.dtype,
 ) -> PaddedBuffer:
     """Fresh ``[len(keys), max_value_dim]`` rows: initialized embedding, reset optimizer state."""
     n = keys.numel()
-    rows = PaddedBuffer.empty(padded_view, n, emb_dtype, keys.device)
+    padded_view = buffers.padded_buffer_view()
+    rows = PaddedBuffer.empty(padded_view, n, buffers.dtype, keys.device)
     with torch.cuda.nvtx.range("op:initializer"):
         initializer(
             rows.emb(),
@@ -27,7 +27,7 @@ def _initialize_rows(
             torch.arange(n, dtype=torch.int64, device=keys.device),
         )
     if rows.has_state:
-        state.optimizer.reset_optimizer_states(
+        optimizer.reset_optimizer_states(
             rows.state(), emb_dims=padded_view.emb_dims[table_ids]
         )
     return rows
