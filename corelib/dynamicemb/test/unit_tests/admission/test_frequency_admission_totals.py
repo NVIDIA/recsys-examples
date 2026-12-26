@@ -32,18 +32,21 @@ def _admitter(threshold):
     strategy = FrequencyAdmissionStrategy(
         threshold=threshold, counter=KVCounter(capacity=1024)
     )
-    return FrequencyAdmissionStrategy.create_admitter(
-        [strategy], torch.device("cuda")
-    )
+    return FrequencyAdmissionStrategy.create_admitter([strategy], torch.device("cuda"))
 
 
 def _tensor(values, dtype=torch.int64):
     return torch.tensor(values, dtype=dtype, device="cuda")
 
 
-def test_the_frequencies_given_come_back_as_running_totals():
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_the_frequencies_given_come_back_as_running_totals(monkeypatch, deterministic):
+    if deterministic:
+        monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
+    else:
+        monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
     admitter = _admitter(threshold=3)
-    keys, table_ids = _tensor([1, 2, 3, 4]), _tensor([0, 0, 0, 0])
+    keys, table_ids = _tensor([2, 1, 4, 3]), _tensor([0, 0, 0, 0])
 
     frequencies = _tensor([1, 2, 3, 5])
     admitted = admitter.admit(keys, table_ids, frequencies)
@@ -51,7 +54,7 @@ def test_the_frequencies_given_come_back_as_running_totals():
     assert admitted.tolist() == [False, False, True, True]
     assert frequencies.tolist() == [1, 2, 3, 5]
 
-    # Keys 3 and 4 were admitted, so they stopped waiting; 1 and 2 kept their count.
+    # The last two keys were admitted; the first two kept their counts.
     frequencies = _tensor([1, 1, 1, 1])
     admitted = admitter.admit(keys, table_ids, frequencies)
     assert frequencies.tolist() == [2, 3, 1, 1]
@@ -63,3 +66,17 @@ def test_without_frequencies_each_key_counts_once_and_nothing_is_handed_back():
     keys, table_ids = _tensor([1, 2]), _tensor([0, 0])
     assert admitter.admit(keys, table_ids).tolist() == [False, False]
     assert admitter.admit(keys, table_ids).tolist() == [True, True]
+
+
+@pytest.mark.parametrize("dtype", [torch.int64, torch.uint64])
+def test_only_submitted_keys_accumulate_and_admitted_keys_leave_the_counter(dtype):
+    admitter = _admitter(threshold=3)
+    keys = _tensor([1, 2, -5, 4]).view(dtype)
+    table_ids = torch.zeros_like(keys, dtype=torch.int64)
+    admitted = admitter.admit(keys[::2].contiguous(), table_ids[:2], _tensor([2, 3]))
+    assert admitted.tolist() == [False, True]
+
+    totals = torch.ones_like(table_ids)
+    admitted = admitter.admit(keys, table_ids, totals)
+    assert totals.tolist() == [3, 1, 1, 1]
+    assert admitted.tolist() == [True, False, False, False]

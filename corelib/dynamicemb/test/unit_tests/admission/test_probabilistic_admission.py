@@ -224,7 +224,8 @@ def test_a_checkpoint_round_trip_has_no_counter_to_warn_about(
     table = _table(1.0)
     keys = torch.arange(64, dtype=torch.int64, device="cuda")
     offsets = torch.arange(keys.numel() + 1, dtype=torch.int64, device="cuda")
-    table(keys, offsets)
+    with torch.no_grad():
+        table(keys, offsets)
 
     save_dir = tmp_path / "ckpt"
     save_dir.mkdir()

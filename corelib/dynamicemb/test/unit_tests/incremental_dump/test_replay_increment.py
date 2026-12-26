@@ -28,6 +28,7 @@ from dynamicemb import (
     DynamicEmbTableOptions,
     EmbOptimType,
     EvictedItemMode,
+    RowMapping,
 )
 from dynamicemb.batched_dynamicemb_tables import BatchedDynamicEmbeddingTablesV2
 from dynamicemb.dynamicemb_config import ReplayContent
@@ -56,6 +57,7 @@ def make_model(
     optimizer: EmbOptimType = EmbOptimType.SGD,
     dist_type: str = "roundrobin",
     global_capacity: Optional[int] = None,
+    value_row_mapping: RowMapping = RowMapping.AUTO,
     **opt_params,
 ) -> BatchedDynamicEmbeddingTablesV2:
     options = DynamicEmbTableOptions(
@@ -67,6 +69,7 @@ def make_model(
         bucket_capacity=bucket_capacity,
         dist_type=dist_type,
         global_capacity=global_capacity,
+        value_row_mapping=value_row_mapping,
         safe_check_mode=DynamicEmbCheckMode.IGNORE,
         # A cache only exists when the values do not fit in HBM
         # (``total_memory > local_hbm``), so a caching test has to shrink this --
@@ -100,7 +103,8 @@ def feature_from_keys(keys: List[int], device: torch.device):
 
 def touch(model, keys: List[int], device: torch.device, backward: bool = False):
     indices, offsets = feature_from_keys(keys, device)
-    out = model(indices, offsets)
+    with torch.set_grad_enabled(backward):
+        out = model(indices, offsets)
     if backward:
         out.sum().backward()
     torch.cuda.synchronize()
@@ -546,6 +550,66 @@ def _two_table_model(current_device, capacities, init_capacities=(None, None)):
     )
 
 
+def test_row_mapping_options():
+    default = DynamicEmbTableOptions()
+    assert default.value_row_mapping is RowMapping.AUTO
+    assert len({DynamicEmbTableOptions(value_row_mapping=m) for m in RowMapping}) == 3
+    with pytest.raises(TypeError, match="value_row_mapping"):
+        DynamicEmbTableOptions(value_row_mapping="indirect")
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        dict(init_capacity=1024),
+        dict(score_strategy=DynamicEmbScoreStrategy.NO_EVICTION),
+    ],
+)
+def test_slot_mapping_rejects_rehash(current_device, options):
+    with pytest.raises(ValueError, match="value_row_mapping=SLOT"):
+        make_model(
+            current_device,
+            max_capacity=4096,
+            value_row_mapping=RowMapping.SLOT,
+            **options,
+        )
+
+
+@pytest.mark.parametrize(
+    "source, target",
+    [
+        (RowMapping.AUTO, RowMapping.SLOT),
+        (RowMapping.SLOT, RowMapping.AUTO),
+        (RowMapping.INDIRECT, RowMapping.INDIRECT),
+        (RowMapping.SLOT, RowMapping.INDIRECT),
+        (RowMapping.INDIRECT, RowMapping.SLOT),
+    ],
+)
+def test_replay_checks_resolved_row_mapping(current_device, source, target, tmp_path):
+    device = torch.device(f"cuda:{current_device}")
+    cfg = dict(max_capacity=4096, caching=True, local_hbm_for_values=1024 * DIM * 4)
+    src = make_model(current_device, value_row_mapping=source, **cfg)
+    dst = make_model(current_device, value_row_mapping=target, **cfg)
+    keys = [101, 37, 419, 2]
+    touch(src, keys, device, backward=True)
+    delta = dump_all(src)
+    indirect = source is RowMapping.INDIRECT
+    assert src._storage.key_index_map.use_rows_ == indirect
+    assert dst._storage.key_index_map.use_rows_ == (target is RowMapping.INDIRECT)
+    shape = (len(keys), 2) if indirect else (len(keys),)
+    assert delta.meta[0]["slot_index"].shape == shape
+    if indirect == (target is RowMapping.INDIRECT):
+        assert dst.replay_increment(delta)[TABLE_NAME].upserted == len(keys)
+    else:
+        with pytest.raises(ValueError, match="stores_rows mismatch"):
+            dst.replay_increment(delta)
+        assert dump_all(dst).keys[0].numel() == 0
+        # Full checkpoints rebuild the table by key, so either mapping works.
+        src.dump(str(tmp_path))
+        dst.load(str(tmp_path))
+    torch.testing.assert_close(touch(src, keys, device), touch(dst, keys, device))
+
+
 @pytest.mark.parametrize("second_init, stores_rows", [(None, False), (256, True)])
 def test_fused_storage_selects_row_layout(current_device, second_init, stores_rows):
     model = _two_table_model(current_device, [512, 512], [512, second_init])
@@ -574,7 +638,8 @@ def test_replay_rejects_a_multi_table_delta_without_writing_any(current_device):
     keys = list(range(1001, 1101))
     indices = torch.tensor(keys * 2, dtype=torch.int64, device=device)
     offsets = torch.arange(0, len(keys) * 2 + 1, dtype=torch.int64, device=device)
-    src(indices, offsets)
+    with torch.no_grad():
+        src(indices, offsets)
     torch.cuda.synchronize()
 
     delta = src.incremental_dump({"t_0": 0, "t_1": 0})
@@ -610,7 +675,8 @@ def test_replay_rejects_a_malformed_column_before_writing_any_table(
     keys = list(range(1001, 1101))
     indices = torch.tensor(keys * 2, dtype=torch.int64, device=device)
     offsets = torch.arange(0, len(keys) * 2 + 1, dtype=torch.int64, device=device)
-    src(indices, offsets)
+    with torch.no_grad():
+        src(indices, offsets)
     torch.cuda.synchronize()
 
     delta = src.incremental_dump({"t_0": 0, "t_1": 0})
@@ -1141,7 +1207,8 @@ def test_an_unretained_erase_taints_only_its_own_table(current_device):
     keys = list(range(1001, 1101))
     indices = torch.tensor(keys * 2, dtype=torch.int64, device=device)
     offsets = torch.arange(0, len(keys) * 2 + 1, dtype=torch.int64, device=device)
-    src(indices, offsets)
+    with torch.no_grad():
+        src(indices, offsets)
     torch.cuda.synchronize()
 
     # Erase from t_0 only, without retaining it.

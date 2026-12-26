@@ -19,6 +19,7 @@ from typing import (
     ContextManager,
     Iterator,
     List,
+    NamedTuple,
     Optional,
     Sequence,
     Tuple,
@@ -60,6 +61,7 @@ from dynamicemb.dynamicemb_config import (
     DynamicEmbTableOptions,
     EvictedItemMode,
     ReplayContent,
+    RowMapping,
     has_no_eviction,
     score_load_permutation,
 )
@@ -106,7 +108,10 @@ from dynamicemb.state.key_index_ops import (  # noqa: F401 (re-exported)
     _insert_and_evict_keys,
     _insert_key_values,
 )
-from dynamicemb.state.mixed_dim_buffers import PaddedBuffer, padded_values
+from dynamicemb.state.mixed_dim_buffers import (
+    PaddedBuffer,
+    padded_values,
+)
 from dynamicemb.state.table_state import (  # noqa: F401 (re-exported)
     NO_EVICTION_LOAD_FACTOR,
     DynamicEmbTableState,
@@ -141,17 +146,29 @@ from torch import Tensor
 # ---------------------------------------------------------------------------
 
 
+class CacheMetrics(NamedTuple):
+    """Counts for one cache placement. Rejected misses are not insertions."""
+
+    num_unique: int
+    num_hits: int
+    num_inserted: int
+    num_evicted: int
+
+
 class DynamicEmbCache:
     def __init__(
         self,
         options: List[DynamicEmbTableOptions],
         optimizer: BaseDynamicEmbeddingOptimizer,
+        value_gate: Optional[Callable[[], ContextManager]] = None,
     ):
         self._state = create_table_state(
             options, optimizer, enable_overflow=True, global_bucket_layout=False
         )
         self._cache_metrics = torch.zeros(10, dtype=torch.long, device="cpu")
         self._record_cache_metrics = False
+        # Orders cache-only backing snapshots with in-place optimizer updates.
+        self.value_gate = value_gate
 
     # -- Cache interface --
 
@@ -176,12 +193,18 @@ class DynamicEmbCache:
         unique_keys: torch.Tensor,
         table_ids: torch.Tensor,
         score_input: Optional[torch.Tensor] = None,
+        *,
+        pin: bool = False,
+        exclusive_unique: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Lookup with overflow fallback. Returns (score_out, founds, indices).
 
         ``score_input`` is what the cache's score is made from (see
         :func:`score_source`); only a cache that owns scores (the NINE path) takes
         one. The cache of the inclusive path ranks by timestamp and takes none.
+        With ``pin=True``, each hit acquires one reference for the caller to release.
+        ``exclusive_unique`` allows a direct timestamp update when each key is
+        unique per table and other key and score accesses are ordered.
         """
         state = self._state
         score_arg = get_find_score_arg(
@@ -191,13 +214,14 @@ class DynamicEmbCache:
             score_input,
         )
         result = state.key_index_map.lookup_with_overflow(
-            unique_keys, table_ids, score_arg
+            unique_keys, table_ids, score_arg, pin=pin, exclusive_unique=exclusive_unique
         )
-        if self._record_cache_metrics:
-            self._cache_metrics[0] = unique_keys.size(0)
-            founds = result[1]
-            self._cache_metrics[1] = founds.sum().item()
+        self.record_lookup_metrics(result[1])
         return result
+
+    def record_lookup_metrics(self, founds: torch.Tensor) -> None:
+        if self._record_cache_metrics:
+            self._record_lookup_counts(founds.numel(), founds.sum().item())
 
     def insert_and_evict(
         self,
@@ -214,12 +238,24 @@ class DynamicEmbCache:
             keys, table_ids, score_arg, report_refused=report_refused
         )
         if self._record_cache_metrics:
-            self._cache_metrics[2] = keys.numel()
-            self._cache_metrics[3] = result[1]  # num_evicted
+            self._record_insert_counts(keys.numel(), result[1])
         return result
 
     def reset(self) -> None:
         self._state.key_index_map.reset()
+
+    def record_metrics(self, metrics: CacheMetrics) -> None:
+        """Update the existing CPU tensor so readers can keep it across batches."""
+        self._record_lookup_counts(metrics.num_unique, metrics.num_hits)
+        self._record_insert_counts(metrics.num_inserted, metrics.num_evicted)
+
+    def _record_lookup_counts(self, num_unique: int, num_hits: int) -> None:
+        self._cache_metrics[0] = num_unique
+        self._cache_metrics[1] = num_hits
+
+    def _record_insert_counts(self, num_inserted: int, num_evicted: int) -> None:
+        self._cache_metrics[2] = num_inserted
+        self._cache_metrics[3] = num_evicted
 
     @property
     def cache_metrics(self) -> Optional[torch.Tensor]:
@@ -281,6 +317,34 @@ class DynamicEmbCache:
 # ---------------------------------------------------------------------------
 
 
+def _resolve_value_row_mapping(options: List[DynamicEmbTableOptions]) -> RowMapping:
+    """Resolve once, after sharding and tier budgets have set the capacities."""
+    mapping = options[0].value_row_mapping
+    if any(opt.value_row_mapping != mapping for opt in options):
+        raise ValueError(
+            "All tables sharing a storage must have the same value_row_mapping"
+        )
+    if mapping is RowMapping.INDIRECT:
+        return mapping
+    # Rehash moves slots. In-flight batches must keep stable value rows.
+    requires_rows = any(
+        opt.max_capacity is None
+        or opt.init_capacity != opt.max_capacity
+        or has_no_eviction(opt.score_strategy)
+        for opt in options
+    )
+    if mapping is RowMapping.AUTO:
+        return RowMapping.INDIRECT if requires_rows else RowMapping.SLOT
+    if mapping is RowMapping.SLOT:
+        if requires_rows:
+            raise ValueError(
+                "value_row_mapping=SLOT is incompatible with growing or NO_EVICTION "
+                "storage. Use AUTO or INDIRECT."
+            )
+        return mapping
+    raise ValueError(f"Unsupported value_row_mapping {mapping!r}")
+
+
 class DynamicEmbStorage:
     def __init__(
         self,
@@ -298,14 +362,7 @@ class DynamicEmbStorage:
             # DynamicEmbStorage is always a last tier (single tier or the backing
             # store under a cache), so it honors evicted_item_mode.
             evicted_item_mode=options[0].evicted_item_mode,
-            # A fused group shares one key map. Keep rows stable across rehash if
-            # any table can grow, including beyond max_capacity in NO_EVICTION.
-            use_rows=any(
-                opt.max_capacity is None
-                or opt.init_capacity != opt.max_capacity
-                or has_no_eviction(opt.score_strategy)
-                for opt in options
-            ),
+            use_rows=_resolve_value_row_mapping(options) is RowMapping.INDIRECT,
             use_ref_counter=use_ref_counter,
         )
 
@@ -640,6 +697,8 @@ class DynamicEmbStorage:
         timestamp: int = 0,
         shard_index: Optional[int] = None,
         num_shards: Optional[int] = None,
+        *,
+        resident_cache: Optional[DynamicEmbCache] = None,
     ) -> Optional[int]:
         params = _validate_load_meta(
             self._state,
@@ -718,9 +777,20 @@ class DynamicEmbStorage:
                 scores = scores[:, load_perm].contiguous()
             if scores is not None and self._state.evict_strategy == EvictStrategy.KLru:
                 scores = torch.clamp(timestamp - scores, min=0)
-            _load_key_values(
+            values = _load_key_values(
                 self._state, keys, embeddings, scores, opt_states, table_id=table_id
             )
+            if resident_cache is not None:
+                # A later cache eviction or flush must publish the loaded row.
+                cache_state = resident_cache._state
+                tids = torch.full_like(keys, table_id, dtype=torch.int64)
+                score = get_find_score_arg(
+                    cache_state, keys.numel(), keys.device, const_lookup=True
+                )
+                _, _, slots = cache_state.key_index_map.lookup_with_overflow(
+                    keys, tids, score
+                )
+                cache_state.buffers.store(table_id, slots, values)
         return params.meta_data.get("step_score", None)
 
     def incremental_dump(
@@ -1897,33 +1967,61 @@ def _write_back_evicted(
     evicted key when storage retains them.
     """
     st = storage._state
-    in_storage = _find_keys(st, keys, table_ids, const_lookup=True)[5]
-    with torch.cuda.nvtx.range("op:flagged_compact"):
-        num_present, present, (present_keys, present_tids) = flagged_compact(
-            in_storage, [keys, table_ids]
+    # The table gate protects the rows through the write. Re-inserting a
+    # present key would needlessly invoke eviction and score handling, which
+    # generic deterministic insert cannot do for RETAIN_KEY or dual scores.
+    in_storage, rows = _resolve_writeback_rows(st, keys, table_ids)
+    with torch.cuda.nvtx.range("op:storage_writeback"):
+        # Both scalar and vectorized stores skip negative row indices.
+        st.buffers.store_from_padded(rows, table_ids, values)
+    if next_tier is not None or EvictedItemMode.RETAIN_KEY in st.evicted_item_mode:
+        num_present = int(in_storage.sum())
+        if num_present < keys.numel():
+            _spill_gone(st, next_tier, keys, table_ids, values, in_storage, num_present)
+
+
+def _resolve_writeback_rows(storage_state, keys, table_ids):
+    """Resolve victim keys under the table gate before deferring row I/O."""
+    if keys.numel():
+        lookup_result = _find_keys(
+            storage_state, keys, table_ids, const_lookup=True, compact_missing=False
         )
-    with torch.cuda.nvtx.range("op:storage_insert"):
-        if num_present > 0:
-            storage.insert(
-                present_keys,
-                present_tids,
-                _select(values, present, num_present == keys.numel()),
-                preserve_existing=True,
-            )
-        if num_present == keys.numel():
-            return
-        if num_present == 0:
-            gone_keys, gone_tids, gone_values = keys, table_ids, values
-        else:
-            with torch.cuda.nvtx.range("op:flagged_compact"):
-                _, gone, (gone_keys, gone_tids) = flagged_compact(
-                    ~in_storage, [keys, table_ids]
-                )
-            gone_values = values[gone]
+        in_storage, rows = lookup_result[5], lookup_result[7]
+        write_rows = torch.where(in_storage, rows, -1)
+    else:
+        in_storage = torch.empty(0, dtype=torch.bool, device=keys.device)
+        write_rows = torch.empty(0, dtype=torch.int64, device=keys.device)
+    return in_storage, write_rows
+
+
+def _spill_gone(
+    st,
+    next_tier: Optional[Storage],
+    keys: torch.Tensor,
+    table_ids: torch.Tensor,
+    values: torch.Tensor,
+    in_storage: torch.Tensor,
+    num_present: int,
+) -> None:
+    """The evicted keys storage no longer has (``~in_storage``): to ``next_tier``, or
+    dropped, kept as evicted keys when storage retains them."""
+    gone_keys, gone_tids = keys, table_ids
+    if num_present:
+        # The caller already knows the exact length. Dynamic compaction would
+        # read the same count back and wait for this stream a second time.
+        missing_positions = torch.nonzero_static(
+            ~in_storage, size=keys.numel() - num_present
+        ).flatten()
+        gone_keys = (
+            keys.view(torch.int64).index_select(0, missing_positions).view(keys.dtype)
+        )
+        gone_tids = table_ids.index_select(0, missing_positions)
         if next_tier is not None:
-            next_tier.insert(gone_keys, gone_tids, gone_values)
-        elif EvictedItemMode.RETAIN_KEY in st.evicted_item_mode:
-            _append_evicted(st, gone_keys, gone_tids, torch.tensor(gone_keys.numel()))
+            values = values.index_select(0, missing_positions)
+    if next_tier is not None:
+        next_tier.insert(gone_keys, gone_tids, values)
+    elif EvictedItemMode.RETAIN_KEY in st.evicted_item_mode:
+        _append_evicted(st, gone_keys, gone_tids, torch.tensor(gone_keys.numel()))
 
 
 def flush_cache(
@@ -1943,6 +2041,8 @@ def flush_cache(
     NINE path (``cache_owns_scores``): ``storage`` is the external store itself, and
     the cache owns the scores, so each entry goes down with its score.
     """
+    if isinstance(storage, DynamicEmbStorage):
+        storage._state.buffers._await_writeback()
     state = cache._state
     batch_size = state.threads_in_wave
 

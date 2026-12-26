@@ -25,6 +25,16 @@ from dynamicemb.state.table_state import DynamicEmbTableState
 from dynamicemb_extensions import flagged_compact
 
 
+def _table_layout(key_map):
+    return (
+        key_map.table_storage_,
+        key_map.table_bucket_offsets_,
+        key_map.bucket_capacity_,
+        key_map.num_scores_,
+        key_map.table_global_capacities_,
+    )
+
+
 def _find_keys(
     state: DynamicEmbTableState,
     unique_keys: torch.Tensor,
@@ -33,12 +43,18 @@ def _find_keys(
     *,
     const_lookup: bool = False,
     return_slots: bool = False,
+    compact_missing: bool = True,
+    exclusive_unique: bool = False,
 ) -> Tuple:
     """Key-only find: lookup in hash table, return missing info + indices.
 
     The indices are value rows for a table that stores them, hash slots otherwise.
     With ``return_slots`` the hash slots follow as a ninth element: the reference
     counters are keyed by slot.
+
+    ``compact_missing=False`` skips the compaction of the missing keys, and with it
+    the read of their count: the first four elements are then empty (``None``) and
+    only ``founds`` and the indices are meaningful.
 
     ``score_input`` is the one tensor a table's score is made from, as
     :func:`score_source` chose it (see :func:`get_find_score_arg`).
@@ -84,8 +100,22 @@ def _find_keys(
             unique_keys, table_ids, score_arg, return_slots=True
         )
     else:
-        score_out, founds, indices = km.lookup(unique_keys, table_ids, score_arg)
+        score_out, founds, indices = km.lookup(
+            unique_keys, table_ids, score_arg, exclusive_unique=exclusive_unique
+        )
 
+    if not compact_missing:
+        return (
+            None,
+            None,
+            None,
+            None,
+            None,
+            founds,
+            score_out,
+            indices,
+            *((slots,) * return_slots),
+        )
     missing = torch.logical_not(founds)
     (
         h_num_missing,

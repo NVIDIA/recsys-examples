@@ -34,135 +34,22 @@ one handle for all of them. The method of the same name on
 
 An erase takes the gate once per chunk of its scan (see
 ``DynamicEmbStorage.erase_by_score``), a prefetch takes it around the part of it
-that reads or changes the tables. Forward and backward do not take it: a key they
-use was pinned by the prefetch, and an erase spares what is pinned.
+that reads or changes the tables. An erase spares pinned rows. HBM-direct
+release uses the gate to resolve pins across a rehash, and generic lookups and
+writebacks take it because their rows have no pins.
 """
 
-import collections
-import contextlib
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
-from typing import Callable, ContextManager, List, Optional, Sequence, Tuple
+from typing import Callable, List, Optional, Sequence, Tuple
 
 import torch
 from dynamicemb.dynamicemb_config import DynamicEmbScoreStrategy
 from dynamicemb.key_value_table import ERASE_CHUNK_SLOTS, ERASE_MAX_CHUNKS_IN_FLIGHT
 from torch import nn
 
-
-class FairLock:
-    """A lock that goes to the threads that wait for it in the order they came.
-
-    ``threading.Lock`` is free for an instant between one holder letting go and the
-    woken waiter -- which the system still has to schedule, some microseconds -- taking
-    it, and a thread that is running can take it in that instant. A thread that lets
-    go and asks again at once (a worker launching chunk after chunk) therefore wins
-    every time and a waiter is kept out until the loop ends. Here ``release`` hands the
-    lock to the first waiter *itself*, and the lock is never free while someone waits:
-    whoever asks next joins the queue behind. With two parties -- one training thread,
-    one erase worker -- each waits for at most the section the other is in.
-
-    Not reentrant: a thread that asks for a lock it holds waits for itself.
-    """
-
-    def __init__(self) -> None:
-        self._state = threading.Lock()  # guards the two fields below, held for a moment
-        self._held = False
-        # One lock per waiter, taken by it, opened by the thread that hands the lock over.
-        self._waiters: "collections.deque[threading.Lock]" = collections.deque()
-
-    def acquire(self) -> None:
-        with self._state:
-            if not self._held and not self._waiters:
-                self._held = True
-                return
-            baton = threading.Lock()
-            baton.acquire()
-            self._waiters.append(baton)
-        try:
-            self._wait_for_hand_over(baton)
-        except BaseException:
-            # Interrupted while waiting. Still queued: leave the queue. Already handed
-            # the lock: it is ours and we are not going to use it, so pass it on.
-            with self._state:
-                try:
-                    self._waiters.remove(baton)
-                    handed_over = False
-                except ValueError:
-                    handed_over = True
-            if handed_over:
-                self.release()
-            raise
-
-    def _wait_for_hand_over(self, baton: "threading.Lock") -> None:
-        baton.acquire()
-
-    def release(self) -> None:
-        with self._state:
-            if not self._held:
-                raise RuntimeError("release of a lock that is not held")
-            if self._waiters:
-                # Still held, now by the first waiter: nobody can slip in between.
-                self._waiters.popleft().release()
-            else:
-                self._held = False
-
-    def locked(self) -> bool:
-        return self._held
-
-    def __enter__(self) -> "FairLock":
-        self.acquire()
-        return self
-
-    def __exit__(self, *exc) -> None:
-        self.release()
-
-
-class TableAccessGate:
-    """Mutual exclusion on the tables of one ``BatchedDynamicEmbeddingTablesV2``, host side
-    and device side.
-
-    A lock orders the *launches*, not the kernels: two threads that launch on two
-    streams in lock order may still run out of that order on the device. So the
-    holder, on leaving, records an event on the stream it launched on, and the next
-    holder's stream waits for it before anything it launches. The kernels of the
-    holders are then one chain on the device, in the order of the lock, while the
-    streams of forward and backward (which never enter) are not part of it.
-
-    The lock is held while launching, not while waiting for the device, and it is fair
-    (:class:`FairLock`): a thread that waits for it is let in after the section that
-    holds it, not after however many the other thread can run in a row. What the
-    other thread has already queued on the device is bounded by the erase itself (see
-    ``ERASE_MAX_CHUNKS_IN_FLIGHT``).
-
-    ``gate()`` returns the context manager of one section; a section runs on, and
-    orders, the current stream of the thread that enters it.
-    """
-
-    def __init__(self) -> None:
-        self._lock = FairLock()
-        self._last_access: Optional[torch.cuda.Event] = None
-
-    @contextlib.contextmanager
-    def __call__(self):
-        with self._lock:
-            stream = torch.cuda.current_stream()
-            if self._last_access is not None:
-                stream.wait_event(self._last_access)
-            try:
-                yield
-            finally:
-                # Also after a failure: whatever was launched is still on the
-                # stream, and the next holder has to come after it.
-                event = torch.cuda.Event()
-                event.record(stream)
-                self._last_access = event
-
-    def __reduce__(self):
-        # A lock and an event belong to one process and one device; a copy of the
-        # ``BatchedDynamicEmbeddingTablesV2`` (copy.deepcopy, pickle) starts with a gate of
-        # its own.
-        return (TableAccessGate, ())
+# Preserve the original imports for callers supplying their own guards.
+from dynamicemb.state.table_access import FairLock, TableAccessGate, table_section  # noqa: F401
 
 
 class EraseHandle:
@@ -335,13 +222,6 @@ class AsyncEraser:
         return (AsyncEraser, ())
 
 
-def table_section(
-    gate: Optional[Callable[[], ContextManager]],
-) -> ContextManager:
-    """The section of a gate, or nothing where there is no gate."""
-    return contextlib.nullcontext() if gate is None else gate()
-
-
 def check_table_names(table_names: Optional[Sequence[str]]) -> None:
     """Raise if ``table_names`` is not ``None`` or a non-empty sequence of names."""
     if isinstance(table_names, str):
@@ -479,9 +359,9 @@ def erase_by_score_async(
     the storage behind the cache is erased; the cache is not read or changed).
     ``HybridStorage`` and external storage (PS) are refused when a table qualifies.
 
-    The erase can overlap training (forward, backward, prefetch) and nothing else: wait
-    for the handle before :func:`DynamicEmbDump`, :func:`DynamicEmbLoad`, an incremental
-    dump, a replay or ``pop_*``. Best effort: it is not atomic with a training step.
+    An erase can overlap training. Maintenance joins it through drain. Wait for
+    the handle before evaluation or standalone ``pop_*`` calls. The erase is
+    best effort and can span several training steps.
     """
     # Not at the top of the file: dump_load imports the tables, and they import this file.
     from dynamicemb.dump_load import get_dynamic_emb_module

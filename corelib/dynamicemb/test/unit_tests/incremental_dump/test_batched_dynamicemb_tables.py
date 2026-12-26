@@ -118,6 +118,7 @@ def generate_sparse_feature(feature_num, batch, multi_hot_size):
 @pytest.mark.parametrize("dump_interval", [3])  # ][64])
 @pytest.mark.parametrize("fixed_hot_size", [1])
 @pytest.mark.parametrize("caching", [True, False])
+@torch.no_grad()
 def test_without_eviction(
     request,
     current_device,
@@ -238,6 +239,7 @@ def _feature_from_keys(keys, device):
 
 
 @pytest.mark.parametrize("caching", [False, True])
+@torch.no_grad()
 def test_lfu_incremental_dump_retouch(current_device, caching):
     """Compound (TIMESTAMP, LFU): incremental_dump must return exactly the keys
     accessed since the last dump. A re-accessed (re-touched) key must be dumped

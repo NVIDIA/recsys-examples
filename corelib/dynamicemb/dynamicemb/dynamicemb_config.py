@@ -179,6 +179,14 @@ class DynamicEmbEvictStrategy(enum.Enum):
     CUSTOMIZED = EvictStrategy.KCustomized
 
 
+class RowMapping(enum.Enum):
+    """How DynamicEmbStorage maps a key's hash slot to its value row."""
+
+    AUTO = "auto"  # Allocate rows only if the storage group can grow.
+    SLOT = "slot"  # Use the table-local hash slot as the row.
+    INDIRECT = "indirect"  # Store a separately allocated row per slot.
+
+
 class EvictedItemMode(enum.Flag):
     """What a *last-tier* table keeps about an item on its way out.
 
@@ -338,6 +346,13 @@ class DynamicEmbTableOptions:
         HBM tier, and without a budget it would be a single bucket whose
         overflow cannot absorb a batch's admitted keys. See
         :func:`normalize_caching_against_hbm_budget`.
+    value_row_mapping : RowMapping, optional
+        Addressing for DynamicEmbStorage, including the backing store under a
+        cache. AUTO uses the table-local hash slot for fixed storage and an
+        independent row map if any table in the group can grow. INDIRECT
+        keeps the value row stable when rehash moves a key to another slot.
+        SLOT requires a fixed group that permits eviction.
+        Cache slots, HybridStorage and external stores keep their own layouts.
     init_capacity : Optional[int], optional
         The initial capacity of the table. If not set, it defaults to max_capacity after sharding.
         If `init_capacity` is provided, it will serve as the initial table capacity on a single GPU.
@@ -614,7 +629,13 @@ class DynamicEmbTableOptions:
     sharded by FBGEMM never see it. Tables differing in it are not grouped onto
     shared storage."""
 
+    value_row_mapping: RowMapping = RowMapping.AUTO
+
     def __post_init__(self):
+        if not isinstance(self.value_row_mapping, RowMapping):
+            raise TypeError(
+                f"value_row_mapping must be a RowMapping, got {self.value_row_mapping!r}"
+            )
         if self.admission_counter is not None:
             warnings.warn(
                 "admission_counter is deprecated and will be removed: pass the "
@@ -763,6 +784,7 @@ class DynamicEmbTableOptions:
         # per-storage choice, so tables differing in it must not share storage.
         grouped_key["evicted_item_mode"] = self.evicted_item_mode
         grouped_key["optimizer_state_dtype"] = self.optimizer_state_dtype
+        grouped_key["value_row_mapping"] = self.value_row_mapping
         return grouped_key
 
     def __hash__(self):

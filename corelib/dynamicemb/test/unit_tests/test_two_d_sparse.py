@@ -110,7 +110,12 @@ def _layout(args, table):
 
 
 def _build(
-    args, initial_accumulator=INITIAL_ACCUMULATOR, *, mixed_row_layouts=False
+    args,
+    initial_accumulator=INITIAL_ACCUMULATOR,
+    *,
+    mixed_row_layouts=False,
+    hbm_bytes=1024**3,
+    caching=False,
 ) -> DMPCollection:
     ebc = torchrec.EmbeddingBagCollection(
         device=torch.device("meta"),
@@ -136,7 +141,8 @@ def _build(
             enforce_hbm=True,
             use_dynamicemb=True,
             dynamicemb_options=DynamicEmbTableOptions(
-                global_hbm_for_values=1024**3,
+                global_hbm_for_values=hbm_bytes,
+                caching=caching,
                 init_capacity=(
                     GROW_CAPACITY
                     if args.grow or (mixed_row_layouts and table == TABLES[1])
@@ -395,6 +401,50 @@ def check_sync(args) -> None:
     assert all(table.union_keys == 0 for table in again), again
 
 
+def check_pipeline(args) -> None:
+    """Only rank zero has a batch in flight. All shards must reject the sync."""
+    model = _build(args)
+    _train(args, model)
+    sync = DynamicEmbReplicaSync(model)
+    sync.sync()
+    threshold = sync.threshold
+    kernel, = get_dynamic_emb_module(model)
+    local_rows = _rows(model)
+    touched = {name: set() for name in TABLES}
+    if dist.get_rank() == 0:
+        keys = [next(iter(local_rows[name])) for name in kernel.table_names]
+        touched = {name: {key} for name, key in zip(kernel.table_names, keys)}
+        indices = torch.tensor(keys, device="cuda")
+        offsets = torch.arange(len(keys) + 1, device="cuda")
+        kernel.prefetch(indices, offsets)
+
+    def reject(action):
+        try:
+            action()
+        except RuntimeError as error:
+            assert "drain needs" in str(error) or "failed on another rank" in str(error)
+        else:
+            raise AssertionError("advanced the threshold with a batch in flight")
+        assert sync.threshold == threshold
+
+    with patch.object(torch.ops.dyn_emb, "replica_sync_batch_") as dispatch:
+        reject(sync.sync)
+        if dist.get_rank() == 0:
+            reject(sync.mark_synced)
+            output = kernel(indices, offsets)
+        reject(sync.sync)
+        dispatch.assert_not_called()
+    if dist.get_rank() == 0:
+        output.square().sum().backward()
+    # No extra lookup may refresh the key's timestamp before the retry.
+    touched = _gather_replicas(model, touched)[0]
+    before = _gather_replicas(model, _rows(model))
+    stats = {table.table_name: table for table in sync.sync()}
+    after = _gather_replicas(model, _rows(model))
+    _check_rows(args, model, before, after, stats, touched)
+    assert all(table.union_keys == 0 for table in sync.sync())
+
+
 def check_slot_reuse(args) -> None:
     assert args.sharding_group_size == 1, "each replica must own the full bucket"
     args.mixed_tables = True
@@ -453,6 +503,26 @@ def check_checkpoint(args) -> None:
     _train(args, model)
     # No sync: the replicas disagree, so the rows a load returns say who wrote.
     first = _gather_replicas(model, _rows(model))[0]
+    # A failed writer must notify both its shard peers and the replicas
+    # that do not enter the writer group. The subsequent dump also checks
+    # that the group ordering and the maintenance state are reusable.
+    writer = dist.get_rank(_replica_group(model)) == 0
+    inject = writer and dist.get_rank(model.device_mesh.get_group("shard")) == 0
+
+    def prepare(*args):
+        assert writer, "non-writing replica attempted to create the directory"
+        if inject:
+            raise RuntimeError("injected writer failure")
+
+    with patch("dynamicemb.dump_load._prepare_dump_directory", side_effect=prepare):
+        try:
+            DynamicEmbDump(args.save_path, model, optim=True)
+        except RuntimeError as exc:
+            message = "injected writer failure" if inject else "another rank"
+            assert message in str(exc), exc
+        else:
+            raise AssertionError("a replica missed the failed dump")
+    dist.barrier()
     DynamicEmbDump(args.save_path, model, optim=True)
     if dist.get_rank() == 0:
         key_files = [
@@ -491,6 +561,30 @@ def check_checkpoint(args) -> None:
     _check_rows(args, loaded, before, after, stats, dict.fromkeys(TABLES, touched))
 
 
+def check_storage(args) -> None:
+    """Only uncached, device-resident values support replica sync."""
+    for hbm_bytes, caching, on_device in [
+        (1024**3, False, True),
+        (0, False, False),
+        (256 * 1024, True, False),
+    ]:
+        model = _build(args, hbm_bytes=hbm_bytes, caching=caching)
+        kernels = get_dynamic_emb_module(model)
+        assert kernels
+        for kernel in kernels:
+            assert (kernel.cache is not None) == caching
+            assert kernel.tables.tables[0].buffers.on_device == on_device
+        if on_device:
+            DynamicEmbReplicaSync(model)
+            continue
+        try:
+            DynamicEmbReplicaSync(model)
+        except ValueError as error:
+            assert "outside HBM" in str(error), error
+        else:
+            raise AssertionError(f"accepted host storage with caching={caching}")
+
+
 def check_reject(args) -> None:
     model = _build(args)
     try:
@@ -503,8 +597,10 @@ def check_reject(args) -> None:
 
 MODES = {
     "sync": check_sync,
+    "pipeline": check_pipeline,
     "slot_reuse": check_slot_reuse,
     "checkpoint": check_checkpoint,
+    "storage": check_storage,
     "reject": check_reject,
 }
 

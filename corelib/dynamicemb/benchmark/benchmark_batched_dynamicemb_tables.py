@@ -32,6 +32,7 @@ from dynamicemb import (
     DynamicEmbScoreStrategy,
     DynamicEmbTableOptions,
     EmbOptimType,
+    RowMapping,
     get_table_value_bytes,
 )
 from dynamicemb.batched_dynamicemb_tables import BatchedDynamicEmbeddingTablesV2
@@ -212,6 +213,7 @@ class BenchmarkConfig:
     # When False the TorchRec/FBGEMM TBE baseline is neither built nor run; only
     # DynamicEmb is exercised and the ``trc_*`` metrics are reported as None.
     run_torchrec: bool = True
+    value_row_mapping: RowMapping = RowMapping.AUTO
 
     @property
     def num_tables(self):
@@ -260,6 +262,8 @@ class BenchmarkConfig:
         )
         if self.cache_footprint_ratio is not None:
             s += f"_cfr={self.cache_footprint_ratio}"
+        if self.value_row_mapping is not RowMapping.AUTO:
+            s += f"_value_row_mapping={self.value_row_mapping.value}"
         return s
 
 
@@ -405,6 +409,7 @@ def create_dynamic_embedding_tables(
                     else DynamicEmbScoreStrategy.TIMESTAMP
                 ),
                 caching=cfg.caching,
+                value_row_mapping=cfg.value_row_mapping,
             )
         )
 
@@ -1639,6 +1644,7 @@ def run_single_benchmark(
         "embedding_dim": cfg.embedding_dim,
         "optimizer_type": cfg.optimizer_type,
         "caching": cfg.caching,
+        "value_row_mapping": cfg.value_row_mapping.value,
         "cache_footprint_ratio": cfg.cache_footprint_ratio,
         "pooling_mode": cfg.pooling_mode,
         "num_embeddings_per_feature": cfg.num_embeddings_per_feature,
@@ -1845,6 +1851,7 @@ def _apply_overrides(
     num_tables: Optional[int] = None,
     sparse_key_range: Optional[int] = None,
     no_torchrec: bool = False,
+    value_row_mapping: Optional[str] = None,
 ) -> BenchmarkConfig:
     """Apply session-wide CLI overrides onto a parametrized config."""
     if correctness_flag:
@@ -1859,6 +1866,8 @@ def _apply_overrides(
         _retable(cfg, num_tables)
     if sparse_key_range is not None:
         cfg.sparse_key_range = sparse_key_range
+    if value_row_mapping is not None:
+        cfg.value_row_mapping = RowMapping(value_row_mapping)
     if no_torchrec:
         cfg.run_torchrec = False
     return cfg
@@ -1879,6 +1888,7 @@ class TestGpu:
         num_tables,
         sparse_key_range,
         no_torchrec,
+        value_row_mapping,
     ):
         cfg = _apply_overrides(
             cfg,
@@ -1889,6 +1899,7 @@ class TestGpu:
             num_tables,
             sparse_key_range,
             no_torchrec,
+            value_row_mapping,
         )
         result = run_single_benchmark(cfg, device, timer, profile_mode)
         append_result(result)
@@ -1910,6 +1921,7 @@ class TestCaching:
         num_tables,
         sparse_key_range,
         no_torchrec,
+        value_row_mapping,
     ):
         cfg = _apply_overrides(
             cfg,
@@ -1920,6 +1932,7 @@ class TestCaching:
             num_tables,
             sparse_key_range,
             no_torchrec,
+            value_row_mapping,
         )
         result = run_single_benchmark(cfg, device, timer, profile_mode)
         append_result(result)
@@ -1941,6 +1954,7 @@ class TestNoCaching:
         num_tables,
         sparse_key_range,
         no_torchrec,
+        value_row_mapping,
     ):
         cfg = _apply_overrides(
             cfg,
@@ -1951,6 +1965,7 @@ class TestNoCaching:
             num_tables,
             sparse_key_range,
             no_torchrec,
+            value_row_mapping,
         )
         result = run_single_benchmark(cfg, device, timer, profile_mode)
         append_result(result)
@@ -1972,6 +1987,7 @@ class TestNoHbm:
         num_tables,
         sparse_key_range,
         no_torchrec,
+        value_row_mapping,
     ):
         cfg = _apply_overrides(
             cfg,
@@ -1982,6 +1998,7 @@ class TestNoHbm:
             num_tables,
             sparse_key_range,
             no_torchrec,
+            value_row_mapping,
         )
         result = run_single_benchmark(cfg, device, timer, profile_mode)
         append_result(result)

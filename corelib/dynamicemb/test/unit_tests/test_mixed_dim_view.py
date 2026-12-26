@@ -12,7 +12,11 @@ from __future__ import annotations
 
 import pytest
 import torch
-from dynamicemb_extensions import FlatTablesView, PaddedBufferView
+from dynamicemb_extensions import (
+    FlatTablesView,
+    PaddedBufferView,
+    exchange_flat_table_rows,
+)
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
@@ -70,6 +74,52 @@ def test_flat_tables_view_follows_in_place_refresh():
     v = make_flat(ptrs=ptrs)
     ptrs.copy_(i64([3000, 4000]))
     assert v.ptrs.tolist() == [3000, 4000]
+
+
+def test_exchange_preserves_table_ids_above_uint16():
+    read_tid, write_tid = 65536, 65537
+    n = write_tid + 1
+    # If either ID is truncated, the copy kernel sees a four-element row.
+    emb_dims = torch.full((n,), 4, dtype=torch.int64, device="cuda")
+    value_dims = emb_dims.clone()
+    emb_dims[read_tid] = value_dims[read_tid] = 12
+    value_dims[write_tid] = 8
+    storage = torch.zeros(n, 12, device="cuda")
+    cache = torch.zeros_like(storage)
+    offsets = (
+        torch.arange(n, device="cuda") * storage.stride(0) * storage.element_size()
+    )
+
+    def view(buffer):
+        return FlatTablesView(
+            offsets + buffer.data_ptr(),
+            value_dims,
+            emb_dims,
+            12,
+            16,
+            True,
+            buffer.dtype,
+        )
+
+    source = torch.arange(1, 13, device="cuda", dtype=storage.dtype)
+    storage[read_tid] = source
+    victim = torch.arange(1, 17, device="cuda", dtype=storage.dtype).reshape(1, 16)
+    row = i64([0])
+    exchange_flat_table_rows(
+        view(storage),
+        view(cache),
+        row,
+        i64([read_tid]),
+        row,
+        row,
+        i64([write_tid]),
+        victim,
+    )
+    torch.testing.assert_close(cache[read_tid], source)
+    # Four embedding elements and four state elements after the padded embedding.
+    torch.testing.assert_close(
+        storage[write_tid, :8], torch.cat((victim[0, :4], victim[0, 12:]))
+    )
 
 
 @pytest.mark.parametrize(

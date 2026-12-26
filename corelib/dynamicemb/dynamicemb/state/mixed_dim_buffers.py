@@ -30,8 +30,11 @@ that work on a padded buffer (the output of ``load_to_padded``), which needs onl
 The buffers themselves know nothing of optimizers.
 """
 
+import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import List, Optional, Sequence
+from functools import partial
+from typing import Callable, List, Optional, Sequence, Tuple
 
 import torch
 from dynamicemb.state.extendable_buffer import (
@@ -43,6 +46,7 @@ from dynamicemb.state.extendable_buffer import (
 from dynamicemb.types import CopyMode
 from dynamicemb.utils import encode_table_values
 from dynamicemb_extensions import FlatTablesView, PaddedBufferView
+from dynamicemb_extensions import exchange_flat_table_rows as _exchange_rows
 from dynamicemb_extensions import load_from_flat_table_contiguous as _load_contiguous
 from dynamicemb_extensions import load_from_flat_table_emb as _load_emb
 from dynamicemb_extensions import load_from_flat_table_value as _load_value
@@ -139,6 +143,10 @@ class MixedDimBuffers:
             raise ValueError(f"kind is 'device', 'host' or 'fixed', not {kind!r}")
         self.dtype = dtype
         self.device = device
+        self._sequence_pdl = os.getenv("DYNAMICEMB_SEQUENCE_PDL") == "1"
+        self._combined_wait = os.getenv("DYNAMICEMB_PDL_COMBINED_WAIT", "host")
+        self._inplace_fresh = os.getenv("DYNAMICEMB_INPLACE_FRESH") == "1"
+        self._sequence_stream = None
         self.kind = kind
         self.num_tables = len(emb_dims)
 
@@ -175,8 +183,25 @@ class MixedDimBuffers:
             make((int(rows), vd), dtype, device)
             for rows, vd in zip(row_capacities, self.value_dims_list)
         ]
-        self.ptrs = self._base_pointers()
+        self._ptrs = self._base_pointers()
+        self._host_read_mode = (
+            os.getenv("DYNAMICEMB_HOST_READ", "auto") if kind == "host" else "gpu"
+        )
+        if self._host_read_mode not in ("auto", "gpu", "cpu"):
+            raise ValueError("DYNAMICEMB_HOST_READ must be auto, gpu or cpu")
+        self._host_reader = None
+        self._reader_cache_key = None
+        self._refill_stream = None
+        self._separate_refill = (
+            kind == "host" and os.getenv("DYNAMICEMB_PREFETCH_REFILL_STREAM") == "1"
+        )
+        self._background_writeback = (
+            kind == "host" and os.getenv("DYNAMICEMB_BACKGROUND_WRITEBACK") == "1"
+        )
+        self._writeback_executor = None
+        self._pending_writeback = None
         self._flat_view = self._make_flat_view()
+        self._writeback_tables = self._mapped_writeback_tables()
         # Only the dims decide a padded buffer's view, and a growth leaves them alone.
         self._padded_views = {
             mode: self._make_padded_view(mode)
@@ -185,17 +210,56 @@ class MixedDimBuffers:
 
     # -- views --------------------------------------------------------------
 
+    def _await_writeback(self):
+        pending = self._pending_writeback
+        if pending is not None:
+            pending.result()
+            if self._pending_writeback is pending:
+                self._pending_writeback = None
+
+    def _submit_writeback(self, finish):
+        # Placement holds the table gate. Its exchange already joined the
+        # preceding job before it could read or recycle any backing row.
+        if self._writeback_executor is None:
+            self._writeback_executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="dynamicemb-writeback"
+            )
+        self._pending_writeback = self._writeback_executor.submit(
+            self._run_writeback, finish
+        )
+
+    def _run_writeback(self, finish):
+        # The bound method owns the HostVMMTensor mappings until native I/O ends.
+        finish()
+
+    def _expose_backing(self):
+        # Callers can retain a tensor/view and use it after a later exchange.
+        # Once exported, its accesses no longer all pass through this object.
+        self._background_writeback = False
+        self._await_writeback()
+
+    @property
+    def ptrs(self):
+        self._expose_backing()
+        return self._ptrs
+
+    def _row_io_view(self):
+        if self._pending_writeback is not None:
+            self._await_writeback()
+        return self._flat_view
+
     def flat_tables_view(self) -> FlatTablesView:
         """The tables' own buffers as the kernels take them. A row is the embedding
         (``emb_dims[t]`` wide for table ``t``) followed by the optimizer state, ``value_dims[t]``
         wide in all. Built at construction and again whenever a buffer grows (``grow_to``),
         so it always holds the current pointers; ``ptrs`` is also refreshed in place, so a
         view taken before a growth sees the new pointers too."""
+        self._expose_backing()
         return self._flat_view
 
     def _make_flat_view(self) -> FlatTablesView:
         return FlatTablesView(
-            self.ptrs,
+            self._ptrs,
             self.value_dims,
             self.emb_dims,
             self.max_emb_dim,
@@ -223,6 +287,58 @@ class MixedDimBuffers:
             self.emb_dims, self.max_emb_dim, max_value_dim, self.all_dims_vec4
         )
 
+    def _mapped_writeback_tables(self) -> List[torch.Tensor]:
+        # With uniform dimensions the physical rows match the padded payload.
+        if (
+            self.kind != "host"
+            or len(set(self.emb_dims_list)) != 1
+            or len(set(self.value_dims_list)) != 1
+        ):
+            return []
+        mode = os.environ.get("DYNAMICEMB_HOST_WRITEBACK", "auto")
+        if mode not in ("auto", "0", "1"):
+            raise ValueError("DYNAMICEMB_HOST_WRITEBACK must be auto, 0 or 1")
+        row_bytes = self.max_value_dim * self.dtype.itemsize
+        if mode == "0" or (mode == "auto" and row_bytes > 512):
+            return []
+        return [buffer.tensor() for buffer in self._buffers]
+
+    def refill_stream(self):
+        if self._separate_refill and not torch.cuda.is_current_stream_capturing():
+            if self._refill_stream is None:
+                self._refill_stream = torch.cuda.Stream(device=self.device)
+            return self._refill_stream
+        return None
+
+    def _reader_for(self, cache, num_backing_reads, read_ahead):
+        if self._host_read_mode == "gpu" or self.kind != "host" or not cache.on_device:
+            return None
+        row_bytes = self.max_value_dim * self.dtype.itemsize
+        if self._host_read_mode == "auto" and not (
+            read_ahead
+            and self._separate_refill
+            and self._background_writeback
+            and self._writeback_tables
+            and self.dtype == torch.float32
+            and self.max_emb_dim == self.max_value_dim == 128
+        ):
+            return None
+        if (
+            num_backing_reads * row_bytes < (8 << 20)
+            or row_bytes % 16
+            or not can_exchange_rows(self, cache)
+            or len(set(self.emb_dims_list)) != 1
+            or len(set(self.value_dims_list)) != 1
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+        if self._reader_cache_key != (cache, cache._flat_view):
+            from dynamicemb.state.host_read import make_reader
+
+            self._host_reader = make_reader(self, cache)
+            self._reader_cache_key = (cache, cache._flat_view)
+        return self._host_reader
+
     def _base_pointers(self) -> torch.Tensor:
         return torch.tensor(
             [b.tensor().data_ptr() for b in self._buffers],
@@ -240,6 +356,7 @@ class MixedDimBuffers:
         return self._buffers[0].is_device_buffer()
 
     def tensor(self, table: int) -> torch.Tensor:
+        self._expose_backing()
         return self._buffers[table].tensor()
 
     def num_rows(self, table: int) -> int:
@@ -257,9 +374,14 @@ class MixedDimBuffers:
         have = self.num_rows(table)
         if num_rows <= have:
             return False
+        self._await_writeback()
+        self._host_reader = None
+        self._reader_cache_key = None
         self._buffers[table].extend((num_rows - have, self.value_dims_list[table]))
-        self.ptrs.copy_(self._base_pointers())
+        self._ptrs.copy_(self._base_pointers())
         self._flat_view = self._make_flat_view()
+        if self._writeback_tables:
+            self._writeback_tables[table] = self._buffers[table].tensor()
         return True
 
     def emb_dim(self, table: int) -> int:
@@ -285,7 +407,7 @@ class MixedDimBuffers:
         rows = self._on_device_rows(rows)
         out = torch.empty(rows.numel(), width, dtype=self.dtype, device=self.device)
         if rows.numel() > 0:
-            kernel(self.flat_tables_view(), rows, table_ids, out)
+            kernel(self._row_io_view(), rows, table_ids, out)
         return out
 
     def store_from_padded(
@@ -297,7 +419,7 @@ class MixedDimBuffers:
         if values.dim() == 1:
             values = values.unsqueeze(1)
         _store_value(
-            self.flat_tables_view(),
+            self._row_io_view(),
             self._on_device_rows(rows),
             table_ids,
             encode_table_values(values, self.dtype),
@@ -326,7 +448,7 @@ class MixedDimBuffers:
             device=self.device,
         )
         if rows.numel() > 0:
-            _load_contiguous(self.flat_tables_view(), rows, table, out)
+            _load_contiguous(self._row_io_view(), rows, table, out)
         return out
 
     def store(self, table: int, rows: torch.Tensor, values: torch.Tensor) -> None:
@@ -336,11 +458,18 @@ class MixedDimBuffers:
         if values.dim() == 1:
             values = values.unsqueeze(1)
         _store_contiguous(
-            self.flat_tables_view(),
+            self._row_io_view(),
             self._on_device_rows(rows),
             table,
             encode_table_values(values, self.dtype),
         )
+
+    def _sequence_reader(self):
+        if self._sequence_stream is None:
+            self._sequence_stream = torch.cuda.Stream(device=self.device)
+            props = torch.cuda.get_device_properties(self.device)
+            self._sequence_sms = props.multi_processor_count
+        return self._sequence_stream
 
     def gather_emb_by_entry(
         self,
@@ -357,4 +486,96 @@ class MixedDimBuffers:
 
         This is ``load_to_padded`` (embedding only) followed by ``gather_embedding``
         over ``entry_of_row``, in one kernel and without the intermediate buffer."""
-        _load_emb(self.flat_tables_view(), rows, table_ids, out, entry_of_row, out_rows)
+        _load_emb(self._row_io_view(), rows, table_ids, out, entry_of_row, out_rows)
+
+
+def can_exchange_rows(storage: "MixedDimBuffers", cache: "MixedDimBuffers") -> bool:
+    """Whether :func:`exchange_rows` can move rows between the two: the same tables,
+    each row as wide in one as in the other, in the same type."""
+    return (
+        storage.value_dims_list == cache.value_dims_list
+        and storage.emb_dims_list == cache.emb_dims_list
+        and storage.dtype == cache.dtype
+    )
+
+
+def exchange_rows(
+    storage: "MixedDimBuffers",
+    cache: "MixedDimBuffers",
+    read_rows: torch.Tensor,
+    read_tids: torch.Tensor,
+    cache_rows: torch.Tensor,
+    write_rows: torch.Tensor,
+    write_tids: torch.Tensor,
+    write_values: torch.Tensor,
+    sequence: Optional[Tuple[torch.Tensor, ...]] = None,
+    *,
+    host_reader=None,
+    background_writeback: bool = False,
+    region_bytes: Optional[int] = None,
+    pdl_sequence: bool = False,
+    prepare_sequence: Optional[Callable[[], None]] = None,
+    initialize_after_exchange_trigger: Optional[Callable[[], None]] = None,
+    writebacks: Optional[List[Callable[[], None]]] = None,
+) -> None:
+    """Copy ``storage`` rows ``read_rows`` into ``cache`` rows
+    ``cache_rows``, and write the padded rows ``write_values`` to ``storage`` rows
+    ``write_rows``. A negative row skips its entry. Both directions of the link
+    to a host-resident storage run at once. Within a table, write destinations
+    must be unique and disjoint from the rows being read. Omit ``region_bytes``
+    to use the native 4 KiB sort region.
+
+    A host reader gathers uniform backing rows into pinned chunks for H2D.
+    The current stream joins its scatter before exposing the cache values.
+
+    Passing ``writebacks`` defers CPU-assisted victim writeback. The caller runs
+    the appended callback before reusing the backing rows.
+
+    Placement can request background writeback of its private victim snapshot.
+    The next backing value access joins that job before using the rows.
+
+    Direct callers can also gather pinned sequence hits on the current stream by
+    passing ``(slots, table_ids, reverse_indices, out)``. Negative slots skip a row.
+    With ``pdl_sequence=True`` the gather can overlap the exchange on SM90+.
+    Every nonnegative sequence slot must then be disjoint from the cache fill
+    destinations. Its value must be ready before the gather starts. The optional
+    prepare_sequence callback establishes this dependency just before its launch.
+    When an exchange actually triggers PDL, initialize_after_exchange_trigger
+    can replace prepare_sequence with a kernel that publishes fresh rows and
+    triggers the gather. Without a bulk exchange, prepare_sequence runs normally.
+    """
+    background = background_writeback and storage._background_writeback
+    storage_view = storage._row_io_view()  # Join any older victim writes before reading.
+    if host_reader is not None:
+        host_reader.submit(read_rows, read_tids, cache_rows)
+        # The host reader owns the fill. The native exchange only has victims to write.
+        read_rows = read_tids = cache_rows = read_rows[:0]
+    try:
+        finish = _exchange_rows(
+            storage_view,
+            cache._row_io_view(),
+            storage._on_device_rows(read_rows),
+            read_tids,
+            cache._on_device_rows(cache_rows),
+            storage._on_device_rows(write_rows),
+            write_tids,
+            write_values,
+            *(sequence or ()),
+            host_tables=storage._writeback_tables if cache.on_device else (),
+            defer_host_writeback=background or writebacks is not None,
+            pdl_sequence=pdl_sequence,
+            **({"prepare_sequence": prepare_sequence} if prepare_sequence is not None else {}),
+            **({"initialize_after_exchange_trigger": initialize_after_exchange_trigger}
+               if initialize_after_exchange_trigger is not None else {}),
+            **({"region_bytes": region_bytes} if region_bytes is not None else {}),
+        )
+    finally:
+        if host_reader is not None:
+            host_reader.join()
+    if finish is not None:
+        if writebacks is not None:
+            if background:
+                finish = partial(storage._submit_writeback, finish)
+            writebacks.append(finish)
+        else:
+            storage._submit_writeback(finish)

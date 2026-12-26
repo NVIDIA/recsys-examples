@@ -9,11 +9,18 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import Sequence
 
 import pytest
 import torch
-from dynamicemb.state.mixed_dim_buffers import MixedDimBuffers, PaddedBuffer
+from dynamicemb.state.exchange import ExchangeExecutor
+from dynamicemb.state.mixed_dim_buffers import (
+    MixedDimBuffers,
+    PaddedBuffer,
+    can_exchange_rows,
+    exchange_rows,
+)
 from dynamicemb.types import CopyMode
 from dynamicemb_extensions import PaddedBufferView
 
@@ -291,6 +298,52 @@ def test_gather_emb_by_entry_gathers_and_skips_negative_rows():
     assert (out[2] == -7.0).all()  # the missing row: left as it was
 
 
+@pytest.mark.parametrize("dim", [7, 128])
+def test_sequence_hits_join_the_producer_before_cache_reuse(dim):
+    cache = make("fixed", (2,), (dim,), (dim,))
+    producer = torch.cuda.Stream()
+    producer.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(producer):
+        slots, tids = idx([0, -1]), idx([0, 0])
+        # More output rows than fit in one grid, including repeated hits and misses.
+        n = 32769
+        reverse = torch.arange(n, device="cuda") % 2
+        output = torch.full((n, dim), -1.0, device="cuda")
+        cache.tensor(0)[0].fill_(3.0)
+        with ExchangeExecutor(cache).gather_sequence_hits((slots, tids, reverse, output)):
+            cache.tensor(0)[1].fill_(5.0)
+        cache.tensor(0)[0].zero_()
+    torch.cuda.current_stream().wait_stream(producer)
+    assert (output[::2] == 3.0).all()
+    assert (output[1::2] == -1.0).all()
+
+
+@pytest.mark.parametrize("dim", [7, 128])
+@pytest.mark.parametrize("fill_miss", [False, True])
+def test_pdl_sequence_only_reads_pinned_hits(dim, fill_miss, monkeypatch):
+    monkeypatch.setenv("DYNAMICEMB_SEQUENCE_PDL", "1")
+    cache = make("fixed", (2,), (dim,), (dim,))
+    storage = make("fixed", (1,), (dim,), (dim,))
+    producer = torch.cuda.Stream()
+    producer.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(producer):
+        storage.tensor(0).fill_(5)
+        cache.tensor(0).fill_(3)
+        reverse = torch.arange(32769, device="cuda") % 2
+        output = torch.full((reverse.numel(), dim), -7.0, device="cuda")
+        sequence = (idx([0, -1]), idx([0, 0]), reverse, output)
+        empty = idx([])
+        rows = idx([0]) if fill_miss else empty
+        with ExchangeExecutor(cache).sequence_exchange(sequence) as exchange:
+            exchange(storage, cache, rows, rows, rows + 1, empty, empty,
+                     output[:0])
+        cache.tensor(0)[0].zero_()
+    torch.cuda.current_stream().wait_stream(producer)
+    assert (output[::2] == 3).all()
+    assert (output[1::2] == -7).all()
+    assert (cache.tensor(0)[1] == (5 if fill_miss else 3)).all()
+
+
 def _padded_view(emb_dims, max_value_dim, device="cuda"):
     return PaddedBufferView(
         torch.tensor(emb_dims, dtype=torch.int64, device=device),
@@ -323,3 +376,427 @@ def test_padded_buffer_finds_the_parts_of_a_row():
 def test_padded_buffer_rejects_values_of_the_wrong_width():
     with pytest.raises(ValueError):
         PaddedBuffer(torch.zeros(3, 10, device="cuda"), _padded_view([4, 8], 12))
+
+
+@pytest.mark.parametrize(
+    "emb_dims, value_dims",
+    [
+        ((4, 8), (12, 8)),  # rows that fit the registers of a warp
+        ((4, 520), (12, 520)),  # a row too wide for them: copied one by one
+        ((3, 8), (5, 8)),  # not a multiple of 4: copied element by element
+    ],
+)
+def test_exchange_rows_reads_into_the_cache_and_writes_back_in_one_kernel(
+    emb_dims, value_dims
+):
+    storage = make("host", (200, 300), emb_dims, value_dims)
+    cache = make("fixed", (60, 70), emb_dims, value_dims)
+    assert can_exchange_rows(storage, cache)
+    assert not can_exchange_rows(
+        storage, make("fixed", (60, 70), (4, 8), (8 + value_dims[0], 8))
+    )
+    for t in range(2):
+        storage.store(
+            t,
+            idx(range(storage.num_rows(t))),
+            torch.randn(storage.num_rows(t), value_dims[t], device="cuda"),
+        )
+    before = [
+        storage.load(t, idx(range(storage.num_rows(t)))).clone() for t in range(2)
+    ]
+
+    # 20 rows to read (some skipped with -1) from the first 100 rows of storage, into
+    # distinct slots of the cache, and 20 rows to write back to the rows from 100 on
+    # (some skipped), so no row is both read and written.
+    gen = torch.Generator().manual_seed(0)
+    read_tids = (torch.rand(20, generator=gen) < 0.5).long().cuda()
+    read_rows = torch.randperm(100, generator=gen)[:20].cuda()
+    read_rows[::7] = -1
+    cache_slots = torch.randperm(60, generator=gen)[:20].cuda()
+    write_tids = (torch.rand(20, generator=gen) < 0.5).long().cuda()
+    write_rows = (100 + torch.randperm(100, generator=gen)[:20]).cuda()
+    write_rows[3::5] = -1
+    padded = torch.randn(20, storage.max_value_dim, device="cuda")
+    exchange_rows(
+        storage,
+        cache,
+        read_rows,
+        read_tids,
+        cache_slots,
+        write_rows,
+        write_tids,
+        padded,
+    )
+    torch.cuda.synchronize()
+
+    expect_storage = [b.clone() for b in before]
+    for i in range(20):
+        t = int(write_tids[i])
+        r = int(write_rows[i])
+        if r < 0:
+            continue
+        e = emb_dims[t]
+        row = padded[i]
+        expect_storage[t][r] = torch.cat(
+            [
+                row[:e],
+                row[storage.max_emb_dim : storage.max_emb_dim + value_dims[t] - e],
+            ]
+        )
+    for t in range(2):
+        torch.testing.assert_close(
+            storage.load(t, idx(range(storage.num_rows(t)))), expect_storage[t]
+        )
+    for i in range(20):
+        t = int(read_tids[i])
+        r = int(read_rows[i])
+        if r < 0:
+            continue
+        torch.testing.assert_close(
+            cache.load(t, idx([int(cache_slots[i])]))[0], before[t][r]
+        )
+
+
+@pytest.mark.parametrize("value_dim", [128, 384])
+@pytest.mark.parametrize("schedule", ["serial", "side", "pdl"])
+def test_host_writeback_across_chunks_after_growth(value_dim, schedule, monkeypatch):
+    """Distinct streams, negative rows, sequence hits, and full optimizer payloads."""
+    monkeypatch.setenv("DYNAMICEMB_HOST_WRITEBACK", "1")
+    monkeypatch.setenv("DYNAMICEMB_SEQUENCE_PDL", "1" if schedule == "pdl" else "0")
+    # End with a partial chunk. The larger payload also reuses the staging window.
+    chunk = (8 << 20) // (value_dim * 4)
+    n = chunk * (2 if value_dim == 128 else 16) + 19
+    storage = make("host", (8, n), (128, 128), (value_dim, value_dim))
+    cache = make("fixed", (8, 8), (128, 128), (value_dim, value_dim))
+    assert storage.grow_to(0, n)
+    rows = torch.arange(n, device="cuda")
+    tids = rows % 2
+    # Read untouched rows; the evicted payload goes back to distinct rows.
+    writes = rows.clone()
+    writes[0:2] = -1
+    values = torch.randn(n, value_dim, device="cuda")
+    source = torch.randn(2, value_dim, device="cuda")
+    hit = torch.randn(2, value_dim, device="cuda")
+    for t in range(2):
+        storage.store(t, idx([t]), source[t : t + 1])
+        cache.store(t, idx([1]), hit[t : t + 1])
+    output = torch.full((3, 128), -7.0, device="cuda")
+    sequence = (idx([1, -1]), idx([1, 0]), idx([0, 1, 0]), output)
+    producer = torch.cuda.Stream()
+    producer.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(producer):
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CPU]
+        ) as prof:
+            gather = (nullcontext(exchange_rows) if schedule == "serial"
+                      else ExchangeExecutor(cache).sequence_exchange(sequence))
+            with gather as exchange:
+                exchange(
+                    storage,
+                    cache,
+                    idx([0, 1, -1]),
+                    idx([0, 1, 0]),
+                    idx([0, 0, 2]),
+                    writes,
+                    tids,
+                    values,
+                    **({"sequence": sequence} if schedule == "serial" else {}),
+                )
+    ran_on_host = "dynamicemb::host_writeback" in {
+        event.key for event in prof.key_averages()
+    }
+    assert ran_on_host == (torch.get_num_threads() >= 4)
+    torch.cuda.current_stream().wait_stream(producer)
+    for t in range(2):
+        selected = rows[(tids == t) & (writes >= 0)]
+        torch.testing.assert_close(
+            storage.load(t, selected), values[selected], rtol=0, atol=0
+        )
+        torch.testing.assert_close(
+            storage.load(t, idx([t])), source[t : t + 1], rtol=0, atol=0
+        )
+        torch.testing.assert_close(
+            cache.load(t, idx([0])), source[t : t + 1], rtol=0, atol=0
+        )
+    torch.testing.assert_close(output[[0, 2]], hit[1, :128].expand(2, -1))
+    assert (output[1] == -7).all()
+
+
+@pytest.mark.parametrize("next_access", ["exchange", "grow", "export"])
+def test_background_writeback_is_visible_to_next_backing_access(monkeypatch, next_access):
+    from threading import Event
+
+    monkeypatch.setenv("DYNAMICEMB_BACKGROUND_WRITEBACK", "1")
+    monkeypatch.setenv("DYNAMICEMB_HOST_WRITEBACK", "1")
+    if torch.get_num_threads() < 4:
+        pytest.skip("host writeback requires four scatter workers")
+    n = (8 << 20) // 512 + 1
+    storage = make("host", (n,), (128,), (128,))
+    cache = make("fixed", (2,), (128,), (128,))
+    rows = torch.arange(n, device="cuda")
+    tids = torch.zeros_like(rows)
+    values = torch.randn(n, 128, device="cuda")
+    started, release = Event(), Event()
+    run = storage._run_writeback
+
+    def delayed(finish):
+        started.set()
+        assert release.wait(20)
+        run(finish)
+
+    monkeypatch.setattr(storage, "_run_writeback", delayed)
+    consumer = torch.cuda.Stream()
+    try:
+        exchange_rows(
+            storage, cache, rows[:0], tids[:0], rows[:0], rows, tids, values,
+            background_writeback=True,
+        )
+        assert started.wait(5)
+        assert not storage._pending_writeback.done()
+        consumer.wait_stream(torch.cuda.current_stream())
+    finally:
+        release.set()
+    with torch.cuda.stream(consumer):
+        if next_access == "grow":
+            assert storage.grow_to(0, n + 3)
+        elif next_access == "export":
+            exported = storage.tensor(0)
+            assert not storage._background_writeback
+            torch.testing.assert_close(exported, values, rtol=0, atol=0)
+        # The just-evicted last row is immediately requested on another stream.
+        exchange_rows(
+            storage, cache, rows[-1:], tids[:1], rows[:1], rows[:0], tids[:0],
+            values[:0], background_writeback=True,
+        )
+        torch.testing.assert_close(cache.load(0, rows[:1]), values[-1:], rtol=0, atol=0)
+    torch.cuda.current_stream().wait_stream(consumer)
+
+
+def test_background_writeback_failure_surfaces_before_backing_read(monkeypatch):
+    monkeypatch.setenv("DYNAMICEMB_BACKGROUND_WRITEBACK", "1")
+    monkeypatch.setenv("DYNAMICEMB_HOST_WRITEBACK", "1")
+    if torch.get_num_threads() < 4:
+        pytest.skip("host writeback requires four scatter workers")
+    n = (8 << 20) // 512
+    storage = make("host", (n,), (128,), (128,))
+    cache = make("fixed", (2,), (128,), (128,))
+    rows = torch.arange(n, device="cuda")
+    tids = torch.zeros_like(rows)
+    values = torch.zeros(n, 128, device="cuda")
+    rows[-1] = n
+    exchange_rows(
+        storage, cache, rows[:0], tids[:0], rows[:0], rows, tids, values,
+        background_writeback=True,
+    )
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="outside its table"):
+            storage.load(0, tids[:1])
+
+
+def test_host_writeback_auto_selects_narrow_rows(monkeypatch):
+    monkeypatch.delenv("DYNAMICEMB_HOST_WRITEBACK", raising=False)
+    storage = make("host", (8,), (128,), (128,))
+    wide = make("host", (8,), (128,), (384,))
+    assert storage._writeback_tables and not wide._writeback_tables
+    monkeypatch.setenv("DYNAMICEMB_HOST_WRITEBACK", "0")
+    assert not make("host", (8,), (128,), (128,))._writeback_tables
+    assert storage.grow_to(0, 16)
+    table = storage._writeback_tables[0]
+    assert table.shape == (16, 128) and table.data_ptr() == storage.tensor(0).data_ptr()
+
+
+def test_host_writeback_graph_replays_changed_victims():
+    n = 16384
+    storage = make("host", (n,), (128,), (128,))
+    cache = make("fixed", (1,), (128,), (128,))
+    rows = torch.arange(n, device="cuda")
+    tids = torch.zeros_like(rows)
+    values = torch.ones(n, 128, device="cuda")
+    empty = rows[:0]
+    exchange_rows(storage, cache, empty, empty, empty, rows, tids, values)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        exchange_rows(storage, cache, empty, empty, empty, rows, tids, values)
+    values.fill_(3)
+    graph.replay()
+    torch.testing.assert_close(storage.load(0, rows), values, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("policy", ["base", "thp"])
+@pytest.mark.parametrize("region_bytes", [4096, 512 << 10, 2 << 20])
+def test_exchange_across_regions_after_host_growth(policy, region_bytes, monkeypatch):
+    monkeypatch.setenv("DYNAMICEMB_HOST_PAGE_POLICY", policy)
+    # A 4100-byte row straddles base pages. Read rows straddling a 2 MiB
+    # boundary as well, including one in the newly mapped tail.
+    width = 1025
+    storage = make("host", (1024,), (width,), (width,))
+    cache = make("fixed", (4,), (width,), (width,))
+    initial = torch.randn(1024, width, device="cuda")
+    storage.tensor(0).copy_(initial)
+    assert storage.grow_to(0, 2048)
+    tail = torch.randn_like(initial)
+    storage.tensor(0)[1024:].copy_(tail)
+    address = storage.tensor(0).data_ptr()
+    row_bytes = width * initial.element_size()
+
+    def crossing(start):
+        boundary = ((address + start * row_bytes) // (2 << 20) + 1) * (2 << 20)
+        if (boundary - address) % row_bytes == 0:
+            boundary += 2 << 20
+        return (boundary - address) // row_bytes
+
+    prefix_row, tail_row = crossing(0), crossing(1024)
+    write = torch.randn(2, width, device="cuda")
+    exchange_rows(
+        storage,
+        cache,
+        idx([prefix_row, tail_row]),
+        idx([0, 0]),
+        idx([0, 1]),
+        idx([1023, 2047]),
+        idx([0, 0]),
+        write,
+        region_bytes=region_bytes,
+    )
+    torch.testing.assert_close(cache.tensor(0)[0], initial[prefix_row], rtol=0, atol=0)
+    torch.testing.assert_close(
+        cache.tensor(0)[1], tail[tail_row - 1024], rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        storage.tensor(0)[idx([1023, 2047])], write, rtol=0, atol=0
+    )
+
+
+@pytest.mark.parametrize("per_table", [False, True])
+def test_normal_inplace_writes_only_selected_cache_rows(per_table):
+    from dynamicemb import DynamicEmbInitializerArgs, DynamicEmbInitializerMode
+    from dynamicemb.initializer import MultiTableInitializer
+
+    buffers = make(rows=(6, 5), emb_dims=(3, 7), value_dims=(3, 21))
+    means = [1.25, -4.75 if per_table else 1.25]
+    initializer = MultiTableInitializer.create(
+        [DynamicEmbInitializerArgs(mode=DynamicEmbInitializerMode.NORMAL, mean=m, std_dev=0)
+         for m in means], buffers.device,
+    )
+    for t in range(2):
+        buffers.tensor(t).fill_(-17)
+    expected = [buffers.tensor(t).clone() for t in range(2)]
+    slots = idx([4, 2, 1, 3, 0])
+    tids = idx([0, 1, 1, 0, 1])
+    initializer.initialize_cache_rows(buffers, idx([2, 0, 4]), slots, tids)
+    expected[0][4] = means[0]
+    expected[1][[1, 0], :7] = means[1]
+    expected[1][[1, 0], 7:] = 0
+    for t in range(2):
+        torch.testing.assert_close(buffers.tensor(t), expected[t], rtol=0, atol=0)
+
+
+def test_normal_inplace_uses_table_distribution_and_advances_rng():
+    from dynamicemb import DynamicEmbInitializerArgs, DynamicEmbInitializerMode
+    from dynamicemb.initializer import MultiTableInitializer
+
+    n = 4096
+    buffers = make(rows=(n, n), emb_dims=(3, 7), value_dims=(3, 21))
+    params = [(1.25, 0.25), (-4.75, 1.5)]
+    initializer = MultiTableInitializer.create(
+        [DynamicEmbInitializerArgs(mode=DynamicEmbInitializerMode.NORMAL, mean=m, std_dev=s)
+         for m, s in params],
+        buffers.device,
+    )
+    pos = torch.arange(2 * n, device=buffers.device)
+    slots = pos // 2
+    tids = pos % 2
+    previous = None
+    for _ in range(2):
+        initializer.initialize_cache_rows(buffers, pos, slots, tids)
+        for t, (m, s) in enumerate(params):
+            vals = buffers.tensor(t)[:, :buffers.emb_dim(t)]
+            # Six standard errors, including the narrower table.
+            assert abs(vals.mean().item() - m) < 6 * s / vals.numel() ** 0.5
+            assert abs(vals.std().item() - s) < 6 * s / (2 * (vals.numel() - 1)) ** 0.5
+        current = buffers.tensor(0)
+        if previous is not None:
+            assert not torch.equal(previous, current)
+        previous = current.clone()
+
+
+@pytest.mark.parametrize("dim", [7, 128])
+@pytest.mark.parametrize("exchange_active", [False, True])
+def test_chain_publishes_fresh_slots_before_sequence_gather(dim, exchange_active, monkeypatch):
+    from dynamicemb import DynamicEmbInitializerArgs, DynamicEmbInitializerMode
+    from dynamicemb.initializer import MultiTableInitializer
+
+    monkeypatch.setenv("DYNAMICEMB_SEQUENCE_PDL", "1")
+    # Interleave one existing hit, many fresh slots, and a backing fill that
+    # the early gather must skip. CUDA checks run only after all three launches.
+    n = 8192
+    cache = make("fixed", (n + 2,), (dim,), (3 * dim,))
+    storage = make("fixed", (1,), (dim,), (3 * dim,))
+    storage.tensor(0).fill_(13)
+    slots = torch.arange(n + 2, device=cache.device)
+    fresh = slots[1:-1]
+    tids = torch.zeros_like(slots)
+    visible = slots.clone()
+    visible[-1] = -1
+    reverse = slots.flip(0).repeat(3)
+    empty = slots[:0]
+    read = slots[:1] if exchange_active else empty
+    for mean in (3.0, -2.0):
+        args = DynamicEmbInitializerArgs(mode=DynamicEmbInitializerMode.NORMAL, mean=mean, std_dev=0)
+        initializer = MultiTableInitializer.create([args], cache.device)
+        cache.tensor(0).fill_(-9)
+        output = torch.full((reverse.numel(), dim), -17.0, device=cache.device)
+        launches = []
+
+        def initialize(pdl=False):
+            launches.append(pdl)
+            initializer.initialize_cache_rows(cache, fresh, slots, tids, pdl)
+
+        with ExchangeExecutor(cache).sequence_exchange(
+            (visible, tids, reverse, output), initialize=initialize,
+            initialize_pdl=lambda: initialize(True),
+        ) as exchange:
+            exchange(storage, cache, read, read, slots[-1:] if exchange_active else empty,
+                     empty, empty, cache.tensor(0)[:0])
+        expected_pdl = exchange_active and torch.cuda.get_device_capability(cache.device)[0] >= 9
+        assert launches == [expected_pdl]
+        expected = torch.full_like(output, mean)
+        expected[reverse == 0] = -9
+        expected[reverse == n + 1] = -17
+        torch.testing.assert_close(output, expected, atol=0, rtol=0)
+        assert torch.count_nonzero(cache.tensor(0)[1:-1, dim:]) == 0
+        assert (cache.tensor(0)[-1] == (13 if exchange_active else -9)).all()
+
+
+@pytest.mark.parametrize("cache_kind", ["fixed", "device"])
+def test_chunked_host_read_preserves_skipped_slots_and_grown_rows(monkeypatch, cache_kind):
+    from dynamicemb.state import host_read
+
+    # This tests row movement and stream ordering even on small CPU allocations.
+    import os
+    monkeypatch.setattr(host_read, "gather_cores", lambda device: [min(os.sched_getaffinity(0))])
+    monkeypatch.setenv("DYNAMICEMB_HOST_READ", "cpu")
+    n = 65539  # two complete chunks and a partial one that reuses the first buffer
+    st = make("host", rows=(n - 7,), emb_dims=(128,), value_dims=(128,))
+    cache = make(cache_kind, rows=(n,), emb_dims=(128,), value_dims=(128,))
+    ids = torch.arange(n, device="cuda")
+    tids = torch.zeros_like(ids)
+    skipped = ids % 11 == 0
+    rr = torch.where(skipped, -1, ids)
+    cache.tensor(0).fill_(-1)
+    st.tensor(0).copy_(ids[:n-7, None].float())
+    for length in (n - 7, n):
+        if length == n:
+            assert st.grow_to(0, n)
+            st.tensor(0)[-7:].copy_(ids[-7:, None].float())
+        reader = st._reader_for(cache, length, True)
+        assert reader is not None
+        empty = tids[:0]
+        values = torch.empty((0, 128), device="cuda")
+        exchange_rows(st, cache, rr[:length], tids[:length], ids[:length],
+                      empty, empty, values, host_reader=reader)
+        expected = rr[:length, None].expand(-1, 128)
+        assert torch.equal(cache.tensor(0)[:length], expected)
+    if cache_kind == "device":
+        assert cache.grow_to(0, n + 1)
+        assert st._reader_for(cache, n, True) is not reader

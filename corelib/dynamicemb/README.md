@@ -121,6 +121,67 @@ Docker build continues to configure CMake first; `setup.py` reuses its `torch_bi
 and incrementally builds the targets. Reconfigure that directory with CMake when
 changing dependency paths or GPU architecture targets.
 
+### Training with host-backed tables
+
+For uniform contiguous rows, the training exchange can copy evicted cache rows
+into pinned staging buffers and scatter them to their backing rows on the CPU.
+The GPU concurrently reads backing rows and gathers the sequence output. The
+copy stream queues up to sixteen 8 MiB payload chunks ahead of the CPU. The
+exchange uses up to eight threads within the PyTorch intra-op thread budget
+and finishes the host writes before returning. Small transfers (under 8 MiB),
+mixed-width rows, CUDA graph capture and PyTorch thread budgets below four
+use the GPU exchange. Automatic selection enables CPU scatter for rows up to
+512 bytes, including their optimizer state. Set `DYNAMICEMB_HOST_WRITEBACK=1` to try
+wider uniform rows or `0` to use the GPU exchange throughout. The buffers read
+this setting at construction.
+
+In the H100 `TestCaching` benchmark (10 FP32 D128 tables, cache footprint ratio
+0.8, eight CPU threads), CPU writeback reduced SGD training from 6.28 to about
+4.58 ms/step. Adam rows contain two additional moment vectors. On those
+1,536-byte rows the GPU exchange took 9.40 ms/step and CPU writeback took
+11.20 ms/step. The automatic width limit reflects these two measured layouts.
+
+Training with an inclusive cache over a single DynamicEmb storage tier uses
+placement and requires exclusive access to the deduplicated batch. The built-in
+table gate provides this access.
+Set `DEMB_DETERMINISM_MODE=1` and call `torch.manual_seed` before constructing
+the model to reproduce key order, admission, slot selection and row assignment.
+Unset the variable to disable this mode. Its presence enables it even when
+set to `0`. Keep the starting layout, input order, RNG usage and prefetch
+schedule fixed. Device timestamps reflect real time. Custom admission callbacks
+must reproduce their decisions. Ordered placement supports a custom
+`score_function` for combined LRU/LFU storage. Each batch shares one device
+timestamp. Equal ranks evict in ascending slot order. A callback that depends
+on elapsed time may rank keys differently across runs. Floating-point
+gradient reductions have their own reproducibility constraints.
+
+Inclusive placement can refill on a separate CUDA stream. Set
+`DYNAMICEMB_PREFETCH_REFILL_STREAM=1` before
+constructing the tables and pass the consumer's `forward_stream` to `prefetch`
+on the producer stream. Forward waits for its batch's values. The next batch
+can deduplicate and place keys during the transfer. Flush and erase join the refill.
+
+`DYNAMICEMB_HOST_READ=gpu` selects direct GPU reads. With `cpu`, eligible
+reads of at least 8 MiB gather uniform rows into two pinned buffers, transfer
+32,768 rows per chunk with H2D, and scatter the dense result to cache slots.
+Each reader uses up to 28 physical cores from the intersection of process
+affinity and the GPU's local CPUs, independently of PyTorch's intra-op pool.
+The default `auto` selects this path for uniform FP32 D128 rows without
+optimizer state when four earlier batches are queued, the refill stream and
+background host writeback are enabled, and 28 local cores are available.
+On-demand forward and Adam use GPU reads in auto mode. CUDA capture, mixed
+dimensions and inline PDL gather use the existing GPU path.
+
+For the continuous-training comparison with dense compute, enable
+`DYNAMICEMB_BACKGROUND_WRITEBACK=1` and `DYNAMICEMB_HOST_WRITEBACK=1` to
+hold victim writeback fixed across both reads and both optimizers.
+
+Set `DYNAMICEMB_HOST_PAGE_POLICY` before constructing host-backed tables.
+The default, `system`, follows the Linux policy for anonymous memory.
+`base` requests base pages and `thp` requests transparent huge pages before
+the backing is touched and registered with CUDA. The mapping retains its
+policy through growth. Linux determines actual huge-page coverage.
+
 ### Optional: standalone CPU indexing library
 
 This developer target builds only `inference_emb_ops.so`: CPU key-to-row indexing,

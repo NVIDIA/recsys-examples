@@ -13,38 +13,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""JIT glue for the LruLfu (LRU_LFU strategy) eviction cubins.
+"""Bind a two-column table to a native eviction policy on its CUDA device."""
 
-The packaged eviction fatbins live in ``dynamicemb/score/fatbin/`` (built by
-``setup.py`` from ``src/jit/``).
-
-- ``ensure_lex_fatbin_loaded()`` hands the default (Lex) evictor fatbin to the
-  C++ loader once. The default eviction path needs only this -- no numba, and the
-  custom fatbin is not read/required.
-- ``register_score_function(fn, score_strategy, cc_major, cc_minor)`` numba-compiles
-  a user decay function to LTO-IR, links it into the custom cubin (nvJitLink, C++
-  side), and returns an integer key used to route inserts to that custom evictor.
-  Cached per function.
-"""
 import ast
-import hashlib
 import inspect
 import os
 import textwrap
-import threading
+from functools import lru_cache
 
-import dynamicemb_extensions as _ext
-
-_lock = threading.Lock()
-_lex_loaded = False
-# score_function group key (int) -> True once registered with the C++ cache.
-_registered_keys = set()
+import torch
+from dynamicemb_extensions import EvictionPolicy
 
 _FATBIN_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fatbin")
 _LEX_FATBIN = os.path.join(_FATBIN_DIR, "evict_lrulfu_lex.fatbin")
 _CUSTOM_FATBIN = os.path.join(_FATBIN_DIR, "evict_lrulfu_custom.fatbin")
 
 
+@lru_cache(maxsize=2)
 def _read_fatbin(path: str) -> bytes:
     if not os.path.exists(path):
         raise FileNotFoundError(
@@ -54,21 +39,6 @@ def _read_fatbin(path: str) -> bytes:
         )
     with open(path, "rb") as fh:
         return fh.read()
-
-
-def ensure_lex_fatbin_loaded() -> None:
-    """Load the default (Lex) LruLfu evict fatbin into the C++ side (idempotent).
-
-    This is all the default eviction path needs -- no numba, and the custom
-    fatbin is not read/required unless a score_function is registered."""
-    global _lex_loaded
-    if _lex_loaded:
-        return
-    with _lock:
-        if _lex_loaded:
-            return
-        _ext.demb_set_lex_fatbin(_read_fatbin(_LEX_FATBIN))
-        _lex_loaded = True
 
 
 def _remap_score_function(fn, perm):
@@ -133,81 +103,50 @@ def _remap_score_function(fn, perm):
     return ns[func.name]
 
 
-def score_function_key(fn, perm, cc_major: int, cc_minor: int) -> int:
-    """Stable non-zero int key for a (score_function, physical permutation, device
-    compute capability).
-
-    Derived from (module, qualname, source hash, perm, cc). Including the perm
-    means the same function under different logical score orders gets a DIFFERENT
-    key/cubin (the remapped source differs). Including cc is what makes
-    heterogeneous multi-GPU correct: a different-arch device gets a different key,
-    so it numba-compiles and registers its OWN LTO-IR (for its cc) instead of
-    reusing the first-registered arch's -- otherwise nvJitLink would link the wrong
-    arch and cuModuleLoadData would fail on the mismatched device. Same-arch devices
-    share the key (one compile, module cached per device). Positive int64."""
+@lru_cache(maxsize=None)
+def _compile_score_function(fn, perm, cc):
+    """Share Numba IR across devices with the same architecture and score order."""
+    # Validate (constant, in-bounds subscripts) and remap logical->physical.
+    remapped = _remap_score_function(fn, perm)
     try:
-        src = inspect.getsource(fn)
-    except (OSError, TypeError):
-        src = repr(fn)
-    ident = (
-        f"{getattr(fn, '__module__', '')}.{getattr(fn, '__qualname__', '')}"
-        f":{tuple(perm)}:sm{cc_major}{cc_minor}:{src}"
+        from numba import cuda, types
+    except ImportError as e:
+        raise ImportError(
+            "score_function requires numba-cuda to JIT-compile the eviction "
+            "decay. Install numba-cuda, or omit score_function to use the "
+            "default (frequency, older-timestamp tiebreak) evictor."
+        ) from e
+    # After remap, scores is indexed in PHYSICAL order (word 0 = timestamp,
+    # word 1 = frequency). The return type is PINNED to float64 to match the
+    # C++ `extern "C" __device__ double user_score_fn(...)` ABI: without it
+    # numba infers the return type from the body, so a function that returns
+    # an integer expression (e.g. `return -scores[1]`, no float() cast) would
+    # compile to an integer-register return that the caller reads as junk
+    # double bits -- a silent miscompile. Pinning float64 makes numba cast the
+    # integer result instead. Any decay constant is baked into the body; cc
+    # MUST be the device's (numba's default sm_50 is rejected by recent NVVM).
+    ltoir, _ = cuda.compile(
+        remapped,
+        sig=types.float64(types.CPointer(types.uint64), types.uint64),
+        device=True,
+        output="ltoir",
+        abi="c",
+        abi_info={"abi_name": "user_score_fn"},
+        cc=cc,
     )
-    digest = hashlib.sha1(ident.encode("utf-8")).hexdigest()
-    key = int(digest[:15], 16)  # 60 bits, always positive, nonzero in practice
-    return key or 1
+    return bytes(ltoir)
 
 
-def register_score_function(fn, score_strategy, cc_major: int, cc_minor: int) -> int:
-    """numba-compile fn -> LTO-IR, link into the custom cubin, cache under its
-    key. Returns the key to pass as score_fn_key on inserts. Idempotent.
+def make_eviction_policy(score_strategy=None, score_function=None, *, device=None):
+    """Bind once per table. Only a custom callback needs Numba and the LTO image."""
+    with torch.cuda.device(device if device is not None else torch.cuda.current_device()):
+        if score_function is None:
+            return EvictionPolicy(_read_fatbin(_LEX_FATBIN))
 
-    *score_strategy* is the table's (logical) score strategy tuple; the user's
-    score_function is written against that order, so its ``scores[c]`` subscripts
-    are remapped to physical device order before compiling. The custom fatbin is
-    read only here (the default path never touches it)."""
-    ensure_lex_fatbin_loaded()
-    from dynamicemb.dynamicemb_config import score_dump_permutation
+        from dynamicemb.score.strategy import score_dump_permutation
 
-    # perm[j] = physical word holding logical column j. The key includes the
-    # device cc so each arch registers its own (arch-specific) numba LTO-IR.
-    perm = score_dump_permutation(score_strategy)
-    key = score_function_key(fn, perm, cc_major, cc_minor)
-    if key in _registered_keys:
-        return key
-    with _lock:
-        if key in _registered_keys:
-            return key
-        # Validate (constant, in-bounds subscripts) and remap logical->physical.
-        remapped = _remap_score_function(fn, perm)
-        try:
-            from numba import cuda, types
-        except ImportError as e:
-            raise ImportError(
-                "score_function requires numba-cuda to JIT-compile the eviction "
-                "decay. Install numba-cuda, or omit score_function to use the "
-                "default (frequency, older-timestamp tiebreak) evictor."
-            ) from e
-        # After remap, scores is indexed in PHYSICAL order (word 0 = timestamp,
-        # word 1 = frequency). The return type is PINNED to float64 to match the
-        # C++ `extern "C" __device__ double user_score_fn(...)` ABI: without it
-        # numba infers the return type from the body, so a function that returns
-        # an integer expression (e.g. `return -scores[1]`, no float() cast) would
-        # compile to an integer-register return that the caller reads as junk
-        # double bits -- a silent miscompile. Pinning float64 makes numba cast the
-        # integer result instead. Any decay constant is baked into the body; cc
-        # MUST be the device's (numba's default sm_50 is rejected by recent NVVM).
-        ltoir, _ = cuda.compile(
-            remapped,
-            sig=types.float64(types.CPointer(types.uint64), types.uint64),
-            device=True,
-            output="ltoir",
-            abi="c",
-            abi_info={"abi_name": "user_score_fn"},
-            cc=(cc_major, cc_minor),
+        perm = tuple(score_dump_permutation(score_strategy))
+        ir = _compile_score_function(
+            score_function, perm, torch.cuda.get_device_capability()
         )
-        _ext.demb_register_score_function(
-            key, bytes(ltoir), _read_fatbin(_CUSTOM_FATBIN), cc_major, cc_minor
-        )
-        _registered_keys.add(key)
-    return key
+        return EvictionPolicy(_read_fatbin(_CUSTOM_FATBIN), ir)

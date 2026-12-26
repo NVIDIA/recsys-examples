@@ -13,15 +13,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import inspect
 import logging
 import os
 import warnings
 from collections import deque
+from functools import wraps
 from typing import Dict, List, Optional, Set, Tuple
 
 import torch
 import torch.distributed as dist
 from dynamicemb.batched_dynamicemb_tables import BatchedDynamicEmbeddingTablesV2
+from dynamicemb.state.table_execution import collective_phase, drain_tables
 from torch import nn
 from torchrec.distributed.embedding import ShardedEmbeddingCollection
 from torchrec.distributed.embeddingbag import ShardedEmbeddingBagCollection
@@ -94,12 +97,48 @@ def get_dynamic_emb_module(model: nn.Module) -> List[nn.Module]:
     return dynamic_emb_module_list
 
 
+def DynamicEmbDrain(model: nn.Module, pg: Optional[dist.ProcessGroup] = None) -> None:
+    """Finish submitted DynamicEmb work after the caller drains its pipeline.
+
+    An outstanding forward or backward raises instead of blocking. This does
+    not flush cache rows. By default only this rank participates. With an
+    explicit process group every rank must call, including ranks with no tables.
+    """
+    drain_tables(get_dynamic_emb_module(model), pg)
+
+
+def _model_maintenance(*, distributed=False):
+    """Preflight the entire model once, before the first table or file changes."""
+    def decorate(fn):
+        signature = inspect.signature(fn)
+
+        @wraps(fn)
+        def checked(*args, **kwargs):
+            bound = signature.bind(*args, **kwargs)
+            modules = get_dynamic_emb_module(bound.arguments["model"])
+            pg = bound.arguments.get("pg")
+            if distributed and pg is None:
+                pg = dist.group.WORLD
+            drain_tables(modules, pg)
+            for module in modules:
+                module._execution.precheck_depth += 1
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                for module in modules:
+                    module._execution.precheck_depth -= 1
+
+        return checked
+    return decorate
+
+
 # TODO: Now only support Row-Wise sharding, will support TW/TWRW in future.
 # TODO: Currently, the dump and load functions enforce dumping and loading of all parameters of the optimizer.
 #      This mechanism prevents users from controlling certain parameters of the optimizer.
 #      In order to allow users to set optimizer parameters more flexibly in the future,
 #      we need to add functionality for dumping and loading specific args,
 #      allowing for more flexible configuration of optimizer arguments
+@_model_maintenance(distributed=True)
 def DynamicEmbDump(
     path: str,
     model: nn.Module,
@@ -151,27 +190,69 @@ def DynamicEmbDump(
     None
     """
 
+    if pg is None:
+        pg = dist.group.WORLD
     if isinstance(model, DMPCollection):
         mesh = model.device_mesh
-        if dist.get_rank(mesh.get_group("replicate")) == 0:
-            DynamicEmbDump(
-                path,
-                get_unwrapped_module(model),
-                table_names=table_names,
-                optim=optim,
-                counter=counter,
-                pg=mesh.get_group("shard"),
-                allow_overwrite=allow_overwrite,
-            )
-        dist.barrier(group=pg, device_ids=[torch.cuda.current_device()])
+        # Writers finish their shard-group votes before rejoining the parent.
+        with collective_phase(pg, "replica dump"):
+            if dist.get_rank(mesh.get_group("replicate")) == 0:
+                DynamicEmbDump(
+                    path,
+                    get_unwrapped_module(model),
+                    table_names=table_names,
+                    optim=optim,
+                    counter=counter,
+                    pg=mesh.get_group("shard"),
+                    allow_overwrite=allow_overwrite,
+                )
         return
 
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
-    # create path
-    created_dirs = []
+    # A discovery error must reach the peers before they exchange paths.
+    with collective_phase(pg, "dump collection discovery"):
+        collections_list = find_sharded_modules(model, "")
+        paths = sorted(name for name, _, _ in collections_list)
+    # Collection paths must agree. The tables owned locally can differ.
+    all_paths = [None] * dist.get_world_size(pg)
+    dist.all_gather_object(all_paths, paths, group=pg)
+    if any(peer != paths for peer in all_paths):
+        raise RuntimeError("DynamicEmb dump collection paths differ across ranks")
+    if not paths:
+        warnings.warn("No sharded embedding collections to dump.", UserWarning)
+        return
+
+    # Finish checking the root on all ranks before anyone creates subdirectories.
+    with collective_phase(pg, "dump directory preparation"):
+        _prepare_dump_directory(path, allow_overwrite)
+    with collective_phase(pg, "dump collection preparation"):
+        for collection_path in paths:
+            os.makedirs(os.path.join(path, collection_path), exist_ok=True)
+
+    # No collectives in the loop. An error creating a later table's directory
+    # or writing a shard still reaches the same vote on every rank.
+    with collective_phase(pg, "checkpoint write"):
+        for collection_path, _, current_collection_module in collections_list:
+            full_collection_path = os.path.join(path, collection_path)
+            current_dynamic_emb_module_list = get_dynamic_emb_module(
+                current_collection_module
+            )
+            table_names_to_dump = (
+                table_names.get(collection_path, None) if table_names else None
+            )
+            for dynamic_emb_module in current_dynamic_emb_module_list:
+                dynamic_emb_module.dump(
+                    full_collection_path,
+                    optim=optim,
+                    counter=counter,
+                    table_names=table_names_to_dump,
+                    pg=pg,
+                )
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+
+
+def _prepare_dump_directory(path, allow_overwrite):
     if not os.path.exists(path):
-        created_dirs.append(path)
         try:
             os.makedirs(path, exist_ok=True)
         except Exception as e:
@@ -189,45 +270,6 @@ def DynamicEmbDump(
                 logging.warning(f"DynamicEmb Overwriting existing files in {path}")
         else:
             raise Exception(f"The path '{path}' exists and is not a directory.")
-    dist.barrier(group=pg, device_ids=[torch.cuda.current_device()])
-
-    # find embedding collections
-    collections_list: List[Tuple[str, str, nn.Module]] = find_sharded_modules(model, "")
-    if len(collections_list) == 0:
-        warnings.warn(
-            "Input model don't have any TorchREC ShardedEmbeddingCollection or ShardedEmbeddingBagCollection module, will not dump any embedding tables to filesystem!",
-            UserWarning,
-        )
-        return
-
-    for collection_path, _, _ in collections_list:
-        full_collection_path = os.path.join(path, collection_path)
-        if not os.path.exists(full_collection_path):
-            os.makedirs(full_collection_path, exist_ok=True)
-    dist.barrier(group=pg, device_ids=[torch.cuda.current_device()])
-
-    for collection_path, _, current_collection_module in collections_list:
-        full_collection_path = os.path.join(path, collection_path)
-        current_dynamic_emb_module_list = get_dynamic_emb_module(
-            current_collection_module
-        )
-        table_names_to_dump = (
-            table_names.get(collection_path, None) if table_names else None
-        )
-        for dynamic_emb_module in current_dynamic_emb_module_list:
-            dynamic_emb_module.dump(
-                full_collection_path,
-                optim=optim,
-                counter=counter,
-                table_names=table_names_to_dump,
-                pg=pg,
-            )
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
-
-    dist.barrier(group=pg, device_ids=[torch.cuda.current_device()])
-
-    return
 
 
 # TODO: Now only support Row-Wise sharding, will support TW/TWRW in future.
@@ -236,6 +278,7 @@ def DynamicEmbDump(
 #      In order to allow users to set optimizer parameters more flexibly in the future,
 #      we need to add functionality for dumping and loading specific args,
 #      allowing for more flexible configuration of optimizer arguments
+@_model_maintenance(distributed=True)
 def DynamicEmbLoad(
     path: str,
     model: nn.Module,
@@ -281,9 +324,6 @@ def DynamicEmbLoad(
     -------
     None
     """
-
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
 
     if not os.path.exists(path):
         raise Exception("can't find path to load, path:", path)

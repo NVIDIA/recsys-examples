@@ -13,6 +13,7 @@ This document consists of two parts, one is the introduction to the API, which c
 - [DynamicEmbInitializerArgs](#dynamicembinitializerargs)
 - [DynamicEmbPoolingMode](#dynamicembpoolingmode)
 - [DynamicEmbTableOptions](#dynamicembtableoptions)
+- [DynamicEmbDrain](#dynamicembdrain)
 - [DynamicEmbDump](#dynamicembdump)
 - [DynamicEmbLoad](#dynamicembload)
 - [DynamicEmbReplicaSync](#dynamicembreplicasync)
@@ -489,7 +490,9 @@ returned score are evicted.
   above). For `(TIMESTAMP, LFU)`: `scores[0]` is the last-access timestamp (device
   nanosecond timer) and `scores[1]` is the access frequency; for `(LFU, TIMESTAMP)`
   the two are swapped.
-- `cur_timestamp` is the current device nanosecond timer at eviction time.
+- `cur_timestamp` is a device nanosecond timestamp. Deterministic local
+  inclusive placement reads it once per batch and uses the same timestamp
+  for eviction decisions and score updates.
 - The function is compiled to device code with **numba-cuda**, so it must be
   numba-compilable: index `scores` with **integer constants** only, and return a
   numeric value (the return is treated as `float64`, so an integer expression is
@@ -497,6 +500,11 @@ returned score are evicted.
   evict-first. Any decay constant is written directly in the body. If
   `score_function` is omitted, eviction uses the default frequency-ranked evictor
   (ties broken by the older timestamp).
+
+The table binds its eviction policy on its CUDA device during construction.
+Inserts and inclusive placement share this policy across table expansion.
+The score update rule remains separate from the eviction ranking. The
+built-in ranking requires no Numba compilation.
 
 **Constraints:** `score_function` is supported **only** for the two-word compound
 `{TIMESTAMP, LFU}` strategy — exactly one `TIMESTAMP` column plus one `LFU` column,
@@ -630,7 +638,7 @@ eval mode, only for `SUM` (no weighted-MEAN variant), and works with mixed-D tab
 
 - **Through TorchRec's `EmbeddingBagCollection`**: build the collection with
   `is_weighted=True` and attach the weights to the features KJT (`KeyedJaggedTensor(keys=..., values=indices, weights=weights, lengths=...)`);
-  call `model(features)` as usual. The weights ride the KJT through the all2all distribution and reach the DynamicEmb lookup as pooling weights.
+  call `model(features)` as usual. Owner-side pooling sends the weights to the lookup. Requester-side pooling keeps them on the requester and applies them after receiving the unique rows.
 
   **`is_weighted=True` is required, not merely conventional.** DynamicEmb only reads the KJT weights as pooling weights when the collection
   declares itself weighted; on an `is_weighted=False` collection the weights are ignored and the result is a plain unweighted sum, with no
@@ -638,6 +646,7 @@ eval mode, only for `SUM` (no weighted-MEAN variant), and works with mixed-D tab
   eviction, and the sequence (`EmbeddingCollection`) path reads it as LFU frequency counters — so the flag is what disambiguates them.
 - **Through `BatchedDynamicEmbeddingTablesV2.forward` directly**:
   `module(indices, offsets, pooling_weights=w)` where `w` is a float32 tensor aligned with `indices` (`w.numel() == indices.numel()`).
+  Passing `unpooled=True` returns one embedding per input index for this call and ignores `pooling_weights` in forward and backward. The module's configured pooling mode is unchanged.
 
 **The weights are not differentiable.** No gradient is computed for them, so learned per-position weights are not supported: passing a tensor with
 `requires_grad=True` while grad mode is enabled raises `ValueError` rather than letting the producing module train against a gradient that is
@@ -848,11 +857,27 @@ with either setting; the accumulator is converted to the table's precision.
 
 Per-table configuration for dynamic embedding, passed into `DynamicEmbParameterConstraints` as `dynamicemb_options`. The authoritative definition lives in `dynamicemb.dynamicemb_config.DynamicEmbTableOptions` (this section mirrors its docstring).
 
+Use `value_row_mapping` to choose how `DynamicEmbStorage` finds the embedding and optimizer state for a key. This applies to standalone storage and to the backing store under a cache. Cache slots, hybrid storage and external stores keep their own addressing.
+
+```python
+from dynamicemb import DynamicEmbTableOptions, RowMapping
+
+options = DynamicEmbTableOptions(value_row_mapping=RowMapping.INDIRECT)
+```
+
+| Mapping | How a key selects its value row |
+|---|---|
+| `AUTO` (default) | After sharding, use `SLOT` for a fixed group that allows eviction. If any table can grow or uses `NO_EVICTION`, use `INDIRECT` for the whole group. |
+| `SLOT` | Use the table-local hash slot directly. Construction fails if the group can grow or uses `NO_EVICTION`. |
+| `INDIRECT` | Read a separate row ID from the slot. Rehash can move a key to a new slot while preserving its value row for batches in flight. The mapping costs 8 bytes of HBM per slot plus 16 bytes per table for the row count and limit. |
+
+Tables with different requested mappings form separate groups. Incremental replay requires the same **resolved** mapping on both sides. To switch between `SLOT` and `INDIRECT`, load a full checkpoint so the destination can rebuild the mapping by key.
+
 Fields declared first (through `device_id`) are **planner/runtime-heavy**: `DynamicEmbeddingShardingPlanner` fills them via `_prepare_dynemb_table_options` together with internal `_sharded_table_bucket_layout` (and thus the same per-rank row count as `get_sharded_table_capacity`). User-facing knobs such as `training`, `bucket_capacity`, `global_hbm_for_values`, and `initializer_args` follow. Hash-table **scores** are driven by `score_strategy` and kernels, not by a separate score-dtype field on this dataclass.
 
     ```python
     #How to import
-    from dynamicemb import DynamicEmbTableOptions
+    from dynamicemb import DynamicEmbTableOptions, RowMapping
 
     #API arguments
     @dataclass
@@ -1113,8 +1138,56 @@ Fields declared first (through `device_id`) are **planner/runtime-heavy**: `Dyna
         node_dedup: bool = True
         output_dist_capacity: Optional[Union[int, Dict[str, int]]] = None
         optimizer_state_dtype: Optional[torch.dtype] = None
+        value_row_mapping: RowMapping = RowMapping.AUTO
 
     ```
+
+## DynamicEmbDrain
+
+`DynamicEmbDrain(model, pg=None)` waits for work already submitted to all
+DynamicEmb tables in a model. A single `BatchedDynamicEmbeddingTablesV2` also
+offers `tables.drain()`. Both calls return `None`. They join outstanding erase
+and writeback jobs, synchronize each affected CUDA device and surface failures.
+Resident cache values stay in the cache. Use `flush()` to write them to backing.
+
+Stop submitting inputs and run the pipeline through its final backward before
+calling drain. A pending prefetch needs a forward, and a training forward with
+a live graph needs a backward. Drain reports both counts immediately so the
+submitter can finish the missing steps and retry. Use `torch.no_grad()` for a
+lookup that will never have a backward. Dropping the graph does not cancel a batch.
+
+```python
+from dynamicemb import DynamicEmbDrain
+import torch.distributed as dist
+
+# Only expose the batches that belong to this checkpoint interval.
+segment = iter(segment_batches)
+while True:
+    try:
+        pipeline.progress(segment)  # includes backward and optimizer step
+    except StopIteration:
+        break
+DynamicEmbDrain(model, pg=dist.group.WORLD)
+# All participating ranks may now enter checkpoint maintenance.
+```
+
+By default drain is local. With an explicit process group every rank calls,
+including ranks with no tables. A failure on any rank rejects the boundary on
+all ranks. Call it before deleting an old checkpoint or changing directories.
+Keep the training submitter paused until maintenance returns. Dump, load,
+incremental dump, replay, export and cache reset check the boundary themselves.
+An error after placement or a consumed batch can leave rows incomplete. Stop
+using that instance and restore from a known good checkpoint.
+
+Each training forward supports **one table backward**, even with
+`retain_graph=True`. Combine losses before backpropagation. Cache and HBM-direct
+tables can have multiple independent forwards awaiting their own backwards.
+Other layouts update a private row copy and require the previous backward
+before another training forward. They can still queue the next prefetch.
+Order training updates and dependent reads on the same stream or provide an
+explicit stream dependency. A prefetched batch waits for its own placement
+when consumed. A caller-supplied `sequence_output` is filled at forward, must
+be detached and row-major, and is mutually exclusive with `output_alloc`.
 
 ## DynamicEmbDump
 
@@ -1205,6 +1278,14 @@ Load embedding weights from the binary file generated by `DynamicEmbDump` into t
     ```
 
 ## DynamicEmbReplicaSync
+
+The training loop must stop prefetching and finish every queued forward and
+backward before either model sync. Prefetch timestamps a key before backward
+writes the updated value. Keep the pipeline paused until both syncs finish.
+All ranks in the 2D mesh must call `DynamicEmbReplicaSync.sync()`. If any rank
+still has an unfinished batch, all ranks reject the call before key selection
+and keep the previous threshold. Finish the batch and retry. `mark_synced()`
+checks local completion only and assumes the replicas already agree.
 
 Keep the DynamicEmb tables of a TorchRec 2D sparse parallelism model (`DMPCollection`) in agreement across its replicas. `DMPCollection.sync()` averages TBE tables tensor by tensor and leaves DynamicEmb tables alone, because each replica's hash table puts keys in its own slots; this merges them by key. Call `sync()` wherever `DMPCollection.sync()` is called. See [the design](./docs/two_d_sparse_parallel_design.md).
 
@@ -1371,9 +1452,9 @@ The same rule is enforced per key inside the kernel — a slot that does not lan
 
 > **Precondition:** writing a key at its source slot **overwrites whatever occupies that slot** in the target. That is what makes a replica converge — if the source evicted key `B` to make room for `A`, a same-capacity replica must do the same. It also means a replayed table must be built *only* by loading/replaying from its source: a table that also takes independent writes can lose a key whose slot a delta key claims.
 
-*Rows and erases.* A growable storage group keeps a value row per key, apart from the key's slot, and an erased key leaves its slot reclaimed, still owning its row. For a replica to keep the same rows, an erase that should be replayed has to be **retained**: `erase_keys(..., mode=EvictedItemMode.RETAIN_KEY)`. A table that erased keys **without** `RETAIN_KEY` (on any rank of the dumping group) -- by `erase_keys`, or by [`erase_by_score_async`](#erase_by_score_async), which retains nothing -- is marked, `meta["erase_untracked"]` is set, and `replay_increment` raises `ValueError` for its deltas; the mark is sticky, so rebuild the replica from a full checkpoint after such an erase. Within a delta the order is: erase by key, recreate the reclaimed slots (`meta["erased_slot_index"]`), then upsert.
+*Rows and erases.* A storage group using `RowMapping.INDIRECT` keeps a value row per key, apart from the key's slot, and an erased key leaves its slot reclaimed, still owning its row. For a replica to keep the same rows, an erase that should be replayed has to be **retained**: `erase_keys(..., mode=EvictedItemMode.RETAIN_KEY)`. A table that erased keys **without** `RETAIN_KEY` (on any rank of the dumping group) -- by `erase_keys`, or by [`erase_by_score_async`](#erase_by_score_async), which retains nothing -- is marked, `meta["erase_untracked"]` is set, and `replay_increment` raises `ValueError` for its deltas; the mark is sticky, so rebuild the replica from a full checkpoint after such an erase. Within a delta the order is: erase by key, recreate the reclaimed slots (`meta["erased_slot_index"]`), then upsert.
 
-Exact replay requires matching row layouts. When upgrading a fixed-capacity group from a version that stored independent rows, start a new delta chain from matching layouts.
+Exact replay requires matching row mappings. For a fixed-capacity group that previously stored independent rows, use `RowMapping.INDIRECT` to preserve the mapping. Switching to `SLOT` requires a new delta chain from a full checkpoint.
 
 *The source growing ends the delta chain.* A target's capacity does not change on its own. Once the source table expands (rehash), its capacity no longer matches the target's, and every delta dumped from then on is rejected (`capacity` mismatch). Rebuild the target from a full checkpoint of the grown source and replay what comes after it.
 
@@ -1523,7 +1604,7 @@ The call returns at once with a handle; the scan runs on a thread of its own, on
 - *The threshold.* A key is erased when its score is **strictly below** `threshold`, an int in `[0, 2**64)`, in the unit the score has: the number you set or gave per key, a step, a frequency, or for `TIMESTAMP` the device clock, in ns, which you read with `dynamicemb.device_timestamp()` on the tables' device. An `LFU` frequency is the raw access count: it never decays (a `score_function` only changes how evictions rank), and a key just admitted starts at its first count, so an erase by `LFU` alone also removes the keys that came in recently. A frequency floor usually wants an age condition with it, which this call does not combine. For `(NO_EVICTION, CUSTOMIZED)` and `(NO_EVICTION, PRECISE_CUSTOMIZED)` tables the scores of the keys you keep must be at least 1: an erased slot is cleared to 0, so a key scored 0 ties with one.
 - *Layouts.* Supported: GPU-only tables, host-only tables (no HBM for values, `caching=False`), and a cache over host storage (only the storage behind the cache is erased; the cache is neither read nor changed, so a key it still holds can be written back when the cache lets it go). Refused when a table of the module would be scanned: `HybridStorage`, and any layout with an `external_storage`. Host-only tables pin no key: a key a batch is using can be erased between its forward and backward if its score is below the threshold, and that batch's update to it is then dropped (it is never `spared`). Not handled: if a later forward inserts the key again before that backward runs, the backward writes the erased row's updated embedding and optimizer state over the new row (the score is kept). Nothing raises; the row holds those values until the later batch's backward writes it, and a forward, dump or evaluation in between reads them. A loop that runs each backward before the next forward never hits this.
 - *What is spared.* Best effort. A key a prefetched batch is using -- from its prefetch to its backward -- is not erased even if its score is below the threshold; it is counted as spared instead. A key whose score is raised or lowered while the scan runs is erased or not by the score it has when the scan reaches it. If the table is expanded while it is scanned (the training inserted more keys than it has room for), that table is scanned again from its first bucket.
-- *What it overlaps.* Forward, backward and prefetch. **Not** dump, load, `incremental_dump`, `replay_increment`, `pop_evicted_keys`, `pop_erased_keys` or evaluation: call `wait()` on the handle first; this is not checked. The prefetch of a batch waits for the chunk the scan is in and the few it has in flight, not for the whole scan.
+- *What it overlaps.* Forward, backward and prefetch. Dump, load, incremental dump, replay, export and reset join outstanding erases during preflight. Wait on the handle before standalone `pop_evicted_keys`, `pop_erased_keys` or evaluation. A training prefetch waits only for the in-flight chunks.
 - *Which stream.* By default each module makes one stream of its own and keeps it, and the scan overlaps the training. You can pass a stream of the tables' device. The one the training runs on, the default stream or the prefetch stream also work, but the scan is then queued among the training's kernels, does not overlap them, and a `UserWarning` says so.
 - *Chunks.* The scan goes a chunk of at most `chunk_slots` slots at a time, with at most `max_in_flight` chunks launched and not yet finished on the device. They set how much the scan disturbs the training and how long it takes: smaller and fewer disturb it less and take longer. The defaults (`2**22` slots, `2`) were measured on an H100 with a table of `2**29` slots at half load and training steps of 0.7 ms, scans running back to back: a step was slowed by about 10%; with `2**24` slots it was slowed by 110%, with `2**26` it took about eight times as long, and with no limit on chunks in flight (`max_in_flight` large) a step took about six times as long as without a scan. A smaller chunk makes the scan take longer (in the same 300 steps, 13 to 15 scans finished with `2**22` slots and 115 with `2**24`). Those scans only read; erasing is slower (134 million keys removed in 21 ms, with chunks of `2**24` slots, against 3.4 ms to look at the table), and the disturbance while it erases was not measured. A real training step is longer than the 0.7 ms used, so the same disturbance should cost it proportionally less; that was not measured either. Both parameters are worth tuning for your tables.
 - *Ranks.* The call is local: each rank erases what it holds, there is no collective in it, and `result()` is what this rank erased. Add it up across the ranks with a collective if you need the total.
@@ -1741,10 +1822,18 @@ class KVCounter:
     def __init__(
         self,
         capacity: int,
-        bucket_capacity: int = 1024,
+        bucket_capacity: Optional[int] = None,
         key_type: torch.dtype = torch.int64,
     )
 ```
+
+With the built-in frequency strategy, an omitted `bucket_capacity` inherits
+the local storage's effective bucket width (the HBM tier for hybrid storage).
+Standalone counters and modules without local storage default to 1024.
+An explicit width takes precedence and can differ from the storage width.
+To preserve the previous bucket layout, including when restoring a counter
+checkpoint, pass `bucket_capacity=1024`. Changing the width can change
+capacity rounding and which keys compete for eviction.
 
 ## AdmissionStrategy and MultiTableAdmitter
 
@@ -1974,7 +2063,7 @@ reference in `test/unit_tests/test_weighted_pooled_embedding_v2.py` and end-to-e
 `BatchedDynamicEmbeddingTablesV2.forward` previously took `per_sample_weights`, which was consumed as **LFU frequency counters**. That parameter is now split:
 
 - `frequency_counters: Optional[Tensor]` — per-position LFU frequency counters (the old `per_sample_weights` semantics).
-- `pooling_weights: Optional[Tensor]` — per-position float32 weights for weighted-SUM pooling (new; SUM only). The two are mutually exclusive.
+- `pooling_weights: Optional[Tensor]` — per-position float32 weights for weighted SUM. With `unpooled=True`, the lookup ignores this argument and still accepts frequency counters. Otherwise the two arguments are mutually exclusive.
 
 Callers that passed `per_sample_weights=...` for LFU counting must pass `frequency_counters=...` instead.
 
@@ -1987,6 +2076,34 @@ The size of the table is finite, but the set of keys during training may be infi
 ## Caching and prefetch
 
 dynamicemb supports caching hot embeddings on GPU memory, and you can prefetch keys from host to device like torchrec. Caching and prefetch work for both sequence mode (`NONE`) and pooling modes (`SUM`/`MEAN`). See `test_prefetch_flush_in_cache` in [test prefetch](./test/test_batched_dynamic_embedding_tables_v2.py) for usage examples.
+
+Local inclusive training uses placement with or without admission.
+Placement protects this batch's hits and newly placed keys. With
+`NO_EVICTION`, an admitted key that cannot fit
+after the growth check fails the batch before cache placement. Existing keys
+are preserved. Other inserts in the same batch may already have succeeded,
+so restore a valid checkpoint before continuing.
+
+Custom admitters and counters use placement too. An extra read-only storage
+lookup collects the deduplicated misses, including keys still in cache.
+Placement calls `admit` once for those misses and skips the call if all keys
+are present in storage. LFU inserts use the cumulative counts returned through
+`frequencies`. Built-in probability admission and frequency admission with the
+built-in KV counter skip the extra lookup.
+
+The built-in table access gate gives placement exclusive access to each
+deduplicated batch. A custom gate must provide the same ordering and declare
+`exclusive_unique = True`. Prefetch checks this before growing the table or
+running admission.
+
+Placement supports single scores and the combined LRU/LFU policy. Setting
+`DEMB_DETERMINISM_MODE` enables deterministic ordering. With a custom
+`score_function`, storage evicts eligible keys by ascending callback result,
+breaking ties by physical slot. Protected keys remain in place and admission
+counters keep their own frequency ordering. Reproducing the same victims
+across runs requires the callback to produce the same ranking. A function
+that uses elapsed device time can change the ranking even for identical
+input batches.
 
 ## External storage
 
@@ -2042,6 +2159,8 @@ Please see `DynamicEmbDump`, `DynamicEmbLoad`, `incremental_dump` in [APIs Doc](
 When handling cache eviction and final table eviction, dynamicemb encounters randomness in the eviction of keys with the same score. To eliminate this uncertainty, dynamicemb provides a deterministic mode. Enabling this mode ensures that, under the same training script, the evicted keys will be determined.
 This mode is enabled by setting the environment variable `DEMB_DETERMINISM_MODE`.
 
+When this variable is set at the time of a `segmented_unique` call, each table's unique keys follow their first occurrence in the input. Reverse indices and reduced frequencies use the same order. Only the valid prefix of capacity-sized outputs is defined. This requires identical input order within each table.
+
 When set before constructing the modules, this mode also makes the initial RNG state reproducible: each random initializer seeds its cuRAND stream from PyTorch's CPU RNG, mixed with the `torch.distributed` rank if a process group is initialized. Call `torch.manual_seed(seed)` and initialize the process group before constructing the modules. This reproduces the initial RNG state; reproducible embedding values additionally require identical initialization row ordering, RNG consumption, and execution ordering.
 
 ## Environment Variables
@@ -2051,7 +2170,7 @@ The following environment variables control runtime behavior of dynamicemb:
 | Variable | Default | Effect |
 |----------|---------|--------|
 | `DYNAMICEMB_CSTM_SCORE_CHECK` | `1` | When set to `0`, suppresses warnings in `set_score` when a new score is less than the previous one (CUSTOMIZED eviction mode). |
-| `DEMB_DETERMINISM_MODE` | unset | When set, enables deterministic eviction of keys with equal scores during cache eviction and final table eviction, and seeds random initializers from the PyTorch RNG. See [Deterministic mode](#deterministic-mode). |
+| `DEMB_DETERMINISM_MODE` | unset | When set, preserves first-occurrence order in segmented unique, enables deterministic eviction of keys with equal scores during cache eviction and final table eviction, and seeds random initializers from the PyTorch RNG. See [Deterministic mode](#deterministic-mode). |
 | `DYNAMICEMB_DEBUG` | unset | When set to any non-empty value, enables extra runtime validation in `segmented_unique_cuda`. Copies `segmented_range` to CPU and verifies: (1) `segmented_range[0] == 0`, (2) `segmented_range[num_tables] == num_keys`, (3) monotonically non-decreasing. Raises an error with a descriptive message on violation. Intended for development and testing only; incurs one device-to-host copy per call. |
 | `DYNAMICEMB_HIER_PROXY_MB` | `512` | Hierarchical dist (`output_dist="hierarchical"`): cap, in MiB, of the rows a GPU passes between its node and the other nodes (in both directions); a call whose rows do not fit moves them in laps of its ring. |
 | `DYNAMICEMB_HIER_TIMEOUT_S` | the process group's timeout | Hierarchical dist: how long a kernel waits for a peer before it prints what it waited for and traps. |

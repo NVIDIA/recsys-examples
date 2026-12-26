@@ -24,22 +24,24 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple, 
 
 import torch  # usort:skip
 import torch.distributed as dist
+from dynamicemb.state.table_access import TableAccessGate
+from dynamicemb.state.table_execution import (
+    TableExecution, collective_phase, drain_tables, maintenance,
+)
 from dynamicemb.async_erase import (
     AsyncEraser,
     EraseHandle,
-    TableAccessGate,
     check_erase_arguments,
     check_table_names,
 )
 from dynamicemb.batched_dynamicemb_function import (
     DynamicEmbeddingFunction,
     OutputAlloc,
-    PrefetchState,
     dynamicemb_eval_forward,
-    dynamicemb_prefetch,
-    refresh_slots_after_rehash,
-    release_slot_pins,
+    release_batch_pins,
 )
+from dynamicemb.lookup.prefetch import dynamicemb_prefetch
+from dynamicemb.lookup.prefetch_state import PrefetchState
 from dynamicemb.checkpoint.files import (  # noqa: F401 - preserve checkpoint helper exports
     encode_checkpoint_file_path,
     encode_counter_checkpoint_file_path,
@@ -65,6 +67,7 @@ from dynamicemb.dynamicemb_config import (
     score_strategy_has_timestamp_column,
     warning_for_cstm_score,
 )
+from dynamicemb.embedding_admission import FrequencyAdmissionStrategy
 from dynamicemb.initializer import MultiTableInitializer, fp8_out_of_range_risk
 from dynamicemb.key_ownership import OwnershipRule
 from dynamicemb.key_value_table import (
@@ -517,7 +520,8 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         self.prefetch_stream = None
         # Who may touch the tables now: prefetch, and an erase running beside the
         # training. See async_erase.py.
-        self._table_gate = TableAccessGate()
+        self._execution = TableExecution()
+        self._table_gate = self._execution.gate
         self._eraser = AsyncEraser()
         self._table_names = table_names
         self.bounds_check_mode_int: int = bounds_check_mode.value
@@ -785,7 +789,11 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                 # Under NINE the cache keeps the table's own strategy: it owns
                 # the scores, and the PS only stores what it is given.
 
-                self._cache = DynamicEmbCache(cache_options, self._optimizer)
+                self._cache = DynamicEmbCache(
+                    cache_options,
+                    self._optimizer,
+                    value_gate=TableAccessGate() if not PS else None,
+                )
 
                 storage_options = deepcopy(self._dynamicemb_options)
                 for storage_option in storage_options:
@@ -992,6 +1000,16 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                 "Either every table of a module has an admission strategy or "
                 "none does."
             )
+        # The planner and physical table may have rounded the requested width.
+        # Resolve only built-in frequency counters, once the storage exists.
+        if isinstance(self._storage, (DynamicEmbStorage, HybridStorage)):
+            storage_bucket_capacity = self._bucket_capacity_of(self._storage)
+            table_strategies = [
+                strategy.with_storage_bucket_capacity(storage_bucket_capacity)
+                if type(strategy) is FrequencyAdmissionStrategy
+                else strategy
+                for strategy in table_strategies
+            ]
         self._admitter = type(table_strategies[0]).create_admitter(
             table_strategies, torch.device(f"cuda:{self.device_id}")
         )
@@ -1157,18 +1175,43 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             )
         return splits
 
-    def flush(self) -> None:
-        if self._caching and self._cache is not None:
-            flush_cache(
-                self._cache,
-                self._storage,
-                self._external_storage,
-                cache_owns_scores=self._storage_layout.cache_policy == CachePolicy.NINE,
-            )
+    def _flush_cache(self) -> None:
+        flush_cache(
+            self._cache,
+            self._storage,
+            self._external_storage,
+            cache_owns_scores=self._storage_layout.cache_policy == CachePolicy.NINE,
+        )
 
-    def reset_cache_states(self) -> None:
+    def _writeback_waits(self):
+        if isinstance(self._storage, (DynamicEmbStorage, HybridStorage)):
+            for tier in self._storage.tables:
+                yield tier.buffers._await_writeback
+
+    def drain(self) -> None:
+        """Join submitted work. Finish queued forwards and backwards first."""
+        drain_tables([self])
+
+    def flush(self) -> None:
+        self._execution.check()
         if self._caching and self._cache is not None:
-            self._cache.reset()
+            with self._execution.submission(), self._execution.values(self._cache):
+                self._flush_cache()
+
+    @maintenance
+    def reset_cache_states(self) -> None:
+        """Clear cache slots after outstanding batches have released their pins."""
+        if self._caching and self._cache is not None:
+            if (
+                self._storage_layout.cache_policy == CachePolicy.INCLUSIVE
+                and self._external_storage is None
+            ):
+                # Placement can leave the only valid value in the cache.
+                with self._execution.values(self._cache):
+                    self._flush_cache()
+                    self._cache.reset()
+            else:
+                self._cache.reset()
 
     @property
     def table_names(self) -> List[str]:
@@ -1194,6 +1237,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
 
     @property
     def tables(self) -> Storage:
+        """Physical storage. Flush before reading cache-resident values directly."""
         return self._storage
 
     @property
@@ -1264,6 +1308,9 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             D_offsets=self.D_offsets_t,
             feature_dims_vec4=self.feature_dims_vec4,
         )
+        if unpooled:
+            # The requester applies any per-sample weights when it pools the rows.
+            pooling_weights = None
         if pooling_weights is not None:
             if frequency_counters is not None:
                 # Both are fed from the single KJT weights channel: the
@@ -1275,10 +1322,10 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                     "exclusive (both are derived from KeyedJaggedTensor "
                     "weights); got both."
                 )
-            if self.pooling_mode != DynamicEmbPoolingMode.SUM:
+            if layout.pooling_mode != DynamicEmbPoolingMode.SUM:
                 raise ValueError(
                     "pooling_weights requires pooling_mode=SUM (weighted pooling "
-                    f"is only supported for SUM, got {self.pooling_mode})."
+                    f"is only supported for SUM, got {layout.pooling_mode})."
                 )
             if pooling_weights.dtype != torch.float32:
                 raise ValueError(
@@ -1304,6 +1351,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                     "the weight gradient outside this module."
                 )
 
+        self._execution.check()
         if not self.training:
             # Evaluation reads the cache and the one storage below it. A PS that
             # is that storage (NINE, or EXTERNAL only) is read; a PS behind our
@@ -1325,62 +1373,86 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             if isinstance(self._storage, (DynamicEmbStorage, HybridStorage)):
                 self._storage.training = False
                 self._storage.set_score(fused_score)
-            return dynamicemb_eval_forward(
-                indices,
-                offsets,
-                self._cache,
-                self._storage,
-                self.feature_offsets,
-                self.output_dtype,
-                self._eval_initializer,
-                layout,
-                self._evict_strategy,
-                frequency_counters,
-                pooling_weights,
-                self.output_alloc,
-            )
+            with self._execution.values(self._cache):
+                return dynamicemb_eval_forward(
+                    indices,
+                    offsets,
+                    self._cache,
+                    self._storage,
+                    self.feature_offsets,
+                    self.output_dtype,
+                    self._eval_initializer,
+                    layout,
+                    self._evict_strategy,
+                    frequency_counters,
+                    pooling_weights,
+                    self.output_alloc,
+                )
 
         if any([not o.training for o in self._dynamicemb_options]):
             raise RuntimeError(
                 "BatchedDynamicEmbeddingTables does not support training when some tables are in eval mode."
             )
 
+        self._execution.check_forward(self._storage_layout)
         if not self._prefetch_states:
-            self.prefetch(
-                indices=indices,
-                offsets=offsets,
+            # A forward that prefetches for itself has the output of a sequence
+            # lookup filled, for the keys the cache already has, by the prefetch.
+            sequence_output = None
+            if (
+                not layout.is_pooling
+                and self.output_alloc is None
+                and self._admitter is None
+                and isinstance(self._cache, DynamicEmbCache)
+                and self.output_dtype == self._cache._state.buffers.dtype
+            ):
+                sequence_output = torch.empty(
+                    *layout.sequence_shape(),
+                    dtype=self.output_dtype,
+                    device=indices.device,
+                )
+            self._prefetch(
+                indices,
+                offsets,
+                forward_stream=None,
+                prefill_sequence=True,
                 frequency_counters=frequency_counters,
                 scores=scores,
+                sequence_output=sequence_output,
             )
-        prefetch_state = self._prefetch_states.popleft()
-        prefetch_state.record_stream(torch.cuda.current_stream())
+        if (
+            self.output_alloc is not None
+            and self._prefetch_states[0].sequence_output is not None
+        ):
+            raise ValueError("sequence_output and output_alloc are mutually exclusive")
+        with self._execution.submission():
+            prefetch_state = self._prefetch_states.popleft()
+            self._execution.num_active_batches += 1
+            stream = torch.cuda.current_stream(indices.device)
+            prefetch_state.wait_on(stream)
+            prefetch_state.record_stream(stream)
 
-        res = DynamicEmbeddingFunction.apply(
-            prefetch_state,
-            offsets,
-            self._cache,
-            self._storage,
-            self.output_dtype,
-            self._initializer,
-            self._optimizer,
-            layout,
-            self._admitter,
-            self._evict_strategy,
-            pooling_weights,
-            self._empty_tensor,
-            self.output_alloc,
-        )
-        # Grad-mode forwards keep their slot pins until backward. Without an
-        # autograd graph, release on this stream after the gather consumed them.
-        if not res.requires_grad and prefetch_state.slot_indices is not None:
-            owner = prefetch_state.slot_owner
-            # A later batch's prefetch may have rehashed the table since this one's.
-            refresh_slots_after_rehash(owner._state, prefetch_state)
-            release_slot_pins(
-                owner,
-                prefetch_state.slot_indices,
-                prefetch_state.unique_table_ids,
+            res = DynamicEmbeddingFunction.apply(
+                prefetch_state,
+                offsets,
+                self._cache,
+                self._storage,
+                self.output_dtype,
+                self._initializer,
+                self._optimizer,
+                layout,
+                self._admitter,
+                self._evict_strategy,
+                pooling_weights,
+                self._empty_tensor,
+                self.output_alloc,
             )
+            # Grad-mode forwards keep their slot pins until backward. Without an
+            # autograd graph, release on this stream after the gather consumed them.
+            if not res.requires_grad:
+                if prefetch_state.placement is not None:
+                    release_batch_pins(prefetch_state.placement, prefetch_state.table_gate)
+                self._execution.num_active_batches -= 1
         if isinstance(self._cache, DynamicEmbCache):
             self._cache.training = False
         if isinstance(self._storage, (DynamicEmbStorage, HybridStorage)):
@@ -1436,6 +1508,42 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         batch_size_per_feature_per_rank: Optional[List[List[int]]] = None,
         frequency_counters: Optional[Tensor] = None,
         scores: Optional[Tensor] = None,
+        sequence_output: Optional[Tensor] = None,
+    ) -> None:
+        """Queue placements for forward. A supplied sequence buffer is filled by forward."""
+        self._execution.check()
+        if sequence_output is not None:
+            if self.output_alloc is not None:
+                raise ValueError("sequence_output and output_alloc are mutually exclusive")
+            if not self.training or self.pooling_mode != DynamicEmbPoolingMode.NONE:
+                raise ValueError("sequence_output requires a training sequence lookup")
+            if (
+                sequence_output.device != indices.device
+                or sequence_output.dtype != self.output_dtype
+                or sequence_output.shape != (indices.numel(), self.common_D)
+                or sequence_output.stride(1) != 1
+                or (indices.numel() > 1 and sequence_output.stride(0) < self.common_D)
+                or sequence_output.requires_grad
+            ):
+                raise ValueError(
+                    "sequence_output must be a detached row-major buffer with the output dtype and "
+                    "one embedding row per input on the indices device"
+                )
+        self._prefetch(
+            indices, offsets, forward_stream, frequency_counters, scores, sequence_output,
+            prefill_sequence=False,
+        )
+
+    def _prefetch(
+        self,
+        indices: Tensor,
+        offsets: Tensor,
+        forward_stream: Optional[torch.cuda.Stream],
+        frequency_counters: Optional[Tensor],
+        scores: Optional[Tensor],
+        sequence_output: Optional[Tensor],
+        *,
+        prefill_sequence: bool,
     ) -> None:
         """Prefetch keys into the cache/storage on the current CUDA stream.
 
@@ -1444,9 +1552,6 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             offsets: 1-D jagged offsets tensor, normalized to ``torch.int64``.
             forward_stream: Stream on which ``forward`` will consume the
                 prefetched state, or ``None`` for synchronous prefetch.
-            batch_size_per_feature_per_rank: Accepted for interface
-                compatibility with TorchRec's pooled lookup prefetch contract;
-                currently unused by DynamicEmb.
             frequency_counters: Optional per-key occurrence counts for LFU or
                 frequency admission.
             scores: Optional per-key int64 scores for ``PRECISE_CUSTOMIZED``
@@ -1455,13 +1560,12 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         self._check_scores(scores, indices)
         if not self.training:
             return
-        current_stream = torch.cuda.current_stream()
+        current_stream = torch.cuda.current_stream(indices.device)
         if forward_stream is not None:
-            if self.prefetch_stream is None:
-                self.prefetch_stream = current_stream
-            assert (
-                current_stream != forward_stream
-            ), "prefetch_stream and forward_stream should not be the same stream"
+            assert current_stream != forward_stream, (
+                "prefetch_stream and forward_stream should not be the same stream"
+            )
+            self.prefetch_stream = current_stream
             indices.record_stream(current_stream)
             offsets.record_stream(current_stream)
         if indices.dtype != self.index_type:
@@ -1476,7 +1580,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             scores.record_stream(current_stream)
 
         frequency_counters = self._counters_for_group(frequency_counters)
-        if frequency_counters is not None:
+        if frequency_counters is not None and frequency_counters.is_cuda:
             frequency_counters.record_stream(current_stream)
 
         table_scores = [self._scores[name] for name in self._table_names]
@@ -1488,25 +1592,29 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             self._storage.training = True
             self._storage.set_score(fused_score)
 
-        self._prefetch_states.append(
-            dynamicemb_prefetch(
-                indices,
-                offsets,
-                self._cache,
-                self._storage,
-                self._storage_layout,
-                self.feature_offsets,
-                self._initializer,
-                forward_stream,
-                self._evict_strategy,
-                frequency_counters,
-                self._admitter,
-                external_storage=self._external_storage,
-                scores=scores,
-                table_gate=self._table_gate,
-            )
+        state = dynamicemb_prefetch(
+            indices,
+            offsets,
+            self._cache,
+            self._storage,
+            self._storage_layout,
+            self.feature_offsets,
+            self._initializer,
+            forward_stream,
+            self._evict_strategy,
+            frequency_counters,
+            self._admitter,
+            external_storage=self._external_storage,
+            scores=scores,
+            table_gate=self._table_gate,
+            sequence_output=sequence_output,
+            prefill_sequence=prefill_sequence,
+            execution=self._execution,
+            pending_prefetches=len(self._prefetch_states),
         )
-        self._update_score()
+        with self._execution.submission():
+            self._prefetch_states.append(state)
+            self._update_score()
 
     def set_score(
         self,
@@ -1665,12 +1773,12 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         read nor changed. Host-only storage pins no key: one a batch is using is erased
         if its score is below ``threshold``, and that batch's update to it is dropped.
 
-        The scan can overlap training -- forward, backward and prefetch -- and nothing
-        else: before a dump, load, incremental dump, replay or ``pop_*``, wait for
-        the handle.
+        The scan can overlap training. Maintenance joins it through drain.
+        Wait for the handle before evaluation or standalone ``pop_*`` calls.
 
         Returns an :class:`EraseHandle`; ``result()`` is ``(erased, spared)``.
         """
+        self._execution.check()
         check_erase_arguments(
             score_strategy, threshold, stream, chunk_slots, max_in_flight, table_names
         )
@@ -1699,7 +1807,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                 )
         score_word = self.erase_score_word(score_strategy, table_ids)
         storage, gate = self._storage, self._table_gate
-        return self._eraser.submit(
+        handle = self._eraser.submit(
             lambda counts: storage.erase_by_score(
                 threshold,
                 table_ids,
@@ -1711,6 +1819,8 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             ),
             stream,
         )
+
+        return self._execution.track_erase(handle)
 
     def fill_tables(
         self,
@@ -1894,6 +2004,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             )
         return False
 
+    @maintenance(shard_collective=True)
     def dump(
         self,
         save_dir: str,
@@ -1902,6 +2013,17 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         table_names: Optional[List[str]] = None,
         pg: Optional[dist.ProcessGroup] = None,
     ) -> None:
+        # Model-level dumps vote once for all local shards, including on
+        # ranks with no tables. Only standalone dumps vote in the shard group.
+        group = None
+        if not self._execution.precheck_depth and dist.is_initialized():
+            group = self._shard_pg if self._shard_pg is not None else pg
+            if group is None:
+                group = dist.group.WORLD
+        with collective_phase(group, "table dump"):
+            self._dump_local(save_dir, optim, counter, table_names)
+
+    def _dump_local(self, save_dir, optim, counter, table_names):
         if table_names is None:
             table_names = self._table_names
 
@@ -1938,7 +2060,6 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             )
 
             storage = self._storage
-            self._shard_barrier(pg)
             ts = device_timestamp()
             storage.dump(
                 table_id,
@@ -1968,6 +2089,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             )
             counter_table.dump(counter_key_path, counter_frequency_path, table_id)
 
+    @maintenance(shard_collective=True)
     def load(
         self,
         save_dir: str,
@@ -1985,6 +2107,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         world_size = self._num_shards
 
         storage = self._storage
+        cache = self._cache if isinstance(self._cache, DynamicEmbCache) else None
         counter_table = self._admission_counter
         # get_loading_files raises the missing-directory error itself.
         sorted_file_names = (
@@ -2027,7 +2150,15 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             ts = device_timestamp()
             # _checkpoint_layout_matches has already said once, on shard 0, when
             # the layout differs; the storage would otherwise repeat it per file.
-            with suppress_layout_warnings():
+            with self._execution.submission(), suppress_layout_warnings():
+                load_options = {}
+                if (
+                    isinstance(storage, DynamicEmbStorage)
+                    and cache is not None
+                    and self._external_storage is None
+                    and cache.key_index_map.size(table_id)
+                ):
+                    load_options["resident_cache"] = cache
                 for i in range(num_key_files):
                     loaded_score = storage.load(
                         table_id,
@@ -2040,6 +2171,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                         timestamp=ts,
                         shard_index=rank,
                         num_shards=world_size,
+                        **load_options,
                     )
                     if loaded_score is not None and table_name in self._scores:
                         self._scores[table_name] = loaded_score
@@ -2076,6 +2208,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                 "that their names match the dumped tables."
             )
 
+    @maintenance
     def export_keys_values(
         self, table_name: str, device: torch.device, batch_size: int = 65536
     ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -2150,6 +2283,11 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         table_names: Optional[List[str]],
     ) -> Dict[str, Tensor]:
         """Drain one of the storage's retained-key buffers, per table."""
+        self._execution.check()
+        with self._execution.gate():
+            return self._pop_under_gate(method, wanted, table_names)
+
+    def _pop_under_gate(self, method, wanted, table_names):
         storage = self._storage
         if not hasattr(storage, method):
             return {}
@@ -2163,6 +2301,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             result[name] = pop(i).cpu()  # host tensor
         return result
 
+    @maintenance
     def incremental_dump(
         self,
         named_thresholds: Dict[str, int],
@@ -2213,7 +2352,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                 f"got {type(storage).__name__}"
             )
         if self._cache is not None and isinstance(storage, DynamicEmbStorage):
-            flush_cache(self._cache, storage, self._external_storage)
+            self.flush()
         res = DeltaDumpResult()
         # One reference timestamp for the whole call: the age baseline for the
         # dumped timestamp score columns, and the returned current_score.
@@ -2403,6 +2542,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                 return f"{name} mismatch (source {src} vs target {dst})"
         return None
 
+    @maintenance
     def replay_increment(
         self,
         delta: "DeltaDumpResult",
@@ -2481,13 +2621,14 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             # After planning, so a rejected delta leaves the model exactly as it
             # was. Pushing dirty cache entries down first makes the storage copy
             # this replay is about to overwrite the authoritative one.
-            flush_cache(self._cache, storage, self._external_storage)
+            self.flush()
             # Flushing writes values only, but revalidate the source slots anyway
             # before any replay writes use the original plan.
             plan = self._plan_replay(delta, content, storage)
 
         ts = device_timestamp()
-        return {job.name: self._apply_replay(job, content, storage, ts) for job in plan}
+        with self._execution.submission():
+            return {job.name: self._apply_replay(job, content, storage, ts) for job in plan}
 
     @staticmethod
     def _refuse_no_eviction(

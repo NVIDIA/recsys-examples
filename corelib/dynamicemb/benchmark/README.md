@@ -105,6 +105,22 @@ Config labels look like
 per-table caps collapse to a single `cap=<N>M` token); you can match
 any substring of that with `-k`.
 
+### Value row mapping
+
+Use `--value-row-mapping auto|slot|indirect` to select how DynamicEmbStorage
+addresses values. The standard fixed-capacity caching cases use `slot` under
+`auto`. To run with a separate row ID per backing slot, use
+
+```bash
+bash ./benchmark/benchmark_batched_dynamicemb_tables.sh \
+    -k "TestCaching and sgd and 0.8" --value-row-mapping indirect --no-torchrec
+```
+
+The result JSON records the requested `value_row_mapping`. Explicit `slot`
+and `indirect` runs also include the mapping in the result label. See the
+[table options](../DynamicEmb_APIs.md#dynamicembtableoptions) for growth and
+checkpoint compatibility.
+
 ### Correctness mode
 
 Correctness mode compares the per-iter forward output of DynamicEmb

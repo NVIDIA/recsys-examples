@@ -1,22 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""A key the cache cannot place stops the prefetch and leaves the storage intact.
+"""Cache refusal when a batch exhausts its eligible slots.
 
-The cache's insert refuses a key when its bucket and its table's overflow area
-hold only keys that cannot be evicted (pinned by batches in flight, or being
-inserted by the same call). Such a key comes back among the evicted ones with a
-negative slot, and has no row for the forward to read. The insert kernel flags a
-refused key (a variant of the kernel asked to) in pinned host memory, which the
-read of the number of evicted keys the prefetch makes anyway waits for, and the
-prefetch raises before it writes anything back: the refused key's evicted row was
-never loaded, and written back it would have overwritten the key's storage row.
-
-The cache here is one bucket (1024 slots, its buckets always hold 1024) plus an
-overflow area of 3 buckets: one prefetch of more new keys than those 4096 slots
-makes the insert refuse the rest; nothing checks the batch before the insert
-does. Unwritten memory is filled with NaN so that a row stored without being
-written shows.
+The cache has one 1,024-slot main bucket and 3,072 overflow slots. A batch
+larger than their combined capacity must raise before forward. In the reserve
+path, storage keys may already be published while their values are pending.
 """
 
 import pytest
@@ -96,7 +85,7 @@ def prefetch(model, keys):
     return model._prefetch_states[-1]
 
 
-def test_refused_keys_stop_the_prefetch_and_keep_the_storage():
+def test_refused_keys_stop_the_prefetch():
     model = make_model()
     # More new keys than the cache's 4096 slots (bucket + overflow), all distinct.
     keys = torch.arange(1, 6001, dtype=torch.int64, device="cuda")
@@ -108,14 +97,7 @@ def test_refused_keys_stop_the_prefetch_and_keep_the_storage():
     counter = model._cache._state.key_index_map._ref_counter
     assert torch.count_nonzero(counter).item() == 0
 
-    # Every key went into the storage (it has room for all of them) with its
-    # initial value, and kept it: the prefetch raised before it wrote back.
-    table_ids = torch.zeros_like(keys)
-    found = model._storage.find(keys, table_ids, copy_mode=CopyMode.EMBEDDING)
-    founds, values = found[5], found[7].values
-    assert bool(founds.all())
-    expected = (keys % 100000).float()[:, None].expand(-1, DIM)
-    torch.testing.assert_close(values, expected, rtol=0, atol=0)
+    assert not model._prefetch_states
 
 
 def test_a_batch_that_fits_is_not_refused():
@@ -123,7 +105,9 @@ def test_a_batch_that_fits_is_not_refused():
     keys = torch.arange(1, CACHE_ROWS + 1, dtype=torch.int64, device="cuda")
     state = prefetch(model, keys)
     torch.cuda.synchronize()
-    assert bool((state.slot_indices >= 0).all())
+    assert state.placement.slots is state.placement.value_rows
+    assert state.unique_batch.embs is None
+    assert bool((state.placement.slots >= 0).all())
     counter = model._cache._state.key_index_map._ref_counter
     assert counter.sum().item() == keys.numel()
 
@@ -159,3 +143,332 @@ def test_the_insert_counts_the_keys_it_refuses():
         more, torch.zeros_like(more), score
     )
     assert len(result) == 6
+
+
+def test_refusal_restores_reservations_and_preserves_an_older_batch_pin():
+    model = make_model()
+    resident = torch.arange(1, 65, device="cuda")
+    prefetch(model, resident)
+    cache_map = model._cache._state.key_index_map
+    before = cache_map._ref_counter.clone()
+    previous_keys = cache_map.keys_.clone()
+    assert before.sum() == resident.numel()
+    new_keys = torch.arange(2001, 2001 + CACHE_SLOTS, device="cuda")
+    mixed = torch.cat((resident.flip(0), new_keys))
+
+    with pytest.raises(RuntimeError, match="could not place"):
+        prefetch(model, mixed)
+    torch.testing.assert_close(cache_map.keys_, previous_keys)
+    torch.testing.assert_close(cache_map._ref_counter, before)
+    assert cache_map.overflow_bucket_sizes.sum() == 0
+
+
+def test_cache_publishes_before_exchange_and_orders_next_prefetch(monkeypatch):
+    from dynamicemb.lookup import inclusive_cache_path as placement
+
+    model = make_model()
+    keys = torch.arange(1, CACHE_ROWS + 1, device="cuda")
+    tids = torch.zeros_like(keys)
+    offsets = torch.arange(len(keys) + 1, device="cuda")
+    model(keys, offsets).sum().backward()
+    cache = model._cache
+    _, hits, slots = cache.lookup(keys, tids)
+    assert hits.all()
+    buffers = cache._state.buffers
+    dirty = buffers.load_to_padded(slots, tids, CopyMode.VALUE)
+    incoming = keys + CACHE_ROWS
+    expected = -incoming.float()[:, None].expand(-1, DIM).contiguous()
+    model._storage.insert(incoming, tids, expected)
+    resolve = placement._resolve_writeback_rows
+    submit = placement.ExchangeExecutor.submit
+    victims_seen = []
+
+    def record_victims(state, victims, victim_tids):
+        victims_seen.append(victims)
+        return resolve(state, victims, victim_tids)
+
+    def check_then_exchange(self, backing, plan, **kwargs):
+        # New owners are already searchable, but each captured victim still
+        # has its original trained value at this point.
+        _, found, assigned = cache.lookup(incoming, tids)
+        assert found.all()
+        assert assigned.unique().numel() == len(incoming)
+        victims = victims_seen[-1]
+        assert victims.numel() > 0
+        torch.testing.assert_close(plan.write_values, dirty[victims - 1])
+        return submit(self, backing, plan, **kwargs)
+
+    monkeypatch.setattr(placement, "_resolve_writeback_rows", record_victims)
+    monkeypatch.setattr(placement.ExchangeExecutor, "submit", check_then_exchange)
+    first, second = torch.cuda.Stream(), torch.cuda.Stream()
+    first.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(first):
+        model.prefetch(incoming, offsets)
+    # No explicit wait between the two prefetch streams: the table gate orders them.
+    with torch.cuda.stream(second):
+        model.prefetch(incoming, offsets)
+        outputs = [model(incoming, offsets) for _ in range(2)]
+        for output in outputs:
+            torch.testing.assert_close(output, expected)
+        sum(out.sum() for out in outputs).backward()
+        assert cache._state.key_index_map._ref_counter.sum() == 0
+        (victims,) = victims_seen
+        stored = model._storage.find(victims, torch.zeros_like(victims), copy_mode=CopyMode.VALUE)
+        assert stored[5].all()
+        torch.testing.assert_close(stored[7].values, dirty[victims - 1])
+    torch.cuda.current_stream().wait_stream(second)
+
+
+def test_storage_insertion_is_visible_before_cache_lookup(monkeypatch):
+    from dynamicemb.lookup import inclusive_cache_path as placement
+    from dynamicemb.scored_hashtable import ScoreArg
+    from dynamicemb_extensions import ScorePolicy
+
+    model = make_model()
+    table = model._storage._state.key_index_map
+    cache_op = placement.cache_key_placement
+    checked = []
+
+    def check_storage(
+        layout, sizes, overflow_sizes, keys, tids, status, *place_args
+    ):
+        assert (status >= 2).all()
+        score = ScoreArg(name=table.score_names_[0], policy=ScorePolicy.CONST)
+        _, present, rows = table.lookup(keys, tids, score)
+        assert present.all() and (rows >= 0).all()
+        checked.append(len(keys))
+        return cache_op(
+            layout, sizes, overflow_sizes, keys, tids, status, *place_args
+        )
+
+    monkeypatch.setattr(placement, "cache_key_placement", check_storage)
+    prefetch(model, torch.arange(128, device="cuda"))
+    assert checked == [128]
+
+
+@pytest.mark.parametrize("cache_refuses", [False, True])
+def test_early_storage_eviction_propagates_placement_failure(monkeypatch, cache_refuses):
+    from dynamicemb.lookup import inclusive_cache_path as placement
+
+    model = make_model()
+    backing = model._storage._state
+    table = backing.key_index_map
+    residents = torch.arange(2 * STORAGE_CAPACITY, device="cuda")
+    for batch in residents.split(2048):
+        model._storage.insert(
+            batch,
+            torch.zeros_like(batch),
+            batch.float()[:, None].expand(-1, DIM).contiguous(),
+        )
+    observed = []
+    cache_op = placement.cache_key_placement
+
+    def check_replaced(
+        layout, sizes, overflow, keys, tids, status, *place_args
+    ):
+        from dynamicemb.scored_hashtable import ScoreArg
+        from dynamicemb_extensions import ScorePolicy
+
+        score = ScoreArg(name=table.score_names_[0], policy=ScorePolicy.CONST)
+        _, present, rows = table.lookup(keys, tids, score)
+        assert (status >= 2).all() and present.all()
+        # Index replacement is visible but the physical rows still hold the
+        # victims' values. New keys here are all beyond the resident range.
+        values = backing.buffers.load_to_padded(rows, tids, CopyMode.VALUE)
+        assert (values[:, 0] < len(residents)).all()
+        observed.append(keys.numel())
+        return cache_op(
+            layout, sizes, overflow, keys, tids, status, *place_args
+        )
+
+    def fail_before_write(*args):
+        raise MemoryError("injected cache value write failure")
+
+    monkeypatch.setattr(placement, "cache_key_placement", check_replaced)
+    monkeypatch.setattr(model._cache._state.buffers, "store_from_padded", fail_before_write)
+    if cache_refuses:
+        failure = pytest.raises(RuntimeError, match="could not place")
+        count = CACHE_SLOTS + 1
+    else:
+        failure = pytest.raises(MemoryError, match="cache value write")
+        count = 128
+    keys = torch.arange(count, device="cuda") + len(residents)
+    with failure:
+        prefetch(model, keys)
+    assert observed == [count]
+    # Verify the published index without reading unfinished values or retrying training.
+    assert torch.isin(keys, table.keys_.view(torch.long).flatten()).all()
+    assert not model._prefetch_states
+    pins = model._cache._state.key_index_map._ref_counter
+    assert pins.sum().item() == (0 if cache_refuses else count)
+
+
+@pytest.mark.parametrize("pdl", ["0", "1"])
+@pytest.mark.parametrize("supply_buffer", [False, True])
+def test_queued_prefetch_reads_hits_after_previous_backward(monkeypatch, pdl, supply_buffer):
+    monkeypatch.setenv("DYNAMICEMB_SEQUENCE_PDL", pdl)
+    model = make_model()
+    device = torch.device("cuda", torch.cuda.current_device())
+    a = torch.tensor([37], device=device)
+    b = torch.tensor([37, 53, 37], device=device)
+    offsets = torch.arange(4, device=device)
+    output = torch.full((3, DIM), -71.0, device=device) if supply_buffer else None
+    previous = model(a, offsets[:2])
+
+    reader = torch.cuda.Stream()
+    producer = torch.cuda.current_stream()
+    reader.wait_stream(producer)
+    with torch.cuda.stream(reader):
+        model.prefetch(b, offsets, sequence_output=output)
+    producer.wait_stream(reader)
+    if supply_buffer:
+        assert (output == -71.0).all()
+
+    previous.backward(torch.ones_like(previous))
+    with torch.no_grad():
+        actual = model(b, offsets)
+    if supply_buffer:
+        assert actual.data_ptr() == output.data_ptr()
+    expected = torch.tensor([36.75, 53.0, 36.75], device=device)
+    torch.testing.assert_close(actual, expected[:, None].expand(-1, DIM), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("pdl", ["0", "1"])
+def test_inline_sequence_reads_fresh_rows_after_initialization(monkeypatch, pdl):
+    from dynamicemb.lookup import inclusive_cache_path as placement
+
+    monkeypatch.setenv("DYNAMICEMB_SEQUENCE_PDL", pdl)
+    model = make_model()
+    known = torch.tensor([11], device="cuda")
+    offsets = torch.arange(6, device="cuda")
+    model(known, offsets[:2]).sum().backward()
+    backing = torch.tensor([31], device="cuda")
+    model._storage.insert(backing, torch.zeros_like(backing),
+                          torch.full((1, DIM), -31.0, device="cuda"))
+    initialize = placement._initialize_rows
+    producer = torch.cuda.current_stream()
+
+    def delayed_initialize(*args):
+        assert torch.cuda.current_stream() != producer
+        torch.cuda._sleep(20_000_000)
+        return initialize(*args)
+
+    monkeypatch.setattr(placement, "_initialize_rows", delayed_initialize)
+    buffers = model._cache._state.buffers
+    gather = buffers.gather_emb_by_entry
+    pending = []
+
+    def finish(rows, tids, reverse, output, out_rows=None):
+        pending.append((rows[reverse] >= 0).tolist())
+        # Inspect prefilled rows before forward handles the backing read.
+        expected = torch.tensor([47., 10.75, 47.], device="cuda")
+        torch.testing.assert_close(output[[0, 1, 3]], expected[:, None].expand(-1, DIM))
+        gather(rows, tids, reverse, output, out_rows)
+
+    monkeypatch.setattr(buffers, "gather_emb_by_entry", finish)
+    keys = torch.tensor([47, 11, 31, 47, 31], device="cuda")
+    with torch.no_grad():
+        output = model(keys, offsets)
+    assert pending == [[False, False, True, False, True]]
+    expected = torch.tensor([47., 10.75, -31., 47., -31.], device="cuda")
+    torch.testing.assert_close(output, expected[:, None].expand(-1, DIM))
+
+
+def test_explicit_refill_waits_at_forward_and_flush(monkeypatch):
+    from dynamicemb.state import mixed_dim_buffers
+
+    monkeypatch.setenv("DYNAMICEMB_PREFETCH_REFILL_STREAM", "1")
+    model = make_model()
+    keys = torch.tensor([17, 41], device="cuda")
+    tids = torch.zeros_like(keys)
+    offsets = torch.arange(3, device="cuda")
+    expected = torch.full((2, DIM), 13., device="cuda")
+    model._storage.insert(keys, tids, expected)
+    producer = torch.cuda.Stream()
+    forward = torch.cuda.current_stream()
+    producer.wait_stream(forward)
+    exchange = mixed_dim_buffers.exchange_rows
+
+    def delayed(*args, **kwargs):
+        assert torch.cuda.current_stream() not in (forward, producer)
+        torch.cuda._sleep(5_000_000)
+        return exchange(*args, **kwargs)
+
+    monkeypatch.setattr(mixed_dim_buffers, "exchange_rows", delayed)
+    with torch.cuda.stream(producer):
+        model.prefetch(keys, offsets, forward_stream=forward)
+        model.prefetch(keys, offsets, forward_stream=forward)
+        assert all(s.batch_ready is not None for s in model._prefetch_states)
+    first = model(keys, offsets)
+    torch.testing.assert_close(first, expected, atol=0, rtol=0)
+    first.sum().backward()
+    with torch.no_grad():
+        torch.testing.assert_close(model(keys, offsets), expected - .25, atol=0, rtol=0)
+    model.flush()
+    found = model._storage.find(keys, tids, copy_mode=CopyMode.VALUE)
+    torch.testing.assert_close(found[7].values, expected - .25, atol=0, rtol=0)
+
+
+def test_cpu_refill_compacts_only_storage_hits(monkeypatch):
+    import os
+
+    from dynamicemb.state import host_read, mixed_dim_buffers
+
+    monkeypatch.setenv("DYNAMICEMB_HOST_READ", "cpu")
+    monkeypatch.setenv("DYNAMICEMB_SEQUENCE_PDL", "0")
+    monkeypatch.setattr(host_read, "gather_cores", lambda device: [min(os.sched_getaffinity(0))])
+    model = make_model()
+    backing = model._storage._state.buffers
+    known = torch.tensor([11], device="cuda")
+    model._storage.insert(
+        known, torch.zeros_like(known), torch.full((1, DIM), -11., device="cuda")
+    )
+    choose_reader = backing._reader_for
+    exchange = mixed_dim_buffers.exchange_rows
+    transferred = []
+
+    def small_batch(cache, count, read_ahead):
+        assert count == 1
+        return choose_reader(cache, 1 << 20, read_ahead)
+
+    def check_transfer(storage, cache, rows, *args, **kwargs):
+        assert kwargs["host_reader"] is not None
+        transferred.append(rows.numel())
+        return exchange(storage, cache, rows, *args, **kwargs)
+
+    monkeypatch.setattr(backing, "_reader_for", small_batch)
+    monkeypatch.setattr(mixed_dim_buffers, "exchange_rows", check_transfer)
+    keys = torch.tensor([11, 29, 11], device="cuda")
+    with torch.no_grad():
+        actual = model(keys, torch.arange(4, device="cuda"))
+    expected = torch.tensor([-11., 29., -11.], device="cuda")
+    torch.testing.assert_close(actual, expected[:, None].expand_as(actual), rtol=0, atol=0)
+    assert transferred == [1]
+
+
+def test_placement_failure_blocks_old_work_and_maintenance(monkeypatch, tmp_path):
+    from dynamicemb.lookup import inclusive_cache_path as placement
+
+    model = make_model()
+    keys = torch.tensor([17], device="cuda")
+    offsets = torch.arange(2, device="cuda")
+    first = model(keys, offsets)
+    model.prefetch(keys, offsets)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("failed after publication")
+
+    monkeypatch.setattr(placement.ExchangeExecutor, "submit", fail)
+    with pytest.raises(RuntimeError, match="failed after publication"):
+        model.prefetch(keys + 1, offsets)
+    for action in (
+        lambda: first.sum().backward(),
+        lambda: model(keys, offsets),
+        model.drain,
+        lambda: model.dump(str(tmp_path)),
+        lambda: model.eval()(keys, offsets),
+    ):
+        with pytest.raises(RuntimeError, match="failed after publication"):
+            action()
+    assert len(model._prefetch_states) == 1
+    assert not list(tmp_path.iterdir())

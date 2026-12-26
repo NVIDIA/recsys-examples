@@ -67,7 +67,7 @@ def save(
     if not os.path.exists(path):
         raise FileExistsError(f"{path} does not exist.")
     save_dir = os.path.join(path, "dynamicemb_module")
-    os.makedirs(save_dir, exist_ok=True)
+    # DynamicEmbDump creates its directory after distributed preflight.
     print_rank_0(f"dynamic module save dir {save_dir}")
     dynamic_emb_save(save_dir, unwrapped_module, optim=include_optim_state)
 

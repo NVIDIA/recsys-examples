@@ -116,7 +116,7 @@ def test_collect_evicted_lrulfu_cubin_matches_oracle(current_device):
     device = current_device
     bc = 128
     table = _lru_lfu_table(bc, bucket_capacity=bc)  # single bucket: all compete
-    assert table.score_fn_key_ == 0, "default path must use the built-in Lex cubin"
+    assert not table.eviction_policy_.is_custom, "default path must use the built-in Lex cubin"
 
     G, per = 10, 10
     n = G * per
