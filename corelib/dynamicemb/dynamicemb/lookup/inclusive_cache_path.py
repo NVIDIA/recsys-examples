@@ -30,7 +30,6 @@ from dynamicemb.key_value_table import (
     DynamicEmbCache,
     DynamicEmbStorage,
     _resolve_writeback_rows,
-    _spill_gone,
 )
 from dynamicemb.lookup.batch import EmbeddingBatch
 from dynamicemb.lookup.prefetch_executor import (
@@ -323,7 +322,7 @@ def prefetch_inclusive_cache_path(
         victim_values = cache._state.buffers.load_to_padded(
             victim_slots, victim_tids, copy_mode=CopyMode.VALUE
         )
-        in_storage, write_rows = _resolve_writeback_rows(
+        _, write_rows = _resolve_writeback_rows(
             storage_state, victim_keys, victim_tids
         )
         exchange = ExchangePlan(
@@ -346,26 +345,14 @@ def prefetch_inclusive_cache_path(
             )
             pending_slots = refill_slots
         executor.submit(exchange=exchange, initialization=initialization, gather=gather)
-        if retain_evicted_keys and num_cache_victims:
-            num_present = int(in_storage.sum())
-            if num_present < num_cache_victims:
-                _spill_gone(
-                    storage_state,
-                    None,
-                    victim_keys,
-                    victim_tids,
-                    victim_values,
-                    in_storage,
-                    num_present,
-                )
 
     # Cache owns the full value until eviction or flush. A readmitted cache
     # hit already has its trained embedding and optimizer state in its slot.
     if num_fresh or has_readmitted_hits:
         storage_map.invalidate_occupancy()
     if retain_evicted_keys and num_eviction_requests > num_failed_evictions:
-        # Cache writeback may report the same victim. pop_evicted_keys
-        # deduplicates the retained keys for each table.
+        # Only storage replacements produce evictions. A missing writeback
+        # row can also belong to a key that never obtained a storage slot.
         evicted_keys, evicted_tids = _retained_victims(
             victim_buffers, keys.dtype, num_eviction_requests, num_failed_evictions
         )

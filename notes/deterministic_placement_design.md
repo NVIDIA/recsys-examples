@@ -387,7 +387,9 @@ GPU 1，使用 TestCaching 的 PowerLaw 采样器，种子 724，10 表、1,048,
 
 [确定性扩容](../corelib/dynamicemb/src/table_operation/deterministic_rehash.cu) 要求起始物理布局相同。桶数成整数倍增长时，每个目标桶只来自一个旧桶，按旧槽顺序迁移即可。非整数倍扩容时，分块按目标桶号稳定排序，检查单桶溢出后再发布。训练接口要求会扩容的 storage 使用 INDIRECT，保持已发放的行号。
 
-[写回](../corelib/dynamicemb/dynamicemb/key_value_table.py) 在表访问受保护时查出 backing 行，直接写回完整的 embedding 和优化器状态。查不到的行号为 -1，标量和向量化写入都会跳过它们。缺失项沿用原有的下层转交或淘汰记录。这样 `flush()` 和 `reset_cache_states()` 不再对已有 key 重复插入，也不会触发通用确定性插入对双列 score 和 `collect_evicted` 的限制。通用插入本身的限制保留。
+[写回](../corelib/dynamicemb/dynamicemb/key_value_table.py) 在表访问受保护时查出 backing 行，直接写回完整的 embedding 和优化器状态。查不到的行号为 -1，标量和向量化写入都会跳过它们。有外部存储时，缺失项继续下沉。本地 cache 写回、`flush()` 和 `reset_cache_states()` 都不记录淘汰。
+
+启用 `RETAIN_KEY` 后，storage 在实际替换旧 key 时记录它。训练走 placement，普通插入和 checkpoint load 共用 [`_insert_storage_keys`](../corelib/dynamicemb/dynamicemb/state/key_index_ops.py)。确定性插入按桶分轮，每轮只收集实际替换的 key 和表号，GPU 计数决定下一轮的写入起点。插入失败且未替换旧 key 时没有淘汰记录。
 
 ### 怎样比较
 

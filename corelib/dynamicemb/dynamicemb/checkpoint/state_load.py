@@ -31,6 +31,7 @@ from dynamicemb.checkpoint.files import load_from_json, resolve_checkpoint_value
 from dynamicemb.dynamicemb_config import DynamicEmbTableOptions
 from dynamicemb.key_ownership import OwnershipRule
 from dynamicemb.score.args import ScoreArg
+from dynamicemb.state.key_index_ops import _insert_storage_keys
 from dynamicemb.types import (
     EMBEDDING_TYPE,
     KEY_TYPE,
@@ -418,7 +419,7 @@ def _load_key_values(
             value=torch.zeros(keys.numel(), dtype=SCORE_TYPE, device=keys.device),
             policy=state.score_policy.policy,
         )
-        indices = state.key_index_map.insert(keys, tid_tensor, place_arg)
+        indices = _insert_storage_keys(state, keys, tid_tensor, place_arg)
         # The score blocks are keyed by slot, the values by row (the same thing
         # unless the table stores rows).
         state.key_index_map.scatter_score_blocks(
@@ -452,6 +453,6 @@ def _load_key_values(
         policy=policy,
     )
 
-    indices = state.key_index_map.insert(keys, tid_tensor, score_arg_insert)
+    indices = _insert_storage_keys(state, keys, tid_tensor, score_arg_insert)
     state.buffers.store(table_id, indices, values)
     return values

@@ -103,6 +103,7 @@ def test_same_batch_storage_and_cache_victims_retained_once():
     train_step(module, residents.tolist(), device, scores=[0] * len(residents))
     module._storage.pop_evicted_keys(0)
     tids = torch.zeros_like(residents)
+    old_keys = table.keys_.view(torch.int64).clone()
     old_rows = _find_keys(backing, residents, tids, const_lookup=True)[7]
     # Cache holds the live values. Mark the old backing rows to detect a
     # cache write landing in a row after storage has reassigned it.
@@ -124,9 +125,13 @@ def test_same_batch_storage_and_cache_victims_retained_once():
     assert torch.isin(reused, new_rows).all()
     torch.testing.assert_close(backing.buffers.load(0, reused), marker[both_evicted])
 
-    recorded = module._storage.pop_evicted_keys(0)
-    assert torch.isin(residents[both_evicted], recorded).all()
-    assert recorded.numel() == recorded.unique().numel()
+    # Earlier storage victims may only now be leaving the cache. Neither
+    # those nor the victims shared by both tiers may add a second record.
+    expected = old_keys[~torch.isin(old_keys, table.keys_.view(torch.int64))]
+    assert sum(chunk.numel() for chunk in backing.evicted_key_chunks) == expected.numel()
+    torch.testing.assert_close(module._storage.pop_evicted_keys(0), expected.sort().values)
+    module.flush()
+    assert module._storage.pop_evicted_keys(0).numel() == 0
 
 
 def _make_backfill_model(

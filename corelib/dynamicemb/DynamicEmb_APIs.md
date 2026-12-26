@@ -1521,10 +1521,10 @@ Example — replicate a training model's deltas into a serving model:
 ## pop_evicted_keys
 
 **Background**
-When a table's last-tier storage is full, evicting a key drops it from the system entirely. With `evicted_item_mode=RETAIN_KEY` (see [DynamicEmbTableOptions](#dynamicembtableoptions)), the last tier instead retains the keys it evicts so they can be read back -- e.g. to feed a downstream key-value store, a cold-tier archive, or an offline pipeline.
+With `evicted_item_mode=RETAIN_KEY` (see [DynamicEmbTableOptions](#dynamicembtableoptions)), the last storage tier records each resident key it replaces to make room. This includes replacements during checkpoint load into a populated table. A key can still be in the cache when storage evicts it.
 
 **Behavior**
-Returns, per table, the keys evicted since the previous call, deduplicated within a table. This is a read-and-clear (incremental) operation: each evicted key is reported exactly once across successive calls, and returning a table's keys drains its retained-evicted buffer on this rank. Tables without `evicted_item_mode=RETAIN_KEY` are omitted from the result.
+Each call returns the unique evicted keys per table and clears the corresponding records on this rank. Tables without `evicted_item_mode=RETAIN_KEY` are omitted. A subsequent call can report the same key again if storage readmits and evicts it again. Cache writeback and flush produce no eviction records. A failed insertion that displaces no resident also produces none.
 
 Keys removed by an *explicit erase* are not here — they live in a separate buffer read by [pop_erased_keys](#pop_erased_keys). The two are kept apart because a consumer usually wants different things from them: an eviction says the table ran out of room, an erase says someone asked for the key to go.
 

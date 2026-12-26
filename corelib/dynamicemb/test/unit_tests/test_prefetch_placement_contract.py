@@ -652,3 +652,58 @@ def test_dual_score_custom_ranking_protects_batch_hit(monkeypatch, ordered):
     assert policy.is_custom and calls == [policy, policy]
     torch.testing.assert_close(model.tables.pop_evicted_keys(0), keys[[1]])
     torch.testing.assert_close(lookup(model, keys)[5], keys != keys[1])
+
+
+@pytest.mark.parametrize("ordered", [False, True])
+@pytest.mark.parametrize("resident", [False, True])
+@pytest.mark.parametrize("dual_score", [False, True])
+@torch.no_grad()
+def test_load_retains_storage_victim_once(
+    monkeypatch, tmp_path, ordered, resident, dual_score
+):
+    if ordered:
+        monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
+    else:
+        monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
+    options = dict(
+        cache=True,
+        retain=True,
+        score=(Score.LFU, Score.TIMESTAMP) if dual_score else Score.PRECISE_CUSTOMIZED,
+        score_function=_evict_highest_frequency if dual_score else None,
+        value_row_mapping=RowMapping.INDIRECT if resident else RowMapping.SLOT,
+    )
+    model = make_model(**options)
+    keys = colliders(model)
+    # The first key has the lowest custom score or the highest frequency.
+    if dual_score:
+        model(*batch(torch.cat((keys[:-1], keys[:1]))))
+    else:
+        model(*batch(keys[:-1]), scores=torch.arange(1, WIDTH + 1, device="cuda"))
+    if not resident:
+        model.reset_cache_states()
+
+    source = make_model(**options)
+    source(*batch(keys[-1:]), scores=None if dual_score else keys[-1:])
+    source.dump(str(tmp_path))
+    model.load(str(tmp_path))
+    torch.testing.assert_close(lookup(model, keys)[5], keys != keys[0])
+    assert model.cache.lookup(keys[:1], torch.zeros_like(keys[:1]))[1].item() == resident
+    torch.testing.assert_close(model.tables.pop_evicted_keys(0), keys[:1])
+    model.flush()
+    assert model.tables.pop_evicted_keys(0).numel() == 0
+    model.reset_cache_states()
+    assert model.tables.pop_evicted_keys(0).numel() == 0
+
+
+@torch.no_grad()
+def test_cache_only_insert_does_not_report_an_eviction():
+    model = make_model(cache=True, retain=True)
+    keys = colliders(model)
+    # The batch protects every storage slot. Its one excess key lives only in cache.
+    model(*batch(keys))
+    missing = keys[~lookup(model, keys)[5]]
+    assert missing.numel() == 1
+    assert model.cache.lookup(missing, torch.zeros_like(missing))[1].all()
+    assert model.tables.pop_evicted_keys(0).numel() == 0
+    model.flush()
+    assert model.tables.pop_evicted_keys(0).numel() == 0

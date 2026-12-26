@@ -1962,22 +1962,20 @@ def _write_back_evicted(
 ) -> None:
     """Return what the cache evicted to the tier below it.
 
-    A key still in storage keeps its score, so only the value moves. One storage
-    has evicted since goes to ``next_tier``; with none it is dropped, kept as an
-    evicted key when storage retains them.
+    A key still in storage keeps its score, so only the value moves. Missing
+    keys go to the next tier if present. Storage records its own evictions.
     """
     st = storage._state
-    # The table gate protects the rows through the write. Re-inserting a
-    # present key would needlessly invoke eviction and score handling, which
-    # generic deterministic insert cannot do for RETAIN_KEY or dual scores.
+    # The table gate keeps the resolved rows valid through the write.
+    # Writing values directly preserves each resident's storage score.
     in_storage, rows = _resolve_writeback_rows(st, keys, table_ids)
     with torch.cuda.nvtx.range("op:storage_writeback"):
         # Both scalar and vectorized stores skip negative row indices.
         st.buffers.store_from_padded(rows, table_ids, values)
-    if next_tier is not None or EvictedItemMode.RETAIN_KEY in st.evicted_item_mode:
+    if next_tier is not None:
         num_present = int(in_storage.sum())
         if num_present < keys.numel():
-            _spill_gone(st, next_tier, keys, table_ids, values, in_storage, num_present)
+            _spill_gone(next_tier, keys, table_ids, values, in_storage, num_present)
 
 
 def _resolve_writeback_rows(storage_state, keys, table_ids):
@@ -1995,16 +1993,14 @@ def _resolve_writeback_rows(storage_state, keys, table_ids):
 
 
 def _spill_gone(
-    st,
-    next_tier: Optional[Storage],
+    next_tier: Storage,
     keys: torch.Tensor,
     table_ids: torch.Tensor,
     values: torch.Tensor,
     in_storage: torch.Tensor,
     num_present: int,
 ) -> None:
-    """The evicted keys storage no longer has (``~in_storage``): to ``next_tier``, or
-    dropped, kept as evicted keys when storage retains them."""
+    """Spill cache victims missing from local storage to the external tier."""
     gone_keys, gone_tids = keys, table_ids
     if num_present:
         # The caller already knows the exact length. Dynamic compaction would
@@ -2016,12 +2012,8 @@ def _spill_gone(
             keys.view(torch.int64).index_select(0, missing_positions).view(keys.dtype)
         )
         gone_tids = table_ids.index_select(0, missing_positions)
-        if next_tier is not None:
-            values = values.index_select(0, missing_positions)
-    if next_tier is not None:
-        next_tier.insert(gone_keys, gone_tids, values)
-    elif EvictedItemMode.RETAIN_KEY in st.evicted_item_mode:
-        _append_evicted(st, gone_keys, gone_tids, torch.tensor(gone_keys.numel()))
+        values = values.index_select(0, missing_positions)
+    next_tier.insert(gone_keys, gone_tids, values)
 
 
 def flush_cache(

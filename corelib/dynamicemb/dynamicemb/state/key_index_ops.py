@@ -19,7 +19,7 @@ from typing import Optional, Tuple
 
 import torch
 from dynamicemb.dynamicemb_config import EvictedItemMode
-from dynamicemb.score.args import get_find_score_arg, get_insert_score_arg
+from dynamicemb.score.args import ScoreArg, get_find_score_arg, get_insert_score_arg
 from dynamicemb.state.evicted_items import _append_evicted
 from dynamicemb.state.table_state import DynamicEmbTableState
 from dynamicemb_extensions import flagged_compact
@@ -154,22 +154,25 @@ def _insert_key_values(
         scores,
         preserve_existing,
     )
-    if EvictedItemMode.RETAIN_KEY in state.evicted_item_mode:
-        (
-            indices,
-            num_evicted,
-            evicted_keys,
-            evicted_table_ids,
-        ) = state.key_index_map.insert(
-            unique_keys,
-            table_ids,
-            score_arg,
-            collect_evicted=True,
-        )
-        _append_evicted(state, evicted_keys, evicted_table_ids, num_evicted)
-    else:
-        indices = state.key_index_map.insert(unique_keys, table_ids, score_arg)
+    indices = _insert_storage_keys(state, unique_keys, table_ids, score_arg)
     state.buffers.store_from_padded(indices, table_ids, unique_values)
+
+
+def _insert_storage_keys(
+    state: DynamicEmbTableState,
+    keys: torch.Tensor,
+    table_ids: torch.Tensor,
+    score_arg: ScoreArg,
+) -> torch.Tensor:
+    """Place keys and record actual replacements for both insert and checkpoint load."""
+    if EvictedItemMode.RETAIN_KEY not in state.evicted_item_mode:
+        return state.key_index_map.insert(keys, table_ids, score_arg)
+
+    rows, num_evicted, evicted_keys, evicted_tids = state.key_index_map.insert(
+        keys, table_ids, score_arg, collect_evicted=True
+    )
+    _append_evicted(state, evicted_keys, evicted_tids, num_evicted)
+    return rows
 
 
 def _insert_and_evict_keys(

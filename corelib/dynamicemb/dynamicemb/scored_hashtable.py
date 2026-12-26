@@ -18,7 +18,7 @@ import enum
 import functools
 import os
 import warnings
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Tuple
 
 import numpy as np
 import torch
@@ -276,6 +276,23 @@ class ScoredHashTable(abc.ABC):
 
 def uint64_to_int64(x):
     return x if x < (1 << 63) else x - (1 << 64)
+
+
+class _WaveEvictions(NamedTuple):
+    count: torch.Tensor
+    keys: torch.Tensor
+    table_ids: torch.Tensor
+
+    def append(
+        self, count: torch.Tensor, keys: torch.Tensor, table_ids: torch.Tensor
+    ) -> None:
+        # Each wave reserves at most one victim per input. Copy its entire
+        # buffer, then advance only by the valid prefix. The next wave can
+        # overwrite the unused tail without reading the count on the host.
+        positions = torch.arange(keys.numel(), device=keys.device) + self.count
+        self.keys.view(torch.int64).index_copy_(0, positions, keys.view(torch.int64))
+        self.table_ids.index_copy_(0, positions, table_ids)
+        self.count.add_(count)
 
 
 def _changes_occupancy(method):
@@ -810,16 +827,21 @@ class LinearBucketTable(ScoredHashTable):
         num_scores = self.num_scores_
 
         if os.environ.get("DEMB_DETERMINISM_MODE") is not None:
+            if num_scores != 1 and policy != ScorePolicy.LRU_LFU:
+                raise RuntimeError("Deterministic two-column insert requires LRU_LFU")
+            victims = None
             if collect_evicted:
-                raise RuntimeError(
-                    "collect_evicted (evicted_item_mode=RETAIN_KEY) is not supported under "
-                    "DEMB_DETERMINISM_MODE."
+                victims = _WaveEvictions(
+                    table_ids.new_zeros(1),
+                    torch.empty_like(keys),
+                    torch.empty_like(table_ids),
                 )
-            assert (
-                num_scores == 1
-            ), "DEMB_DETERMINISM_MODE does not support auxiliary score columns yet."
-            slots = self._deterministic_insert(keys, table_ids, score_value, policy, score_out)
+            slots = self._deterministic_insert(
+                keys, table_ids, score_value, policy, score_out, insert_results, victims
+            )
             rows = self._rows_of(slots, table_ids, True)
+            if victims is not None:
+                return (rows, *victims, slots) if return_slots else (rows, *victims)
             return (rows, slots) if return_slots else rows
 
         if collect_evicted:
@@ -2276,20 +2298,26 @@ class LinearBucketTable(ScoredHashTable):
         score_value: Optional[torch.Tensor],
         policy: ScorePolicy,
         score_out: Optional[torch.Tensor] = None,
+        insert_results: Optional[torch.Tensor] = None,
+        victims: Optional[_WaveEvictions] = None,
     ) -> torch.Tensor:
         """Deterministic insert: bucketize, insert one wave at a time, then
         lookup to get final indices."""
         if keys.numel() == 0:
             return torch.empty(0, dtype=torch.int64, device=keys.device)
 
+        insert = table_insert_collect_evicted if victims is not None else table_insert
         keys_t, tids_t, scores_t, positions_t = self._bucketize_and_pad(
-            keys, table_ids, score_value, return_positions=score_out is not None
+            keys,
+            table_ids,
+            score_value,
+            return_positions=score_out is not None or insert_results is not None,
         )
         for i in range(keys_t.size(0)):
             valid = positions_t[i] >= 0 if positions_t is not None else keys_t[i] != -1
             if not valid.any():
                 continue
-            vk = keys_t[i][valid].contiguous()
+            vk = keys_t[i].view(torch.int64)[valid].view(keys.dtype)
             vt = tids_t[i][valid].contiguous()
             vs = (
                 scores_t[i][valid].contiguous().to(torch.uint64)
@@ -2297,7 +2325,10 @@ class LinearBucketTable(ScoredHashTable):
                 else None
             )
             wave_scores = torch.empty_like(vt) if score_out is not None else None
-            table_insert(
+            wave_results = (
+                insert_results.new_empty(vt.shape) if insert_results is not None else None
+            )
+            result = insert(
                 self.table_storage_,
                 self.table_bucket_offsets_,
                 self.bucket_capacity_,
@@ -2307,24 +2338,21 @@ class LinearBucketTable(ScoredHashTable):
                 vs,
                 policy,
                 self._ref_counter,
+                insert_results=wave_results,
                 score_output=wave_scores,
+                num_scores=self.num_scores_,
+                eviction_policy=self.eviction_policy_,
                 table_global_capacities=self.table_global_capacities_,
             )
+            if victims is not None:
+                victims.append(*result[1:])
+            if insert_results is not None:
+                insert_results[positions_t[i][valid]] = wave_results
             if score_out is not None:
                 # A later wave can evict this key. Preserve its score at insertion.
                 score_out.view(torch.int64)[positions_t[i][valid]] = wave_scores
 
-        _, _, indices = table_lookup(
-            self.table_storage_,
-            self.table_bucket_offsets_,
-            self.bucket_capacity_,
-            keys,
-            table_ids,
-            None,
-            ScorePolicy.CONST,
-            table_global_capacities=self.table_global_capacities_,
-        )
-        return indices
+        return self.slots_of(keys, table_ids)
 
     def _deterministic_insert_and_evict(
         self,
