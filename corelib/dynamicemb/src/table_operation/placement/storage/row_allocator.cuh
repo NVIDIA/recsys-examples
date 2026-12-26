@@ -51,11 +51,12 @@ struct RowRequest {
   int64_t tid = 0;
 };
 
-__device__ void finish_storage_insert(Bucket b, int64_t bucket, int64_t tid,
-                                      int64_t i, int64_t r, DigestType digest,
-                                      ScoreType score,
-                                      StorageView storage, InsertBatch insert,
-                                      RowRequest *request) {
+__device__ void record_storage_reservation(Bucket b, int64_t bucket,
+                                           int64_t tid, int64_t i, int64_t r,
+                                           DigestType digest, ScoreType score,
+                                           StorageView storage,
+                                           InsertBatch insert,
+                                           RowRequest *request) {
   const auto flat = r / 2;
   auto slot = flat - bucket * b.capacity();
   int64_t row = storage.row_from_flat(tid, flat);

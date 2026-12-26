@@ -70,12 +70,12 @@ __device__ Probe cooperative_counter_probe(CounterWork c, Key key, int64_t hash,
 // A storage miss temporarily owns its unused slot and row outputs. Keep a
 // positive code for hits and a negative code for vacancies, with a low
 // bit for the sentinel the later CAS must verify. Zero means a full miss.
-__device__ int64_t encode_probe(Probe p) {
+__device__ int64_t encode_probe_result(Probe p) {
   return p.hit >= 0 ? p.hit + 1
                     : -(2 * (p.vacant + 1) + (p.original == Bucket::ReclaimKey));
 }
 
-__device__ Probe consume_probe(int64_t &code) {
+__device__ Probe decode_and_clear_probe_result(int64_t &code) {
   Probe p;
   if (code > 0) {
     p.hit = code - 1;
@@ -152,7 +152,7 @@ __global__ void lookup_wide_counters(CounterWork counter, const Key *keys,
   const auto i = misses.positions[pos];
   const auto key = keys[i];
   const auto hash = Table::hash(key);
-  const auto ch = home(counter.map, tids[i], hash);
+  const auto ch = get_home_bucket(counter.map, tids[i], hash);
   if (!ch.capacity)
     return;
   // No counter key, digest or size changes until the apply kernel.
@@ -160,7 +160,7 @@ __global__ void lookup_wide_counters(CounterWork counter, const Key *keys,
   auto p = probe_wide_counter(tile, counter.map.table[ch.id], key, hash,
                               tile.shfl(count, 0) == kWideCounter);
   if (tile.thread_rank() == 0)
-    probes[i] = encode_probe(p);
+    probes[i] = encode_probe_result(p);
 }
 } // namespace
 } // namespace dyn_emb::placement

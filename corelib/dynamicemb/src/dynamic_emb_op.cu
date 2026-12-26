@@ -891,7 +891,7 @@ constexpr uint64_t kExchangeRegionMask = ~0ull >> (kExchangeIndexBits + 1);
 // Store full source and destination addresses in input order (reads, then
 // writes). Zero addresses mark entries for the copy kernel to skip.
 template <typename ValueT>
-__global__ void exchange_order_keys_kernel(
+__global__ void build_exchange_addresses_and_sort_keys(
     int region_bits, int64_t n_read, int64_t const *__restrict__ read_rows,
     int64_t const *__restrict__ read_tids,
     int64_t const *__restrict__ read_dst_rows, int64_t n_write,
@@ -1154,14 +1154,16 @@ std::function<void()> exchange_flat_table_rows(
         std::max<int64_t>(1, std::min<int64_t>((total + 255) / 256, 1024)));
     at::Tensor src_addr = at::empty({std::max<int64_t>(total, 1)}, u64);
     at::Tensor dst_addr = at::empty({std::max<int64_t>(total, 1)}, u64);
-    exchange_order_keys_kernel<ValueType><<<key_grid, 256, 0, stream>>>(
-        region_bits, n_read, get_pointer<int64_t>(read_rows),
-        get_pointer<int64_t>(read_tids), get_pointer<int64_t>(read_dst_rows),
-        gpu_writes, get_pointer<int64_t>(write_rows),
-        get_pointer<int64_t>(write_tids), get_pointer<ValueType>(write_values),
-        write_values.stride(0), storage_view.params(), cache_view.params(),
-        d_keys, reinterpret_cast<uint64_t *>(src_addr.data_ptr()),
-        reinterpret_cast<uint64_t *>(dst_addr.data_ptr()));
+    build_exchange_addresses_and_sort_keys<ValueType>
+        <<<key_grid, 256, 0, stream>>>(
+            region_bits, n_read, get_pointer<int64_t>(read_rows),
+            get_pointer<int64_t>(read_tids),
+            get_pointer<int64_t>(read_dst_rows), gpu_writes,
+            get_pointer<int64_t>(write_rows), get_pointer<int64_t>(write_tids),
+            get_pointer<ValueType>(write_values), write_values.stride(0),
+            storage_view.params(), cache_view.params(), d_keys,
+            reinterpret_cast<uint64_t *>(src_addr.data_ptr()),
+            reinterpret_cast<uint64_t *>(dst_addr.data_ptr()));
     DEMB_CUDA_KERNEL_LAUNCH_CHECK();
     size_t temp_bytes = 0;
     cub::DeviceRadixSort::SortKeys(nullptr, temp_bytes, d_keys, d_sorted, total,

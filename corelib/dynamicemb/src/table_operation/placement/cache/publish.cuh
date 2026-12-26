@@ -13,12 +13,12 @@ namespace {
 // No value has been overwritten during reservation. If any input was refused,
 // restore *all* reservations and release this call's hit pins, including on a
 // different bucket. Older batches retain their own pins.
-__device__ void finish_cache_slot(int64_t i, CacheView c, int *sizes,
-                                  int *overflow_sizes, const int64_t *tids,
-                                  int64_t n, const bool *hits,
-                                  const int64_t *slots, const Key *keys,
-                                  const Key *old, const int64_t *refused,
-                                  const ScoreType *batch_time) {
+__device__ void finalize_cache_slot(int64_t i, CacheView c, int *sizes,
+                                    int *overflow_sizes, const int64_t *tids,
+                                    int64_t n, const bool *hits,
+                                    const int64_t *slots, const Key *keys,
+                                    const Key *old, const int64_t *refused,
+                                    const ScoreType *batch_time) {
   if (i >= n || slots[i] < 0)
     return;
   const auto tid = tids[i], slot = slots[i];
@@ -52,19 +52,20 @@ __device__ void finish_cache_slot(int64_t i, CacheView c, int *sizes,
 
 template <bool CountWork>
 __global__ void
-finish_cache_plan(CacheView cache, int *sizes, int *overflow_sizes,
-                  const int64_t *tids, int64_t n, const bool *hits,
-                  const int64_t *slots, const Key *keys, const Key *old,
-                  const int64_t *refused, const uint8_t *status,
-                  uint64_t *block_counts, const ScoreType *batch_time) {
+finalize_cache_placement(CacheView cache, int *sizes, int *overflow_sizes,
+                         const int64_t *tids, int64_t n, const bool *hits,
+                         const int64_t *slots, const Key *keys, const Key *old,
+                         const int64_t *refused, const uint8_t *status,
+                         uint64_t *block_counts, const ScoreType *batch_time) {
   const int64_t i = int64_t(blockIdx.x) * kBlock + threadIdx.x;
-  finish_cache_slot(i, cache, sizes, overflow_sizes, tids, n, hits, slots, keys,
-                    old, refused, batch_time);
+  finalize_cache_slot(i, cache, sizes, overflow_sizes, tids, n, hits, slots,
+                      keys, old, refused, batch_time);
   if constexpr (CountWork) {
     // Hits, refusals and the partial final block all participate in the reduction.
     using Reduce = cub::BlockReduce<uint64_t, kBlock>;
     __shared__ typename Reduce::TempStorage scratch;
-    const auto flags = i < n ? placement_flags(hits[i], status[i], old[i]) : 0;
+    const auto flags =
+        i < n ? pack_worklist_flags(hits[i], status[i], old[i]) : 0;
     const auto counts = Reduce(scratch).Sum(flags);
     if (threadIdx.x == 0)
       block_counts[blockIdx.x] = counts;
@@ -74,8 +75,8 @@ finish_cache_plan(CacheView cache, int *sizes, int *overflow_sizes,
 // One CTA per list scans the much smaller array of block histograms. The
 // final totals share the storage op's refusal and eviction count readback.
 constexpr int kScanThreads = 256;
-__global__ void placement_block_offsets(const uint64_t *packed, int64_t blocks,
-                                        int64_t *offsets, int64_t *totals) {
+__global__ void scan_placement_counts(const uint64_t *packed, int64_t blocks,
+                                      int64_t *offsets, int64_t *totals) {
   const int list = blockIdx.x;
   using Scan = cub::BlockScan<int64_t, kScanThreads>;
   __shared__ typename Scan::TempStorage scratch;

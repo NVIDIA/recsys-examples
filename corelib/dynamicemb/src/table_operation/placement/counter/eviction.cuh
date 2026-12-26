@@ -35,7 +35,7 @@ struct CounterEvictions {
       const auto rank = -2 - flat;
       if (rank >= width)
         return;
-      const auto id = home(c.map, tids[i], Table::hash(keys[i])).id;
+      const auto id = get_home_bucket(c.map, tids[i], Table::hash(keys[i])).id;
       auto slot = victims[counts[id] + rank];
       if (slot < 0)
         return;
@@ -123,7 +123,7 @@ __global__ void select_counter_victims(Table table, CounterEvictions work) {
     if (wide || count < CounterBuckets::kMinRequests) {
       if (threadIdx.x < 32) {
         for (int64_t rank = 0; rank < count; ++rank) {
-          auto slot = victim<SingleScoreComparator>(warp, b);
+          auto slot = select_victim<SingleScoreComparator>(warp, b);
           warp.sync();
           if (warp.thread_rank() == 0) {
             work.victims[begin + rank] = slot;

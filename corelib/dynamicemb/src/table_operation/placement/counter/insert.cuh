@@ -45,15 +45,15 @@ __device__ int64_t claim_counter_vacancy(Bucket b, int64_t offset, int64_t hash,
   return kFull;
 }
 
-__global__ void place_counter_misses(CounterWork c, const Key *keys,
-                                     const int64_t *tids,
-                                     const ScoreType *totals,
-                                     CounterEvictions work) {
+__global__ void reserve_counter_slots(CounterWork c, const Key *keys,
+                                      const int64_t *tids,
+                                      const ScoreType *totals,
+                                      CounterEvictions work) {
   const auto j = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (j >= *c.pending.size)
     return;
   const auto i = c.pending.positions[j], hash = Table::hash(keys[i]);
-  const auto id = home(c.map, tids[i], hash).id;
+  const auto id = get_home_bucket(c.map, tids[i], hash).id;
   auto b = c.map.table[id];
   const auto offset = id * b.capacity();
   auto r = c.slots[i];

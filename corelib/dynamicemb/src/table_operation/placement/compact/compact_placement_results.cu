@@ -29,7 +29,8 @@ auto compact_placement_results(const CachePlacement &placement, bool can_reject,
   const auto &host = placement.host_counts;
   const auto *counts = host.data_ptr<int64_t>();
   const bool retain = host.numel() == kCountWords + 1;
-  // On refusal finish_cache_plan has released reservations. Do not read values.
+  // On refusal, finalize_cache_placement has released the reservations.
+  // Do not read values from these slots.
   auto length = [&](WorkList list) {
     return counts[kRefusedCount] ? int64_t(0) : counts[int(list)];
   };
@@ -59,11 +60,12 @@ auto compact_placement_results(const CachePlacement &placement, bool can_reject,
         can_reject ? rejected.data_ptr<int64_t>() : nullptr,
         ready.numel() ? ready.data_ptr<int64_t>() : nullptr,
         pending.data_ptr<int64_t>()};
-    prepare_placement_rows<<<blocks, kBlock, 0, stream.stream()>>>(
+    compact_placement_worklists<<<blocks, kBlock, 0, stream.stream()>>>(
         placement.hits.data_ptr<bool>(), placement.status.data_ptr<uint8_t>(),
-        key_vector(placement.old), placement.slots.data_ptr<int64_t>(),
+        checked_key_ptr(placement.old), placement.slots.data_ptr<int64_t>(),
         placement.rows.data_ptr<int64_t>(), tids.data_ptr<int64_t>(),
-        key_vector(keys), n, placement.offsets.data_ptr<int64_t>(), outputs);
+        checked_key_ptr(keys), n, placement.offsets.data_ptr<int64_t>(),
+        outputs);
     DEMB_CUDA_KERNEL_LAUNCH_CHECK();
   }
   return std::make_tuple(
@@ -105,22 +107,24 @@ struct NeedsWork {
 auto compact_placement(const Tensor &hits, const Tensor &status,
                        const Tensor &old, const Tensor &refused,
                        bool can_reject, const OptionalTensor &work_counts) {
-  const Key *previous = key_vector(old);
+  const Key *previous = checked_key_ptr(old);
   auto device = old.device();
   c10::cuda::CUDAGuard guard(device);
   const auto n = old.numel();
-  auto h = vector_on(hits, device, at::kBool, n, "cache hits").data_ptr<bool>();
-  auto st = vector_on(status, device, at::kByte, n, "storage status")
+  auto h = check_tensor_vector(hits, device, at::kBool, n, "cache hits")
+               .data_ptr<bool>();
+  auto st = check_tensor_vector(status, device, at::kByte, n, "storage status")
                 .data_ptr<uint8_t>();
   constexpr int lists = kLists;
   auto options = old.options().dtype(at::kLong);
   bool retaining = work_counts && work_counts->numel() == kCountWords + 1;
-  auto counts = work_counts
-                    ? vector_on(*work_counts, device, at::kLong,
+  auto counts =
+      work_counts
+          ? check_tensor_vector(*work_counts, device, at::kLong,
                                 kCountWords + retaining, "placement counts")
-                    : at::zeros({kCountWords}, options);
+          : at::zeros({kCountWords}, options);
   counts.narrow(0, lists, 1)
-      .copy_(vector_on(refused, device, at::kLong, 1, "refused"));
+      .copy_(check_tensor_vector(refused, device, at::kLong, 1, "refused"));
   std::vector<Tensor> output;
   auto stream = at::cuda::getCurrentCUDAStream().stream();
   for (int i = 0; i < lists; ++i) {
@@ -167,15 +171,16 @@ auto gather_cache_miss_rows(const Tensor &positions, const Tensor &slots,
   auto dev = tids.device();
   c10::cuda::CUDAGuard guard(dev);
   const auto n = tids.numel(), count = positions.numel();
-  auto src = vector_on(positions, dev, at::kLong, count, "positions")
+  auto src = check_tensor_vector(positions, dev, at::kLong, count, "positions")
                  .data_ptr<int64_t>();
-  auto indices =
-      vector_on(slots, dev, at::kLong, n, "cache slots").data_ptr<int64_t>();
-  auto ids =
-      vector_on(tids, dev, at::kLong, n, "table IDs").data_ptr<int64_t>();
+  auto indices = check_tensor_vector(slots, dev, at::kLong, n, "cache slots")
+                     .data_ptr<int64_t>();
+  auto ids = check_tensor_vector(tids, dev, at::kLong, n, "table IDs")
+                 .data_ptr<int64_t>();
   auto storage_rows =
-      vector_on(rows, dev, at::kLong, n, "storage rows").data_ptr<int64_t>();
-  auto states = vector_on(status, dev, at::kByte, n, "storage status")
+      check_tensor_vector(rows, dev, at::kLong, n, "storage rows")
+          .data_ptr<int64_t>();
+  auto states = check_tensor_vector(status, dev, at::kByte, n, "storage status")
                     .data_ptr<uint8_t>();
   auto miss_slots = at::empty_like(positions),
        miss_tids = at::empty_like(positions),

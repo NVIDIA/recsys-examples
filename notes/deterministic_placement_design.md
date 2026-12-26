@@ -268,7 +268,7 @@ SGD 和 Adam 各组 INDIRECT 的初始 row counter 总和都是 250,919,435。�
 
 ### 普通路径
 
-[finish_storage_insert](../corelib/dynamicemb/src/table_operation/placement/storage/row_allocator.cuh) 只有在成功抢占并且该物理槽还没有行号时才申请行。将同一 warp 中同时执行到这里的线程按 table ID 分组，组内一个线程通过 `atomicAdd` 申请连续区间，其他线程按组内排名取行。用当前活跃掩码处理尾部、分支和四线程查一个 key 时只有组长参加的情况。不同组各自拿到不重叠的区间，普通模式不承诺跨 warp 的顺序。未增加 kernel、临时张量或主机同步。
+[record_storage_reservation](../corelib/dynamicemb/src/table_operation/placement/storage/row_allocator.cuh) 只有在成功抢占并且该物理槽还没有行号时才申请行。将同一 warp 中同时执行到这里的线程按 table ID 分组，组内一个线程通过 `atomicAdd` 申请连续区间，其他线程按组内排名取行。用当前活跃掩码处理尾部、分支和四线程查一个 key 时只有组长参加的情况。不同组各自拿到不重叠的区间，普通模式不承诺跨 warp 的顺序。未增加 kernel、临时张量或主机同步。
 
 EOS 同节点 GPU 3，种子 91，434,420 个 key，1 或 10 表，总容量约 2²¹，每表向上取整至 128 的倍数，TIMESTAMP，输入按表排列。每次恢复同一快照后仅测 storage 算子。每轮 CUDA Graph 回放 110 次，舍弃前 10 次。按原版、改版、改版、原版顺序，取各自两轮中位数的均值，单位 µs。复用场景先插入、擦除，再写回相同 key。
 
@@ -288,7 +288,7 @@ EOS 同节点 GPU 3，种子 91，434,420 个 key，1 或 10 表，总容量约 
 
 ### 排序路径
 
-[reserve_rows](../corelib/dynamicemb/src/table_operation/placement/storage/deterministic.cuh) 保留全局前缀以固定跨 warp 行号。只改表边界计算。当最后一个前缀为零时，没有线程需要读分配基址，可以直接返回。第一张表从 0 开始，最后一张表取整批末尾，尾部的命中和跳过项对前缀贡献为零。单表由此不再需要二分。各表原有的行号次序、物理行复用和计数更新语义不变。
+[reserve_table_row_ranges](../corelib/dynamicemb/src/table_operation/placement/storage/deterministic.cuh) 保留全局前缀以固定跨 warp 行号。只改表边界计算。当最后一个前缀为零时，没有线程需要读分配基址，可以直接返回。第一张表从 0 开始，最后一张表取整批末尾，尾部的命中和跳过项对前缀贡献为零。单表由此不再需要二分。各表原有的行号次序、物理行复用和计数更新语义不变。
 
 GPU 2，与上表相同的种子、输入和采样方式。交错运行原版、写标志版、边界版各两轮，后半反序，单位 µs。写标志版在放置时把新行标记写入排序后空闲的 buffer，随后原地扫描。边界版为最终采用的实现。
 
@@ -327,7 +327,7 @@ GPU 2，与上表相同的种子、输入和采样方式。交错运行原版、
 
 ### 普通 INDIRECT 的两级行分配
 
-[storage_lookup_admit_kernel](../corelib/dynamicemb/src/table_operation/placement/storage/probe.cuh) 在单线程查一个 key、表数不超过 block 大小（128）的情况下使用 shared memory。所有线程探测后汇合，包括已命中、跳过、保留原行或尾部越界的线程。每个需要新行的线程先在共享计数器中取得表内排名，再由对应表的一个线程按总数做一次全局 `atomicAdd`。无请求的 block 在第一次同步后返回。两个共享数组占用 1,536 字节，无额外 kernel、全局缓冲区或主机同步。
+[probe_admit_and_reserve_storage](../corelib/dynamicemb/src/table_operation/placement/storage/probe.cuh) 在单线程查一个 key、表数不超过 block 大小（128）的情况下使用 shared memory。所有线程探测后汇合，包括已命中、跳过、保留原行或尾部越界的线程。每个需要新行的线程先在共享计数器中取得表内排名，再由对应表的一个线程按总数做一次全局 `atomicAdd`。无请求的 block 在第一次同步后返回。两个共享数组占用 1,536 字节，无额外 kernel、全局缓冲区或主机同步。
 
 - 选择在发射前完成。四线程路径每个 block 最多处理 32 个 key，使用 shared memory 会使 10 表全命中从 131.25 增至 144.11 µs，保留 warp 分配。超过 128 张表时也走原来的 warp 路径。SLOT 和确定性行分配均未启用 block 归约。
 - 对照了先经 warp 再累加 shared memory 的做法，10 表单线程空表为 139.07 µs，直接累加为 138.82 µs。移到发布阶段需再读一次请求状态，空表约 151 µs。仅在 kernel 内判断是否启用 block 归约会使 10 表单线程全命中从 78.35 增至 80.85 µs。

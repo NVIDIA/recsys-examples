@@ -25,7 +25,8 @@ struct BucketLayout {
 };
 
 // Read all eight vectors before chasing the candidate keys.
-__device__ __forceinline__ int find_in_128(Bucket b, Key key, uint32_t target) {
+__device__ __forceinline__ int find_slot_in_bucket_128(Bucket b, Key key,
+                                                       uint32_t target) {
   auto p = bucket_sorted_evict::digest_vectors(b);
   uint32_t bits[4];
 #pragma unroll
@@ -45,9 +46,10 @@ __device__ __forceinline__ int find_in_128(Bucket b, Key key, uint32_t target) {
 // Each lane owns one query. Only the unresolved queries borrow the other
 // lanes to scan their bucket. As in cache lookup, each lane checks 16 slots
 // in each half. Broadcast the bucket as well as the key to avoid a pre-sort.
-__device__ __forceinline__ int find_in_1024(Table table, int64_t id, Key key,
-                                            uint32_t target, bool search,
-                                            int hit) {
+__device__ __forceinline__ int find_slot_in_bucket_1024(Table table, int64_t id,
+                                                        Key key,
+                                                        uint32_t target,
+                                                        bool search, int hit) {
   constexpr unsigned all = 0xffffffffu;
   const int lane = threadIdx.x % 32;
   unsigned pending = __ballot_sync(all, search);
@@ -95,8 +97,8 @@ __device__ __forceinline__ int64_t find_slot(Table table, int64_t id, bool activ
              verify_matches(b, Bucket::EmptyKey, digest_matches(v, empty), first) < 0;
   }
   if (width == 1024)
-    return find_in_1024(table, id, key, target, search, hit);
-  return search ? find_in_128(table[id], key, target) : hit;
+    return find_slot_in_bucket_1024(table, id, key, target, search, hit);
+  return search ? find_slot_in_bucket_128(table[id], key, target) : hit;
 }
 
 // The first vacancy in cyclic probe order is always reachable. Until the

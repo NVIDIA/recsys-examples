@@ -148,9 +148,9 @@ DYN_EMB_EVICT_SYM(dyn_emb_insert_collect_entry)(EvictParams p) {
 extern "C" __global__ void
 DYN_EMB_EVICT_SYM(dyn_emb_placement_victims)(PlacementVictims p) {
   if (p.bucket_capacity == 128)
-    placement::replace_storage_victims<EvictComparator, true>(p);
+    placement::reserve_storage_victims<EvictComparator, true>(p);
   else
-    placement::replace_storage_victims<EvictComparator, false>(p);
+    placement::reserve_storage_victims<EvictComparator, false>(p);
 }
 
 extern "C" __global__ void

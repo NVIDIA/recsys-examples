@@ -22,8 +22,9 @@ struct Plan {
   int64_t *refused;
 
   // A single warp or block owns this bucket. Keep the digest, score and
-  // value intact until the whole batch can commit in finish_cache_plan.
-  __device__ void reserve(Bucket b, int64_t base, int64_t slot, int64_t i) const {
+  // value intact until the whole batch can commit in finalize_cache_placement.
+  __device__ void reserve_slot(Bucket b, int64_t base, int64_t slot,
+                               int64_t i) const {
     old[i] = *b.keys(slot);
     *b.keys(slot) = Bucket::LockedKey;
     slots[i] = base + slot;
@@ -40,7 +41,7 @@ __global__ void lookup_and_pin(CacheView c, int64_t n, const Key *keys,
   const bool valid = Bucket::is_valid(key);
   const auto tid = valid ? tids[i] : 0;
   const auto hash = Table::hash(key);
-  const auto h = valid ? home(c.map, tid, hash) : Home{};
+  const auto h = valid ? get_home_bucket(c.map, tid, hash) : Home{};
   const auto main = find_slot(c.map.table, h.id, h.capacity, key, hash);
   if (i >= n)
     return;
@@ -82,10 +83,10 @@ constexpr int kWideMinRequests = 2;
 
 // Stable sorting leaves misses in input order within each main bucket.
 // Fill reachable vacancies first. Only a full bucket may replace a live key.
-__global__ void reserve_main(CacheView c, const int *sizes, const Key *keys,
-                             const int64_t *tids, Plan out, int64_t n,
-                             const int64_t *ids, const int64_t *order,
-                             FullBuckets queue) {
+__global__ void reserve_main_slots(CacheView c, const int *sizes,
+                                   const Key *keys, const int64_t *tids,
+                                   Plan out, int64_t n, const int64_t *ids,
+                                   const int64_t *order, FullBuckets queue) {
   auto warp = cg::tiled_partition<32>(cg::this_thread_block());
   const auto begin = (int64_t(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
   if (begin >= n)
@@ -114,13 +115,13 @@ __global__ void reserve_main(CacheView c, const int *sizes, const Key *keys,
         queue.enqueue(j);
         return;
       }
-      slot = victim<SingleScoreComparator>(warp, b, pins);
+      slot = select_victim<SingleScoreComparator>(warp, b, pins);
       if (slot < 0)
         return; // Remaining requests share the same exhausted bucket.
     }
     warp.sync();
     if (warp.thread_rank() == 0)
-      out.reserve(b, base, slot, i);
+      out.reserve_slot(b, base, slot, i);
     warp.sync();
   }
 }
@@ -128,9 +129,9 @@ __global__ void reserve_main(CacheView c, const int *sizes, const Key *keys,
 // Rank once for a long run. Equal timestamps are resolved by physical slot.
 // Unassigned requests retain kPending, including runs longer than the bucket.
 template <int Items>
-__global__ void replace_main(CacheView c, const int64_t *tids, Plan out,
-                             int64_t n, const int64_t *ids,
-                             const int64_t *order, FullBuckets queue) {
+__global__ void reserve_main_victims(CacheView c, const int64_t *tids, Plan out,
+                                     int64_t n, const int64_t *ids,
+                                     const int64_t *order, FullBuckets queue) {
   using Rank = VictimOrder<Items>;
   __shared__ typename Rank::Scratch scratch;
   for (int64_t q = blockIdx.x; q < *queue.count; q += gridDim.x) {
@@ -145,7 +146,7 @@ __global__ void replace_main(CacheView c, const int64_t *tids, Plan out,
     for (int k = 0; k < Items; ++k) {
       const auto j = begin + threadIdx.x * Items + k;
       if (group.contains(j) && rank.slots[k] >= 0)
-        out.reserve(b, base, rank.slots[k], order[j]);
+        out.reserve_slot(b, base, rank.slots[k], order[j]);
     }
     __syncthreads();
   }
@@ -161,15 +162,16 @@ struct RankedReservations {
 
   __device__ void put(int rank, int slot, ScoreType score) const {
     if (score != ranked_victims::kNoVictim)
-      out.reserve(bucket, base, slot, inputs[rank]);
+      out.reserve_slot(bucket, base, slot, inputs[rank]);
   }
 };
 
 // One block per queued bucket. On H100, four resident blocks per SM
 // hide the latency of the score loads and the warp sorting the window.
 __global__ void __launch_bounds__(ranked_victims::kThreads, 4)
-    replace_wide(CacheView c, const int64_t *tids, Plan out, int64_t n,
-                 const int64_t *ids, const int64_t *order, FullBuckets queue) {
+    reserve_wide_bucket_victims(CacheView c, const int64_t *tids, Plan out,
+                                int64_t n, const int64_t *ids,
+                                const int64_t *order, FullBuckets queue) {
   namespace rv = ranked_victims;
   const auto q = blockIdx.x;
   if (q >= *queue.count)
@@ -213,9 +215,10 @@ struct Pending {
 // All main buckets of a table share one overflow area. Select in original
 // input order, then let one warp per table consume just its own requests.
 // As in overflow_find, start at the exact hash slot, not the aligned segment.
-__global__ void reserve_overflow(CacheView c, const Key *keys,
-                                 const int64_t *tids, Plan out,
-                                 const int64_t *pending, const int64_t *count) {
+__global__ void reserve_overflow_slots(CacheView c, const Key *keys,
+                                       const int64_t *tids, Plan out,
+                                       const int64_t *pending,
+                                       const int64_t *count) {
   auto warp = cg::tiled_partition<32>(cg::this_thread_block());
   const auto tid = (int64_t(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
   if (tid >= c.overflow.num_buckets_ || !*count)
@@ -254,7 +257,7 @@ __global__ void reserve_overflow(CacheView c, const Key *keys,
           out.slots[input] = -1;
           atomicAdd(out.refused, int64_t{1});
         } else {
-          out.reserve(b, c.overflow_offsets[tid], slot, input);
+          out.reserve_slot(b, c.overflow_offsets[tid], slot, input);
         }
       }
       warp.sync();
@@ -262,9 +265,9 @@ __global__ void reserve_overflow(CacheView c, const Key *keys,
   }
 }
 
-inline void run(CacheView c, const int *sizes, const Tensor &tids,
-                const Key *keys, const uint8_t *status, Plan out,
-                ScoreType *now) {
+inline void reserve_slots(CacheView c, const int *sizes, const Tensor &tids,
+                          const Key *keys, const uint8_t *status, Plan out,
+                          ScoreType *now) {
   const auto n = tids.numel();
   const auto *t = tids.data_ptr<int64_t>();
   const auto stream = at::cuda::getCurrentCUDAStream().stream();
@@ -305,7 +308,7 @@ inline void run(CacheView c, const int *sizes, const Tensor &tids,
   DEMB_CUDA_KERNEL_LAUNCH_CHECK();
   C10_CUDA_CHECK(sort(scratch.data_ptr(), sort_bytes));
   constexpr int warps = kBlock / 32;
-  reserve_main<<<(n + warps - 1) / warps, kBlock, 0, stream>>>(
+  reserve_main_slots<<<(n + warps - 1) / warps, kBlock, 0, stream>>>(
       c, sizes, keys, t, out, n, sorted.data_ptr<int64_t>(),
       order.data_ptr<int64_t>(), queue);
   DEMB_CUDA_KERNEL_LAUNCH_CHECK();
@@ -313,10 +316,11 @@ inline void run(CacheView c, const int *sizes, const Tensor &tids,
     const auto width = c.map.table.bucket_capacity_;
     const bool wide = width == ranked_victims::kBucketSlots;
     auto replace = width <= FullBuckets::kThreads
-                       ? replace_main<1>
-                       : replace_main<FullBuckets::kMaxWidth / FullBuckets::kThreads>;
+                       ? reserve_main_victims<1>
+                       : reserve_main_victims<FullBuckets::kMaxWidth /
+                                              FullBuckets::kThreads>;
     if (wide)
-      replace = replace_wide;
+      replace = reserve_wide_bucket_victims;
 
     // At most one queued run per bucket. The actual count stays on device.
     const auto grid = wide
@@ -333,7 +337,7 @@ inline void run(CacheView c, const int *sizes, const Tensor &tids,
   C10_CUDA_CHECK(select(scratch.data_ptr(), select_bytes));
   const auto tables = c.overflow.num_buckets_;
   if (tables) {
-    reserve_overflow<<<(tables + warps - 1) / warps, kBlock, 0, stream>>>(
+    reserve_overflow_slots<<<(tables + warps - 1) / warps, kBlock, 0, stream>>>(
         c, keys, t, out, pending, pending_count);
     DEMB_CUDA_KERNEL_LAUNCH_CHECK();
   }

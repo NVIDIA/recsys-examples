@@ -24,23 +24,23 @@ __device__ int64_t claim_remaining(Bucket b, int64_t offset, int64_t hash) {
 // The probe and pin launches finish before any victim selection (including
 // overflow shared between buckets). Sort once and reuse that grouping to rank
 // only as many victims as there are eligible misses in each bucket.
-__global__ void count_cache_misses(TableView map, const Key *keys,
-                                   const int64_t *tids, int64_t n,
-                                   const bool *hits, const uint8_t *status,
-                                   int *needed) {
+__global__ void count_cache_slot_requests(TableView map, const Key *keys,
+                                          const int64_t *tids, int64_t n,
+                                          const bool *hits,
+                                          const uint8_t *status, int *needed) {
   auto i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i < n && !hits[i] && (status[i] != ProbeStatus::Skipped) &&
       Bucket::is_valid(keys[i])) {
-    auto h = home(map, tids[i], Table::hash(keys[i]));
+    auto h = get_home_bucket(map, tids[i], Table::hash(keys[i]));
     if (h.capacity)
       atomicAdd(needed + h.id, 1);
   }
 }
-__global__ void rank_cache_misses(Table table, const int32_t *pins,
-                                  const int *sizes, const uint64_t *words,
-                                  int bits, const int *starts,
-                                  const int *groups, const int *needed,
-                                  int *slots, ScoreType *scores) {
+__global__ void rank_cache_victims(Table table, const int32_t *pins,
+                                   const int *sizes, const uint64_t *words,
+                                   int bits, const int *starts,
+                                   const int *groups, const int *needed,
+                                   int *slots, ScoreType *scores) {
   if (blockIdx.x >= *groups)
     return;
   int begin = starts[blockIdx.x];
@@ -96,10 +96,9 @@ __device__ int64_t claim_overflow(Bucket b, int32_t *pins, int64_t hash,
 // A vacant slot is safe to reserve during lookup: no input can hit its
 // sentinel. Live-key replacement waits until all main and overflow hits are
 // pinned.
-__global__ void cache_lookup_reserve_vacancy(CacheView cache, const Key *keys,
-                                             const int64_t *tids, int64_t n,
-                                             const uint8_t *status, bool *hits,
-                                             int64_t *slots, Key *previous) {
+__global__ void lookup_pin_and_reserve_cache_slots(
+    CacheView cache, const Key *keys, const int64_t *tids, int64_t n,
+    const uint8_t *status, bool *hits, int64_t *slots, Key *previous) {
   const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= n)
     return;
@@ -110,7 +109,7 @@ __global__ void cache_lookup_reserve_vacancy(CacheView cache, const Key *keys,
   if (!Bucket::is_valid(key))
     return;
   const auto tid = tids[i], hash = Table::hash(key);
-  const auto h = home(cache.map, tid, hash);
+  const auto h = get_home_bucket(cache.map, tid, hash);
   if (!h.capacity)
     return;
   auto bucket = cache.map.table[h.id];
@@ -135,11 +134,11 @@ __global__ void cache_lookup_reserve_vacancy(CacheView cache, const Key *keys,
 
 template <bool Ranked>
 __global__ void
-reserve_cache_misses(CacheView c, const int *sizes, const Key *keys,
-                     const int64_t *tids, int64_t n, const uint8_t *status,
-                     const bool *hits, int64_t *slots, Key *old_keys,
-                     int64_t *refused,
-                     ranked_victims::SortedRankedEvictor ranked) {
+reserve_pending_cache_slots(CacheView c, const int *sizes, const Key *keys,
+                            const int64_t *tids, int64_t n,
+                            const uint8_t *status, const bool *hits,
+                            int64_t *slots, Key *old_keys, int64_t *refused,
+                            ranked_victims::SortedRankedEvictor ranked) {
   __shared__ ScoreType scratch[kBlock * 8];
   int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= n)
@@ -151,7 +150,7 @@ reserve_cache_misses(CacheView c, const int *sizes, const Key *keys,
   auto key = keys[i];
   auto tid = tids[i];
   auto hash = Table::hash(key);
-  auto h = home(c.map, tid, hash);
+  auto h = get_home_bucket(c.map, tid, hash);
   Key old;
   int64_t slot = -1;
   if (h.capacity) {

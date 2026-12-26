@@ -19,15 +19,17 @@ struct TableView {
 struct Home {
   int64_t id, first, capacity;
 };
-__device__ inline Home home(TableView map, int64_t tid, int64_t hash) {
+__device__ inline Home get_home_bucket(TableView map, int64_t tid,
+                                       int64_t hash) {
   Home h{};
   map.table.home_bucket(map.offsets, tid, hash, &h.id, &h.first, &h.capacity);
   return h;
 }
 
-inline const Tensor &vector_on(const Tensor &t, const c10::Device &device,
-                               at::ScalarType dtype, int64_t length,
-                               const char *name) {
+inline const Tensor &check_tensor_vector(const Tensor &t,
+                                         const c10::Device &device,
+                                         at::ScalarType dtype, int64_t length,
+                                         const char *name) {
   TORCH_CHECK(t.device() == device && t.scalar_type() == dtype &&
                   t.dim() == 1 && t.is_contiguous() &&
                   (length < 0 || t.numel() == length),
@@ -38,7 +40,7 @@ inline const Tensor &vector_on(const Tensor &t, const c10::Device &device,
 inline Table make_table(const Tensor &bytes, int64_t width, int64_t scores,
                         const c10::Device &device,
                         const int64_t *global = nullptr) {
-  vector_on(bytes, device, at::kByte, -1, "table");
+  check_tensor_vector(bytes, device, at::kByte, -1, "table");
   TORCH_CHECK(width > 0 && (scores == 1 || scores == 2),
               "invalid table layout");
   const int64_t bucket_bytes =
@@ -55,9 +57,11 @@ inline int64_t table_capacity(const Table &table) {
 inline TableView make_view(const TableLayout &layout, const c10::Device &device,
                            int64_t num_tables) {
   const auto &[bytes, offsets, width, scores, global] = layout;
-  vector_on(offsets, device, at::kLong, num_tables + 1, "bucket offsets");
+  check_tensor_vector(offsets, device, at::kLong, num_tables + 1,
+                      "bucket offsets");
   if (global)
-    vector_on(*global, device, at::kLong, num_tables, "global capacities");
+    check_tensor_vector(*global, device, at::kLong, num_tables,
+                        "global capacities");
   return {make_table(bytes, width, scores, device,
                      global_capacities_ptr(global, offsets)),
           offsets.data_ptr<int64_t>()};

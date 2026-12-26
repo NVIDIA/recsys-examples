@@ -15,8 +15,8 @@ struct CacheArgs {
   CacheView cache;
   int *sizes, *overflow_sizes;
 };
-CacheArgs cache_args(const CacheLayout &layout, const Tensor &sizes,
-                     const Tensor &ov_sizes, const c10::Device &dev) {
+CacheArgs make_cache_view(const CacheLayout &layout, const Tensor &sizes,
+                          const Tensor &ov_sizes, const c10::Device &dev) {
   const auto &[main, overflow, width, offsets, pins] = layout;
   auto num_tables = std::get<1>(main).numel() - 1;
   auto map = make_view(main, dev, num_tables);
@@ -24,32 +24,35 @@ CacheArgs cache_args(const CacheLayout &layout, const Tensor &sizes,
   auto ov = make_table(overflow, width, 1, dev);
   TORCH_CHECK(ov.num_buckets_ == num_tables,
               "expected one overflow bucket per table");
-  return {{map, ov,
-           vector_on(offsets, dev, at::kLong, num_tables, "overflow offsets")
-               .data_ptr<int64_t>(),
-           vector_on(pins, dev, at::kInt,
-                     table_capacity(map.table) + table_capacity(ov), "pins")
-               .data_ptr<int>()},
-          vector_on(sizes, dev, at::kInt, map.table.num_buckets_, "sizes")
-              .data_ptr<int>(),
-          vector_on(ov_sizes, dev, at::kInt, num_tables, "overflow sizes")
-              .data_ptr<int>()};
+  return {
+      {map, ov,
+       check_tensor_vector(offsets, dev, at::kLong, num_tables,
+                           "overflow offsets")
+           .data_ptr<int64_t>(),
+       check_tensor_vector(pins, dev, at::kInt,
+                           table_capacity(map.table) + table_capacity(ov),
+                           "pins")
+           .data_ptr<int>()},
+      check_tensor_vector(sizes, dev, at::kInt, map.table.num_buckets_, "sizes")
+          .data_ptr<int>(),
+      check_tensor_vector(ov_sizes, dev, at::kInt, num_tables, "overflow sizes")
+          .data_ptr<int>()};
 }
 
-auto cache_lookup_impl(const CacheLayout &layout, const Tensor &sizes,
-                       const Tensor &ov_sizes, const Tensor &keys,
-                       const Tensor &tids, const Tensor &status,
-                       bool prefer_sorted, const Tensor &refused,
-                       uint64_t *block_counts) {
-  const auto *k = key_vector(keys);
+auto place_cache_keys(const CacheLayout &layout, const Tensor &sizes,
+                      const Tensor &ov_sizes, const Tensor &keys,
+                      const Tensor &tids, const Tensor &status,
+                      bool prefer_sorted, const Tensor &refused,
+                      uint64_t *block_counts) {
+  const auto *k = checked_key_ptr(keys);
   auto dev = keys.device();
   c10::cuda::CUDAGuard guard(dev);
   const auto n = keys.numel();
-  auto ids =
-      vector_on(tids, dev, at::kLong, n, "table IDs").data_ptr<int64_t>();
-  auto st = vector_on(status, dev, at::kByte, n, "storage status")
+  auto ids = check_tensor_vector(tids, dev, at::kLong, n, "table IDs")
+                 .data_ptr<int64_t>();
+  auto st = check_tensor_vector(status, dev, at::kByte, n, "storage status")
                 .data_ptr<uint8_t>();
-  auto [c, sz, osz] = cache_args(layout, sizes, ov_sizes, dev);
+  auto [c, sz, osz] = make_cache_view(layout, sizes, ov_sizes, dev);
   auto hits = at::empty_like(status, at::kBool), slots = at::empty_like(tids),
        old = at::empty_like(keys);
   if (n) {
@@ -65,8 +68,8 @@ auto cache_lookup_impl(const CacheLayout &layout, const Tensor &sizes,
     if (std::getenv("DEMB_DETERMINISM_MODE") != nullptr) {
       timestamp = at::empty({1}, tids.options().dtype(at::kUInt64));
       batch_time = timestamp.data_ptr<ScoreType>();
-      ordered::cache::run(c, sz, tids, k, st, {found, dest, old_data, failures},
-                          batch_time);
+      ordered::cache::reserve_slots(
+          c, sz, tids, k, st, {found, dest, old_data, failures}, batch_time);
     } else if (bucket_sorted_lookup::use_sorted_lookup(c.map.table, prefer_sorted, n) &&
         bucket_sorted_evict::sort_batch_by_bucket(
             c.map.table, c.map.offsets, k, ids, n, true, stream, batch)) {
@@ -93,25 +96,25 @@ auto cache_lookup_impl(const CacheLayout &layout, const Tensor &sizes,
               batch.num_chunks.data_ptr<int>(),
               batch.bucket_start.data_ptr<int>(),
               batch.bucket_keys.data_ptr<int>(), c.pins);
-      count_cache_misses<<<blocks, kBlock, 0, stream>>>(
+      count_cache_slot_requests<<<blocks, kBlock, 0, stream>>>(
           c.map, k, ids, n, found, st, needed.data_ptr<int>());
-      rank_cache_misses<<<batch.max_groups, ranked_victims::kThreads, 0,
-                          stream>>>(
+      rank_cache_victims<<<batch.max_groups, ranked_victims::kThreads, 0,
+                           stream>>>(
           c.map.table, c.pins, sz, batch.words(), batch.index_bits,
           batch.group_starts.data_ptr<int>(), batch.num_groups.data_ptr<int>(),
           needed.data_ptr<int>(), evictor.slots, evictor.scores);
-      reserve_cache_misses<true><<<blocks, kBlock, 0, stream>>>(
+      reserve_pending_cache_slots<true><<<blocks, kBlock, 0, stream>>>(
           c, sz, k, ids, n, st, found, dest, old_data, failures, evictor);
     } else {
-      cache_lookup_reserve_vacancy<<<blocks, kBlock, 0, stream>>>(
+      lookup_pin_and_reserve_cache_slots<<<blocks, kBlock, 0, stream>>>(
           c, k, ids, n, st, found, dest, old_data);
-      reserve_cache_misses<false><<<blocks, kBlock, 0, stream>>>(
+      reserve_pending_cache_slots<false><<<blocks, kBlock, 0, stream>>>(
           c, sz, k, ids, n, st, found, dest, old_data, failures, {});
     }
     // All reservations and the batch refusal count are ready on this stream.
     // The table gate orders later lookups after the caller has filled the values.
-    auto finish =
-        block_counts ? finish_cache_plan<true> : finish_cache_plan<false>;
+    auto finish = block_counts ? finalize_cache_placement<true>
+                               : finalize_cache_placement<false>;
     finish<<<blocks, kBlock, 0, stream>>>(c, sz, osz, ids, n, found, dest, k,
                                           old_data, failures, st, block_counts,
                                           batch_time);
@@ -124,9 +127,9 @@ auto cache_lookup_insert_evict(const CacheLayout &layout, const Tensor &sizes,
                                const Tensor &ov_sizes, const Tensor &keys,
                                const Tensor &tids, const Tensor &status,
                                bool prefer_sorted) {
-  return cache_lookup_impl(layout, sizes, ov_sizes, keys, tids, status,
-                           prefer_sorted, at::zeros({1}, tids.options()),
-                           nullptr);
+  return place_cache_keys(layout, sizes, ov_sizes, keys, tids, status,
+                          prefer_sorted, at::zeros({1}, tids.options()),
+                          nullptr);
 }
 
 CachePlacement cache_key_placement(
@@ -136,8 +139,8 @@ CachePlacement cache_key_placement(
   const auto dev = keys.device();
   c10::cuda::CUDAGuard guard(dev);
   const int64_t n = keys.numel(), blocks = (n + kBlock - 1) / kBlock;
-  vector_on(rows, dev, at::kLong, n, "storage rows");
-  vector_on(work_counts, dev, at::kLong, -1, "placement counts");
+  check_tensor_vector(rows, dev, at::kLong, n, "storage rows");
+  check_tensor_vector(work_counts, dev, at::kLong, -1, "placement counts");
   const bool retain = work_counts.numel() == kCountWords + 1;
   TORCH_CHECK(work_counts.numel() == kCountWords + retain,
               "invalid placement counts");
@@ -146,12 +149,12 @@ CachePlacement cache_key_placement(
   };
   auto packed = longs(blocks);
   auto packed_ptr = reinterpret_cast<uint64_t *>(packed.data_ptr<int64_t>());
-  auto [hits, slots, old, refused] = cache_lookup_impl(
+  auto [hits, slots, old, refused] = place_cache_keys(
       layout, sizes, ov_sizes, keys, tids, status, prefer_sorted,
       work_counts.narrow(0, kRefusedCount, 1), packed_ptr);
   auto stream = at::cuda::getCurrentCUDAStream();
   auto offsets = longs(kLists * blocks);
-  placement_block_offsets<<<kLists, kScanThreads, 0, stream.stream()>>>(
+  scan_placement_counts<<<kLists, kScanThreads, 0, stream.stream()>>>(
       packed_ptr, blocks, offsets.data_ptr<int64_t>(),
       work_counts.data_ptr<int64_t>());
   DEMB_CUDA_KERNEL_LAUNCH_CHECK();

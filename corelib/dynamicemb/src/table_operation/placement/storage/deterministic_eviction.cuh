@@ -28,7 +28,8 @@ __device__ inline void assign_victim(const OrderedPlacementVictims &p,
 }
 
 // Stable radix sort preserves physical slot order for equal ranks. Treat
-// signed zeros as equal and exclude the comparator's worst rank, as in victim().
+// signed zeros as equal and exclude the comparator's worst rank, just as
+// select_victim() does.
 template <int Items>
 __device__ void rank_custom_bucket(const OrderedPlacementVictims &p,
                                    BucketGroup group, Bucket b) {
@@ -74,7 +75,8 @@ __device__ inline void replace_custom_victims(const OrderedPlacementVictims &p) 
             p, group, b);
     } else if (threadIdx.x < 32) {
       for (auto j = begin; group.contains(j); ++j) {
-        const auto slot = victim<UserFnComparator>(warp, b, nullptr, *p.now);
+        const auto slot =
+            select_victim<UserFnComparator>(warp, b, nullptr, *p.now);
         warp.sync();
         if (warp.thread_rank() == 0)
           assign_victim(p, b, group.id, p.order[j], slot);

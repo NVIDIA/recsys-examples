@@ -11,11 +11,11 @@ using table::OptionalTensor;
 using table::TableLayout;
 using table::TableView;
 using table::Tensor;
-using table::home;
+using table::get_home_bucket;
 using table::make_table;
 using table::make_view;
 using table::table_capacity;
-using table::vector_on;
+using table::check_tensor_vector;
 
 using CacheLayout = std::tuple<TableLayout, Tensor, int64_t, Tensor, Tensor>;
 
@@ -55,7 +55,7 @@ struct CacheView {
   }
 };
 
-inline const Key *key_vector(const Tensor &keys) {
+inline const Key *checked_key_ptr(const Tensor &keys) {
   TORCH_CHECK(keys.is_cuda() && keys.dim() == 1 && keys.is_contiguous() &&
                   (keys.scalar_type() == at::kLong ||
                    keys.scalar_type() == at::kUInt64),

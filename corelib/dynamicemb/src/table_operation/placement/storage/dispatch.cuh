@@ -48,19 +48,21 @@ ProbeStrategy select_probe_strategy(
 }
 
 template <ScorePolicyType Policy, int Lanes, bool BlockRows = false>
-auto placement_kernel(ProbeStrategy strategy, bool frequency_admission,
-                      bool masked) {
+auto select_storage_probe_kernel(ProbeStrategy strategy,
+                                 bool frequency_admission, bool masked) {
   if constexpr (Lanes == 1) {
     if (strategy == ProbeStrategy::CooperativeCounter)
-      return storage_lookup_admit_kernel<Policy, 1, Admission::Frequency,
-                                         BlockRows, true>;
+      return probe_admit_and_reserve_storage<Policy, 1, Admission::Frequency,
+                                             BlockRows, true>;
   }
   if (frequency_admission)
-    return storage_lookup_admit_kernel<Policy, Lanes, Admission::Frequency,
-                                       BlockRows>;
+    return probe_admit_and_reserve_storage<Policy, Lanes, Admission::Frequency,
+                                           BlockRows>;
   if (masked)
-    return storage_lookup_admit_kernel<Policy, Lanes, Admission::Mask, BlockRows>;
-  return storage_lookup_admit_kernel<Policy, Lanes, Admission::Always, BlockRows>;
+    return probe_admit_and_reserve_storage<Policy, Lanes, Admission::Mask,
+                                           BlockRows>;
+  return probe_admit_and_reserve_storage<Policy, Lanes, Admission::Always,
+                                         BlockRows>;
 }
 } // namespace
 } // namespace dyn_emb::placement

@@ -43,8 +43,8 @@ struct BucketGroup {
 };
 
 template <class Compare>
-__device__ int64_t victim(Warp warp, Bucket b, int32_t *pins = nullptr,
-                          uint64_t now = 0) {
+__device__ int64_t select_victim(Warp warp, Bucket b, int32_t *pins = nullptr,
+                                 uint64_t now = 0) {
   auto best = Compare::worst();
   int64_t slot = -1;
   for (int64_t s = warp.thread_rank(); s < b.capacity(); s += 32) {

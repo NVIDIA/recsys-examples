@@ -18,11 +18,12 @@ namespace dyn_emb::placement {
 // inputs are unique by (table, key). Only the bucket owner chooses new slots.
 namespace ordered {
 template <bool HasCounter>
-__global__ void lookup(StorageView st, int64_t n, const Key *keys,
-                       const int64_t *tids, const bool *mask, InsertBatch out,
-                       int64_t *buckets, int64_t *positions, ScoreType *now,
-                       CounterView c, BucketLayout layout, const ScoreType *freq,
-                       const int64_t *increments) {
+__global__ void
+probe_storage_and_counter(StorageView st, int64_t n, const Key *keys,
+                          const int64_t *tids, const bool *mask,
+                          InsertBatch out, int64_t *buckets, int64_t *positions,
+                          ScoreType *now, CounterView c, BucketLayout layout,
+                          const ScoreType *freq, const int64_t *increments) {
   const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
   // Keep the warp intact through both probes. Only storage misses submit
   // a counter query. Neither table changes digests during this kernel.
@@ -30,13 +31,13 @@ __global__ void lookup(StorageView st, int64_t n, const Key *keys,
   const bool valid = Bucket::is_valid(key);
   const auto tid = valid ? tids[i] : 0;
   const auto hash = Table::hash(key);
-  const auto h = valid ? home(st.map, tid, hash) : Home{};
+  const auto h = valid ? get_home_bucket(st.map, tid, hash) : Home{};
   const auto slot = find_slot(st.map.table, h.id, h.capacity, key, hash);
   Home ch{};
   int64_t counter_slot = -1;
   if constexpr (HasCounter) {
     if (valid && slot < 0)
-      ch = home(c.map, tid, hash);
+      ch = get_home_bucket(c.map, tid, hash);
     counter_slot = find_slot(c.map.table, ch.id, ch.capacity, key, hash);
   }
   if (i >= n)
@@ -111,17 +112,19 @@ __global__ void update_counter_hits(CounterView c, int64_t n,
   }
 }
 
-__device__ void place_counter(CounterView c, Bucket b, int64_t id, int64_t slot,
-                              int64_t i, Key key, ScoreType total) {
+__device__ void reserve_counter_slot(CounterView c, Bucket b, int64_t id,
+                                     int64_t slot, int64_t i, Key key,
+                                     ScoreType total) {
   *b.keys(slot) = Bucket::LockedKey;
   *b.digests(slot) = Bucket::key_to_digest(key);
   *b.scores(slot) = total;
   c.slots[i] = id * b.capacity() + slot;
 }
 
-__device__ void place_storage(StorageView st, Bucket b, int64_t id, int64_t slot,
-                              int64_t i, const int64_t *tids, InsertBatch out,
-                              Key *displaced, bool vacant) {
+__device__ void reserve_storage_slot(StorageView st, Bucket b, int64_t id,
+                                     int64_t slot, int64_t i,
+                                     const int64_t *tids, InsertBatch out,
+                                     Key *displaced, bool vacant) {
   out.status[i] = ProbeStatus::Full;
   if (slot < 0) {
     out.slots[i] = -(id + 1);
@@ -165,7 +168,7 @@ __device__ void reserve_bucket(Warp warp, BucketGroup group, int64_t id,
           queue.enqueue(j);
           return;
         }
-        slot = victim<Compare>(warp, b);
+        slot = select_victim<Compare>(warp, b);
       }
     }
     if (Counter && slot < 0)
@@ -175,9 +178,10 @@ __device__ void reserve_bucket(Warp warp, BucketGroup group, int64_t id,
       if constexpr (Counter) {
         if (vacancy >= 0)
           ++c.sizes[id];
-        place_counter(c, b, id, slot, i, keys[i], out.saved_scores[i]);
+        reserve_counter_slot(c, b, id, slot, i, keys[i], out.saved_scores[i]);
       } else {
-        place_storage(st, b, id, slot, i, tids, out, displaced, vacancy >= 0);
+        reserve_storage_slot(st, b, id, slot, i, tids, out, displaced,
+                             vacancy >= 0);
       }
     }
     warp.sync();
@@ -185,11 +189,12 @@ __device__ void reserve_bucket(Warp warp, BucketGroup group, int64_t id,
 }
 
 template <class Compare, bool HasCounter>
-__global__ void reserve(StorageView st, CounterView c, BucketLayout layout,
-                        int64_t n, const Key *keys, const int64_t *tids,
-                        const int64_t *buckets, const int64_t *order,
-                        InsertBatch out, Key *displaced, bool evict,
-                        FullBuckets queue, FullBuckets storage_queue) {
+__global__ void
+reserve_bucket_groups(StorageView st, CounterView c, BucketLayout layout,
+                      int64_t n, const Key *keys, const int64_t *tids,
+                      const int64_t *buckets, const int64_t *order,
+                      InsertBatch out, Key *displaced, bool evict,
+                      FullBuckets queue, FullBuckets storage_queue) {
   auto warp = cg::tiled_partition<32>(cg::this_thread_block());
   const auto begin = (int64_t(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
   if (begin >= n)
@@ -214,16 +219,17 @@ __global__ void reserve(StorageView st, CounterView c, BucketLayout layout,
 }
 
 template <class Compare> auto reserve_kernel(bool has_counter) {
-  return has_counter ? reserve<Compare, true> : reserve<Compare, false>;
+  return has_counter ? reserve_bucket_groups<Compare, true>
+                     : reserve_bucket_groups<Compare, false>;
 }
 
 // A block owns one queued bucket. Threads apply disjoint ranks directly to
 // the stable input order. Surplus storage requests still need failure records.
 template <int Items>
-__device__ void replace_bucket(BucketGroup group, BucketLayout layout,
-                               StorageView st, CounterView c, const Key *keys,
-                               const int64_t *tids, InsertBatch out,
-                               Key *displaced) {
+__device__ void reserve_bucket_victims(BucketGroup group, BucketLayout layout,
+                                       StorageView st, CounterView c,
+                                       const Key *keys, const int64_t *tids,
+                                       InsertBatch out, Key *displaced) {
   const bool counter = group.id >= layout.counter_begin;
   const auto id = counter ? group.id - layout.counter_begin : group.id;
   auto b = counter ? c.map.table[id] : st.map.table[id];
@@ -240,22 +246,23 @@ __device__ void replace_bucket(BucketGroup group, BucketLayout layout,
     const auto slot = order.slots[k];
     if (counter) {
       if (slot >= 0)
-        place_counter(c, b, id, slot, i, keys[i], out.saved_scores[i]);
+        reserve_counter_slot(c, b, id, slot, i, keys[i], out.saved_scores[i]);
     } else {
-      place_storage(st, b, id, slot, i, tids, out, displaced, false);
+      reserve_storage_slot(st, b, id, slot, i, tids, out, displaced, false);
     }
   }
   if (!counter) {
     for (auto j = group.begin + Items * blockDim.x + threadIdx.x;
          group.contains(j); j += blockDim.x)
-      place_storage(st, b, id, -1, group.order[j], tids, out, displaced, false);
+      reserve_storage_slot(st, b, id, -1, group.order[j], tids, out, displaced,
+                           false);
   }
 }
 
 enum class BucketWidths { Small, Wide, Mixed };
 
 template <BucketWidths Widths>
-__global__ void replace_full_buckets(
+__global__ void reserve_full_bucket_victims(
     FullBuckets queue, BucketLayout layout, StorageView st, CounterView c,
     int64_t n, const Key *keys, const int64_t *tids, const int64_t *buckets,
     const int64_t *order, InsertBatch out, Key *displaced) {
@@ -272,20 +279,21 @@ __global__ void replace_full_buckets(
       small = width <= FullBuckets::kThreads;
     }
     if (small)
-      replace_bucket<1>(group, layout, st, c, keys, tids, out, displaced);
+      reserve_bucket_victims<1>(group, layout, st, c, keys, tids, out,
+                                displaced);
     else
-      replace_bucket<FullBuckets::kMaxWidth / FullBuckets::kThreads>(
+      reserve_bucket_victims<FullBuckets::kMaxWidth / FullBuckets::kThreads>(
           group, layout, st, c, keys, tids, out, displaced);
     __syncthreads();
   }
 }
 
-inline auto replacement_kernel(int64_t storage_width, int64_t counter_width) {
+inline auto select_victim_kernel(int64_t storage_width, int64_t counter_width) {
   if (std::max(storage_width, counter_width) <= FullBuckets::kThreads)
-    return replace_full_buckets<BucketWidths::Small>;
+    return reserve_full_bucket_victims<BucketWidths::Small>;
   if (std::min(storage_width, counter_width) > FullBuckets::kThreads)
-    return replace_full_buckets<BucketWidths::Wide>;
-  return replace_full_buckets<BucketWidths::Mixed>;
+    return reserve_full_bucket_victims<BucketWidths::Wide>;
+  return reserve_full_bucket_victims<BucketWidths::Mixed>;
 }
 
 // Allocate only never-used physical rows. The sorted misses of a table are
@@ -311,12 +319,13 @@ __device__ int64_t lower_bound_bucket(const int64_t *ids, int64_t n, int64_t id)
   return lo;
 }
 
-__global__ void reserve_rows(const int64_t *offsets, int64_t num_tables,
-                             int64_t n, const int64_t *buckets,
-                             const int64_t *prefix, int64_t *counts,
-                             int64_t *bases) {
+__global__ void reserve_table_row_ranges(const int64_t *offsets,
+                                         int64_t num_tables, int64_t n,
+                                         const int64_t *buckets,
+                                         const int64_t *prefix, int64_t *counts,
+                                         int64_t *bases) {
   const auto tid = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  // Without fresh rows, publish never reads bases, even for a reused slot.
+  // Without fresh rows, publication never reads bases, even for a reused slot.
   if (tid >= num_tables || prefix[n - 1] == 0)
     return;
   const auto begin = tid == 0 ? 0 : lower_bound_bucket(buckets, n, offsets[tid]);
@@ -330,15 +339,13 @@ __global__ void reserve_rows(const int64_t *offsets, int64_t num_tables,
   counts[tid] += through - before;
 }
 
-__global__ void publish(Table table, int64_t n, const Key *keys,
-                        const int64_t *tids, const ScoreType *scores,
-                        ScorePolicyType policy, const ScoreType *now,
-                        InsertBatch out, const Key *displaced,
-                        const int64_t *full_count,
-                        int64_t *full_inputs, int64_t *victim_tids,
-                        int64_t *failed_count, const int64_t *order,
-                        const int64_t *prefix, const int64_t *bases,
-                        CounterView c) {
+__global__ void publish_storage_and_counter(
+    Table table, int64_t n, const Key *keys, const int64_t *tids,
+    const ScoreType *scores, ScorePolicyType policy, const ScoreType *now,
+    InsertBatch out, const Key *displaced, const int64_t *full_count,
+    int64_t *full_inputs, int64_t *victim_tids, int64_t *failed_count,
+    const int64_t *order, const int64_t *prefix, const int64_t *bases,
+    CounterView c) {
   const auto j = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (j >= n)
     return;
@@ -385,15 +392,17 @@ __global__ void publish(Table table, int64_t n, const Key *keys,
   b.unlock(slot, keys[i]);
 }
 
-inline void run(StorageView storage, const Tensor &tids, const Key *keys,
-                const ScoreType *scores, ScorePolicyType policy,
-                const bool *mask, CounterView c, const int64_t *increments,
-                int64_t num_tables, InsertBatch out,
-                int64_t *full_inputs, int64_t *full_count, int64_t *victim_tids,
-                int64_t *failed_count, bool allow_eviction, int64_t *group_count,
-                const EvictionPolicy *eviction_policy) {
+inline void place_storage_keys(StorageView storage, const Tensor &tids,
+                               const Key *keys, const ScoreType *scores,
+                               ScorePolicyType policy, const bool *mask,
+                               CounterView c, const int64_t *increments,
+                               int64_t num_tables, InsertBatch out,
+                               int64_t *full_inputs, int64_t *full_count,
+                               int64_t *victim_tids, int64_t *failed_count,
+                               bool allow_eviction, int64_t *group_count,
+                               const EvictionPolicy *eviction_policy) {
   const auto custom = eviction_policy && allow_eviction
-                          ? eviction_policy->ordered_placement()
+                          ? eviction_policy->ordered_victim_kernel()
                           : nullptr;
   const auto n = tids.numel();
   const auto map = storage.map;
@@ -451,7 +460,8 @@ inline void run(StorageView storage, const Tensor &tids, const Key *keys,
     displaced = victim_keys.data_ptr<Key>();
   }
 
-  auto probe = c.slots ? lookup<true> : lookup<false>;
+  auto probe = c.slots ? probe_storage_and_counter<true>
+                       : probe_storage_and_counter<false>;
   probe<<<blocks, kBlock, 0, stream>>>(
       storage, n, keys, t, mask, out, ids.data_ptr<int64_t>(), full_inputs, now,
       c, layout, use_totals ? scores : nullptr, increments);
@@ -492,8 +502,8 @@ inline void run(StorageView storage, const Tensor &tids, const Key *keys,
                                 FullBuckets::kThreads, stream);
   }
   if (rank) {
-    auto replace = replacement_kernel(map.table.bucket_capacity_,
-                                      c.map.table.bucket_capacity_);
+    auto replace = select_victim_kernel(map.table.bucket_capacity_,
+                                        c.map.table.bucket_capacity_);
     const auto grid = std::min<int64_t>(
         n / FullBuckets::kMinRequests,
         8 * at::cuda::getCurrentDeviceProperties()->multiProcessorCount);
@@ -504,14 +514,15 @@ inline void run(StorageView storage, const Tensor &tids, const Key *keys,
   }
   if (out.rows) {
     C10_CUDA_CHECK(scan(scratch.data_ptr(), scan_bytes));
-    reserve_rows<<<(num_tables + kBlock - 1) / kBlock, kBlock, 0, stream>>>(
+    reserve_table_row_ranges<<<(num_tables + kBlock - 1) / kBlock, kBlock, 0,
+                               stream>>>(
         map.offsets, num_tables, n, sorted.data_ptr<int64_t>(), prefix,
         out.row_counts, bases.data_ptr<int64_t>());
     DEMB_CUDA_KERNEL_LAUNCH_CHECK();
   }
   // Retain victims in original input order, including failed reservations.
   C10_CUDA_CHECK(compact(scratch.data_ptr(), select_bytes));
-  publish<<<blocks, kBlock, 0, stream>>>(
+  publish_storage_and_counter<<<blocks, kBlock, 0, stream>>>(
       map.table, n, keys, t, use_totals ? out.saved_scores : scores, policy,
       now, out, displaced, full_count, full_inputs, victim_tids, failed_count,
       order.data_ptr<int64_t>(), prefix,

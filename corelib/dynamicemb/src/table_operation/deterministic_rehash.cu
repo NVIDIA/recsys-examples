@@ -13,7 +13,7 @@ using table::Table;
 using table::Tensor;
 using table::make_table;
 using table::table_capacity;
-using table::vector_on;
+using table::check_tensor_vector;
 
 namespace cg = cooperative_groups;
 using Warp = cg::thread_block_tile<32, cg::thread_block>;
@@ -33,7 +33,7 @@ struct Migration {
   int64_t *moved; // SLOT only: destination indexed by source slot
   int64_t global_capacity;
 
-  __device__ int64_t target(int64_t hash) const {
+  __device__ int64_t destination_bucket(int64_t hash) const {
     return home_bucket_of(hash, 0, dst.table.num_buckets_,
                           dst.table.bucket_capacity(), &global_capacity, 0);
   }
@@ -108,7 +108,7 @@ __global__ void split_buckets(Migration m) {
     const auto key = slot < width ? *b.keys(slot) : Bucket::EmptyKey;
     has_reclaimed |= key == Bucket::ReclaimKey;
     const auto hash = Bucket::hash(key);
-    const auto dest = m.target(hash);
+    const auto dest = m.destination_bucket(hash);
     const auto start = probe_start(hash, width);
     auto live = warp.ballot(Bucket::is_valid(key));
     while (live) {
@@ -145,14 +145,15 @@ __global__ void split_buckets(Migration m) {
 // At a non-integral growth step, several parents can feed one bucket.
 // Group a bounded slice by destination only. Stable sorting plus serial
 // slices on the same stream preserve old slot order across slice boundaries.
-__global__ void destinations(Migration m, int64_t base, int64_t n, int64_t *ids) {
+__global__ void compute_destination_buckets(Migration m, int64_t base,
+                                            int64_t n, int64_t *ids) {
   const auto i = int64_t(blockIdx.x) * kThreads + threadIdx.x;
   if (i >= n)
     return;
   const auto width = m.src.table.bucket_capacity();
   const auto s = base + i;
   const auto key = *m.src.table[s / width].keys(s % width);
-  ids[i] = Bucket::is_valid(key) ? m.target(Bucket::hash(key)) : -1;
+  ids[i] = Bucket::is_valid(key) ? m.destination_bucket(Bucket::hash(key)) : -1;
 }
 
 __global__ void merge_buckets(Migration m, int64_t base, int64_t n,
@@ -247,7 +248,8 @@ __global__ void distribute_reclaimed(Migration m, const int64_t *erased_end,
   }
 }
 
-static void merge(Migration m, const Tensor &sizes, cudaStream_t stream) {
+static void rehash_by_destination(Migration m, const Tensor &sizes,
+                                  cudaStream_t stream) {
   constexpr int64_t chunk = 1 << 18;
   auto failed = at::zeros({}, sizes.options());
   const auto capacity = table_capacity(m.src.table);
@@ -255,8 +257,9 @@ static void merge(Migration m, const Tensor &sizes, cudaStream_t stream) {
   for (int64_t base = 0; base < capacity; base += chunk) {
     const auto n = std::min(chunk, capacity - base);
     auto ids = at::empty({n}, opts);
-    destinations<<<(n + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
-        m, base, n, ids.data_ptr<int64_t>());
+    compute_destination_buckets<<<(n + kThreads - 1) / kThreads, kThreads, 0,
+                                  stream>>>(m, base, n,
+                                            ids.data_ptr<int64_t>());
     DEMB_CUDA_KERNEL_LAUNCH_CHECK();
     auto [sorted, order] = at::sort(ids, /*stable=*/true, /*dim=*/0, false);
     constexpr int warps = kThreads / 32;
@@ -294,14 +297,15 @@ static OptionalTensor rehash_table(const Region &source, const Region &destinati
     auto table = make_table(storage, width, scores, dev);
     const auto cap = table_capacity(table);
     if (rows)
-      vector_on(*rows, dev, at::kLong, cap, "rows");
+      check_tensor_vector(*rows, dev, at::kLong, cap, "rows");
     if (pins)
-      vector_on(*pins, dev, at::kInt, cap, "pins");
+      check_tensor_vector(*pins, dev, at::kInt, cap, "pins");
     return Map{table, rows ? rows->data_ptr<int64_t>() : nullptr,
                pins ? pins->data_ptr<int32_t>() : nullptr};
   };
   auto src = view(source), dst = view(destination);
-  vector_on(sizes, dev, at::kInt, dst.table.num_buckets_, "bucket sizes");
+  check_tensor_vector(sizes, dev, at::kInt, dst.table.num_buckets_,
+                      "bucket sizes");
   TORCH_CHECK(dst.table.num_buckets_ >= src.table.num_buckets_ &&
                   std::get<1>(source).has_value() == std::get<1>(destination).has_value() &&
                   std::get<2>(source).has_value() == std::get<2>(destination).has_value() &&
@@ -319,7 +323,7 @@ static OptionalTensor rehash_table(const Region &source, const Region &destinati
   Migration m{src, dst, sizes.data_ptr<int32_t>(),
               moved ? moved->data_ptr<int64_t>() : nullptr, global_capacity};
   if (dst.table.num_buckets_ % src.table.num_buckets_) {
-    merge(m, sizes, stream);
+    rehash_by_destination(m, sizes, stream);
     return moved;
   }
   constexpr int warps = kThreads / 32;

@@ -13,7 +13,7 @@ namespace dyn_emb::placement {
 // reservation. Until publication a resident can only become LockedKey, and
 // neither score word changes. A failed candidate stays invalid for all retries.
 template <typename Comparator, bool Cache128>
-__device__ void replace_storage_victims(const PlacementVictims &p) {
+__device__ void reserve_storage_victims(const PlacementVictims &p) {
   using Rank = typename Comparator::Rank;
   namespace cg = cooperative_groups;
   const auto tile = cg::tiled_partition<32>(cg::this_thread_block());

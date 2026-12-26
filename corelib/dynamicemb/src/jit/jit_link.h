@@ -46,9 +46,9 @@ class EvictionPolicy {
 
   void insert(EvictParams params, CUstream stream) const;
   void insert_and_evict(EvictParams params, bool overflow, CUstream stream) const;
-  PlacementLaunch placement(int64_t batch, int num_sms) const;
+  PlacementLaunch make_victim_launch(int64_t batch, int num_sms) const;
   // The built-in deterministic comparator lives in the extension.
-  CUfunction ordered_placement() const;
+  CUfunction ordered_victim_kernel() const;
 
  private:
   CUcontext context_;

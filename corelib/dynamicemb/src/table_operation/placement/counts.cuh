@@ -21,16 +21,20 @@ enum CountIndex {
 // One byte per work list. A block of at most 255 inputs can sum all five
 // predicates in one integer reduction/scan without a carry between lists.
 static_assert(kBlock <= 255 && kLists <= 8);
-__device__ constexpr int field(WorkList list) {
+__device__ constexpr int worklist_bit_offset(WorkList list) {
   return 8 * static_cast<int>(list);
 }
-__device__ inline uint64_t placement_flags(bool hit, uint8_t status, Key old) {
+__device__ inline uint64_t pack_worklist_flags(bool hit, uint8_t status,
+                                               Key old) {
   const bool skipped = status == ProbeStatus::Skipped;
   const bool fresh = is_admitted(status);
-  return (uint64_t(!hit && !skipped) << field(WorkList::Miss)) |
-         (uint64_t(!hit && fresh) << field(WorkList::Initialize)) |
-         (uint64_t(hit && fresh) << field(WorkList::Backfill)) |
-         (uint64_t(!hit && skipped) << field(WorkList::Rejected)) |
-         (uint64_t(Bucket::is_valid(old)) << field(WorkList::Victim));
+  return (uint64_t(!hit && !skipped) << worklist_bit_offset(WorkList::Miss)) |
+         (uint64_t(!hit && fresh)
+          << worklist_bit_offset(WorkList::Initialize)) |
+         (uint64_t(hit && fresh) << worklist_bit_offset(WorkList::Backfill)) |
+         (uint64_t(!hit && skipped)
+          << worklist_bit_offset(WorkList::Rejected)) |
+         (uint64_t(Bucket::is_valid(old))
+          << worklist_bit_offset(WorkList::Victim));
 }
 } // namespace dyn_emb::placement

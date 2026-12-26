@@ -9,8 +9,9 @@ namespace dyn_emb::placement {
 namespace {
 // During storage lookup vacancies can only disappear. The original probe
 // selected the first reachable vacancy, so a lost CAS can skip that prefix.
-__device__ int64_t claim_after_collision(Bucket b, int64_t offset, int64_t hash,
-                                         int64_t failed_slot) {
+__device__ int64_t retry_storage_reservation(Bucket b, int64_t offset,
+                                             int64_t hash,
+                                             int64_t failed_slot) {
   const auto width = b.capacity();
   const auto first = hash % width / Bucket::BufferDim * Bucket::BufferDim;
   int64_t s = failed_slot;
@@ -28,13 +29,14 @@ enum class Admission { Always, Mask, Frequency };
 
 enum class ProbePhase { Fused, CollectMisses, ApplyAdmission };
 
-template <ScorePolicyType Policy, int Lanes, Admission Mode, bool CooperativeCounter,
-          ProbePhase Phase = ProbePhase::Fused>
-__device__ __forceinline__ void probe_one(
-    StorageView st, CounterWork counter, int64_t n, const Key *keys,
-    const int64_t *tids, ScoreType *scores, const int64_t *freq,
-    const bool *admission_mask, InsertBatch insert, Queue diagnostics,
-    RowRequest *request, Queue misses = {}) {
+template <ScorePolicyType Policy, int Lanes, Admission Mode,
+          bool CooperativeCounter, ProbePhase Phase = ProbePhase::Fused>
+__device__ __forceinline__ void
+process_storage_key(StorageView st, CounterWork counter, int64_t n,
+                    const Key *keys, const int64_t *tids, ScoreType *scores,
+                    const int64_t *freq, const bool *admission_mask,
+                    InsertBatch insert, Queue diagnostics, RowRequest *request,
+                    Queue misses = {}) {
   const auto tile = cg::tiled_partition<Lanes>(cg::this_thread_block());
   constexpr bool apply = Phase == ProbePhase::ApplyAdmission;
   static_assert(Phase == ProbePhase::Fused ||
@@ -71,10 +73,10 @@ __device__ __forceinline__ void probe_one(
     return;
   const auto hash = Table::hash(key);
   const auto tid = valid ? tids[i] : 0;
-  const auto h = valid ? home(st.map, tid, hash) : Home{};
+  const auto h = valid ? get_home_bucket(st.map, tid, hash) : Home{};
   Probe p;
   if constexpr (apply) {
-    p = consume_probe(insert.slots[i]);
+    p = decode_and_clear_probe_result(insert.slots[i]);
   } else if (h.capacity) {
     auto b = st.map.table[h.id];
     p = placement_probe<Lanes>(tile, b, key, hash, insert.sizes, h.id);
@@ -102,7 +104,7 @@ __device__ __forceinline__ void probe_one(
   }
 
   if constexpr (Phase == ProbePhase::CollectMisses) {
-    insert.slots[i] = encode_probe(p);
+    insert.slots[i] = encode_probe_result(p);
     misses.push(i);
     return;
   }
@@ -110,7 +112,7 @@ __device__ __forceinline__ void probe_one(
   bool accepted = true;
   if constexpr (Mode == Admission::Frequency) {
     const bool miss = valid && p.hit < 0;
-    const auto ch = miss ? home(counter.map, tid, hash) : Home{};
+    const auto ch = miss ? get_home_bucket(counter.map, tid, hash) : Home{};
     Probe cp;
     if constexpr (CooperativeCounter) {
       static_assert(Lanes == 1);
@@ -121,7 +123,7 @@ __device__ __forceinline__ void probe_one(
     if (ch.capacity) {
       auto b = counter.map.table[ch.id];
       if constexpr (apply)
-        cp = consume_probe(insert.output_rows[i]);
+        cp = decode_and_clear_probe_result(insert.output_rows[i]);
       else if constexpr (!CooperativeCounter)
         cp = placement_probe<Lanes>(tile, b, key, hash, counter.sizes, ch.id);
       if (!leader)
@@ -180,7 +182,7 @@ __device__ __forceinline__ void probe_one(
     if (r == kRetry) {
       if (diagnostics.positions)
         diagnostics.push(i);
-      r = claim_after_collision(b, offset, hash, p.vacant);
+      r = retry_storage_reservation(b, offset, hash, p.vacant);
     }
   }
   // LFU starts at the full admission count. With a custom counter the
@@ -191,8 +193,9 @@ __device__ __forceinline__ void probe_one(
   else
     score = ScorePolicy<Policy>::get(scores, i);
   if (r >= 0) {
-    finish_storage_insert(b, h.id, tid, i, r, Bucket::hashcode_to_digest(hash),
-                          score, st, insert, request);
+    record_storage_reservation(b, h.id, tid, i, r,
+                               Bucket::hashcode_to_digest(hash), score, st,
+                               insert, request);
   } else {
     insert.record(i, ProbeStatus::Full, -(h.id + 1), score);
   }
@@ -200,12 +203,12 @@ __device__ __forceinline__ void probe_one(
 
 template <ScorePolicyType Policy, int Lanes, Admission Mode, bool BlockRows,
           bool CooperativeCounter = false>
-__global__ void storage_lookup_admit_kernel(
+__global__ void probe_admit_and_reserve_storage(
     StorageView st, CounterWork counter, int64_t n, const Key *keys,
     const int64_t *tids, ScoreType *scores, const int64_t *freq,
     const bool *admission_mask, InsertBatch insert, Queue diagnostics) {
   RowRequest request;
-  probe_one<Policy, Lanes, Mode, CooperativeCounter>(
+  process_storage_key<Policy, Lanes, Mode, CooperativeCounter>(
       st, counter, n, keys, tids, scores, freq, admission_mask, insert,
       diagnostics, BlockRows ? &request : nullptr);
   if constexpr (BlockRows) {
@@ -215,11 +218,12 @@ __global__ void storage_lookup_admit_kernel(
 }
 
 template <ScorePolicyType Policy, ProbePhase Phase>
-__global__ void wide_counter_placement(
-    StorageView st, CounterWork counter, int64_t n, const Key *keys,
-    const int64_t *tids, ScoreType *scores, const int64_t *freq,
-    InsertBatch insert, Queue diagnostics, Queue misses) {
-  probe_one<Policy, 1, Admission::Frequency, false, Phase>(
+__global__ void process_split_admission(StorageView st, CounterWork counter,
+                                        int64_t n, const Key *keys,
+                                        const int64_t *tids, ScoreType *scores,
+                                        const int64_t *freq, InsertBatch insert,
+                                        Queue diagnostics, Queue misses) {
+  process_storage_key<Policy, 1, Admission::Frequency, false, Phase>(
       st, counter, n, keys, tids, scores, freq, nullptr, insert, diagnostics,
       nullptr, misses);
 }

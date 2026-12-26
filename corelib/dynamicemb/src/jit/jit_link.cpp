@@ -209,14 +209,15 @@ void EvictionPolicy::insert_and_evict(EvictParams params, bool overflow,
   launch_evict(overflow ? module_->ovf : module_->noovf, params, stream);
 }
 
-PlacementLaunch EvictionPolicy::placement(int64_t batch, int num_sms) const {
+PlacementLaunch EvictionPolicy::make_victim_launch(int64_t batch,
+                                                   int num_sms) const {
   constexpr int warps = kPlacementThreads / 32;
   const int resident = module_->placement_blocks_per_sm * num_sms;
   return {module_->placement, static_cast<int>(std::min<int64_t>(
                                   resident, (batch + warps - 1) / warps))};
 }
 
-CUfunction EvictionPolicy::ordered_placement() const {
+CUfunction EvictionPolicy::ordered_victim_kernel() const {
   return module_->ordered_victims;
 }
 
