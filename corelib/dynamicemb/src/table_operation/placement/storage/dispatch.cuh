@@ -9,8 +9,8 @@
 
 namespace dyn_emb::placement {
 namespace {
-// Host metadata only. Query the sampler lazily so an unused table never
-// incurs a bucket reduction or an asynchronous copy for this dispatch.
+// Host metadata only. Query load factors lazily to avoid reducing bucket
+// sizes or copying counts for tables that cannot affect dispatch.
 using PlacementTable = std::tuple<TableLayout, Tensor, std::function<double()>,
                                   const EvictionPolicy *>;
 using PlacementCounter = std::pair<PlacementTable, int64_t>;
@@ -22,25 +22,26 @@ enum class ProbeStrategy {
 ProbeStrategy select_probe_strategy(
     int64_t n, const PlacementTable &storage,
     const std::optional<PlacementCounter> &counter) {
-  const auto &[layout, sizes, storage_load, eviction_policy] = storage;
+  const auto &[layout, sizes, get_storage_load_factor, eviction_policy] = storage;
   if (std::get<2>(layout) != 128)
     return ProbeStrategy::Scalar;
 
   // H100: short batches with frequency admission benefit from the larger
   // grid when either table is busy. Otherwise widen storage near saturation.
   const bool small = counter && n <= 32768;
-  if (storage_load() >= (small ? 0.90 : 0.9999))
+  if (get_storage_load_factor() >= (small ? 0.90 : 0.9999))
     return ProbeStrategy::CooperativeBoth;
   if (!counter)
     return ProbeStrategy::Scalar;
 
-  const auto &[counter_layout, counter_sizes, counter_load, counter_policy] = counter->first;
+  const auto &[counter_layout, counter_sizes, get_counter_load_factor, counter_policy] =
+      counter->first;
   if (small)
-    return counter_load() >= 0.80 ? ProbeStrategy::CooperativeBoth
-                                  : ProbeStrategy::Scalar;
+    return get_counter_load_factor() >= 0.80 ? ProbeStrategy::CooperativeBoth
+                                             : ProbeStrategy::Scalar;
   // Wide buckets develop long miss chains before saturation.
   const double cutoff = std::get<2>(counter_layout) >= 512 ? 0.875 : 0.95;
-  if (counter_load() < cutoff)
+  if (get_counter_load_factor() < cutoff)
     return ProbeStrategy::Scalar;
   return std::get<2>(counter_layout) == kWideCounter
              ? ProbeStrategy::SplitCounter

@@ -87,7 +87,7 @@ auto storage_key_placement(
   const bool deterministic = std::getenv("DEMB_DETERMINISM_MODE") != nullptr;
   const auto *keys_ptr = checked_key_ptr(keys);
   c10::cuda::CUDAGuard guard(keys.device());
-  const auto &[layout, bucket_sizes, sample_load, eviction_policy] = table;
+  const auto &[layout, bucket_sizes, get_storage_load_factor, eviction_policy] = table;
   const auto n = keys.numel(), num_tables = std::get<1>(layout).numel() - 1;
   const auto dev = keys.device();
   auto map = make_view(layout, dev, num_tables);
@@ -168,8 +168,8 @@ auto storage_key_placement(
   Tensor counter_slots, pending_counter_positions;
   if (frequency_admission) {
     const auto &[counter_table, threshold] = *frequency_admission;
-    const auto &[counter_layout, counter_sizes, sample_counter_load, counter_policy] =
-        counter_table;
+    const auto &[counter_layout, counter_sizes, get_counter_load_factor,
+                 counter_policy] = counter_table;
     counter.map = make_view(counter_layout, dev, num_tables);
     TORCH_CHECK(counter.map.table.num_scores_ == 1 && !counter_policy,
                 "invalid counter score layout");

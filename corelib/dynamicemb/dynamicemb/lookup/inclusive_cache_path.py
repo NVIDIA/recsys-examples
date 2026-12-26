@@ -65,11 +65,11 @@ def validate_inclusive_prefetch(cache, storage, table_gate) -> None:
 
 
 class PlacementTable(NamedTuple):
-    """Native placement metadata. Dispatch queries the load only if needed."""
+    """Native placement metadata. Dispatch queries the load factor only if needed."""
 
     layout: tuple
     bucket_sizes: torch.Tensor
-    sample_load: Callable[[], float]
+    get_load_factor: Callable[[], float]
     eviction_policy: Optional[EvictionPolicy]
 
     @classmethod
@@ -77,7 +77,7 @@ class PlacementTable(NamedTuple):
         return cls(
             _table_layout(table),
             table.bucket_sizes,
-            table.sampled_load_factor,
+            table.cached_load_factor,
             table.eviction_policy_,
         )
 

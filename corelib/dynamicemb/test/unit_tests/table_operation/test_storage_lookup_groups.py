@@ -60,7 +60,7 @@ def test_storage_lookup_matches_scalar_across_load_threshold(dtype, fill, second
     torch.testing.assert_close(stored[hits], scores[hits])
 
 
-def test_storage_lookup_refreshes_load_after_mutations():
+def test_storage_lookup_refreshes_load_factor_after_mutations():
     table = get_scored_table(
         capacity=[128], bucket_capacity=128, use_rows=True, key_type=torch.int64,
         score_specs=[ScoreSpec(name="score", policy=ScorePolicy.ACCUMULATE)],
@@ -81,52 +81,52 @@ def test_storage_lookup_refreshes_load_after_mutations():
     assert table._prefer_four_lane_lookup()
     torch.cuda.synchronize()
     assert not table._prefer_four_lane_lookup()
-    assert table.sampled_load_factor() == 120 / 128
+    assert table.cached_load_factor() == 120 / 128
     _, found, _ = table.lookup(keys, tids, ScoreArg(name="score", policy=ScorePolicy.CONST))
     assert torch.equal(found, keys >= 8)
 
 
-def test_load_sampling_defers_refresh_during_capture():
-    from dynamicemb.table_load import TableLoadSampler
+def test_load_factor_tracker_defers_refresh_during_capture():
+    from dynamicemb.load_factor import AsyncLoadFactorTracker
 
-    sampler = TableLoadSampler()
+    tracker = AsyncLoadFactorTracker()
     sizes = torch.tensor([32, 96], device="cuda", dtype=torch.int32)
-    assert sampler.sample(sizes, 256) == 0.0
+    assert tracker.get(sizes, 256) == 0.0
     torch.cuda.synchronize()
-    assert sampler.sample(sizes, 256) == 0.5
+    assert tracker.get(sizes, 256) == 0.5
 
     sizes.fill_(128)
-    sampler.invalidate()
+    tracker.invalidate()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        assert sampler.sample(sizes, 256) == 0.5
+        assert tracker.get(sizes, 256) == 0.5
         result = sizes.clone()
     graph.replay()
     torch.cuda.synchronize()
     torch.testing.assert_close(result, sizes)
     # No copy was scheduled during capture. The first eager call starts it.
-    assert sampler.sample(sizes, 256) == 0.5
+    assert tracker.get(sizes, 256) == 0.5
     torch.cuda.synchronize()
-    assert sampler.sample(sizes, 256) == 1.0
+    assert tracker.get(sizes, 256) == 1.0
 
 
-def test_load_sampling_zero_capacity_and_reset():
-    from dynamicemb.table_load import TableLoadSampler
+def test_load_factor_tracker_zero_capacity_and_reset():
+    from dynamicemb.load_factor import AsyncLoadFactorTracker
 
-    assert TableLoadSampler().sample(torch.empty(0, device="cuda"), 0) == 0.0
+    assert AsyncLoadFactorTracker().get(torch.empty(0, device="cuda"), 0) == 0.0
     table = get_scored_table(
         capacity=[128], bucket_capacity=128, use_rows=True, key_type=torch.int64,
         score_specs=[ScoreSpec(name="score", policy=ScorePolicy.ACCUMULATE)],
     )
     keys = torch.arange(64, device="cuda")
     table.insert(keys, torch.zeros_like(keys), ScoreArg(name="score", value=keys + 1))
-    assert table.sampled_load_factor() == 0.0
+    assert table.cached_load_factor() == 0.0
     torch.cuda.synchronize()
-    assert table.sampled_load_factor() == 0.5
+    assert table.cached_load_factor() == 0.5
     table.reset()
-    assert table.sampled_load_factor() == 0.5
+    assert table.cached_load_factor() == 0.5
     torch.cuda.synchronize()
-    assert table.sampled_load_factor() == 0.0
+    assert table.cached_load_factor() == 0.0
 
 
 PIPELINE_IMPLS = [f"pipeline{lanes}{suffix}" for lanes in (4, 8, 16) for suffix in ("", "_readonly_keys")]

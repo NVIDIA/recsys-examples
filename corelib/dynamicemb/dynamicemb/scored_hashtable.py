@@ -25,12 +25,12 @@ import torch
 import torch.distributed as dist
 from dynamicemb.dynamicemb_config import dtype_to_bytes
 from dynamicemb.key_ownership import OwnershipRule, murmur3_hash_64bits
+from dynamicemb.load_factor import AsyncLoadFactorTracker
 from dynamicemb.score.args import ScoreArg  # noqa: F401 (re-exported)
 from dynamicemb.score.spec import (  # noqa: F401 (re-exported)
     ScoreSpec,
     score_policy_num_scores,
 )
-from dynamicemb.table_load import TableLoadSampler
 from dynamicemb.types import KEY_TYPE, SCORE_TYPE, MemoryType, torch_dtype_to_np_dtype
 from dynamicemb_extensions import (
     EvictionPolicy,
@@ -504,7 +504,7 @@ class LinearBucketTable(ScoredHashTable):
         # See ``nearly_full``.
         self._occupied: Optional[int] = None
         self._full_checked = False
-        self._load_sampler = TableLoadSampler()
+        self._load_factor_tracker = AsyncLoadFactorTracker()
 
         # Value rows: one int64 per slot, -1 until a key first occupies it.
         self.use_rows_ = use_rows
@@ -1184,22 +1184,22 @@ class LinearBucketTable(ScoredHashTable):
     def invalidate_occupancy(self) -> None:
         """Mark both occupancy estimates stale after a key mutation."""
         self._occupied = None
-        self._load_sampler.invalidate()
+        self._load_factor_tracker.invalidate()
 
     def record_cache_insert(self, num_keys: int, num_evicted: int) -> None:
         """Update the cache occupancy estimate without reading the device."""
-        self._load_sampler.invalidate()
+        self._load_factor_tracker.invalidate()
         if self._occupied is not None:
             # Hits and overflow slots can inflate this estimate. nearly_full()
             # checks the main table when it first appears to be full.
             self._occupied = min(self.capacity_, self._occupied + num_keys - num_evicted)
 
-    def sampled_load_factor(self) -> float:
-        """Return the last completed main-table load, initially zero, without waiting."""
-        return self._load_sampler.sample(self.bucket_sizes, self.capacity_)
+    def cached_load_factor(self) -> float:
+        """Return the last completed main-table load factor, initially zero."""
+        return self._load_factor_tracker.get(self.bucket_sizes, self.capacity_)
 
     def _prefer_four_lane_lookup(self) -> bool:
-        return self.sampled_load_factor() >= 0.95
+        return self.cached_load_factor() >= 0.95
 
     # A lookup or an insert that sorts the batch by bucket and gives a warp the
     # keys of a bucket (src/table_operation/bucket_sorted_lookup.cuh,

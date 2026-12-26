@@ -32,22 +32,24 @@ def lookup_insert(
     policy=ScorePolicy.CONST,
     scores=None,
     counter=None,
-    counter_load=0.0,
+    counter_load_factor=0.0,
     increments=None,
     mask=None,
     counts=None,
     retained=None,
     allow_eviction=True,
 ):
-    # Simulate completed low/high load samples to exercise each specialization.
+    # Simulate low and high cached load factors to exercise each specialization.
     storage = PlacementTable.from_table(table)
     if four_lanes is not None:
-        storage = storage._replace(sample_load=lambda: float(four_lanes))
+        storage = storage._replace(get_load_factor=lambda: float(four_lanes))
     if counter is not None:
         counter_table, threshold = counter
         descriptor = PlacementTable.from_table(counter_table)
-        if counter_load is not None:
-            descriptor = descriptor._replace(sample_load=lambda: counter_load)
+        if counter_load_factor is not None:
+            descriptor = descriptor._replace(
+                get_load_factor=lambda: counter_load_factor
+            )
         counter = descriptor, threshold
     return storage_key_placement(
         keys,
@@ -511,7 +513,7 @@ def test_wide_counter_reuses_released_slots(indirect, monkeypatch):
     status, slots, rows = lookup_insert(
         table, query, torch.zeros_like(query), False,
         policy=ScorePolicy.ACCUMULATE, scores=torch.ones_like(query),
-        counter=(counter, 3), counter_load=1.0, allow_eviction=False,
+        counter=(counter, 3), counter_load_factor=1.0, allow_eviction=False,
         retained=(torch.empty_like(query), torch.empty_like(query)),
     )
     admitted = (query >= 0) & (query < 64)
@@ -673,7 +675,7 @@ def test_cooperative_counter_mixed_warps(width, indirect, n, monkeypatch):
         torch.nn.functional.pad(tids, pad),
         False,
         counter=(counter, 3),
-        counter_load=1.0,
+        counter_load_factor=1.0,
         policy=ScorePolicy.ACCUMULATE,
         scores=torch.nn.functional.pad(delta, pad),
     )
@@ -697,7 +699,7 @@ def test_cooperative_counter_mixed_warps(width, indirect, n, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "width,n,load,ordered,expected",
+    "width,n,load_factor,ordered,expected",
     [
         (64, 1, 0.0, False, []),
         (128, 1, 0.0, True, []),
@@ -707,7 +709,9 @@ def test_cooperative_counter_mixed_warps(width, indirect, n, monkeypatch):
         (128, 32768, 0.89, False, ["storage", "counter"]),
     ],
 )
-def test_placement_samples_only_needed_tables(width, n, load, ordered, expected, monkeypatch):
+def test_placement_queries_only_needed_load_factors(
+    width, n, load_factor, ordered, expected, monkeypatch
+):
     if ordered:
         monkeypatch.setenv("DEMB_DETERMINISM_MODE", "0")
     else:
@@ -716,40 +720,45 @@ def test_placement_samples_only_needed_tables(width, n, load, ordered, expected,
     counter = make_table(torch.int64, rows=False, bucket_capacity=1024)
     calls = []
 
-    def storage_sample():
+    def get_storage_load_factor():
         calls.append("storage")
-        return load
+        return load_factor
 
-    def counter_sample():
+    def get_counter_load_factor():
         calls.append("counter")
         return 1.0
 
-    monkeypatch.setattr(table, "sampled_load_factor", storage_sample)
-    monkeypatch.setattr(counter, "sampled_load_factor", counter_sample)
+    monkeypatch.setattr(table, "cached_load_factor", get_storage_load_factor)
+    monkeypatch.setattr(counter, "cached_load_factor", get_counter_load_factor)
     keys = torch.full((n,), -1, device="cuda")
     keys[-1] = 1
     lookup_insert(
-        table, keys, torch.zeros_like(keys), None, counter=(counter, 3), counter_load=None
+        table,
+        keys,
+        torch.zeros_like(keys),
+        None,
+        counter=(counter, 3),
+        counter_load_factor=None,
     )
     assert calls == expected
 
 
-def test_placement_and_lookup_share_completed_load():
+def test_placement_and_lookup_share_cached_load_factor():
     table = make_table(torch.int64)
     keys = torch.arange(128, device="cuda")
     ids = torch.zeros_like(keys)
     score = torch.ones_like(keys)
     table.insert(keys[:-1], ids[:-1], ScoreArg(name="count", value=score[:-1]))
     storage = PlacementTable.from_table(table)
-    assert storage.sample_load() == 0
+    assert storage.get_load_factor() == 0
     torch.cuda.synchronize()
     assert table._prefer_four_lane_lookup()
-    assert storage.sample_load() == 127 / 128
+    assert storage.get_load_factor() == 127 / 128
 
     table.insert(keys[-1:], ids[-1:], ScoreArg(name="count", value=score[-1:]))
-    assert storage.sample_load() == 127 / 128
+    assert storage.get_load_factor() == 127 / 128
     torch.cuda.synchronize()
-    assert storage.sample_load() == 1.0
+    assert storage.get_load_factor() == 1.0
 
 
 @pytest.mark.parametrize("vacancies", [0, 5, 16])
@@ -1210,11 +1219,13 @@ def test_missing_eviction_policy_preserves_storage_and_counter(monkeypatch):
 def test_bound_eviction_policy_follows_determinism_mode(monkeypatch):
     table = make_table(torch.int64, policy=ScorePolicy.LRU_LFU)
     table.eviction_policy_ = _custom_eviction_policy()
-    samples = []
-    monkeypatch.setattr(table, "sampled_load_factor", lambda: samples.append(1) or 0.0)
+    load_queries = []
+    monkeypatch.setattr(
+        table, "cached_load_factor", lambda: load_queries.append(1) or 0.0
+    )
     keys = torch.arange(8, device="cuda")
     for value in (None, "0", "", None):
-        samples.clear()
+        load_queries.clear()
         if value is None:
             monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
         else:
@@ -1223,8 +1234,8 @@ def test_bound_eviction_policy_follows_determinism_mode(monkeypatch):
             table, keys, torch.zeros_like(keys), None,
             policy=ScorePolicy.LRU_LFU, scores=torch.ones_like(keys),
         )
-        # Only ordinary placement queries the load.
-        assert bool(samples) == (value is None)
+        # Only ordinary placement queries the load factor.
+        assert bool(load_queries) == (value is None)
 
 
 def test_ordered_counter_uses_its_own_table_offsets(monkeypatch):
