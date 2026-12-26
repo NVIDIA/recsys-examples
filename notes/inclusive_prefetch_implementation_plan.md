@@ -19,8 +19,9 @@ BatchedDynamicEmbeddingTablesV2._prefetch
           ├─ prefetch_inclusive_cache_path
           │   ├─ prepare_admission → storage_key_placement
           │   ├─ cache_key_placement → 异步回读计数
-          │   ├─ 判断是否提前 gather → 等待计数 → compact_placement_results
-          │   └─ 按需保存 victim、解析写回行、提交 exchange 和初始化
+          │   ├─ 等待计数 → compact_placement_results
+          │   ├─ 按需保存 victim、解析写回行
+          │   └─ PrefetchExecutor.submit(exchange, initialization, gather)
           └─ 发布 batch_ready
   └─ PrefetchState 入队 → forward 等待本批 → backward 更新并释放 pin
 ```
@@ -53,8 +54,15 @@ BatchedDynamicEmbeddingTablesV2._prefetch
 | [lookup](../corelib/dynamicemb/dynamicemb/lookup) | 组织去重、准入、安置和搬运。`EmbeddingBatch` 描述输入，`BatchPlacement` 将输入与 slot、物理行及未准入位置关联 |
 | [placement](../corelib/dynamicemb/src/table_operation/placement) | 组织 storage、counter 和 cache 的探测、写入及结果压缩。普通和确定性调度共享安置契约 |
 | [state](../corelib/dynamicemb/dynamicemb/state) | 管理扩容、表访问、异步传输、行寻址和淘汰记录 |
-| [ExchangeExecutor](../corelib/dynamicemb/dynamicemb/state/exchange.py) | 接收已解析的读写行、快照、初始化与 gather 任务。CPU 读按有效数筛选，GPU 跳过无效行 |
+| [ExchangePlan](../corelib/dynamicemb/dynamicemb/state/exchange.py) | 只描述缓存与 backing 之间的行传输。`CacheRefill` 指定来源行和目标槽，`CacheWriteback` 指定目标行和 victim 快照 |
+| [PrefetchExecutor](../corelib/dynamicemb/dynamicemb/lookup/prefetch_executor.py) | 分别接收交换、初始化和提前 gather 任务。调度 CPU 或 GPU 读、后台写回、辅助流及 PDL，确保新行写入完成后才读取 |
 | [PrefetchState](../corelib/dynamicemb/dynamicemb/lookup/prefetch_state.py) | 将输入、安置结果、输出和完成事件交给消费者，索引临时工作区不入队 |
+
+### 本批的值操作如何调度
+
+进入表访问保护前选定 refill 流，让同一条流上的回填有序执行。扩容完成后，入口将两级 buffers、initializer、optimizer 和当批调度选项交给执行器。placement 先保存 victim，再提交独立的任务。回填与初始化写不同的槽，允许并行。提前 gather 只读命中和初始化完成的行。PDL 通过现有 native launcher 提交 exchange 和 gather，保留两者的发射顺序。
+
+`SequencePrefetch` 只描述输出和反向索引。`CachePrefetchResult.pending_slots` 通过 `PrefetchState` 交给 forward。负值表示该行已写入输出，非负值指向回填后的 cache 槽。未提前 gather 时返回 `None`，forward 读取全部行。全命中批次跳过执行器，显式预取也将完整的 gather 留给 forward。
 
 ## 3. 分阶段提交与验收
 

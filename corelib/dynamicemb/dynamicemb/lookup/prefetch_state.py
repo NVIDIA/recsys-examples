@@ -11,18 +11,12 @@ from dynamicemb.state.storage_layout import StorageLayout
 from dynamicemb.state.table_execution import TableExecution
 
 
-@dataclass
+@dataclass(frozen=True)
 class SequencePrefetch:
-    """Fill one output row per input key from cache slots during inline prefetch.
-
-    After gathering hits or freshly initialized rows, ``pending_slots`` gives
-    forward the remaining slots.
-    Negative entries mark completed rows. With ``None``, forward gathers every row.
-    """
+    """Inline sequence output and the input-to-unique mapping for early gather."""
 
     output: torch.Tensor
-    reverse_indices: Optional[torch.Tensor] = None
-    pending_slots: Optional[torch.Tensor] = None
+    reverse_indices: torch.Tensor
 
 
 @dataclass

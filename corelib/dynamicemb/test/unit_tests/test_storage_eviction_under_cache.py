@@ -26,6 +26,7 @@ from dynamicemb.embedding_admission import MultiTableFrequencyAdmitter, MultiTab
 from dynamicemb.key_ownership import murmur3_fmix64
 from dynamicemb.lookup.batch import EmbeddingBatch
 from dynamicemb.lookup.inclusive_cache_path import prefetch_inclusive_cache_path
+from dynamicemb.lookup.prefetch_executor import PrefetchExecutor
 from dynamicemb.scored_hashtable import ScoreArg, ScorePolicy
 from dynamicemb.state.key_index_ops import _find_keys
 from dynamicemb.types import CopyMode
@@ -410,11 +411,13 @@ def test_lfu_insert_inherits_admission_total_without_explicit_frequencies(
     assert not module._admitter.admit(keys, tids, torch.full_like(keys, 2)).item()
     with module._table_gate():
         for expected_score in (3, 4):
-            slots, _ = prefetch_inclusive_cache_path(
-                EmbeddingBatch(keys, tids), cache, storage,
-                module._initializer, module.optimizer, module._admitter,
+            result = prefetch_inclusive_cache_path(
+                EmbeddingBatch(keys, tids), cache, storage, module._admitter,
+                PrefetchExecutor(
+                    cache._state.buffers, storage._state.buffers, module._initializer, module.optimizer
+                ),
             )
-            cache.decrement_counter(slots, tids)
+            cache.decrement_counter(result.cache_slots, tids)
             result = _find_keys(storage._state, keys, tids, const_lookup=True)
             assert result[5].item() and result[6].item() == expected_score
 
@@ -477,10 +480,14 @@ def test_placement_probability_and_pins(monkeypatch, lookup_impl, probability):
         decisions = admitter.admit(keys, tids, increments)
         torch.manual_seed(17)
         with module._table_gate():
-            slots, rejected = prefetch_inclusive_cache_path(
-                EmbeddingBatch(keys, tids, increments), cache, storage,
-                module._initializer, module.optimizer, admitter,
+            result = prefetch_inclusive_cache_path(
+                EmbeddingBatch(keys, tids, increments), cache, storage, admitter,
+                PrefetchExecutor(
+                    cache._state.buffers, storage._state.buffers, module._initializer, module.optimizer
+                ),
             )
+    slots, rejected = result.cache_slots, result.non_admitted_positions
+    assert result.pending_slots is None
     # Storage consults admission even for the two cache-only keys. Cache
     # hits stay pinned for forward regardless of the admission decision.
     resident = (keys > 2) & (keys <= 1032)

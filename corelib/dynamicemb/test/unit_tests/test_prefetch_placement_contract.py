@@ -283,19 +283,66 @@ def test_custom_initializer_keeps_placement_and_uses_padded_rows(monkeypatch):
     model._initializer = CustomInitializer(
         DynamicEmbInitializerArgs(mode=DynamicEmbInitializerMode.NORMAL)
     )
-    submit = placement.ExchangeExecutor.submit
+    submit = placement.PrefetchExecutor.submit
 
-    def observe(self, backing, plan, **kwargs):
-        assert plan.initialize is not None and plan.num_backing_reads == 0
+    def observe(self, *, exchange, initialization, gather):
+        assert initialization is not None and exchange.refill.num_reads == 0
+        assert gather is not None
         calls.append("padded")
-        return submit(self, backing, plan, **kwargs)
+        return submit(self, exchange=exchange, initialization=initialization, gather=gather)
 
-    monkeypatch.setattr(placement.ExchangeExecutor, "submit", observe)
+    monkeypatch.setattr(placement.PrefetchExecutor, "submit", observe)
     keys = torch.tensor([8, 9, 8], device="cuda")
     torch.testing.assert_close(
         model(*batch(keys)), keys.float()[:, None].expand(-1, DIM)
     )
     assert calls == ["padded", 2]
+
+
+@pytest.mark.parametrize("pdl", ["0", "1"])
+@torch.no_grad()
+def test_initialized_rows_can_be_gathered_without_exchange(monkeypatch, pdl):
+    from dynamicemb.lookup.prefetch_executor import (
+        InitializationPlan,
+        PrefetchExecutor,
+        SequenceGatherPlan,
+    )
+    from dynamicemb.state import mixed_dim_buffers
+
+    def unexpected_exchange(*args, **kwargs):
+        pytest.fail("no transfer was requested")
+
+    monkeypatch.setenv("DYNAMICEMB_SEQUENCE_PDL", pdl)
+    monkeypatch.setattr(mixed_dim_buffers, "exchange_rows", unexpected_exchange)
+    model = make_model(cache=True)
+    executor = PrefetchExecutor(
+        model.cache._state.buffers, model.tables._state.buffers, model._initializer, model.optimizer
+    )
+    keys = torch.tensor([17, 41], device="cuda")
+    tids = torch.zeros_like(keys)
+    slots = torch.tensor([3, 1], device="cuda")
+    reverse = torch.tensor([1, 0, 1], device="cuda")
+    output = torch.empty((3, DIM), device="cuda")
+    executor.submit(
+        initialization=InitializationPlan(keys, tids, slots),
+        gather=SequenceGatherPlan(slots, tids, reverse, output),
+    )
+    torch.testing.assert_close(output, keys[reverse, None].float().expand_as(output))
+
+
+@torch.no_grad()
+def test_all_cache_hits_leave_the_full_gather_to_forward(monkeypatch):
+    from dynamicemb.lookup.prefetch_executor import PrefetchExecutor
+
+    model = make_model(cache=True)
+    keys = torch.tensor([17, 41, 17], device="cuda")
+    expected = model(*batch(keys))
+
+    def unexpected_submit(*args, **kwargs):
+        pytest.fail("all cache hits should skip value tasks")
+
+    monkeypatch.setattr(PrefetchExecutor, "submit", unexpected_submit)
+    torch.testing.assert_close(model(*batch(keys)), expected)
 
 
 @pytest.mark.parametrize("cpu", [False, True])
@@ -304,7 +351,8 @@ def test_exchange_plan_filters_both_source_and_destination(monkeypatch, cpu, val
     from types import SimpleNamespace
 
     from dynamicemb.state import mixed_dim_buffers
-    from dynamicemb.state.exchange import ExchangeExecutor, ExchangePlan
+    from dynamicemb.lookup.prefetch_executor import PrefetchExecutor
+    from dynamicemb.state.exchange import CacheRefill, CacheWriteback, ExchangePlan
 
     rows = torch.tensor([-1, 7, 9, 10], device="cuda")
     slots = torch.tensor([2, -1, 3, 4], device="cuda")
@@ -331,9 +379,11 @@ def test_exchange_plan_filters_both_source_and_destination(monkeypatch, cpu, val
 
     monkeypatch.setattr(mixed_dim_buffers, "exchange_rows", transfer)
     backing = SimpleNamespace(_reader_for=reader, _background_writeback=False)
-    plan = ExchangePlan(rows, slots, tids, valid, empty, empty, empty, None, None)
-    ExchangeExecutor(SimpleNamespace()).submit(
-        backing, plan, read_ahead=True, refill_stream=None
+    plan = ExchangePlan(
+        CacheRefill(rows, slots, tids, valid), CacheWriteback(empty, empty, empty)
+    )
+    PrefetchExecutor(SimpleNamespace(), backing, None, None, read_ahead=True).submit(
+        exchange=plan
     )
     assert calls == [True]
 

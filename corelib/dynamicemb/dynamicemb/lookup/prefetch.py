@@ -32,6 +32,7 @@ from dynamicemb.lookup.inclusive_cache_path import (
     validate_inclusive_prefetch,
 )
 from dynamicemb.lookup.nine_cache_path import prefetch_nine_cache_path
+from dynamicemb.lookup.prefetch_executor import PrefetchExecutor
 from dynamicemb.lookup.prefetch_state import PrefetchState, SequencePrefetch
 from dynamicemb.lookup.row_io import _padded_buffer_view
 from dynamicemb.lookup.unique import deduplicate_batch
@@ -116,14 +117,7 @@ def dynamicemb_prefetch(
             input_batch, indices_table_range, native_evict_strategy
         )
         data: Union[EmbeddingBatch, BatchPlacement] = unique_batch
-        sequence_prefetch = (
-            SequencePrefetch(sequence_output, reverse_indices)
-            if prefill_sequence
-            and forward_stream is None
-            and sequence_output is not None
-            else None
-        )
-
+        pending_slots = None
         section = (
             table_gate(refill_stream=refill_stream)
             if refill_stream is not None
@@ -158,24 +152,31 @@ def dynamicemb_prefetch(
                         key_scores=unique_batch.customized_scores,
                     )
                 elif external_storage is None:
+                    executor = PrefetchExecutor(
+                        cache_owner._state.buffers,
+                        storage._state.buffers,
+                        initializer,
+                        optimizer,
+                        # Four batches already queued gives the depth-five schedule.
+                        read_ahead=forward_stream is not None and pending_prefetches >= 4,
+                        refill_stream=refill_stream,
+                    )
+                    # Only inline forward requests early output. A queued prefetch
+                    # may still have an earlier backward updating its cache hits.
+                    sequence = None
+                    if (
+                        prefill_sequence
+                        and forward_stream is None
+                        and sequence_output is not None
+                    ):
+                        sequence = SequencePrefetch(sequence_output, reverse_indices)
                     with torch.cuda.nvtx.range("_prefetch_inclusive_cache_path"):
-                        (
-                            slot_indices,
-                            non_admitted_positions,
-                        ) = prefetch_inclusive_cache_path(
-                            unique_batch,
-                            cache_owner,
-                            storage,
-                            initializer,
-                            optimizer,
-                            admitter,
-                            sequence=sequence_prefetch,
-                            # Four batches already queued gives the depth-five schedule.
-                            read_ahead=(
-                                forward_stream is not None and pending_prefetches >= 4
-                            ),
-                            refill_stream=refill_stream,
+                        result = prefetch_inclusive_cache_path(
+                            unique_batch, cache_owner, storage, admitter, executor, sequence
                         )
+                    slot_indices = result.cache_slots
+                    non_admitted_positions = result.non_admitted_positions
+                    pending_slots = result.pending_slots
                 else:
                     from dynamicemb.batched_dynamicemb_function import (
                         _prefetch_inclusive_cache_path,
@@ -246,7 +247,5 @@ def dynamicemb_prefetch(
             batch_ready=batch_ready,
             execution=execution,
             sequence_output=sequence_output,
-            sequence_pending_slots=sequence_prefetch.pending_slots
-            if sequence_prefetch
-            else None,
+            sequence_pending_slots=pending_slots,
         )

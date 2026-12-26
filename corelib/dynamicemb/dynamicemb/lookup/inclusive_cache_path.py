@@ -16,7 +16,7 @@
 """Inclusive cache prefetch with a single backing storage tier."""
 
 from dataclasses import dataclass
-from typing import Callable, NamedTuple, Optional, Tuple
+from typing import Callable, NamedTuple, Optional
 
 import torch
 from dynamicemb.dynamicemb_config import EvictedItemMode
@@ -25,7 +25,6 @@ from dynamicemb.embedding_admission import (
     MultiTableKVCounter,
     MultiTableProbabilisticAdmitter,
 )
-from dynamicemb.initializer import MultiTableInitializer
 from dynamicemb.key_value_table import (
     CacheMetrics,
     DynamicEmbCache,
@@ -34,13 +33,16 @@ from dynamicemb.key_value_table import (
     _spill_gone,
 )
 from dynamicemb.lookup.batch import EmbeddingBatch
-from dynamicemb.lookup.initialization import create_initialized_rows
+from dynamicemb.lookup.prefetch_executor import (
+    InitializationPlan,
+    PrefetchExecutor,
+    SequenceGatherPlan,
+)
 from dynamicemb.lookup.prefetch_state import SequencePrefetch
-from dynamicemb.optimizer import BaseDynamicEmbeddingOptimizer
 from dynamicemb.scored_hashtable import LinearBucketTable
 from dynamicemb.score.args import ScoreArg, get_find_score_arg, score_source
 from dynamicemb.state.evicted_items import _append_evicted
-from dynamicemb.state.exchange import ExchangeExecutor, ExchangePlan
+from dynamicemb.state.exchange import CacheRefill, CacheWriteback, ExchangePlan
 from dynamicemb.state.key_index_ops import _find_keys, _table_layout
 from dynamicemb.types import CopyMode, MultiTableAdmitter
 from dynamicemb_extensions import (
@@ -194,18 +196,21 @@ def prepare_placement_score(
     )
 
 
+class CachePrefetchResult(NamedTuple):
+    cache_slots: torch.Tensor
+    non_admitted_positions: Optional[torch.Tensor]
+    # None means forward gathers all rows. Negative slots were gathered early.
+    pending_slots: Optional[torch.Tensor] = None
+
+
 def prefetch_inclusive_cache_path(
     unique_batch: EmbeddingBatch,
     cache: DynamicEmbCache,
     storage: DynamicEmbStorage,
-    initializer: MultiTableInitializer,
-    optimizer: BaseDynamicEmbeddingOptimizer,
     admitter: Optional[MultiTableAdmitter],
+    executor: PrefetchExecutor,
     sequence: Optional[SequencePrefetch] = None,
-    *,
-    read_ahead: bool = False,
-    refill_stream=None,
-) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+) -> CachePrefetchResult:
     """Place this unique batch while its caller holds the table access gate.
 
     Storage lookup protects batch hits and new placements from eviction until
@@ -219,7 +224,7 @@ def prefetch_inclusive_cache_path(
     if unique_batch.num_valid is not None or tids is None:
         raise ValueError("inclusive prefetch expects exact-sized unique keys with tids")
     if keys.numel() == 0:
-        return torch.empty(0, dtype=torch.int64, device=keys.device), None
+        return CachePrefetchResult(torch.empty(0, dtype=torch.int64, device=keys.device), None)
 
     storage_state = storage._state
     storage_map = storage_state.key_index_map
@@ -283,13 +288,6 @@ def prefetch_inclusive_cache_path(
             work_counts,
         )
 
-    # Decide whether to gather early while the counts travel to the CPU.
-    buffers = cache._state.buffers
-    prefill_sequence = (
-        sequence is not None
-        and admitter is None
-        and sequence.output.dtype == buffers.dtype
-    )
     with torch.cuda.nvtx.range("op:wait_placement_counts"):
         cache_placement.synchronize()
     with torch.cuda.nvtx.range("op:compact_placement_results"):
@@ -299,7 +297,7 @@ def prefetch_inclusive_cache_path(
             (victim_keys, victim_slots, victim_tids),
             (init_slots, init_keys, init_tids),
             non_admitted_positions,
-            (ready_slots, pending_slots),
+            (ready_slots, refill_slots),
             has_readmitted_hits,
             num_cache_refusals,
             num_eviction_requests,
@@ -307,7 +305,7 @@ def prefetch_inclusive_cache_path(
         ) = compact_placement_results(
             cache_placement,
             admitter is not None or cache._record_cache_metrics,
-            prefill_sequence,
+            sequence is not None,
         )
     del cache_placement
     if num_cache_refusals:
@@ -319,59 +317,35 @@ def prefetch_inclusive_cache_path(
     num_cache_victims = victim_slots.numel()
     num_cache_inserts = miss_read_rows.numel()
     num_fresh = init_slots.numel()
+    pending_slots = None
     if num_cache_inserts:
-        initialize = None
-        if num_fresh:
-
-            def initialize_cache_rows():
-                with torch.cuda.nvtx.range("op:initialize_cache_rows"):
-                    initialized_rows = create_initialized_rows(
-                        buffers,
-                        initializer,
-                        optimizer,
-                        init_keys,
-                        init_tids,
-                    )
-                    buffers.store_from_padded(
-                        init_slots, init_tids, initialized_rows.values
-                    )
-
-            initialize = initialize_cache_rows
-
-        sequence_args = None
-        if prefill_sequence:
-            sequence_args = (
-                ready_slots,
-                tids,
-                sequence.reverse_indices,
-                sequence.output,
-            )
-        # Snapshot the old owner before either initialization or refill can
-        # reuse its slot. Only the resolved row transfers may leave the gate.
-        victim_values = buffers.load_to_padded(
+        # Snapshot old values before either refill or initialization reuses the slots.
+        victim_values = cache._state.buffers.load_to_padded(
             victim_slots, victim_tids, copy_mode=CopyMode.VALUE
         )
         in_storage, write_rows = _resolve_writeback_rows(
             storage_state, victim_keys, victim_tids
         )
-        exchange_plan = ExchangePlan(
-            read_rows=miss_read_rows,
-            slots=miss_slots,
-            tids=miss_tids,
-            # Fresh inserts have a -1 source row and need no backing read.
-            num_backing_reads=num_cache_inserts - num_fresh,
-            write_rows=write_rows,
-            write_tids=victim_tids,
-            write_values=victim_values,
-            initialize=initialize,
-            sequence=sequence_args,
+        exchange = ExchangePlan(
+            refill=CacheRefill(
+                storage_rows=miss_read_rows,
+                cache_slots=miss_slots,
+                table_ids=miss_tids,
+                # Fresh inserts have a -1 source row and need no backing read.
+                num_reads=num_cache_inserts - num_fresh,
+            ),
+            writeback=CacheWriteback(write_rows, victim_tids, victim_values),
         )
-        ExchangeExecutor(buffers).submit(
-            storage_state.buffers,
-            exchange_plan,
-            read_ahead=read_ahead,
-            refill_stream=refill_stream,
+        initialization = (
+            InitializationPlan(init_keys, init_tids, init_slots) if num_fresh else None
         )
+        gather = None
+        if sequence is not None:
+            gather = SequenceGatherPlan(
+                ready_slots, tids, sequence.reverse_indices, sequence.output
+            )
+            pending_slots = refill_slots
+        executor.submit(exchange=exchange, initialization=initialization, gather=gather)
         if retain_evicted_keys and num_cache_victims:
             num_present = int(in_storage.sum())
             if num_present < num_cache_victims:
@@ -384,8 +358,6 @@ def prefetch_inclusive_cache_path(
                     in_storage,
                     num_present,
                 )
-        if sequence_args is not None:
-            sequence.pending_slots = pending_slots
 
     # Cache owns the full value until eviction or flush. A readmitted cache
     # hit already has its trained embedding and optimizer state in its slot.
@@ -416,4 +388,4 @@ def prefetch_inclusive_cache_path(
     cache_map.record_cache_insert(num_cache_inserts, num_cache_victims)
     if admitter is None or not non_admitted_positions.numel():
         non_admitted_positions = None
-    return cache_slots, non_admitted_positions
+    return CachePrefetchResult(cache_slots, non_admitted_positions, pending_slots)

@@ -283,7 +283,8 @@ ctx.backward_started = True
 | `dynamicemb/state/table_access.py` | 迁出 `FairLock`、普通 `TableAccessGate`、`table_section`。提供公平提交、同设备 event 排序、异常退出时记录已经提交的工作。兼容旧导入和自定义 guard |
 | `dynamicemb/state/table_execution.py` | 每个表模块一个 `TableExecution`。组合表 gate、value gate、批次 ready、refill 流、未完成批次计数、drain 和首错状态 |
 | `batched_dynamicemb_tables.py` 与模型级入口 | 暴露 `tables.drain()` 与 `DynamicEmbDrain(model)`。复用实例发现、预检与收尾逻辑，训练循环保留进批和计步权 |
-| `dynamicemb/state/exchange.py` | `ExchangePlan` 持有读写索引、victim 快照、fresh 和 sequence 描述。执行器消费计划，组织 GPU 或 CPU 读、写回、辅助流和 PDL，向上返回完成信息 |
+| `dynamicemb/state/exchange.py` | `ExchangePlan` 持有回填和写回所需的索引、有效读取数和 victim 快照 |
+| `dynamicemb/lookup/prefetch_executor.py` | `PrefetchExecutor` 按依赖调度行交换、初始化和 sequence 输出。表访问保护负责发布本批的完成事件 |
 | `dynamicemb/state/mixed_dim_buffers.py` 与 native I/O | 持有实际映射和 view、读写实现、复用缓冲与 writer Future。地址变更刷新描述符。底层直接调用仍通过同一 I/O 对象落实等待，避免双份 Future |
 | `dynamicemb/state/expansion.py` | 计算增长计划、区分重哈希和映射增长、在变更边界调用调度器。计数和扩容策略仍由这里管理 |
 | `dynamicemb/async_erase.py` | 保留 worker、handle、流选择和扫描调度。只取得每块的访问上下文，移除对 prefetch 流和读写策略的了解 |
@@ -396,7 +397,7 @@ output = gather(state)
 |---|---|
 | 提交顺序和 erase 换代 | [TableAccessGate](../corelib/dynamicemb/dynamicemb/state/table_access.py#L99) · [分块扫描](../corelib/dynamicemb/dynamicemb/state/erase.py#L85) |
 | 预取、提交与消费 | [dynamicemb_prefetch](../corelib/dynamicemb/dynamicemb/batched_dynamicemb_function.py#L1001) · [reserve placement](../corelib/dynamicemb/dynamicemb/lookup/inclusive_placement.py#L69) · [取出状态](../corelib/dynamicemb/dynamicemb/batched_dynamicemb_tables.py#L1389) |
-| 读写与序列输出 | [victim 解析](../corelib/dynamicemb/dynamicemb/key_value_table.py#L1932) · [sequence_exchange](../corelib/dynamicemb/dynamicemb/state/exchange.py#L95) · [后台写回](../corelib/dynamicemb/dynamicemb/state/mixed_dim_buffers.py#L214) |
+| 读写与序列输出 | [victim 解析](../corelib/dynamicemb/dynamicemb/key_value_table.py#L1932) · [PrefetchExecutor](../corelib/dynamicemb/dynamicemb/lookup/prefetch_executor.py) · [后台写回](../corelib/dynamicemb/dynamicemb/state/mixed_dim_buffers.py#L214) |
 | 扩容与映射 | [容量决策](../corelib/dynamicemb/dynamicemb/state/expansion.py#L375) · [rehash](../corelib/dynamicemb/dynamicemb/state/expansion.py#L37) · [grow_to](../corelib/dynamicemb/dynamicemb/state/mixed_dim_buffers.py#L370) · [HostVMM 扩容](../corelib/dynamicemb/src/vmm_tensor.cu#L488) |
 | pin 和维护 | [跨代重查](../corelib/dynamicemb/dynamicemb/batched_dynamicemb_function.py#L275) · [释放 pin](../corelib/dynamicemb/dynamicemb/batched_dynamicemb_function.py#L1465) · [flush 和 reset](../corelib/dynamicemb/dynamicemb/batched_dynamicemb_tables.py#L1174) |
 

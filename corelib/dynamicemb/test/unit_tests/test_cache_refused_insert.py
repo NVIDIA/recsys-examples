@@ -180,14 +180,14 @@ def test_cache_publishes_before_exchange_and_orders_next_prefetch(monkeypatch):
     expected = -incoming.float()[:, None].expand(-1, DIM).contiguous()
     model._storage.insert(incoming, tids, expected)
     resolve = placement._resolve_writeback_rows
-    submit = placement.ExchangeExecutor.submit
+    submit = placement.PrefetchExecutor.submit
     victims_seen = []
 
     def record_victims(state, victims, victim_tids):
         victims_seen.append(victims)
         return resolve(state, victims, victim_tids)
 
-    def check_then_exchange(self, backing, plan, **kwargs):
+    def check_then_exchange(self, *, exchange, **kwargs):
         # New owners are already searchable, but each captured victim still
         # has its original trained value at this point.
         _, found, assigned = cache.lookup(incoming, tids)
@@ -195,11 +195,11 @@ def test_cache_publishes_before_exchange_and_orders_next_prefetch(monkeypatch):
         assert assigned.unique().numel() == len(incoming)
         victims = victims_seen[-1]
         assert victims.numel() > 0
-        torch.testing.assert_close(plan.write_values, dirty[victims - 1])
-        return submit(self, backing, plan, **kwargs)
+        torch.testing.assert_close(exchange.writeback.values, dirty[victims - 1])
+        return submit(self, exchange=exchange, **kwargs)
 
     monkeypatch.setattr(placement, "_resolve_writeback_rows", record_victims)
-    monkeypatch.setattr(placement.ExchangeExecutor, "submit", check_then_exchange)
+    monkeypatch.setattr(placement.PrefetchExecutor, "submit", check_then_exchange)
     first, second = torch.cuda.Stream(), torch.cuda.Stream()
     first.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(first):
@@ -335,7 +335,7 @@ def test_queued_prefetch_reads_hits_after_previous_backward(monkeypatch, pdl, su
 
 @pytest.mark.parametrize("pdl", ["0", "1"])
 def test_inline_sequence_reads_fresh_rows_after_initialization(monkeypatch, pdl):
-    from dynamicemb.lookup import inclusive_cache_path as placement
+    from dynamicemb.lookup import prefetch_executor
 
     monkeypatch.setenv("DYNAMICEMB_SEQUENCE_PDL", pdl)
     model = make_model()
@@ -345,7 +345,7 @@ def test_inline_sequence_reads_fresh_rows_after_initialization(monkeypatch, pdl)
     backing = torch.tensor([31], device="cuda")
     model._storage.insert(backing, torch.zeros_like(backing),
                           torch.full((1, DIM), -31.0, device="cuda"))
-    initialize = placement.create_initialized_rows
+    initialize = prefetch_executor.create_initialized_rows
     producer = torch.cuda.current_stream()
 
     def delayed_initialize(*args):
@@ -353,7 +353,7 @@ def test_inline_sequence_reads_fresh_rows_after_initialization(monkeypatch, pdl)
         torch.cuda._sleep(20_000_000)
         return initialize(*args)
 
-    monkeypatch.setattr(placement, "create_initialized_rows", delayed_initialize)
+    monkeypatch.setattr(prefetch_executor, "create_initialized_rows", delayed_initialize)
     buffers = model._cache._state.buffers
     gather = buffers.gather_emb_by_entry
     pending = []
@@ -458,7 +458,7 @@ def test_placement_failure_blocks_old_work_and_maintenance(monkeypatch, tmp_path
     def fail(*args, **kwargs):
         raise RuntimeError("failed after publication")
 
-    monkeypatch.setattr(placement.ExchangeExecutor, "submit", fail)
+    monkeypatch.setattr(placement.PrefetchExecutor, "submit", fail)
     with pytest.raises(RuntimeError, match="failed after publication"):
         model.prefetch(keys + 1, offsets)
     for action in (

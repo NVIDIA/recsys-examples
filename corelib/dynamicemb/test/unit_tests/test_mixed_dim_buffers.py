@@ -9,12 +9,16 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 from typing import Sequence
 
 import pytest
 import torch
-from dynamicemb.state.exchange import ExchangeExecutor
+from dynamicemb.lookup.prefetch_executor import (
+    InitializationPlan,
+    PrefetchExecutor,
+    SequenceGatherPlan,
+)
+from dynamicemb.state.exchange import CacheRefill, CacheWriteback, ExchangePlan
 from dynamicemb.state.mixed_dim_buffers import (
     MixedDimBuffers,
     PaddedBuffer,
@@ -310,8 +314,9 @@ def test_sequence_hits_join_the_producer_before_cache_reuse(dim):
         reverse = torch.arange(n, device="cuda") % 2
         output = torch.full((n, dim), -1.0, device="cuda")
         cache.tensor(0)[0].fill_(3.0)
-        with ExchangeExecutor(cache).gather_sequence_hits((slots, tids, reverse, output)):
-            cache.tensor(0)[1].fill_(5.0)
+        PrefetchExecutor(cache, cache, None, None).submit(
+            gather=SequenceGatherPlan(slots, tids, reverse, output)
+        )
         cache.tensor(0)[0].zero_()
     torch.cuda.current_stream().wait_stream(producer)
     assert (output[::2] == 3.0).all()
@@ -331,12 +336,16 @@ def test_pdl_sequence_only_reads_pinned_hits(dim, fill_miss, monkeypatch):
         cache.tensor(0).fill_(3)
         reverse = torch.arange(32769, device="cuda") % 2
         output = torch.full((reverse.numel(), dim), -7.0, device="cuda")
-        sequence = (idx([0, -1]), idx([0, 0]), reverse, output)
+        sequence = SequenceGatherPlan(idx([0, -1]), idx([0, 0]), reverse, output)
         empty = idx([])
         rows = idx([0]) if fill_miss else empty
-        with ExchangeExecutor(cache).sequence_exchange(sequence) as exchange:
-            exchange(storage, cache, rows, rows, rows + 1, empty, empty,
-                     output[:0])
+        PrefetchExecutor(cache, storage, None, None).submit(
+            exchange=ExchangePlan(
+                CacheRefill(rows, rows + 1, rows, rows.numel()),
+                CacheWriteback(empty, empty, output[:0]),
+            ),
+            gather=sequence,
+        )
         cache.tensor(0)[0].zero_()
     torch.cuda.current_stream().wait_stream(producer)
     assert (output[::2] == 3).all()
@@ -481,26 +490,28 @@ def test_host_writeback_across_chunks_after_growth(value_dim, schedule, monkeypa
         storage.store(t, idx([t]), source[t : t + 1])
         cache.store(t, idx([1]), hit[t : t + 1])
     output = torch.full((3, 128), -7.0, device="cuda")
-    sequence = (idx([1, -1]), idx([1, 0]), idx([0, 1, 0]), output)
+    sequence = SequenceGatherPlan(idx([1, -1]), idx([1, 0]), idx([0, 1, 0]), output)
     producer = torch.cuda.Stream()
     producer.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(producer):
         with torch.profiler.profile(
             activities=[torch.profiler.ProfilerActivity.CPU]
         ) as prof:
-            gather = (nullcontext(exchange_rows) if schedule == "serial"
-                      else ExchangeExecutor(cache).sequence_exchange(sequence))
-            with gather as exchange:
-                exchange(
-                    storage,
-                    cache,
-                    idx([0, 1, -1]),
-                    idx([0, 1, 0]),
-                    idx([0, 0, 2]),
-                    writes,
-                    tids,
-                    values,
-                    **({"sequence": sequence} if schedule == "serial" else {}),
+            read_rows = idx([0, 1, -1])
+            read_tids = idx([0, 1, 0])
+            slots = idx([0, 0, 2])
+            if schedule == "serial":
+                exchange_rows(
+                    storage, cache, read_rows, read_tids, slots, writes, tids, values,
+                    sequence=sequence,
+                )
+            else:
+                PrefetchExecutor(cache, storage, None, None).submit(
+                    exchange=ExchangePlan(
+                        CacheRefill(read_rows, slots, read_tids, 2),
+                        CacheWriteback(writes, tids, values),
+                    ),
+                    gather=sequence,
                 )
     ran_on_host = "dynamicemb::host_writeback" in {
         event.key for event in prof.key_averages()
@@ -693,15 +704,20 @@ def test_pdl_gather_waits_for_fresh_rows(dim, exchange_active, wait, monkeypatch
         rows = torch.zeros((n, 3 * dim), device=cache.device)
         rows[:, :dim].fill_(mean)
 
-        def initialize():
+        def initialize(plan):
             torch.cuda._sleep(2_000_000)
-            cache.store_from_padded(fresh, tids[1:-1], rows)
+            cache.store_from_padded(plan.cache_slots, plan.table_ids, rows)
 
-        with ExchangeExecutor(cache).sequence_exchange(
-            (visible, tids, reverse, output), initialize=initialize
-        ) as exchange:
-            exchange(storage, cache, read, read, slots[-1:] if exchange_active else empty,
-                     empty, empty, cache.tensor(0)[:0])
+        executor = PrefetchExecutor(cache, storage, None, None)
+        monkeypatch.setattr(executor, "initialize_cache_rows", initialize)
+        executor.submit(
+            exchange=ExchangePlan(
+                CacheRefill(read, slots[-1:] if exchange_active else empty, read, read.numel()),
+                CacheWriteback(empty, empty, cache.tensor(0)[:0]),
+            ),
+            initialization=InitializationPlan(fresh, tids[1:-1], fresh),
+            gather=SequenceGatherPlan(visible, tids, reverse, output),
+        )
         expected = torch.full_like(output, mean)
         expected[reverse == 0] = -9
         expected[reverse == n + 1] = -17
