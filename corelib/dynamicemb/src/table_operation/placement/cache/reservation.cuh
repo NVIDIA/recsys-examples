@@ -55,39 +55,38 @@ __global__ void rank_cache_victims(Table table, const int32_t *pins,
 
 template <typename Evictor>
 __device__ int64_t claim_cache_slot(Bucket b, int64_t bucket_id, int64_t hash,
-                                    bool full, int32_t *pins,
-                                    ScoreType *scratch, const Evictor &evictor,
-                                    Key &old) {
+                                    bool full, int32_t *pins, ScoreType *scratch,
+                                    const Evictor &evictor, Key &previous_key) {
   const auto offset = bucket_id * b.capacity();
   if (!full) {
     auto r = claim_remaining(b, offset, hash);
     if (r >= 0) {
-      old = (r & 1) ? Bucket::ReclaimKey : Bucket::EmptyKey;
+      previous_key = (r & 1) ? Bucket::ReclaimKey : Bucket::EmptyKey;
       return r / 2 - offset;
     }
   }
   int64_t s = 0;
   for (;;) {
     ScoreType score = UINT64_MAX;
-    if (!evictor.template operator()<1, 8>(b, s, old, score, scratch, pins,
+    if (!evictor.template operator()<1, 8>(b, s, previous_key, score, scratch, pins,
                                            offset, 0))
       return -1;
-    if (b.try_lock(s, old)) {
+    if (b.try_lock(s, previous_key)) {
       if (::atomicAdd(pins + offset + s, 0) == 0)
         return s;
-      b.unlock(s, old);
+      b.unlock(s, previous_key);
     }
   }
 }
 
 __device__ int64_t claim_overflow(Bucket b, int32_t *pins, int64_t hash,
-                                  Key &old) {
+                                  Key &previous_key) {
   for (int64_t j = 0; j < b.capacity(); ++j) {
     int64_t s = (hash % b.capacity() + j) % b.capacity();
-    old = reinterpret_cast<Bucket::AtomicKey *>(b.keys(s))->load(
+    previous_key = reinterpret_cast<Bucket::AtomicKey *>(b.keys(s))->load(
         cuda::memory_order_relaxed);
-    if (old != Bucket::LockedKey && !::atomicAdd(pins + s, 0) &&
-        b.try_lock(s, old))
+    if (previous_key != Bucket::LockedKey && !::atomicAdd(pins + s, 0) &&
+        b.try_lock(s, previous_key))
       return s;
   }
   return -1;
@@ -96,15 +95,16 @@ __device__ int64_t claim_overflow(Bucket b, int32_t *pins, int64_t hash,
 // A vacant slot is safe to reserve during lookup: no input can hit its
 // sentinel. Live-key replacement waits until all main and overflow hits are
 // pinned.
-__global__ void lookup_pin_and_reserve_cache_slots(
-    CacheView cache, const Key *keys, const int64_t *tids, int64_t n,
-    const uint8_t *status, bool *hits, int64_t *slots, Key *previous) {
+__global__ void lookup_pin_and_reserve_cache_slots(CacheView cache, const Key *keys,
+                                                   const int64_t *tids, int64_t n,
+                                                   const uint8_t *status, bool *hits,
+                                                   int64_t *slots, Key *previous_keys) {
   const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= n)
     return;
   slots[i] = -1;
   hits[i] = false;
-  previous[i] = Bucket::EmptyKey;
+  previous_keys[i] = Bucket::EmptyKey;
   const Key key = keys[i];
   if (!Bucket::is_valid(key))
     return;
@@ -124,58 +124,57 @@ __global__ void lookup_pin_and_reserve_cache_slots(
     hits[i] = true;
   } else if ((status[i] != ProbeStatus::Skipped) && candidate.vacant >= 0) {
     auto slot = candidate.vacant;
-    auto old = candidate.original;
-    if (bucket.try_lock(slot, old)) {
-      previous[i] = old;
+    auto previous_key = candidate.original;
+    if (bucket.try_lock(slot, previous_key)) {
+      previous_keys[i] = previous_key;
       slots[i] = (h.id - h.first) * bucket.capacity() + slot;
     }
   }
 }
 
 template <bool Ranked>
-__global__ void
-reserve_pending_cache_slots(CacheView c, const int *sizes, const Key *keys,
-                            const int64_t *tids, int64_t n,
-                            const uint8_t *status, const bool *hits,
-                            int64_t *slots, Key *old_keys, int64_t *refused,
-                            ranked_victims::SortedRankedEvictor ranked) {
+__global__ void reserve_pending_cache_slots(
+    CacheView cache, const int *sizes, const Key *keys, const int64_t *tids, int64_t n,
+    const uint8_t *status, const bool *hits, int64_t *slots, Key *previous_keys,
+    int64_t *refused, ranked_victims::SortedRankedEvictor ranked) {
   __shared__ ScoreType scratch[kBlock * 8];
   int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= n)
     return;
   if constexpr (Ranked)
-    old_keys[i] = Bucket::EmptyKey;
+    previous_keys[i] = Bucket::EmptyKey;
   if (hits[i] || slots[i] >= 0 || status[i] == ProbeStatus::Skipped)
     return;
   auto key = keys[i];
   auto tid = tids[i];
   auto hash = Table::hash(key);
-  auto h = get_home_bucket(c.map, tid, hash);
-  Key old;
+  auto h = get_home_bucket(cache.map, tid, hash);
+  Key previous_key;
   int64_t slot = -1;
   if (h.capacity) {
-    auto b = c.map.table[h.id];
+    auto b = cache.map.table[h.id];
     bool full = sizes[h.id] == b.capacity();
     if (Ranked && full)
-      slot =
-          claim_cache_slot(b, h.id, hash, true, c.pins, scratch, ranked, old);
+      slot = claim_cache_slot(b, h.id, hash, true, cache.pins, scratch, ranked,
+                              previous_key);
     else
-      slot = claim_cache_slot(b, h.id, hash, full, c.pins, scratch,
-                              DefaultEvictor{}, old);
+      slot = claim_cache_slot(b, h.id, hash, full, cache.pins, scratch,
+                              DefaultEvictor{}, previous_key);
     if (slot >= 0)
       slot += (h.id - h.first) * b.capacity();
     else {
-      auto ov = c.overflow[tid];
+      auto ov = cache.overflow[tid];
       slot = claim_overflow(
-          ov, c.pins + c.map.table.capacity() + tid * ov.capacity(), hash, old);
+          ov, cache.pins + cache.map.table.capacity() + tid * ov.capacity(), hash,
+          previous_key);
       if (slot >= 0)
-        slot += c.overflow_offsets[tid];
+        slot += cache.overflow_offsets[tid];
     }
   }
   if (slot < 0)
     atomicAdd(refused, int64_t{1});
   else
-    old_keys[i] = old;
+    previous_keys[i] = previous_key;
   slots[i] = slot;
 }
 } // namespace

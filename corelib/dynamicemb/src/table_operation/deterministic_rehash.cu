@@ -30,7 +30,7 @@ struct Map {
 struct Migration {
   Map src, dst;
   int32_t *sizes;
-  int64_t *moved; // SLOT only: destination indexed by source slot
+  int64_t *dst_slot_by_src; // SLOT only: destination indexed by source slot
   int64_t global_capacity;
 
   __device__ int64_t destination_bucket(int64_t hash) const {
@@ -56,8 +56,8 @@ struct Migration {
         continue;
       if (warp.thread_rank() == __ffs(mask) - 1) {
         const auto to = id * width + slot;
-        if (moved)
-          moved[from] = to;
+        if (dst_slot_by_src)
+          dst_slot_by_src[from] = to;
         else
           dst.rows[to] = src.rows[from];
         if (reclaimed) {
@@ -145,30 +145,31 @@ __global__ void split_buckets(Migration m) {
 // At a non-integral growth step, several parents can feed one bucket.
 // Group a bounded slice by destination only. Stable sorting plus serial
 // slices on the same stream preserve old slot order across slice boundaries.
-__global__ void compute_destination_buckets(Migration m, int64_t base,
-                                            int64_t n, int64_t *ids) {
+__global__ void compute_destination_buckets(Migration m, int64_t base, int64_t n,
+                                            int64_t *dst_bucket_ids) {
   const auto i = int64_t(blockIdx.x) * kThreads + threadIdx.x;
   if (i >= n)
     return;
   const auto width = m.src.table.bucket_capacity();
   const auto s = base + i;
   const auto key = *m.src.table[s / width].keys(s % width);
-  ids[i] = Bucket::is_valid(key) ? m.destination_bucket(Bucket::hash(key)) : -1;
+  dst_bucket_ids[i] =
+      Bucket::is_valid(key) ? m.destination_bucket(Bucket::hash(key)) : -1;
 }
 
 __global__ void merge_buckets(Migration m, int64_t base, int64_t n,
-                              const int64_t *ids, const int64_t *order,
-                              int32_t *failed) {
+                              const int64_t *dst_bucket_ids,
+                              const int64_t *sorted_input_positions, int32_t *failed) {
   auto warp = cg::tiled_partition<32>(cg::this_thread_block());
   const auto begin = warp_id();
   if (begin >= n)
     return;
-  const auto id = ids[begin];
-  if (id < 0 || (begin && ids[begin - 1] == id))
+  const auto id = dst_bucket_ids[begin];
+  if (id < 0 || (begin && dst_bucket_ids[begin - 1] == id))
     return;
   const auto width = m.src.table.bucket_capacity();
-  for (auto j = begin; j < n && ids[j] == id; ++j) {
-    const auto from = base + order[j];
+  for (auto j = begin; j < n && dst_bucket_ids[j] == id; ++j) {
+    const auto from = base + sorted_input_positions[j];
     const auto key = *m.src.table[from / width].keys(from % width);
     if (!m.place(warp, from, id, probe_start(Bucket::hash(key), width), false)) {
       if (!warp.thread_rank())
@@ -256,16 +257,16 @@ static void rehash_by_destination(Migration m, const Tensor &sizes,
   auto opts = sizes.options().dtype(at::kLong);
   for (int64_t base = 0; base < capacity; base += chunk) {
     const auto n = std::min(chunk, capacity - base);
-    auto ids = at::empty({n}, opts);
-    compute_destination_buckets<<<(n + kThreads - 1) / kThreads, kThreads, 0,
-                                  stream>>>(m, base, n,
-                                            ids.data_ptr<int64_t>());
+    auto dst_bucket_ids = at::empty({n}, opts);
+    compute_destination_buckets<<<(n + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
+        m, base, n, dst_bucket_ids.data_ptr<int64_t>());
     DEMB_CUDA_KERNEL_LAUNCH_CHECK();
-    auto [sorted, order] = at::sort(ids, /*stable=*/true, /*dim=*/0, false);
+    auto [sorted_bucket_ids, sorted_input_positions] =
+        at::sort(dst_bucket_ids, /*stable=*/true, /*dim=*/0, false);
     constexpr int warps = kThreads / 32;
     merge_buckets<<<(n + warps - 1) / warps, kThreads, 0, stream>>>(
-        m, base, n, sorted.data_ptr<int64_t>(), order.data_ptr<int64_t>(),
-        failed.data_ptr<int32_t>());
+        m, base, n, sorted_bucket_ids.data_ptr<int64_t>(),
+        sorted_input_positions.data_ptr<int64_t>(), failed.data_ptr<int32_t>());
     DEMB_CUDA_KERNEL_LAUNCH_CHECK();
   }
   // A non-integral resize can overfill a bucket. Never publish a partial map.
@@ -312,25 +313,26 @@ static OptionalTensor rehash_table(const Region &source, const Region &destinati
                   (!global_capacity || (global_capacity >= table_capacity(dst.table) &&
                                         global_capacity % width == 0)),
               "incompatible rehash regions");
-  OptionalTensor moved;
+  OptionalTensor dst_slot_by_src;
   if (!std::get<1>(source))
-    moved = at::full({table_capacity(src.table)}, -1,
-                     sizes.options().dtype(at::kLong));
+    dst_slot_by_src =
+        at::full({table_capacity(src.table)}, -1, sizes.options().dtype(at::kLong));
   if (!src.table.num_buckets_)
-    return moved;
+    return dst_slot_by_src;
   TORCH_CHECK(src.table.storage_ != dst.table.storage_, "rehash needs a fresh table");
   auto stream = at::cuda::getCurrentCUDAStream().stream();
   Migration m{src, dst, sizes.data_ptr<int32_t>(),
-              moved ? moved->data_ptr<int64_t>() : nullptr, global_capacity};
+              dst_slot_by_src ? dst_slot_by_src->data_ptr<int64_t>() : nullptr,
+              global_capacity};
   if (dst.table.num_buckets_ % src.table.num_buckets_) {
     rehash_by_destination(m, sizes, stream);
-    return moved;
+    return dst_slot_by_src;
   }
   constexpr int warps = kThreads / 32;
   const auto blocks = (src.table.num_buckets_ + warps - 1) / warps;
   split_buckets<<<blocks, kThreads, 0, stream>>>(m);
   DEMB_CUDA_KERNEL_LAUNCH_CHECK();
-  return moved;
+  return dst_slot_by_src;
 }
 } // namespace dyn_emb::rehash
 

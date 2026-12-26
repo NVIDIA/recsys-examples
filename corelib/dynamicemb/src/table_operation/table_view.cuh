@@ -37,17 +37,17 @@ inline const Tensor &check_tensor_vector(const Tensor &t,
   return t;
 }
 
-inline Table make_table(const Tensor &bytes, int64_t width, int64_t scores,
-                        const c10::Device &device,
-                        const int64_t *global = nullptr) {
+inline Table make_table(const Tensor &bytes, int64_t bucket_capacity,
+                        int64_t num_scores, const c10::Device &device,
+                        const int64_t *global_capacities = nullptr) {
   check_tensor_vector(bytes, device, at::kByte, -1, "table");
-  TORCH_CHECK(width > 0 && (scores == 1 || scores == 2),
+  TORCH_CHECK(bucket_capacity > 0 && (num_scores == 1 || num_scores == 2),
               "invalid table layout");
   const int64_t bucket_bytes =
-      (Bucket::ScoreOffset + scores * sizeof(ScoreType)) * width;
+      (Bucket::ScoreOffset + num_scores * sizeof(ScoreType)) * bucket_capacity;
   TORCH_CHECK(bytes.numel() % bucket_bytes == 0, "incomplete lookup bucket");
   return {bytes.data_ptr<uint8_t>(), uint64_t(bytes.numel() / bucket_bytes),
-          width, scores, global};
+          bucket_capacity, num_scores, global_capacities};
 }
 
 inline int64_t table_capacity(const Table &table) {
@@ -56,14 +56,14 @@ inline int64_t table_capacity(const Table &table) {
 
 inline TableView make_view(const TableLayout &layout, const c10::Device &device,
                            int64_t num_tables) {
-  const auto &[bytes, offsets, width, scores, global] = layout;
+  const auto &[bytes, offsets, bucket_capacity, num_scores, global_capacities] = layout;
   check_tensor_vector(offsets, device, at::kLong, num_tables + 1,
                       "bucket offsets");
-  if (global)
-    check_tensor_vector(*global, device, at::kLong, num_tables,
+  if (global_capacities)
+    check_tensor_vector(*global_capacities, device, at::kLong, num_tables,
                         "global capacities");
-  return {make_table(bytes, width, scores, device,
-                     global_capacities_ptr(global, offsets)),
+  return {make_table(bytes, bucket_capacity, num_scores, device,
+                     global_capacities_ptr(global_capacities, offsets)),
           offsets.data_ptr<int64_t>()};
 }
 } // namespace dyn_emb::table

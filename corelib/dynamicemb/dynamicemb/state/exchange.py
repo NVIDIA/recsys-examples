@@ -19,12 +19,12 @@ class ExchangePlan:
     read_rows: torch.Tensor
     slots: torch.Tensor
     tids: torch.Tensor
-    num_reads: int
+    num_backing_reads: int
     write_rows: torch.Tensor
     write_tids: torch.Tensor
     write_values: torch.Tensor
     initialize: Optional[Callable]
-    inplace: bool
+    init_in_place: bool
     sequence: Optional[Tuple[torch.Tensor, ...]]
 
 
@@ -49,24 +49,31 @@ class ExchangeExecutor:
     ):
         rows, slots, tids = plan.read_rows, plan.slots, plan.tids
         initialize_pdl = None
-        if plan.initialize and plan.inplace and self.cache._combined_wait == "chain":
+        if (
+            plan.initialize
+            and plan.init_in_place
+            and self.cache._combined_wait == "chain"
+        ):
             initialize_pdl = partial(plan.initialize, True)
 
         with self.sequence_exchange(
             plan.sequence, initialize=plan.initialize, initialize_pdl=initialize_pdl
         ) as exchange:
             if plan.sequence is None or not self.cache._sequence_pdl:
-                num_reads = plan.num_reads
-                reader = backing._reader_for(self.cache, num_reads, read_ahead)
-                if reader is not None:
-                    if num_reads != rows.numel():
-                        selected = torch.nonzero_static(
-                            (rows >= 0) & (slots >= 0), size=num_reads
+                num_backing_reads = plan.num_backing_reads
+                host_reader = backing._reader_for(
+                    self.cache, num_backing_reads, read_ahead
+                )
+                if host_reader is not None:
+                    if num_backing_reads != rows.numel():
+                        read_positions = torch.nonzero_static(
+                            (rows >= 0) & (slots >= 0), size=num_backing_reads
                         ).flatten()
                         rows, slots, tids = (
-                            t.index_select(0, selected) for t in (rows, slots, tids)
+                            t.index_select(0, read_positions)
+                            for t in (rows, slots, tids)
                         )
-                    exchange = partial(exchange, host_reader=reader)
+                    exchange = partial(exchange, host_reader=host_reader)
             if backing._background_writeback:
                 exchange = partial(exchange, background_writeback=True)
             if refill_stream is not None:
@@ -95,31 +102,32 @@ class ExchangeExecutor:
                     initialize_after_exchange_trigger=initialize_pdl,
                 )
                 return
-            producer = torch.cuda.current_stream(self.cache.device)
-            reader = self.cache._sequence_reader()
-            reader.wait_stream(producer)  # snapshot dirty slots before recycling them
+            producer_stream = torch.cuda.current_stream(self.cache.device)
+            sequence_stream = self.cache._sequence_reader()
+            # Snapshot dirty slots before recycling them.
+            sequence_stream.wait_stream(producer_stream)
             if self.cache._combined_wait == "before":
                 try:
-                    with torch.cuda.stream(reader):
+                    with torch.cuda.stream(sequence_stream):
                         initialize()
                 finally:
-                    producer.wait_stream(reader)
+                    producer_stream.wait_stream(sequence_stream)
                 yield partial(io.exchange_rows, sequence=sequence, pdl_sequence=True)
                 return
 
             def prepare_sequence():
                 # On the PDL path bulk is already queued. Publish fresh rows
                 # before the combined gather can read any cache slot.
-                with torch.cuda.stream(reader):
+                with torch.cuda.stream(sequence_stream):
                     initialize()
-                    ready = reader.record_event()
+                    init_done = sequence_stream.record_event()
                 if (
                     self.cache._combined_wait == "event"
                     or torch.cuda.is_current_stream_capturing()
                 ):
-                    producer.wait_event(ready)
+                    producer_stream.wait_event(init_done)
                 else:
-                    ready.synchronize()
+                    init_done.synchronize()
 
             try:
                 yield partial(
@@ -129,7 +137,7 @@ class ExchangeExecutor:
                     prepare_sequence=prepare_sequence,
                 )
             finally:
-                producer.wait_stream(reader)
+                producer_stream.wait_stream(sequence_stream)
             return
         if sequence is None and initialize is None:
             yield io.exchange_rows
@@ -143,17 +151,17 @@ class ExchangeExecutor:
         if sequence is None and initialize is None:
             yield
             return
-        producer = torch.cuda.current_stream(self.cache.device)
-        reader = self.cache._sequence_reader()
-        reader.wait_stream(producer)
+        producer_stream = torch.cuda.current_stream(self.cache.device)
+        sequence_stream = self.cache._sequence_reader()
+        sequence_stream.wait_stream(producer_stream)
         writebacks = []
         try:
             yield writebacks
-            with torch.cuda.stream(reader):
+            with torch.cuda.stream(sequence_stream):
                 if initialize is not None:
                     initialize()
                 if sequence is not None:
-                    slots, tids, reverse, output = sequence
+                    slots, tids, reverse_indices, output = sequence
                     sms = self.cache._sequence_sms
                     max_blocks = 4 * sms if writebacks else max(1, sms // 2)
                     if initialize is not None:
@@ -164,7 +172,7 @@ class ExchangeExecutor:
                         slots,
                         tids,
                         output,
-                        reverse,
+                        reverse_indices,
                         None,
                         max_blocks,
                     )
@@ -174,4 +182,4 @@ class ExchangeExecutor:
                     finish()
             finally:
                 # Both streams must finish with these slots before the table gate opens.
-                producer.wait_stream(reader)
+                producer_stream.wait_stream(sequence_stream)

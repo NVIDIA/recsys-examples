@@ -10,15 +10,15 @@ namespace dyn_emb::placement {
 // Keep the exact lengths with the offsets that produced them. Mixing counts
 // from a different batch could underallocate the compacted outputs.
 struct CachePlacement {
-  at::Tensor keys, tids, status, rows, hits, slots, old, offsets, host_counts;
+  at::Tensor keys, tids, status, rows, hits, slots, previous_keys, offsets, host_counts;
   c10::cuda::CUDAStream stream;
-  at::cuda::CUDAEvent ready;
+  at::cuda::CUDAEvent counts_ready;
   bool synchronized = false;
 
   void synchronize() {
     {
       pybind11::gil_scoped_release release;
-      ready.synchronize();
+      counts_ready.synchronize();
     }
     synchronized = true;
   }

@@ -184,13 +184,13 @@ class MixedDimBuffers:
             for rows, vd in zip(row_capacities, self.value_dims_list)
         ]
         self._ptrs = self._base_pointers()
-        self._host_read = (
+        self._host_read_mode = (
             os.getenv("DYNAMICEMB_HOST_READ", "auto") if kind == "host" else "gpu"
         )
-        if self._host_read not in ("auto", "gpu", "cpu"):
+        if self._host_read_mode not in ("auto", "gpu", "cpu"):
             raise ValueError("DYNAMICEMB_HOST_READ must be auto, gpu or cpu")
         self._host_reader = None
-        self._reader_cache = None
+        self._reader_cache_key = None
         self._refill_stream = None
         self._separate_refill = (
             kind == "host" and os.getenv("DYNAMICEMB_PREFETCH_REFILL_STREAM") == "1"
@@ -310,11 +310,11 @@ class MixedDimBuffers:
             return self._refill_stream
         return None
 
-    def _reader_for(self, cache, num_reads, read_ahead):
-        if self._host_read == "gpu" or self.kind != "host" or not cache.on_device:
+    def _reader_for(self, cache, num_backing_reads, read_ahead):
+        if self._host_read_mode == "gpu" or self.kind != "host" or not cache.on_device:
             return None
-        width = self.max_value_dim * self.dtype.itemsize
-        if self._host_read == "auto" and not (
+        row_bytes = self.max_value_dim * self.dtype.itemsize
+        if self._host_read_mode == "auto" and not (
             read_ahead
             and self._separate_refill
             and self._background_writeback
@@ -324,19 +324,19 @@ class MixedDimBuffers:
         ):
             return None
         if (
-            num_reads * width < (8 << 20)
-            or width % 16
+            num_backing_reads * row_bytes < (8 << 20)
+            or row_bytes % 16
             or not can_exchange_rows(self, cache)
             or len(set(self.emb_dims_list)) != 1
             or len(set(self.value_dims_list)) != 1
             or torch.cuda.is_current_stream_capturing()
         ):
             return None
-        if self._reader_cache != (cache, cache._flat_view):
+        if self._reader_cache_key != (cache, cache._flat_view):
             from dynamicemb.state.host_read import make_reader
 
             self._host_reader = make_reader(self, cache)
-            self._reader_cache = (cache, cache._flat_view)
+            self._reader_cache_key = (cache, cache._flat_view)
         return self._host_reader
 
     def _base_pointers(self) -> torch.Tensor:
@@ -376,7 +376,7 @@ class MixedDimBuffers:
             return False
         self._await_writeback()
         self._host_reader = None
-        self._reader_cache = None
+        self._reader_cache_key = None
         self._buffers[table].extend((num_rows - have, self.value_dims_list[table]))
         self._ptrs.copy_(self._base_pointers())
         self._flat_view = self._make_flat_view()

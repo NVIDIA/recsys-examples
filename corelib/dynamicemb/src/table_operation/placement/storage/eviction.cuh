@@ -12,13 +12,13 @@ namespace dyn_emb::placement {
 // Only full buckets reach this pass. The probe has locked every hit and
 // reservation. Until publication a resident can only become LockedKey, and
 // neither score word changes. A failed candidate stays invalid for all retries.
-template <typename Comparator, bool Cache128>
+template <typename Comparator, bool CacheRanks128>
 __device__ void reserve_storage_victims(const PlacementVictims &p) {
   using Rank = typename Comparator::Rank;
   namespace cg = cooperative_groups;
   const auto tile = cg::tiled_partition<32>(cg::this_thread_block());
   const int lane = tile.thread_rank();
-  const int width = Cache128 ? 128 : p.bucket_capacity;
+  const int width = CacheRanks128 ? 128 : p.bucket_capacity;
   const Table table(p.storage, p.num_buckets, width, p.num_scores);
   const auto count = *p.full_count;
   for (int64_t j = (int64_t(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
@@ -36,9 +36,9 @@ __device__ void reserve_storage_victims(const PlacementVictims &p) {
     }
     // One timestamp per decision, including retries with a custom decay.
     Comparator cmp;
-    Rank ranks[Cache128 ? 4 : 1];
+    Rank ranks[CacheRanks128 ? 4 : 1];
     unsigned eligible = 0;
-    if constexpr (Cache128) {
+    if constexpr (CacheRanks128) {
 #pragma unroll
       for (int k = 0; k < 4; ++k) {
         int64_t slot = lane + k * 32;
@@ -54,7 +54,7 @@ __device__ void reserve_storage_victims(const PlacementVictims &p) {
       for (int k = 0; k < (width + 31) / 32; ++k) {
         int64_t s = lane + k * 32;
         Rank value;
-        if constexpr (Cache128) {
+        if constexpr (CacheRanks128) {
           if (!(eligible & (1u << k)))
             continue;
           value = ranks[k];
@@ -105,7 +105,7 @@ __device__ void reserve_storage_victims(const PlacementVictims &p) {
       }
       if (tile.shfl(int(won), 0))
         break;
-      if constexpr (Cache128) {
+      if constexpr (CacheRanks128) {
         if (lane == slot % 32)
           eligible &= ~(1u << (slot / 32));
       }

@@ -892,34 +892,32 @@ constexpr uint64_t kExchangeRegionMask = ~0ull >> (kExchangeIndexBits + 1);
 // writes). Zero addresses mark entries for the copy kernel to skip.
 template <typename ValueT>
 __global__ void build_exchange_addresses_and_sort_keys(
-    int region_bits, int64_t n_read, int64_t const *__restrict__ read_rows,
-    int64_t const *__restrict__ read_tids,
-    int64_t const *__restrict__ read_dst_rows, int64_t n_write,
-    int64_t const *__restrict__ write_rows,
-    int64_t const *__restrict__ write_tids,
-    ValueT const *__restrict__ write_values, int64_t write_stride,
-    FlatTablesParams storage, FlatTablesParams cache,
-    uint64_t *__restrict__ keys, uint64_t *__restrict__ src_addr,
+    int region_bits, int64_t num_read_entries, int64_t const *__restrict__ read_rows,
+    int64_t const *__restrict__ read_tids, int64_t const *__restrict__ read_dst_rows,
+    int64_t num_write_entries, int64_t const *__restrict__ write_rows,
+    int64_t const *__restrict__ write_tids, ValueT const *__restrict__ write_values,
+    int64_t write_stride, FlatTablesParams storage, FlatTablesParams cache,
+    uint64_t *__restrict__ sort_keys, uint64_t *__restrict__ src_addr,
     uint64_t *__restrict__ dst_addr) {
-  int64_t total = n_read + n_write;
+  int64_t total = num_read_entries + num_write_entries;
   for (int64_t k = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; k < total;
        k += (int64_t)gridDim.x * blockDim.x) {
-    bool write = k >= n_read;
-    int64_t idx = write ? k - n_read : k;
-    int64_t row = write ? write_rows[idx] : read_rows[idx];
+    bool is_write = k >= num_read_entries;
+    int64_t request_idx = is_write ? k - num_read_entries : k;
+    int64_t row = is_write ? write_rows[request_idx] : read_rows[request_idx];
     uint64_t region = kExchangeRegionMask;  // skipped
     uint64_t src = 0, dst = 0;
     if (row >= 0) {
-      int64_t tid = write ? write_tids[idx] : read_tids[idx];
+      int64_t tid = is_write ? write_tids[request_idx] : read_tids[request_idx];
       uint64_t host = (uint64_t)storage.ptrs[tid] +
                       (uint64_t)row * storage.value_dims[tid] * sizeof(ValueT);
       // Region aliases only affect sort order. The copy uses the full addresses.
       region = (host >> region_bits) & kExchangeRegionMask;
-      if (write) {
-        src = reinterpret_cast<uint64_t>(write_values + idx * write_stride);
+      if (is_write) {
+        src = reinterpret_cast<uint64_t>(write_values + request_idx * write_stride);
         dst = host;
       } else {
-        int64_t dst_row = read_dst_rows[idx];
+        int64_t dst_row = read_dst_rows[request_idx];
         if (dst_row >= 0) {
           src = host;
           dst = (uint64_t)cache.ptrs[tid] +
@@ -927,8 +925,8 @@ __global__ void build_exchange_addresses_and_sort_keys(
         }
       }
     }
-    keys[k] = (((region << 1) | (write ? 1u : 0u)) << kExchangeIndexBits) |
-              (uint64_t)idx;
+    sort_keys[k] = (((region << 1) | (is_write ? 1u : 0u)) << kExchangeIndexBits) |
+                   (uint64_t)request_idx;
     src_addr[k] = src;
     dst_addr[k] = dst;
   }
@@ -942,12 +940,13 @@ constexpr int kRowsInFlight = 4;
 constexpr int kMaxStripes = 4;  // a row of up to 4 * 128 elements stays in registers
 
 template <typename ValueT, bool PDL>
-__global__ void exchange_flat_rows_kernel(
-    int64_t total, int64_t n_read,
-    uint64_t const *__restrict__ keys, uint64_t const *__restrict__ src_addr,
-    uint64_t const *__restrict__ dst_addr, int64_t const *__restrict__ read_tids,
-    int64_t const *__restrict__ write_tids, FlatTablesParams storage,
-    bool vec4) {
+__global__ void exchange_flat_rows_kernel(int64_t total, int64_t num_read_entries,
+                                          uint64_t const *__restrict__ sort_keys,
+                                          uint64_t const *__restrict__ src_addr,
+                                          uint64_t const *__restrict__ dst_addr,
+                                          int64_t const *__restrict__ read_tids,
+                                          int64_t const *__restrict__ write_tids,
+                                          FlatTablesParams storage, bool vec4) {
 #if CUDART_VERSION >= 12000 && __CUDA_ARCH__ >= 900
   if constexpr (PDL)
     cudaTriggerProgrammaticLaunchCompletion();
@@ -989,20 +988,21 @@ __global__ void exchange_flat_rows_kernel(
       const int64_t k = base + (int64_t)r * warps + warp;
       if (k >= total)
         continue;
-      uint64_t key = keys[k];
-      int64_t idx = key & ((1ull << kExchangeIndexBits) - 1);
-      bool write = (key >> kExchangeIndexBits) & 1;
-      const int64_t entry = write ? n_read + idx : idx;
-      const uint64_t from = src_addr[entry];
-      const uint64_t to = dst_addr[entry];
-      if (from == 0 || to == 0)
+      uint64_t sort_key = sort_keys[k];
+      int64_t request_idx = sort_key & ((1ull << kExchangeIndexBits) - 1);
+      bool is_write = (sort_key >> kExchangeIndexBits) & 1;
+      const int64_t address_idx =
+          is_write ? num_read_entries + request_idx : request_idx;
+      const uint64_t src_address = src_addr[address_idx];
+      const uint64_t dst_address = dst_addr[address_idx];
+      if (src_address == 0 || dst_address == 0)
         continue;
-      const int64_t tid = write ? write_tids[idx] : read_tids[idx];
+      const int64_t tid = is_write ? write_tids[request_idx] : read_tids[request_idx];
       const int64_t vdim = storage.value_dims[tid];
-      src[r] = reinterpret_cast<ValueT const *>(from);
-      dst[r] = reinterpret_cast<ValueT *>(to);
+      src[r] = reinterpret_cast<ValueT const *>(src_address);
+      dst[r] = reinterpret_cast<ValueT *>(dst_address);
       len[r] = vdim;
-      edim[r] = write ? storage.emb_dims[tid] : -1;
+      edim[r] = is_write ? storage.emb_dims[tid] : -1;
     }
     // Load phase
 #pragma unroll
@@ -1019,10 +1019,9 @@ __global__ void exchange_flat_rows_kernel(
       for (int v = 0; v < kMaxStripes; ++v) {
         int64_t e = 4 * (kWarpSize * v + lane);
         if (e < len[r]) {
-          int64_t from = (edim[r] < 0 || e < edim[r])
-                             ? e
-                             : storage.max_emb_dim + (e - edim[r]);
-          payload[r][v].load(src[r] + from);
+          int64_t src_offset =
+              (edim[r] < 0 || e < edim[r]) ? e : storage.max_emb_dim + (e - edim[r]);
+          payload[r][v].load(src[r] + src_offset);
         }
       }
     }
@@ -1059,12 +1058,12 @@ std::function<void()> exchange_flat_table_rows(
     const std::vector<at::Tensor> &host_tables, int64_t region_bytes,
     bool defer_host_writeback, bool pdl_sequence, std::function<void()> prepare_sequence,
     std::function<void()> initialize_after_exchange_trigger) {
-  int64_t n_read = read_rows.size(0);
-  int64_t n_write = write_rows.size(0);
+  int64_t num_read_entries = read_rows.size(0);
+  int64_t num_write_entries = write_rows.size(0);
   TORCH_CHECK(region_bytes > 0 && (region_bytes & (region_bytes - 1)) == 0,
               "exchange region_bytes must be a positive power of two");
   const int region_bits = __builtin_ctzll(static_cast<uint64_t>(region_bytes));
-  if (n_read == 0 && n_write == 0 && !seq_out.has_value())
+  if (num_read_entries == 0 && num_write_entries == 0 && !seq_out.has_value())
     return {};
   for (const at::Tensor *t : {&read_rows, &read_tids, &read_dst_rows,
                               &write_rows, &write_tids}) {
@@ -1072,12 +1071,13 @@ std::function<void()> exchange_flat_table_rows(
                     t->dim() == 1 && t->is_contiguous() && t->scalar_type() == at::kLong,
                 "exchange_flat_table_rows takes contiguous CUDA int64 indices");
   }
-  TORCH_CHECK(read_tids.numel() == n_read && read_dst_rows.numel() == n_read &&
-                  write_tids.numel() == n_write,
+  TORCH_CHECK(read_tids.numel() == num_read_entries &&
+                  read_dst_rows.numel() == num_read_entries &&
+                  write_tids.numel() == num_write_entries,
               "exchange row and table index lengths differ");
   TORCH_CHECK(write_values.dim() == 2 && write_values.device() == read_rows.device(),
               "write_values must be a 2-D tensor on the exchange device");
-  TORCH_CHECK(write_values.size(0) == n_write,
+  TORCH_CHECK(write_values.size(0) == num_write_entries,
               "write_values has a row per written index");
   const bool vec4 = storage_view.all_dims_vec4() && cache_view.all_dims_vec4() &&
                     write_values.stride(0) % 4 == 0;
@@ -1101,39 +1101,40 @@ std::function<void()> exchange_flat_table_rows(
     TORCH_CHECK(seq_slots->is_contiguous() && seq_tids->is_contiguous() &&
                     seq_slots->numel() == seq_tids->numel(),
                 "sequence slots and table IDs must have matching lengths");
-    if (!pdl || (n_read == 0 && n_write == 0)) {
+    if (!pdl || (num_read_entries == 0 && num_write_entries == 0)) {
       if (prepare_sequence) prepare_sequence();
       load_from_flat_table_emb(cache_view, *seq_slots, *seq_tids, *seq_out,
                                seq_reverse, c10::nullopt, pdl ? kPdlGatherBlocks : 2 * num_sms);
     }
   }
-  if (n_read == 0 && n_write == 0)
+  if (num_read_entries == 0 && num_write_entries == 0)
     return {};
   const auto destinations = writeback_destinations(host_tables, write_values,
       storage_view.num_tables(), storage_view.max_value_dim(), producer);
-  const int64_t gpu_writes = destinations.empty() ? n_write : 0;
-  TORCH_CHECK(n_read <= (int64_t{1} << kExchangeIndexBits) &&
-                  gpu_writes <= (int64_t{1} << kExchangeIndexBits),
+  const int64_t num_gpu_writes = destinations.empty() ? num_write_entries : 0;
+  TORCH_CHECK(num_read_entries <= (int64_t{1} << kExchangeIndexBits) &&
+                  num_gpu_writes <= (int64_t{1} << kExchangeIndexBits),
               "exchange input index exceeds the sort key's 34-bit field");
-  const int64_t total = n_read + gpu_writes;
-  at::cuda::CUDAEvent ready;
+  const int64_t total = num_read_entries + num_gpu_writes;
+  at::cuda::CUDAEvent victims_ready;
   auto finish_writeback = [&]() -> std::function<void()> {
     if (destinations.empty())
       return {};
     if (!defer_host_writeback) {
-      writeback_host_rows(destinations, write_rows, write_tids, write_values, ready);
+      writeback_host_rows(destinations, write_rows, write_tids, write_values,
+                          victims_ready);
       return {};
     }
     // Preserve mapped tables as well as GPU source tensors until scatter finishes.
     return [destinations, host_tables, write_rows, write_tids, write_values,
-            event = std::make_shared<at::cuda::CUDAEvent>(std::move(ready))] {
+            event = std::make_shared<at::cuda::CUDAEvent>(std::move(victims_ready))] {
       py::gil_scoped_release release;
       const c10::cuda::CUDAGuard guard(write_values.device());
       writeback_host_rows(destinations, write_rows, write_tids, write_values, *event);
     };
   };
   if (!destinations.empty()) {
-    ready.record(producer); // victim values and indices precede the D2H copies
+    victims_ready.record(producer); // victim values and indices precede the D2H copies
     if (total == 0) {
       if (pdl) {
         if (prepare_sequence) prepare_sequence();
@@ -1145,34 +1146,32 @@ std::function<void()> exchange_flat_table_rows(
   }
   auto val_type = get_data_type(write_values);
   auto u64 = at::TensorOptions().dtype(at::kUInt64).device(read_rows.device());
-  at::Tensor keys = at::empty({total}, u64);
-  at::Tensor sorted = at::empty({total}, u64);
-  auto *d_keys = reinterpret_cast<uint64_t *>(keys.data_ptr());
-  auto *d_sorted = reinterpret_cast<uint64_t *>(sorted.data_ptr());
+  at::Tensor sort_keys = at::empty({total}, u64);
+  at::Tensor sorted_keys = at::empty({total}, u64);
+  auto *sort_keys_ptr = reinterpret_cast<uint64_t *>(sort_keys.data_ptr());
+  auto *sorted_keys_ptr = reinterpret_cast<uint64_t *>(sorted_keys.data_ptr());
   DISPATCH_VALUE_DATATYPE_FUNCTION(val_type, ValueType, [&] {
     int key_grid = static_cast<int>(
         std::max<int64_t>(1, std::min<int64_t>((total + 255) / 256, 1024)));
     at::Tensor src_addr = at::empty({std::max<int64_t>(total, 1)}, u64);
     at::Tensor dst_addr = at::empty({std::max<int64_t>(total, 1)}, u64);
-    build_exchange_addresses_and_sort_keys<ValueType>
-        <<<key_grid, 256, 0, stream>>>(
-            region_bits, n_read, get_pointer<int64_t>(read_rows),
-            get_pointer<int64_t>(read_tids),
-            get_pointer<int64_t>(read_dst_rows), gpu_writes,
-            get_pointer<int64_t>(write_rows), get_pointer<int64_t>(write_tids),
-            get_pointer<ValueType>(write_values), write_values.stride(0),
-            storage_view.params(), cache_view.params(), d_keys,
-            reinterpret_cast<uint64_t *>(src_addr.data_ptr()),
-            reinterpret_cast<uint64_t *>(dst_addr.data_ptr()));
+    build_exchange_addresses_and_sort_keys<ValueType><<<key_grid, 256, 0, stream>>>(
+        region_bits, num_read_entries, get_pointer<int64_t>(read_rows),
+        get_pointer<int64_t>(read_tids), get_pointer<int64_t>(read_dst_rows),
+        num_gpu_writes, get_pointer<int64_t>(write_rows),
+        get_pointer<int64_t>(write_tids), get_pointer<ValueType>(write_values),
+        write_values.stride(0), storage_view.params(), cache_view.params(),
+        sort_keys_ptr, reinterpret_cast<uint64_t *>(src_addr.data_ptr()),
+        reinterpret_cast<uint64_t *>(dst_addr.data_ptr()));
     DEMB_CUDA_KERNEL_LAUNCH_CHECK();
     size_t temp_bytes = 0;
-    cub::DeviceRadixSort::SortKeys(nullptr, temp_bytes, d_keys, d_sorted, total,
-                                   kExchangeIndexBits, 64, stream);
+    cub::DeviceRadixSort::SortKeys(nullptr, temp_bytes, sort_keys_ptr, sorted_keys_ptr,
+                                   total, kExchangeIndexBits, 64, stream);
     at::Tensor temp = at::empty(
         {static_cast<int64_t>(temp_bytes)},
         at::TensorOptions().dtype(at::kByte).device(read_rows.device()));
-    cub::DeviceRadixSort::SortKeys(temp.data_ptr(), temp_bytes, d_keys,
-                                   d_sorted, total, kExchangeIndexBits, 64,
+    cub::DeviceRadixSort::SortKeys(temp.data_ptr(), temp_bytes, sort_keys_ptr,
+                                   sorted_keys_ptr, total, kExchangeIndexBits, 64,
                                    stream);
     // Half a block of four warps per SM, which keeps about 264 warps and so
     // about 1000 rows in flight. More of them and the pages of the host mapping
@@ -1185,7 +1184,7 @@ std::function<void()> exchange_flat_table_rows(
     auto exchange = pdl ? exchange_flat_rows_kernel<ValueType, true>
                         : exchange_flat_rows_kernel<ValueType, false>;
     exchange<<<grid, 128, 0, stream>>>(
-        total, n_read, d_sorted,
+        total, num_read_entries, sorted_keys_ptr,
         reinterpret_cast<uint64_t const *>(src_addr.data_ptr()),
         reinterpret_cast<uint64_t const *>(dst_addr.data_ptr()),
         get_pointer<int64_t>(read_tids), get_pointer<int64_t>(write_tids),

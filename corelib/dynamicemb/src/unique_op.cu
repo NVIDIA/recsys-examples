@@ -373,28 +373,28 @@ __device__ __forceinline__ ChainEntry find_or_claim(
 // The chain owner is schedule-dependent. Use it only for grouping and
 // reduction, and number the groups by their first input position instead.
 template <typename Key>
-__global__ void stable_unique_group(
-    const Key *keys, int n, const int64_t *ranges, int num_tables, int *head,
-    int *next, int *groups, int *flags, const int64_t *weights,
-    NodeFrequencies freq, FreqReduceOp op) {
+__global__ void stable_unique_group(const Key *keys, int n, const int64_t *ranges,
+                                    int num_tables, int *head, int *next, int *groups,
+                                    int *first_flags, const int64_t *weights,
+                                    NodeFrequencies freq, FreqReduceOp op) {
   for (int64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n;
        i += blockDim.x * gridDim.x) {
     const int t = binary_search_upper_bound(ranges, num_tables + 1, i);
     const auto entry = find_or_claim<Key, MurmurHash3_32<Key>>(
         keys, i, ranges + t, head, next);
-    const int r = entry.node;
+    const int owner = entry.node;
     // An owner stores its group's earliest position (initially itself).
     // Only duplicates store a negative link, so a plain store and atomicMin
     // never target the same element. Later duplicates need no atomic.
     if (!entry.claimed) {
-      groups[i] = -r - 1;
+      groups[i] = -owner - 1;
       // The loser is either this duplicate or the previous minimum.
       // Each non-minimum loses exactly once, regardless of arrival order.
       const int idx = static_cast<int>(i);
-      const int old = idx < r ? atomicMin(groups + r, idx) : r;
-      flags[max(idx, old)] = 0;
+      const int previous_first = idx < owner ? atomicMin(groups + owner, idx) : owner;
+      first_flags[max(idx, previous_first)] = 0;
     }
-    freq.merge(r, i, weights, op);
+    freq.merge(owner, i, weights, op);
   }
 }
 
@@ -403,24 +403,24 @@ __global__ void stable_unique_finalize(
     const Key *keys, int n, const int *groups, const int *prefix,
     NodeFrequencies freq, const int64_t *ranges, int num_tables, Key *out,
     int64_t *reverse, int64_t *offsets, int64_t *output_freq) {
-  const int64_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const int64_t thread_idx = blockIdx.x * blockDim.x + threadIdx.x;
   const int64_t stride = blockDim.x * gridDim.x;
   // The input is grouped by table. Sampling one global inclusive scan at
   // table boundaries also handles repeated offsets for empty tables.
-  for (int64_t t = tid; t <= num_tables; t += stride) {
+  for (int64_t t = thread_idx; t <= num_tables; t += stride) {
     const int64_t end = ranges[t];
     offsets[t] = end ? prefix[end - 1] : 0;
   }
-  for (int64_t i = tid; i < n; i += stride) {
-    const int g = groups[i];
-    const int r = g < 0 ? -g - 1 : static_cast<int>(i);
-    const int pos = g < 0 ? groups[r] : g;
-    const int rank = prefix[pos] - 1;
-    reverse[i] = rank;
-    if (i == pos) {
-      out[rank] = keys[i];
+  for (int64_t i = thread_idx; i < n; i += stride) {
+    const int group_entry = groups[i];
+    const int owner = group_entry < 0 ? -group_entry - 1 : static_cast<int>(i);
+    const int first_pos = group_entry < 0 ? groups[owner] : group_entry;
+    const int unique_index = prefix[first_pos] - 1;
+    reverse[i] = unique_index;
+    if (i == first_pos) {
+      out[unique_index] = keys[i];
       if (output_freq)
-        output_freq[rank] = freq.read(r);
+        output_freq[unique_index] = freq.read(owner);
     }
   }
 }

@@ -13,27 +13,27 @@ namespace {
 // No value has been overwritten during reservation. If any input was refused,
 // restore *all* reservations and release this call's hit pins, including on a
 // different bucket. Older batches retain their own pins.
-__device__ void finalize_cache_slot(int64_t i, CacheView c, int *sizes,
-                                    int *overflow_sizes, const int64_t *tids,
-                                    int64_t n, const bool *hits,
-                                    const int64_t *slots, const Key *keys,
-                                    const Key *old, const int64_t *refused,
+__device__ void finalize_cache_slot(int64_t i, CacheView cache, int *sizes,
+                                    int *overflow_sizes, const int64_t *tids, int64_t n,
+                                    const bool *hits, const int64_t *slots,
+                                    const Key *keys, const Key *previous_keys,
+                                    const int64_t *refused,
                                     const ScoreType *batch_time) {
   if (i >= n || slots[i] < 0)
     return;
   const auto tid = tids[i], slot = slots[i];
-  bool overflow = slot >= c.overflow_offsets[tid];
+  bool overflow = slot >= cache.overflow_offsets[tid];
   const auto w =
-      overflow ? c.overflow.bucket_capacity() : c.map.table.bucket_capacity();
-  int64_t id = overflow ? tid : c.map.offsets[tid] + slot / w;
-  auto b = overflow ? c.overflow[id] : c.map.table[id];
-  int64_t s = overflow ? slot - c.overflow_offsets[tid] : slot % w;
-  auto pin = c.pins + (overflow ? c.map.table.capacity() : 0) + id * w + s;
+      overflow ? cache.overflow.bucket_capacity() : cache.map.table.bucket_capacity();
+  int64_t id = overflow ? tid : cache.map.offsets[tid] + slot / w;
+  auto b = overflow ? cache.overflow[id] : cache.map.table[id];
+  int64_t s = overflow ? slot - cache.overflow_offsets[tid] : slot % w;
+  auto pin = cache.pins + (overflow ? cache.map.table.capacity() : 0) + id * w + s;
   if (*refused) {
     if (hits[i])
       atomicAdd(pin, -1);
     else
-      b.unlock(s, old[i]);
+      b.unlock(s, previous_keys[i]);
     return;
   }
   if (hits[i]) {
@@ -42,7 +42,7 @@ __device__ void finalize_cache_slot(int64_t i, CacheView c, int *sizes,
       *b.scores(s) = *batch_time;
     return;
   }
-  if (!Bucket::is_valid(old[i]))
+  if (!Bucket::is_valid(previous_keys[i]))
     atomicAdd((overflow ? overflow_sizes : sizes) + id, 1);
   *b.scores(s) = batch_time ? *batch_time : Timer::get(nullptr, i);
   *b.digests(s) = Bucket::key_to_digest(keys[i]);
@@ -51,21 +51,20 @@ __device__ void finalize_cache_slot(int64_t i, CacheView c, int *sizes,
 }
 
 template <bool CountWork>
-__global__ void
-finalize_cache_placement(CacheView cache, int *sizes, int *overflow_sizes,
-                         const int64_t *tids, int64_t n, const bool *hits,
-                         const int64_t *slots, const Key *keys, const Key *old,
-                         const int64_t *refused, const uint8_t *status,
-                         uint64_t *block_counts, const ScoreType *batch_time) {
+__global__ void finalize_cache_placement(
+    CacheView cache, int *sizes, int *overflow_sizes, const int64_t *tids, int64_t n,
+    const bool *hits, const int64_t *slots, const Key *keys, const Key *previous_keys,
+    const int64_t *refused, const uint8_t *status, uint64_t *block_counts,
+    const ScoreType *batch_time) {
   const int64_t i = int64_t(blockIdx.x) * kBlock + threadIdx.x;
-  finalize_cache_slot(i, cache, sizes, overflow_sizes, tids, n, hits, slots,
-                      keys, old, refused, batch_time);
+  finalize_cache_slot(i, cache, sizes, overflow_sizes, tids, n, hits, slots, keys,
+                      previous_keys, refused, batch_time);
   if constexpr (CountWork) {
     // Hits, refusals and the partial final block all participate in the reduction.
     using Reduce = cub::BlockReduce<uint64_t, kBlock>;
     __shared__ typename Reduce::TempStorage scratch;
     const auto flags =
-        i < n ? pack_worklist_flags(hits[i], status[i], old[i]) : 0;
+        i < n ? pack_worklist_flags(hits[i], status[i], previous_keys[i]) : 0;
     const auto counts = Reduce(scratch).Sum(flags);
     if (threadIdx.x == 0)
       block_counts[blockIdx.x] = counts;

@@ -992,7 +992,7 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
                         unique_batch = replace(unique_batch, embs=embs)
                 if placement.non_admitted_positions is not None:
                     assert unique_batch.embs is not None
-                    na = placement.non_admitted_positions
+                    non_admitted_positions = placement.non_admitted_positions
                     non_admitted_initializer = (
                         admitter.non_admitted_initializer
                         if admitter is not None
@@ -1005,7 +1005,7 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
                             unique_batch.embs[:, : padded_view.max_emb_dim],
                             unique_batch.keys,
                             unique_batch.tids,
-                            na,
+                            non_admitted_positions,
                         )
                 unique_values = None
                 persisted_unique_indices = None
@@ -1067,8 +1067,8 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
                     and sequence_output.dtype == output_dtype
                 ):
                     output_embs = sequence_output
-                    if prefetch_state.sequence_pending_rows is not None:
-                        rows_to_gather = prefetch_state.sequence_pending_rows
+                    if prefetch_state.sequence_pending_slots is not None:
+                        rows_to_gather = prefetch_state.sequence_pending_slots
                 elif alloc is not None:
                     output_embs, out_rows = alloc
                 else:
@@ -1147,7 +1147,7 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
         with execution.submission() if execution is not None else nullcontext():
             result = DynamicEmbeddingFunction._update(ctx, grads)
             if execution is not None:
-                execution.active -= 1
+                execution.num_active_batches -= 1
             return result
 
     @staticmethod

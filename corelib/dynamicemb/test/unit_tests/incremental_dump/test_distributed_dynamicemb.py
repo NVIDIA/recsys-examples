@@ -719,4 +719,6 @@ def test_dump_phase_votes(backend_session, tmp_path, monkeypatch, failure):
             monkeypatch.setattr(tables, "encode_meta_json_file_path", encode_checked)
     with pytest.raises(RuntimeError, match="injected dump failure" if owner else "another rank"):
         dl.DynamicEmbDump(str(snapshot), model)
-    assert all(not m._execution.prechecked for m in dl.get_dynamic_emb_module(model))
+    assert all(
+        not m._execution.precheck_depth for m in dl.get_dynamic_emb_module(model)
+    )

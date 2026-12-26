@@ -59,7 +59,7 @@ def dynamicemb_prefetch(
     table_gate: Optional[Callable[[], ContextManager]] = None,
     sequence_output: Optional[torch.Tensor] = None,
     *,
-    prefill_sequence_hits: bool = False,
+    prefill_sequence: bool = False,
     pending_prefetches: int = 0,
     execution: Optional[TableExecution] = None,
 ) -> PrefetchState:
@@ -85,13 +85,15 @@ def dynamicemb_prefetch(
     backward instead, so the gate goes with the returned state and those take it too.
     """
     with torch.cuda.nvtx.range("dynamicemb_prefetch"):
-        table_num = feature_offsets.numel() - 1
-        assert table_num != 0
+        num_tables = feature_offsets.numel() - 1
+        assert num_tables != 0
         emb_dtype = storage.embedding_dtype()
         padded_view = _padded_buffer_view(storage)
 
-        evict_strat = EvictStrategy(evict_strategy.value) if evict_strategy else None
-        batch = EmbeddingBatch(
+        native_evict_strategy = (
+            EvictStrategy(evict_strategy.value) if evict_strategy else None
+        )
+        input_batch = EmbeddingBatch(
             keys=indices, frequencies=frequency_counters, customized_scores=scores
         )
 
@@ -112,12 +114,12 @@ def dynamicemb_prefetch(
 
         indices_table_range = get_table_range(offsets, feature_offsets)
         unique_batch, reverse_indices, unique_size_per_table = deduplicate_batch(
-            batch, indices_table_range, evict_strat
+            input_batch, indices_table_range, native_evict_strategy
         )
         data: Union[EmbeddingBatch, BatchPlacement] = unique_batch
-        sequence = (
+        sequence_prefetch = (
             SequencePrefetch(sequence_output, reverse_indices)
-            if prefill_sequence_hits
+            if prefill_sequence
             and forward_stream is None
             and sequence_output is not None
             else None
@@ -131,7 +133,7 @@ def dynamicemb_prefetch(
         # Validation and unique preprocessing have not changed table contents.
         # Growth and placement can mutate rows even if the batch never queues.
         guard = execution.submission() if execution is not None else nullcontext()
-        with guard, section as placement_ready:
+        with guard, section as batch_ready:
             if refill_stream is not None:
                 # A growth estimate read by the CPU must reflect previous table metadata.
                 storage.collect_table_sizes(non_blocking=False)
@@ -152,7 +154,7 @@ def dynamicemb_prefetch(
                         padded_view,
                         emb_dtype,
                         initializer,
-                        evict_strat,
+                        native_evict_strategy,
                         unique_batch.frequencies,
                         admitter,
                         key_scores=unique_batch.customized_scores,
@@ -170,7 +172,7 @@ def dynamicemb_prefetch(
                             emb_dtype,
                             initializer,
                             admitter,
-                            sequence=sequence,
+                            sequence=sequence_prefetch,
                             # Four batches already queued gives the depth-five schedule.
                             read_ahead=(
                                 forward_stream is not None and pending_prefetches >= 4
@@ -193,7 +195,7 @@ def dynamicemb_prefetch(
                         padded_view,
                         emb_dtype,
                         initializer,
-                        evict_strat,
+                        native_evict_strategy,
                         unique_batch.frequencies,
                         admitter,
                         external_storage,
@@ -221,7 +223,7 @@ def dynamicemb_prefetch(
                     unique_batch.tids,
                     padded_view,
                     initializer,
-                    evict_strat,
+                    native_evict_strategy,
                     unique_batch.frequencies,
                     admitter,
                     key_scores=unique_batch.customized_scores,
@@ -237,16 +239,18 @@ def dynamicemb_prefetch(
 
         # A custom guard may provide exclusion without publishing a CUDA
         # event. Record this batch after its guard has released the stream.
-        if not isinstance(placement_ready, torch.cuda.Event):
-            placement_ready = torch.cuda.current_stream(indices.device).record_event()
+        if not isinstance(batch_ready, torch.cuda.Event):
+            batch_ready = torch.cuda.current_stream(indices.device).record_event()
 
         return PrefetchState(
             data=data,
             reverse_indices=reverse_indices,
             storage_layout=storage_layout,
             table_gate=table_gate,
-            placement_ready=placement_ready,
+            batch_ready=batch_ready,
             execution=execution,
             sequence_output=sequence_output,
-            sequence_pending_rows=sequence.pending_rows if sequence else None,
+            sequence_pending_slots=sequence_prefetch.pending_slots
+            if sequence_prefetch
+            else None,
         )

@@ -7,23 +7,22 @@
 
 namespace dyn_emb {
 namespace {
-__global__ void resolve_host_read_addresses(const ReadTable *tables, int64_t nt,
-                                            int64_t width, const int64_t *rows,
-                                            const int64_t *tids,
-                                            const int64_t *slots, int64_t *src,
-                                            int64_t *dst, int64_t n) {
+__global__ void resolve_host_read_addresses(const ReadTable *tables, int64_t num_tables,
+                                            int64_t row_bytes, const int64_t *rows,
+                                            const int64_t *tids, const int64_t *slots,
+                                            int64_t *src, int64_t *dst, int64_t n) {
   for (int64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n;
        i += gridDim.x * blockDim.x) {
     if (rows[i] < 0 || slots[i] < 0) {
       src[i] = dst[i] = 0;
       continue;
     }
-    CUDA_KERNEL_ASSERT(tids[i] >= 0 && tids[i] < nt);
+    CUDA_KERNEL_ASSERT(tids[i] >= 0 && tids[i] < num_tables);
     const auto table = tables[tids[i]];
     CUDA_KERNEL_ASSERT(rows[i] < table.host_rows &&
                        slots[i] < table.cache_rows);
-    src[i] = table.host_base + rows[i] * width;
-    dst[i] = table.cache_base + slots[i] * width;
+    src[i] = table.host_base + rows[i] * row_bytes;
+    dst[i] = table.cache_base + slots[i] * row_bytes;
   }
 }
 
@@ -41,21 +40,19 @@ __global__ void scatter_staged_rows_to_cache(const int4 *stage,
 }
 } // namespace
 
-void plan_host_reads(const ReadTable *tables, int64_t nt, int64_t width,
-                     const int64_t *rows, const int64_t *tids,
-                     const int64_t *slots, int64_t *src, int64_t *dst,
-                     int64_t n, cudaStream_t stream) {
-  resolve_host_read_addresses<<<std::min<int64_t>(1024, (n + 255) / 256), 256,
-                                0, stream>>>(tables, nt, width, rows, tids,
-                                             slots, src, dst, n);
+void plan_host_reads(const ReadTable *tables, int64_t num_tables, int64_t row_bytes,
+                     const int64_t *rows, const int64_t *tids, const int64_t *slots,
+                     int64_t *src, int64_t *dst, int64_t n, cudaStream_t stream) {
+  resolve_host_read_addresses<<<std::min<int64_t>(1024, (n + 255) / 256), 256, 0,
+                                stream>>>(tables, num_tables, row_bytes, rows, tids,
+                                          slots, src, dst, n);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-void scatter_host_reads(const char *stage, const int64_t *dst, int64_t width,
+void scatter_host_reads(const char *stage, const int64_t *dst, int64_t row_bytes,
                         int64_t n, cudaStream_t stream) {
-  scatter_staged_rows_to_cache<<<std::min<int64_t>(264, (n + 3) / 4), 128, 0,
-                                 stream>>>(
-      reinterpret_cast<const int4 *>(stage), dst, width / sizeof(int4), n);
+  scatter_staged_rows_to_cache<<<std::min<int64_t>(264, (n + 3) / 4), 128, 0, stream>>>(
+      reinterpret_cast<const int4 *>(stage), dst, row_bytes / sizeof(int4), n);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 } // namespace dyn_emb

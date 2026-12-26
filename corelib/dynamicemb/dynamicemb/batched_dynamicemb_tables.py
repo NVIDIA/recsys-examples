@@ -1003,9 +1003,9 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         # The planner and physical table may have rounded the requested width.
         # Resolve only built-in frequency counters, once the storage exists.
         if isinstance(self._storage, (DynamicEmbStorage, HybridStorage)):
-            width = self._bucket_capacity_of(self._storage)
+            storage_bucket_capacity = self._bucket_capacity_of(self._storage)
             table_strategies = [
-                strategy.with_storage_bucket_capacity(width)
+                strategy.with_storage_bucket_capacity(storage_bucket_capacity)
                 if type(strategy) is FrequencyAdmissionStrategy
                 else strategy
                 for strategy in table_strategies
@@ -1415,7 +1415,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                 indices,
                 offsets,
                 forward_stream=None,
-                prefill_sequence_hits=True,
+                prefill_sequence=True,
                 frequency_counters=frequency_counters,
                 scores=scores,
                 sequence_output=sequence_output,
@@ -1427,7 +1427,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             raise ValueError("sequence_output and output_alloc are mutually exclusive")
         with self._execution.submission():
             prefetch_state = self._prefetch_states.popleft()
-            self._execution.active += 1
+            self._execution.num_active_batches += 1
             stream = torch.cuda.current_stream(indices.device)
             prefetch_state.wait_on(stream)
             prefetch_state.record_stream(stream)
@@ -1452,7 +1452,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             if not res.requires_grad:
                 if prefetch_state.placement is not None:
                     release_batch_pins(prefetch_state.placement, prefetch_state.table_gate)
-                self._execution.active -= 1
+                self._execution.num_active_batches -= 1
         if isinstance(self._cache, DynamicEmbCache):
             self._cache.training = False
         if isinstance(self._storage, (DynamicEmbStorage, HybridStorage)):
@@ -1531,7 +1531,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                 )
         self._prefetch(
             indices, offsets, forward_stream, frequency_counters, scores, sequence_output,
-            prefill_sequence_hits=False,
+            prefill_sequence=False,
         )
 
     def _prefetch(
@@ -1543,7 +1543,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         scores: Optional[Tensor],
         sequence_output: Optional[Tensor],
         *,
-        prefill_sequence_hits: bool,
+        prefill_sequence: bool,
     ) -> None:
         """Prefetch keys into the cache/storage on the current CUDA stream.
 
@@ -1608,7 +1608,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             scores=scores,
             table_gate=self._table_gate,
             sequence_output=sequence_output,
-            prefill_sequence_hits=prefill_sequence_hits,
+            prefill_sequence=prefill_sequence,
             execution=self._execution,
             pending_prefetches=len(self._prefetch_states),
         )
@@ -2016,7 +2016,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         # Model-level dumps vote once for all local shards, including on
         # ranks with no tables. Only standalone dumps vote in the shard group.
         group = None
-        if not self._execution.prechecked and dist.is_initialized():
+        if not self._execution.precheck_depth and dist.is_initialized():
             group = self._shard_pg if self._shard_pg is not None else pg
             if group is None:
                 group = dist.group.WORLD

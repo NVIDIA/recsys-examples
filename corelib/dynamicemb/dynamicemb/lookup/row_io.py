@@ -27,7 +27,7 @@ def _padded_buffer_view(storage: Storage) -> PaddedBufferView:
 
 def _load_storage_values(
     storage: DynamicEmbStorage,
-    slots: torch.Tensor,
+    storage_rows: torch.Tensor,
     miss_tids: torch.Tensor,
 ) -> torch.Tensor:
     """Values of the misses, from the rows a key-only storage lookup found.
@@ -35,6 +35,6 @@ def _load_storage_values(
     A miss storage lacks has a -1 row, which the load skips: its row is left
     unwritten.
     """
-    st = storage._state
-    rows = slots
-    return st.buffers.load_to_padded(rows, miss_tids, copy_mode=CopyMode.VALUE)
+    return storage._state.buffers.load_to_padded(
+        storage_rows, miss_tids, copy_mode=CopyMode.VALUE
+    )

@@ -22,11 +22,11 @@ class TableExecution:
 
     def __init__(self):
         self.gate = TableAccessGate()
-        self.active = 0
+        self.num_active_batches = 0
         self.error = None
-        self.erases = []
+        self.erase_handles = []
         self.maintenance_depth = 0
-        self.prechecked = 0
+        self.precheck_depth = 0
 
     def check(self):
         if self.error is not None:
@@ -48,7 +48,7 @@ class TableExecution:
 
     def check_forward(self, layout):
         self.check()
-        if self.active and not (layout.caching or layout.hbm_direct):
+        if self.num_active_batches and not (layout.caching or layout.hbm_direct):
             raise RuntimeError(
                 "Generic DynamicEmb updates a private copy of the entire row. "
                 "Complete the previous backward before the next training forward."
@@ -56,11 +56,11 @@ class TableExecution:
 
     def track_erase(self, handle):
         # Drop completed jobs, remembering errors even if the caller lost its handle.
-        previous, self.erases = self.erases, [handle]
+        previous, self.erase_handles = self.erase_handles, [handle]
         for job in previous:
             try:
                 if not job.done():
-                    self.erases.append(job)
+                    self.erase_handles.append(job)
             except Exception as error:
                 self.fail(error)
         self.check()
@@ -104,32 +104,35 @@ def drain_tables(modules, pg=None):
 def _drain_local(modules):
     """Join every producer before synchronizing its device, even after an error."""
     tables = [m for m in dict.fromkeys(modules) if not m._execution.maintenance_depth]
-    queued = sum(len(m._prefetch_states) for m in tables)
-    active = sum(m._execution.active for m in tables)
+    num_queued_batches = sum(len(m._prefetch_states) for m in tables)
+    num_active_batches = sum(m._execution.num_active_batches for m in tables)
     # Waiting on a future forward/backward would deadlock the submitter.
-    if (queued or active) and not any(m._execution.error for m in tables):
+    if (num_queued_batches or num_active_batches) and not any(
+        m._execution.error for m in tables
+    ):
         raise RuntimeError(
-            f"DynamicEmb drain needs {queued} forward(s) and {active} backward(s). "
+            f"DynamicEmb drain needs {num_queued_batches} forward(s) and "
+            f"{num_active_batches} backward(s). "
             "Finish the training pipeline before maintenance."
         )
     devices = {}
     for module in tables:
-        ex = module._execution
-        devices.setdefault(module.device_id, ex)
+        execution = module._execution
+        devices.setdefault(module.device_id, execution)
         # No table lock here. The erase worker still takes it for each chunk.
-        jobs, ex.erases = ex.erases, []
+        jobs, execution.erase_handles = execution.erase_handles, []
         waits = [job.wait for job in jobs]
         waits.extend(module._writeback_waits())
         for wait in waits:
             try:
                 wait()
             except Exception as error:
-                ex.fail(error)
-    for device, ex in devices.items():
+                execution.fail(error)
+    for device, execution in devices.items():
         try:
             torch.cuda.synchronize(device=device)
         except Exception as error:
-            ex.fail(error)
+            execution.fail(error)
     for module in tables:
         module._execution.check()
 
@@ -143,10 +146,10 @@ def maintenance(method=None, *, shard_collective=False):
 
     @wraps(method)
     def wrapped(self, *args, **kwargs):
-        ex = self._execution
-        if ex.maintenance_depth:
+        execution = self._execution
+        if execution.maintenance_depth:
             return method(self, *args, **kwargs)
-        if not ex.prechecked:
+        if not execution.precheck_depth:
             # Standalone dump/load already use the shard barrier. A local
             # incremental dump remains local unless the caller requests a group.
             pg = signature.bind(self, *args, **kwargs).arguments.get("pg")
@@ -156,11 +159,11 @@ def maintenance(method=None, *, shard_collective=False):
                 elif pg is None:
                     pg = dist.group.WORLD
             drain_tables([self], pg)
-        ex.maintenance_depth += 1
+        execution.maintenance_depth += 1
         try:
-            with ex.gate():
+            with execution.gate():
                 return method(self, *args, **kwargs)
         finally:
-            ex.maintenance_depth -= 1
+            execution.maintenance_depth -= 1
 
     return wrapped

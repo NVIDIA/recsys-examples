@@ -15,14 +15,14 @@ from dynamicemb.state.table_execution import TableExecution
 class SequencePrefetch:
     """Fill one output row per input key from cache slots during inline prefetch.
 
-    After gathering hits or freshly initialized rows, ``pending_rows`` gives
+    After gathering hits or freshly initialized rows, ``pending_slots`` gives
     forward the remaining slots.
     Negative entries mark completed rows. With ``None``, forward gathers every row.
     """
 
     output: torch.Tensor
     reverse_indices: Optional[torch.Tensor] = None
-    pending_rows: Optional[torch.Tensor] = None
+    pending_slots: Optional[torch.Tensor] = None
 
 
 @dataclass
@@ -33,12 +33,12 @@ class PrefetchState:
     storage_layout: StorageLayout
     table_gate: Optional[Callable[[], ContextManager]] = None
     # Optional output destination. Only inline prefetch can have filled rows.
-    # With no pending-row mask, forward reads every value from its current slot.
+    # With no pending-slot list, forward reads every value from its current slot.
     sequence_output: Optional[torch.Tensor] = None
-    sequence_pending_rows: Optional[torch.Tensor] = None
+    sequence_pending_slots: Optional[torch.Tensor] = None
 
     # Explicit placement can finish its value transfer on a different stream.
-    placement_ready: Optional[torch.cuda.Event] = None
+    batch_ready: Optional[torch.cuda.Event] = None
 
     execution: Optional[TableExecution] = None
 
@@ -55,8 +55,8 @@ class PrefetchState:
         )
 
     def wait_on(self, stream: torch.cuda.Stream) -> None:
-        if self.placement_ready is not None:
-            stream.wait_event(self.placement_ready)
+        if self.batch_ready is not None:
+            stream.wait_event(self.batch_ready)
 
     def record_stream(self, stream: torch.cuda.Stream) -> None:
         """Marks the per-batch tensors used on ``stream``: a prefetch pipeline
@@ -67,7 +67,7 @@ class PrefetchState:
         self.reverse_indices.record_stream(stream)
         for tensor in (
             self.sequence_output,
-            self.sequence_pending_rows,
+            self.sequence_pending_slots,
         ):
             if tensor is not None:
                 tensor.record_stream(stream)

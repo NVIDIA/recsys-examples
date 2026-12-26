@@ -1980,13 +1980,13 @@ def _write_back_evicted(
             _spill_gone(st, next_tier, keys, table_ids, values, in_storage, num_present)
 
 
-def _resolve_writeback_rows(st, keys, table_ids):
+def _resolve_writeback_rows(storage_state, keys, table_ids):
     """Resolve victim keys under the table gate before deferring row I/O."""
     if keys.numel():
-        found = _find_keys(
-            st, keys, table_ids, const_lookup=True, compact_missing=False
+        lookup_result = _find_keys(
+            storage_state, keys, table_ids, const_lookup=True, compact_missing=False
         )
-        in_storage, rows = found[5], found[7]
+        in_storage, rows = lookup_result[5], lookup_result[7]
         write_rows = torch.where(in_storage, rows, -1)
     else:
         in_storage = torch.empty(0, dtype=torch.bool, device=keys.device)
@@ -2009,11 +2009,15 @@ def _spill_gone(
     if num_present:
         # The caller already knows the exact length. Dynamic compaction would
         # read the same count back and wait for this stream a second time.
-        gone = torch.nonzero_static(~in_storage, size=keys.numel() - num_present).flatten()
-        gone_keys = keys.view(torch.int64).index_select(0, gone).view(keys.dtype)
-        gone_tids = table_ids.index_select(0, gone)
+        missing_positions = torch.nonzero_static(
+            ~in_storage, size=keys.numel() - num_present
+        ).flatten()
+        gone_keys = (
+            keys.view(torch.int64).index_select(0, missing_positions).view(keys.dtype)
+        )
+        gone_tids = table_ids.index_select(0, missing_positions)
         if next_tier is not None:
-            values = values.index_select(0, gone)
+            values = values.index_select(0, missing_positions)
     if next_tier is not None:
         next_tier.insert(gone_keys, gone_tids, values)
     elif EvictedItemMode.RETAIN_KEY in st.evicted_item_mode:

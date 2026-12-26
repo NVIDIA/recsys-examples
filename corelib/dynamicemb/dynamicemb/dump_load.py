@@ -121,12 +121,12 @@ def _model_maintenance(*, distributed=False):
                 pg = dist.group.WORLD
             drain_tables(modules, pg)
             for module in modules:
-                module._execution.prechecked += 1
+                module._execution.precheck_depth += 1
             try:
                 return fn(*args, **kwargs)
             finally:
                 for module in modules:
-                    module._execution.prechecked -= 1
+                    module._execution.precheck_depth -= 1
 
         return checked
     return decorate

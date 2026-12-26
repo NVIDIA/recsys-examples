@@ -36,17 +36,17 @@ from dynamicemb.state.table_state import (
 
 
 def _move_rehashed_rows(
-    state: DynamicEmbTableState, table_id: int, moved: torch.Tensor
+    state: DynamicEmbTableState, table_id: int, dst_slot_by_src: torch.Tensor
 ) -> None:
     # Source and destination share the value buffer. Snapshot every live
     # row before a write can overwrite another source, even in a later chunk.
-    src = torch.nonzero(moved >= 0, as_tuple=True)[0]
+    src_slots = torch.nonzero(dst_slot_by_src >= 0, as_tuple=True)[0]
     snapshots = [
-        (moved[slots], state.buffers.load(table_id, slots))
-        for slots in src.split(65536)
+        (dst_slot_by_src[slots], state.buffers.load(table_id, slots))
+        for slots in src_slots.split(65536)
     ]
-    for dst, values in snapshots:
-        state.buffers.store(table_id, dst, values)
+    for dst_slots, values in snapshots:
+        state.buffers.store(table_id, dst_slots, values)
 
 
 def _expand_tables_impl(
@@ -118,15 +118,17 @@ def _expand_tables_impl(
     )
     old_key_index_map = state.key_index_map
     ordered = not enable_overflow and "DEMB_DETERMINISM_MODE" in os.environ
-    moves: dict[int, torch.Tensor] = {}
+    slot_maps_by_table: dict[int, torch.Tensor] = {}
     if ordered:
         # An irregular resize may merge too many keys into one destination
         # bucket. Finish the migration before changing the original state.
         for table_id, expand in enumerate(tables_to_expand):
             if expand:
-                moved = new_key_index_map.rehash_ordered_from(old_key_index_map, table_id)
-                if moved is not None:
-                    moves[table_id] = moved
+                dst_slot_by_src = new_key_index_map.rehash_ordered_from(
+                    old_key_index_map, table_id
+                )
+                if dst_slot_by_src is not None:
+                    slot_maps_by_table[table_id] = dst_slot_by_src
 
     for i in range(state.num_tables):
         if tables_to_expand[i]:
@@ -150,8 +152,8 @@ def _expand_tables_impl(
             new_key_index_map.copy_table_from(old_key_index_map, table_id)
             continue
         if ordered:
-            if table_id in moves:
-                _move_rehashed_rows(state, table_id, moves.pop(table_id))
+            if table_id in slot_maps_by_table:
+                _move_rehashed_rows(state, table_id, slot_maps_by_table.pop(table_id))
             continue
         # The ref counters are flat over the tables: the counter of a table's
         # slot is at its first bucket times the bucket capacity, plus the slot.

@@ -1052,7 +1052,7 @@ class LinearBucketTable(ScoredHashTable):
             raise ValueError("rehash requires the same global bucket map")
         start = int(self.table_bucket_offsets_cpu_[table_id])
         end = start + self.per_table_num_buckets_[table_id]
-        moved = table_rehash_ordered(
+        dst_slot_by_src = table_rehash_ordered(
             other._rehash_region(table_id),
             self._rehash_region(table_id),
             self.bucket_sizes[start:end],
@@ -1062,7 +1062,7 @@ class LinearBucketTable(ScoredHashTable):
         )
         if self.use_rows_:
             self.row_counters_[table_id].copy_(other.row_counters_[table_id])
-        return moved
+        return dst_slot_by_src
 
     def carry_rows_from(self, other: "LinearBucketTable", table_id: int) -> None:
         """Finish a rehash of ``table_id`` from ``other``, after its live keys

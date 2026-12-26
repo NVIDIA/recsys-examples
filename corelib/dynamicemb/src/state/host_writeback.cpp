@@ -23,11 +23,11 @@ constexpr int kMinScatterThreads = 4;
 constexpr int kMaxScatterThreads = 8;
 
 void scatter(const std::vector<MappedHostTable> &tables, const int64_t *rows,
-             const int64_t *ids, const char *values, int64_t n, int64_t width) {
+             const int64_t *ids, const char *values, int64_t n, int64_t row_bytes) {
   bool invalid = false;
   const int workers = std::min(kMaxScatterThreads, at::get_num_threads());
 #ifdef __x86_64__
-  const bool streaming = width % 64 == 0 && __builtin_cpu_supports("avx512f");
+  const bool streaming = row_bytes % 64 == 0 && __builtin_cpu_supports("avx512f");
 #endif
 #pragma omp parallel num_threads(workers) reduction(|| : invalid)
   {
@@ -41,15 +41,15 @@ void scatter(const std::vector<MappedHostTable> &tables, const int64_t *rows,
         invalid = true;
         continue;
       }
-      char *dst = tables[t].base + rows[i] * width;
-      const char *src = values + i * width;
+      char *dst = tables[t].base + rows[i] * row_bytes;
+      const char *src = values + i * row_bytes;
 #ifdef __x86_64__
       if (streaming && reinterpret_cast<uintptr_t>(dst) % 64 == 0) {
-        stream_host_row(dst, src, width);
+        stream_host_row(dst, src, row_bytes);
         continue;
       }
 #endif
-      std::memcpy(dst, src, width);
+      std::memcpy(dst, src, row_bytes);
     }
 #ifdef __x86_64__
     if (streaming)
@@ -61,10 +61,11 @@ void scatter(const std::vector<MappedHostTable> &tables, const int64_t *rows,
 
 } // namespace
 
-std::vector<MappedHostTable> writeback_destinations(
-    const std::vector<at::Tensor> &tables, const at::Tensor &values,
-    int64_t num_tables, int64_t row_width, c10::cuda::CUDAStream producer) {
-  if (tables.empty() || !values.is_contiguous() || values.size(1) != row_width ||
+std::vector<MappedHostTable>
+writeback_destinations(const std::vector<at::Tensor> &tables, const at::Tensor &values,
+                       int64_t num_tables, int64_t row_elements,
+                       c10::cuda::CUDAStream producer) {
+  if (tables.empty() || !values.is_contiguous() || values.size(1) != row_elements ||
       values.nbytes() < kChunkBytes || at::get_num_threads() < kMinScatterThreads)
     return {};
   cudaStreamCaptureStatus capture;
@@ -78,7 +79,7 @@ std::vector<MappedHostTable> writeback_destinations(
   result.reserve(tables.size());
   for (const auto &table : tables) {
     TORCH_CHECK(table.device() == values.device() && table.dim() == 2 &&
-                    table.is_contiguous() && table.size(1) == row_width &&
+                    table.is_contiguous() && table.size(1) == row_elements &&
                     table.scalar_type() == values.scalar_type(),
                 "host writeback needs contiguous mapped rows matching the payload");
     cudaPointerAttributes attrs{};
@@ -95,40 +96,41 @@ void writeback_host_rows(const std::vector<MappedHostTable> &tables,
                          const at::Tensor &values, at::cuda::CUDAEvent &ready) {
   RECORD_FUNCTION("dynamicemb::host_writeback", std::vector<c10::IValue>());
   auto writer = c10::cuda::getStreamFromPool(false, values.get_device());
-  const int64_t width = values.size(1) * values.element_size();
-  const int64_t chunk = std::max<int64_t>(1, kChunkBytes / width);
+  const int64_t row_bytes = values.size(1) * values.element_size();
+  const int64_t chunk_rows = std::max<int64_t>(1, kChunkBytes / row_bytes);
   const int64_t n = rows.numel();
   const auto pinned = at::TensorOptions().device(at::kCPU).pinned_memory(true);
-  const int64_t capacity = std::min(n, chunk * kMaxChunks);
-  auto indices = at::empty({2, capacity}, pinned.dtype(at::kLong));
-  auto payload = at::empty({capacity, width}, pinned.dtype(at::kByte));
+  const int64_t capacity_rows = std::min(n, chunk_rows * kMaxChunks);
+  auto indices = at::empty({2, capacity_rows}, pinned.dtype(at::kLong));
+  auto payload = at::empty({capacity_rows, row_bytes}, pinned.dtype(at::kByte));
   auto *host_rows = indices.data_ptr<int64_t>();
-  auto *host_ids = host_rows + capacity;
+  auto *host_ids = host_rows + capacity_rows;
   auto *data = reinterpret_cast<char *>(payload.data_ptr<uint8_t>());
   const auto *source = static_cast<const char *>(values.data_ptr());
   std::array<at::cuda::CUDAEvent, kMaxChunks> copied;
 
   ready.block(writer);
   try {
-    for (int64_t base = 0; base < n; base += capacity) {
-      const auto count = std::min(capacity, n - base);
+    for (int64_t base = 0; base < n; base += capacity_rows) {
+      const auto count = std::min(capacity_rows, n - base);
       C10_CUDA_CHECK(cudaMemcpyAsync(
           host_rows, rows.data_ptr<int64_t>() + base, count * sizeof(int64_t),
           cudaMemcpyDeviceToHost, writer));
       C10_CUDA_CHECK(cudaMemcpyAsync(
           host_ids, table_ids.data_ptr<int64_t>() + base, count * sizeof(int64_t),
           cudaMemcpyDeviceToHost, writer));
-      for (int64_t offset = 0; offset < count; offset += chunk) {
-        const auto length = std::min(chunk, count - offset);
+      for (int64_t offset = 0; offset < count; offset += chunk_rows) {
+        const auto length = std::min(chunk_rows, count - offset);
         C10_CUDA_CHECK(cudaMemcpyAsync(
-            data + offset * width, source + (base + offset) * width,
-            length * width, cudaMemcpyDeviceToHost, writer));
-        copied[offset / chunk].record(writer);
+            data + offset * row_bytes, source + (base + offset) * row_bytes,
+            length * row_bytes, cudaMemcpyDeviceToHost, writer));
+        copied[offset / chunk_rows].record(writer);
       }
-      for (int64_t offset = 0; offset < count; offset += chunk) {
-        copied[offset / chunk].synchronize();
+      for (int64_t offset = 0; offset < count; offset += chunk_rows) {
+        copied[offset / chunk_rows].synchronize();
         scatter(tables, host_rows + offset, host_ids + offset,
-                data + offset * width, std::min(chunk, count - offset), width);
+                data + offset * row_bytes, std::min(chunk_rows, count - offset),
+                row_bytes);
       }
     }
   } catch (...) {

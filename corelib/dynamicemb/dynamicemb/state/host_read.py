@@ -36,7 +36,7 @@ def gather_cores(device):
 
 def make_reader(storage, cache):
     cpus = gather_cores(storage._ptrs.device)
-    if not cpus or (storage._host_read == "auto" and len(cpus) < 28):
+    if not cpus or (storage._host_read_mode == "auto" and len(cpus) < 28):
         return None
     return HostRowReader(
         [b.tensor() for b in storage._buffers],

@@ -44,8 +44,8 @@ def lookup_insert(
     if four_lanes is not None:
         storage = storage._replace(sample_load=lambda: float(four_lanes))
     if counter is not None:
-        ct, threshold = counter
-        descriptor = PlacementTable.from_table(ct)
+        counter_table, threshold = counter
+        descriptor = PlacementTable.from_table(counter_table)
         if counter_load is not None:
             descriptor = descriptor._replace(sample_load=lambda: counter_load)
         counter = descriptor, threshold
@@ -150,19 +150,23 @@ def test_colliding_storage_misses_wrap_to_first_segment(four_lanes):
     )
     placed = (status == 2) | (status == 3)
     assert placed.sum().item() == 120
-    full = (status == 4).nonzero().flatten()
-    assert full.numel() == incoming.numel() - 120
+    eviction_positions = (status == 4).nonzero().flatten()
+    assert eviction_positions.numel() == incoming.numel() - 120
     # Eight unprotected residents can be replaced. Filter only the failed jobs.
     from dynamicemb.lookup.inclusive_cache_path import _retained_victims
     from dynamicemb_extensions import compact_placement
-    _, _, n_full, n_failed = compact_placement(
+
+    _, _, num_eviction_requests, num_failed_evictions = compact_placement(
         torch.zeros_like(ids, dtype=torch.bool), status, torch.full_like(ids, -1),
         ids.new_zeros(1), False, counts,
     )
-    assert n_full == full.numel() and n_full - n_failed == 8
-    gone, gone_tids = _retained_victims(retained, incoming.dtype, n_full, n_failed)
-    torch.testing.assert_close(gone.sort().values, residents[4:].sort().values)
-    assert (gone_tids == 0).all()
+    assert num_eviction_requests == eviction_positions.numel()
+    assert num_eviction_requests - num_failed_evictions == 8
+    evicted_keys, evicted_tids = _retained_victims(
+        retained, incoming.dtype, num_eviction_requests, num_failed_evictions
+    )
+    torch.testing.assert_close(evicted_keys.sort().values, residents[4:].sort().values)
+    assert (evicted_tids == 0).all()
     _, found, rows = table.lookup(
         incoming, ids, ScoreArg(name="count", policy=ScorePolicy.CONST)
     )
@@ -174,7 +178,7 @@ def test_colliding_storage_misses_wrap_to_first_segment(four_lanes):
     assert writes[placed].unique().numel() == 120
     assert int((status == 2).sum()) == 116
     assert int((status == 3).sum()) == 4
-    assert (status[full] == 4).all()
+    assert (status[eviction_positions] == 4).all()
     assert slots[found].unique().numel() == 128
     assert (slots[~found] == -1).all()
 
@@ -225,14 +229,14 @@ def test_reclaimed_reservations_and_full_bucket(dtype, four_lanes, policy):
     victims, victim_tids = retained
     assert (status >= 2).all()
     assert slots[status == 3].unique().numel() == 3
-    n_full = int((status == 4).sum())
-    assert n_full == len(incoming) - 3
+    num_eviction_requests = int((status == 4).sum())
+    assert num_eviction_requests == len(incoming) - 3
     torch.testing.assert_close(table.row_counters_, rows_before)
     assert (slots[status == 4] >= 0).all()
-    assert (victim_tids[:n_full] == 0).all()
+    assert (victim_tids[:num_eviction_requests] == 0).all()
     assert writes.unique().numel() == len(incoming)
     assert table.bucket_sizes.item() == 128
-    assert set(victims[:n_full].tolist()).issubset(set(range(3, 128)))
+    assert set(victims[:num_eviction_requests].tolist()).issubset(set(range(3, 128)))
     result, found, _, actual = table.lookup(
         incoming,
         ids,
@@ -773,7 +777,7 @@ def test_eviction_count_and_launch_for_full_mixed_and_reserved_batches(
         counts=counts,
         retained=retained,
     )
-    work, refused, n_full, n_failed = compact_placement(
+    work, refused, num_eviction_requests, num_failed_evictions = compact_placement(
         torch.zeros_like(tids, dtype=torch.bool),
         status,
         torch.full_like(keys, -1),
@@ -782,11 +786,15 @@ def test_eviction_count_and_launch_for_full_mixed_and_reserved_batches(
         counts,
     )
     torch.testing.assert_close(table.row_counters_, previous_counts + vacancies)
-    assert refused == 0 and n_failed == 0 and n_full == len(keys) - vacancies
+    assert (
+        refused == 0
+        and num_failed_evictions == 0
+        and num_eviction_requests == len(keys) - vacancies
+    )
     assert work[1].numel() == len(keys)
-    if n_full:
+    if num_eviction_requests:
         assert (slots[status == 4] >= 0).all()
-        assert torch.isin(retained[0][:n_full], residents).all()
+        assert torch.isin(retained[0][:num_eviction_requests], residents).all()
     assert writes.unique().numel() == len(keys) and (writes >= 0).all()
     _, found, actual_rows = table.lookup(
         keys, tids, ScoreArg(name="count", policy=ScorePolicy.CONST)
@@ -796,7 +804,7 @@ def test_eviction_count_and_launch_for_full_mixed_and_reserved_batches(
     kept_scores, kept, _ = table.lookup(
         residents, torch.zeros_like(residents), ScoreArg(name="count", policy=ScorePolicy.CONST)
     )
-    assert int((~kept).sum()) == n_full
+    assert int((~kept).sum()) == num_eviction_requests
     torch.testing.assert_close(kept_scores.long()[kept], residents[kept])
 
 
@@ -1499,11 +1507,12 @@ def test_ordered_storage_reclaim_and_no_eviction(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "width,cwidth", [(128, 128), (128, 1024), (48, 256), (1024, 1024)]
+    "storage_bucket_capacity,counter_bucket_capacity",
+    [(128, 128), (128, 1024), (48, 256), (1024, 1024)],
 )
 @pytest.mark.parametrize("ranking", ["single", "dual", "custom"])
 def test_ordered_full_bucket_rank_and_partial_transition(
-    width, cwidth, ranking, monkeypatch
+    storage_bucket_capacity, counter_bucket_capacity, ranking, monkeypatch
 ):
     """Fill the last vacancy, protect late hits, then rank nonuniform scores."""
     monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
@@ -1517,10 +1526,10 @@ def test_ordered_full_bucket_rank_and_partial_transition(
             score_specs=[ScoreSpec(name="count", policy=score_policy)],
         )
 
-    table = make(width, policy)
+    table = make(storage_bucket_capacity, policy)
     if ranking == "custom":
         table.eviction_policy_ = _custom_eviction_policy()
-    counter = make(cwidth, ScorePolicy.ACCUMULATE)
+    counter = make(counter_bucket_capacity, ScorePolicy.ACCUMULATE)
     layout = (counter, 5)
 
     def place(keys, increments, retained=None):
@@ -1535,8 +1544,11 @@ def test_ordered_full_bucket_rank_and_partial_transition(
             retained=retained,
         )
 
-    resident = torch.arange(width - 1, device="cuda")
-    waiting = torch.arange(cwidth - 1, device="cuda") + width
+    resident = torch.arange(storage_bucket_capacity - 1, device="cuda")
+    waiting = (
+        torch.arange(counter_bucket_capacity - 1, device="cuda")
+        + storage_bucket_capacity
+    )
     _, slots, _ = place(resident, torch.full_like(resident, 5))
     place(waiting, torch.ones_like(waiting))
     pending = counter.slots_of(waiting, torch.zeros_like(waiting))
@@ -1549,12 +1561,12 @@ def test_ordered_full_bucket_rank_and_partial_transition(
 
     # Reserve the first vacancy in each bucket for the first new key.
     # The last two inputs are hits and are ineligible even with a low score.
-    new = torch.arange(width, device="cuda") + 10000
-    new_waiting = torch.arange(cwidth, device="cuda") + 20000
+    new = torch.arange(storage_bucket_capacity, device="cuda") + 10000
+    new_waiting = torch.arange(counter_bucket_capacity, device="cuda") + 20000
     batch = torch.cat((new, new_waiting, resident[:1], waiting[:1]))
     retained = (torch.empty_like(batch), torch.empty_like(batch))
     delta = torch.ones_like(batch)
-    delta[:width] = 5
+    delta[:storage_bucket_capacity] = 5
     status, actual, _ = place(batch, delta, retained)
 
     def expected_order(values, positions):
@@ -1569,16 +1581,18 @@ def test_ordered_full_bucket_rank_and_partial_transition(
         # Counter eviction still uses its own ascending counts.
         blocks = -freq[:, None]
     victims = expected_order(blocks, slots)
-    assert status[0].item() == 2 and (status[1:width] == 4).all()
-    assert actual[width - 1].item() == -1
-    torch.testing.assert_close(actual[1 : width - 1], slots[victims])
-    torch.testing.assert_close(retained[0][: width - 2], resident[victims])
+    assert status[0].item() == 2 and (status[1:storage_bucket_capacity] == 4).all()
+    assert actual[storage_bucket_capacity - 1].item() == -1
+    torch.testing.assert_close(actual[1 : storage_bucket_capacity - 1], slots[victims])
+    torch.testing.assert_close(
+        retained[0][: storage_bucket_capacity - 2], resident[victims]
+    )
     counter_order = expected_order(counts[:, None], pending)
     found = counter.slots_of(new_waiting, torch.zeros_like(new_waiting))
     torch.testing.assert_close(found[1:-1], pending[counter_order])
     assert found[0].item() >= 0 and found[-1].item() == -1
-    assert table.bucket_sizes.item() == width
-    assert counter.bucket_sizes.item() == cwidth
+    assert table.bucket_sizes.item() == storage_bucket_capacity
+    assert counter.bucket_sizes.item() == counter_bucket_capacity
 
 
 @pytest.mark.parametrize("counter_width", [128, 1024])

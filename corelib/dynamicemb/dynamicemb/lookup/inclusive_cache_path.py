@@ -82,12 +82,14 @@ class PlacementTable(NamedTuple):
         )
 
 
-def _retained_victims(buffers, key_dtype, n_full, n_failed):
-    keys, tids = (buf[:n_full] for buf in buffers)
-    if n_failed:
+def _retained_victims(buffers, key_dtype, num_eviction_requests, num_failed_evictions):
+    keys, tids = (buf[:num_eviction_requests] for buf in buffers)
+    if num_failed_evictions:
         # Failed evictions have no victim and carry table ID -1.
-        placed = torch.nonzero_static(tids >= 0, size=n_full - n_failed).flatten()
-        keys, tids = keys[placed], tids[placed]
+        victim_positions = torch.nonzero_static(
+            tids >= 0, size=num_eviction_requests - num_failed_evictions
+        ).flatten()
+        keys, tids = keys[victim_positions], tids[victim_positions]
     return keys.view(key_dtype), tids
 
 
@@ -134,42 +136,46 @@ def _custom_admission(backing, unique_batch: EmbeddingBatch, admitter) -> Admiss
     """Run the public admitter once on exactly the storage misses, including cache hits."""
     frequencies = unique_batch.frequencies
     # Only placement updates hit scores. The same gate covers both probes.
-    found = _find_keys(
+    storage_hits = _find_keys(
         backing,
         unique_batch.keys,
         unique_batch.tids,
         const_lookup=True,
         compact_missing=False,
     )[5]
-    lfu = backing.evict_strategy == EvictStrategy.KLfu
-    if lfu and frequencies is None:
+    uses_lfu = backing.evict_strategy == EvictStrategy.KLfu
+    if uses_lfu and frequencies is None:
         frequencies = torch.ones_like(unique_batch.tids)
     # A const lookup has no score input to compact. Collect the batch counts
     # alongside the missing keys so the admitter can overwrite its private copy.
-    count, positions, (keys, tids, counts) = flagged_compact(
-        ~found, [unique_batch.keys, unique_batch.tids, frequencies]
+    (
+        num_misses,
+        miss_positions,
+        (miss_keys, miss_tids, miss_frequencies),
+    ) = flagged_compact(
+        ~storage_hits, [unique_batch.keys, unique_batch.tids, frequencies]
     )
-    if not count:
+    if not num_misses:
         return AdmissionPlan(effective_frequencies=frequencies)
 
-    decisions = admitter.admit(keys, tids, counts)
-    if count == unique_batch.keys.numel():
+    miss_decisions = admitter.admit(miss_keys, miss_tids, miss_frequencies)
+    if num_misses == unique_batch.keys.numel():
         # Stable compaction kept the original order.
         return AdmissionPlan(
-            mask=decisions.contiguous(),
-            effective_frequencies=counts if lfu else frequencies,
+            mask=miss_decisions.contiguous(),
+            effective_frequencies=miss_frequencies if uses_lfu else frequencies,
         )
-    # Hits bypass admission, so their true bits can stay in the mask.
-    mask = found
-    mask[positions] = decisions
-    if lfu:
+    # Reuse the hit mask. Hits bypass admission and keep their true bits.
+    admission_mask = storage_hits
+    admission_mask[miss_positions] = miss_decisions
+    if uses_lfu:
         assert frequencies is not None
-        frequencies = frequencies.index_copy(0, positions, counts)
-    return AdmissionPlan(mask=mask, effective_frequencies=frequencies)
+        frequencies = frequencies.index_copy(0, miss_positions, miss_frequencies)
+    return AdmissionPlan(mask=admission_mask, effective_frequencies=frequencies)
 
 
 def prepare_placement_score(
-    backing, unique_batch: EmbeddingBatch, admission: AdmissionPlan
+    backing, unique_batch: EmbeddingBatch, admission_plan: AdmissionPlan
 ) -> ScoreArg:
     """Choose how to update hits and obtain the initial score for new keys.
 
@@ -179,13 +185,13 @@ def prepare_placement_score(
     """
     if backing.score_policy.policy == ScorePolicy.FLAG:
         return ScoreArg(name=backing.score_policy.name, policy=ScorePolicy.FLAG)
-    values = score_source(
+    score_input = score_source(
         backing.evict_strategy,
-        admission.effective_frequencies,
+        admission_plan.effective_frequencies,
         unique_batch.customized_scores,
     )
     return get_find_score_arg(
-        backing, unique_batch.keys.numel(), unique_batch.keys.device, values
+        backing, unique_batch.keys.numel(), unique_batch.keys.device, score_input
     )
 
 
@@ -217,115 +223,127 @@ def prefetch_inclusive_cache_path(
     if keys.numel() == 0:
         return torch.empty(0, dtype=torch.int64, device=keys.device), None
 
-    backing = storage._state
-    table = backing.key_index_map
-    cmap = cache._state.key_index_map
+    storage_state = storage._state
+    storage_map = storage_state.key_index_map
+    cache_map = cache._state.key_index_map
     cache_layout = (
-        _table_layout(cmap),
-        cmap.overflow_table_storage_,
-        cmap.overflow_bucket_capacity_,
-        cmap.overflow_output_offsets_,
-        cmap._ref_counter,
+        _table_layout(cache_map),
+        cache_map.overflow_table_storage_,
+        cache_map.overflow_bucket_capacity_,
+        cache_map.overflow_output_offsets_,
+        cache_map._ref_counter,
     )
-    admission = prepare_admission(backing, unique_batch, admitter)
-    score = prepare_placement_score(backing, unique_batch, admission)
-    scores, policy = table._parse_score(score)
+    admission_plan = prepare_admission(storage_state, unique_batch, admitter)
+    score_arg = prepare_placement_score(storage_state, unique_batch, admission_plan)
+    score_values, score_policy = storage_map._parse_score(score_arg)
+    counter_layout = admission_plan.counter
     # Both frequency-based policies share the input with the counter.
-    increments = (
-        admission.effective_frequencies
-        if admission.counter is not None
-        and policy not in (ScorePolicy.ACCUMULATE, ScorePolicy.LRU_LFU)
+    counter_increments = (
+        admission_plan.effective_frequencies
+        if counter_layout is not None
+        and score_policy not in (ScorePolicy.ACCUMULATE, ScorePolicy.LRU_LFU)
         else None
     )
-    retain = EvictedItemMode.RETAIN_KEY in backing.evicted_item_mode
+    retain_evicted_keys = EvictedItemMode.RETAIN_KEY in storage_state.evicted_item_mode
     with torch.cuda.nvtx.range("op:storage_key_placement"):
-        work_counts = new_placement_counts(tids, retain)
-        retained = (torch.empty_like(tids), torch.empty_like(tids)) if retain else None
-        status, slot_indices, rows = storage_key_placement(
+        work_counts = new_placement_counts(tids, retain_evicted_keys)
+        victim_buffers = (
+            (torch.empty_like(tids), torch.empty_like(tids))
+            if retain_evicted_keys
+            else None
+        )
+        storage_status, storage_slots, storage_rows = storage_key_placement(
             keys,
             tids,
-            PlacementTable.from_table(table),
-            table.rows_,
-            scores,
-            policy,
-            admission.counter.as_native() if admission.counter is not None else None,
-            increments,
-            admission.mask,
-            table.row_counters_,
-            table.row_limits_,
+            PlacementTable.from_table(storage_map),
+            storage_map.rows_,
+            score_values,
+            score_policy,
+            counter_layout.as_native() if counter_layout is not None else None,
+            counter_increments,
+            admission_plan.mask,
+            storage_map.row_counters_,
+            storage_map.row_limits_,
             work_counts,
-            retained=retained,
-            allow_eviction=not backing.no_eviction,
+            retained=victim_buffers,
+            allow_eviction=not storage_state.no_eviction,
         )
-        if admission.counter is not None:
-            admission.counter.table.invalidate_occupancy()
-        del slot_indices
+        if counter_layout is not None:
+            counter_layout.table.invalidate_occupancy()
+        del storage_slots
 
     with torch.cuda.nvtx.range("op:cache_key_placement"):
-        placement = cache_key_placement(
+        cache_placement = cache_key_placement(
             cache_layout,
-            cmap.bucket_sizes,
-            cmap.overflow_bucket_sizes,
+            cache_map.bucket_sizes,
+            cache_map.overflow_bucket_sizes,
             keys,
             tids,
-            status,
-            rows,
-            cmap.nearly_full(),
+            storage_status,
+            storage_rows,
+            cache_map.nearly_full(),
             work_counts,
         )
 
     # Decide how to fill the rows while the placement counts travel to the CPU.
     buffers = cache._state.buffers
-    inplace = (
+    init_in_place = (
         buffers._inplace_fresh
         and buffers.dtype == emb_dtype == torch.float32
         and type(initializer) is NormalInitializer
         and type(cache._state.optimizer) in (SGDDynamicEmbeddingOptimizer, AdamDynamicEmbeddingOptimizer)
     )
-    gather_sequence = (
+    prefill_sequence = (
         sequence is not None
         and admitter is None
         and sequence.output.dtype == buffers.dtype
     )
     with torch.cuda.nvtx.range("op:wait_placement_counts"):
-        placement.synchronize()
+        cache_placement.synchronize()
     with torch.cuda.nvtx.range("op:compact_placement_results"):
         (
-            slots,
-            (read_rows, miss_slots, miss_tids),
-            (victims, victim_slots, writeback_tids),
-            (init_entries, init_keys, init_tids),
-            rejected,
+            cache_slots,
+            (miss_read_rows, miss_slots, miss_tids),
+            (victim_keys, victim_slots, victim_tids),
+            (init_indices, init_keys, init_tids),
+            non_admitted_positions,
             (ready_slots, pending_slots),
-            has_backfill,
-            n_refused,
-            n_full,
-            n_failed,
+            has_readmitted_hits,
+            num_cache_refusals,
+            num_eviction_requests,
+            num_failed_evictions,
         ) = compact_placement_results(
-            placement,
+            cache_placement,
             admitter is not None or cache._record_cache_metrics,
-            inplace,
-            gather_sequence,
+            init_in_place,
+            prefill_sequence,
         )
-    del placement
-    if n_refused:
+    del cache_placement
+    if num_cache_refusals:
         raise RuntimeError(
-            f"The cache could not place {n_refused} keys of this batch. All candidate slots "
-            "are pinned or reserved. Training must stop because storage placement has already run."
+            f"The cache could not place {num_cache_refusals} keys of this batch. "
+            "All candidate slots are pinned or reserved. Training must stop "
+            "because storage placement has already run."
         )
-    nv = victim_slots.numel()
-    if read_rows.numel():
+    num_cache_victims = victim_slots.numel()
+    num_cache_inserts = miss_read_rows.numel()
+    num_fresh = init_indices.numel()
+    if num_cache_inserts:
         initialize = None
-        if init_entries.numel():
+        if num_fresh:
 
             def initialize_rows(pdl=False):
                 with torch.cuda.nvtx.range("op:initialize_cache_rows"):
                     # In-place initialization indexes the unique inputs. Padded
                     # initialization gets their keys, table IDs and cache slots.
-                    if inplace:
-                        initializer.initialize_cache_rows(buffers, init_entries, slots, tids, pdl)
+                    if init_in_place:
+                        init_positions = init_indices
+                        initializer.initialize_cache_rows(
+                            buffers, init_positions, cache_slots, tids, pdl
+                        )
                         return
-                    fresh = _initialize_rows(
+                    init_slots = init_indices
+                    initialized_rows = _initialize_rows(
                         cache._state,
                         initializer,
                         init_keys,
@@ -333,12 +351,14 @@ def prefetch_inclusive_cache_path(
                         padded_view,
                         emb_dtype,
                     )
-                    buffers.store_from_padded(init_entries, init_tids, fresh.values)
+                    buffers.store_from_padded(
+                        init_slots, init_tids, initialized_rows.values
+                    )
 
             initialize = initialize_rows
 
         sequence_args = None
-        if gather_sequence:
+        if prefill_sequence:
             sequence_args = (
                 ready_slots,
                 tids,
@@ -347,54 +367,73 @@ def prefetch_inclusive_cache_path(
             )
         # Snapshot the old owner before either initialization or refill can
         # reuse its slot. Only the resolved row transfers may leave the gate.
-        write_values = buffers.load_to_padded(
-            victim_slots, writeback_tids, copy_mode=CopyMode.VALUE
+        victim_values = buffers.load_to_padded(
+            victim_slots, victim_tids, copy_mode=CopyMode.VALUE
         )
-        in_storage, write_rows = _resolve_writeback_rows(backing, victims, writeback_tids)
-        plan = ExchangePlan(
-            read_rows=read_rows,
+        in_storage, write_rows = _resolve_writeback_rows(
+            storage_state, victim_keys, victim_tids
+        )
+        exchange_plan = ExchangePlan(
+            read_rows=miss_read_rows,
             slots=miss_slots,
             tids=miss_tids,
-            # This native op omits rejected entries from the transfer list.
-            num_reads=read_rows.numel() - init_entries.numel(),
+            # Fresh inserts have a -1 source row and need no backing read.
+            num_backing_reads=num_cache_inserts - num_fresh,
             write_rows=write_rows,
-            write_tids=writeback_tids,
-            write_values=write_values,
+            write_tids=victim_tids,
+            write_values=victim_values,
             initialize=initialize,
-            inplace=inplace,
+            init_in_place=init_in_place,
             sequence=sequence_args,
         )
         ExchangeExecutor(buffers).submit(
-            backing.buffers, plan,
-            read_ahead=read_ahead, refill_stream=refill_stream,
+            storage_state.buffers,
+            exchange_plan,
+            read_ahead=read_ahead,
+            refill_stream=refill_stream,
         )
-        if retain and nv:
+        if retain_evicted_keys and num_cache_victims:
             num_present = int(in_storage.sum())
-            if num_present < nv:
+            if num_present < num_cache_victims:
                 _spill_gone(
-                    backing, None, victims, writeback_tids, write_values,
-                    in_storage, num_present,
+                    storage_state,
+                    None,
+                    victim_keys,
+                    victim_tids,
+                    victim_values,
+                    in_storage,
+                    num_present,
                 )
         if sequence_args is not None:
-            sequence.pending_rows = pending_slots
+            sequence.pending_slots = pending_slots
 
     # Cache owns the full value until eviction or flush. A readmitted cache
     # hit already has its trained embedding and optimizer state in its slot.
-    if init_entries.numel() or has_backfill:
-        table.invalidate_occupancy()
-    if retain and n_full > n_failed:
+    if num_fresh or has_readmitted_hits:
+        storage_map.invalidate_occupancy()
+    if retain_evicted_keys and num_eviction_requests > num_failed_evictions:
         # Cache writeback may report the same victim. pop_evicted_keys
         # deduplicates the retained keys for each table.
-        gone, gone_tids = _retained_victims(retained, keys.dtype, n_full, n_failed)
-        _append_evicted(backing, gone, gone_tids, torch.tensor(gone.numel()))
+        evicted_keys, evicted_tids = _retained_victims(
+            victim_buffers, keys.dtype, num_eviction_requests, num_failed_evictions
+        )
+        _append_evicted(
+            storage_state,
+            evicted_keys,
+            evicted_tids,
+            torch.tensor(evicted_keys.numel()),
+        )
     if cache._record_cache_metrics:
+        num_non_admitted = non_admitted_positions.numel()
         cache.record_metrics(
             CacheMetrics(
                 num_unique=keys.numel(),
-                num_hits=keys.numel() - read_rows.numel() - rejected.numel(),
-                num_inserted=read_rows.numel(),
-                num_evicted=nv,
+                num_hits=keys.numel() - num_cache_inserts - num_non_admitted,
+                num_inserted=num_cache_inserts,
+                num_evicted=num_cache_victims,
             )
         )
-    cmap.record_cache_insert(read_rows.numel(), nv)
-    return slots, rejected if admitter is not None and rejected.numel() else None
+    cache_map.record_cache_insert(num_cache_inserts, num_cache_victims)
+    if admitter is None or not non_admitted_positions.numel():
+        non_admitted_positions = None
+    return cache_slots, non_admitted_positions

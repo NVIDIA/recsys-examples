@@ -181,19 +181,19 @@ def train_with_pipeline(
     start_iter = 0
     pipeline._model.train()
     _warm_up_data_parallel_collective()
-    for end, batched_iterator in _training_slices(
+    for end_step, batched_iterator in _training_slices(
         train_loader_iter, max_train_iters, save_interval, eval_interval
     ):
         # Run through StopIteration so the pipeline consumes every prefetched batch.
         for train_iter in watched_iter(count(start_iter), timeout=60, check_interval=1):
-            profiling = train_iter < end and trainer_args.profile
+            profiling = train_iter < end_step and trainer_args.profile
             if profiling and train_iter == trainer_args.profile_step_start:
                 dist.barrier(device_ids=[torch.cuda.current_device()])
                 torch.cuda.profiler.start()
             if (
                 trainer_args.profile
                 and train_iter == trainer_args.profile_step_end
-                and (train_iter < end or end == max_train_iters)
+                and (train_iter < end_step or end_step == max_train_iters)
             ):
                 torch.cuda.profiler.stop()
                 dist.barrier(device_ids=[torch.cuda.current_device()])
@@ -278,16 +278,22 @@ def train_with_pipeline(
                 # next measured training interval.
                 last_td = 0
                 gpu_timer.start()
-        if start_iter != end:
-            raise RuntimeError(f"Pipeline stopped at step {start_iter}, expected {end}")
-        saving = save_interval and save_interval > 0 and end % save_interval == 0
-        evaluating = eval_interval and eval_interval > 0 and end % eval_interval == 0
-        if saving:
-            save_path = os.path.join(trainer_args.ckpt_save_dir, f"iter{end}")
+        if start_iter != end_step:
+            raise RuntimeError(
+                f"Pipeline stopped at step {start_iter}, expected {end_step}"
+            )
+        should_save = (
+            save_interval and save_interval > 0 and end_step % save_interval == 0
+        )
+        should_evaluate = (
+            eval_interval and eval_interval > 0 and end_step % eval_interval == 0
+        )
+        if should_save:
+            save_path = os.path.join(trainer_args.ckpt_save_dir, f"iter{end_step}")
             save_ckpts(save_path, pipeline._model, dense_optimizer)
-        elif evaluating or end == max_train_iters:
+        elif should_evaluate or end_step == max_train_iters:
             DynamicEmbDrain(pipeline._model, pg=dist.group.WORLD)
-        if evaluating:
+        if should_evaluate:
             pipeline._model.eval()
             evaluate(
                 pipeline,
@@ -297,5 +303,5 @@ def train_with_pipeline(
             )
             pipeline._model.train()
             # Finish the final evaluation before communication teardown.
-            if end == max_train_iters:
+            if end_step == max_train_iters:
                 DynamicEmbDrain(pipeline._model, pg=dist.group.WORLD)

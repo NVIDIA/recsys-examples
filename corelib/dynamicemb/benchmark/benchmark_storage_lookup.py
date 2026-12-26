@@ -104,10 +104,10 @@ def measure(module, table, queries, hit_rate, repeats):
     for input_keys, tids, draws in queries:
         keys = input_keys
         if hit_rate is not None:
-            hits = draws < hit_rate
-            keys = torch.where(hits, keys, keys + MISS_OFFSET)
+            expected_hits = draws < hit_rate
+            keys = torch.where(expected_hits, keys, keys + MISS_OFFSET)
         _, found_ref, rows_ref = table.lookup(keys, tids, score)
-        if hit_rate is not None and not torch.equal(found_ref, hits):
+        if hit_rate is not None and not torch.equal(found_ref, expected_hits):
             raise RuntimeError("storage lookup does not match the fixture's hit set")
         hit_count += int(found_ref.sum().item())
         key_count += keys.numel()

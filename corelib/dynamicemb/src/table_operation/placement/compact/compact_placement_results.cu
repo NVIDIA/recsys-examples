@@ -12,7 +12,7 @@
 namespace dyn_emb::placement {
 namespace {
 auto compact_placement_results(const CachePlacement &placement, bool can_reject,
-                               bool inplace, bool sequence) {
+                               bool init_in_place, bool prefill_sequence) {
   TORCH_CHECK(placement.synchronized,
               "Call placement.synchronize() before compact_placement_results");
   const auto &keys = placement.keys;
@@ -34,46 +34,46 @@ auto compact_placement_results(const CachePlacement &placement, bool can_reject,
   auto length = [&](WorkList list) {
     return counts[kRefusedCount] ? int64_t(0) : counts[int(list)];
   };
-  const auto misses = length(WorkList::Miss),
-             victims = length(WorkList::Victim);
-  const auto fresh = length(WorkList::Initialize);
-  auto read_rows = longs(misses), miss_slots = longs(misses),
-       miss_tids = longs(misses);
-  auto victim_keys = at::empty({victims}, keys.options());
-  auto victim_slots = longs(victims), victim_tids = longs(victims);
-  auto init_entries = longs(fresh), init_tids = longs(inplace ? 0 : fresh);
-  auto init_keys = at::empty({inplace ? 0 : fresh}, keys.options());
-  auto rejected = longs(can_reject ? length(WorkList::Rejected) : 0);
-  auto ready = longs(sequence && misses ? n : 0),
-       pending = at::empty_like(ready);
-  if (misses || rejected.numel() || victims) {
+  const auto num_inserts = length(WorkList::Miss),
+             num_victims = length(WorkList::Victim);
+  const auto num_fresh = length(WorkList::Initialize);
+  auto miss_read_rows = longs(num_inserts), miss_slots = longs(num_inserts),
+       miss_tids = longs(num_inserts);
+  auto victim_keys = at::empty({num_victims}, keys.options());
+  auto victim_slots = longs(num_victims), victim_tids = longs(num_victims);
+  auto init_indices = longs(num_fresh),
+       init_tids = longs(init_in_place ? 0 : num_fresh);
+  auto init_keys = at::empty({init_in_place ? 0 : num_fresh}, keys.options());
+  auto non_admitted_positions = longs(can_reject ? length(WorkList::Rejected) : 0);
+  auto ready_slots = longs(prefill_sequence && num_inserts ? n : 0),
+       pending_slots = at::empty_like(ready_slots);
+  if (num_inserts || non_admitted_positions.numel() || num_victims) {
     PlacementOutputs outputs{
-        read_rows.data_ptr<int64_t>(),
+        miss_read_rows.data_ptr<int64_t>(),
         miss_slots.data_ptr<int64_t>(),
         miss_tids.data_ptr<int64_t>(),
         reinterpret_cast<Key *>(victim_keys.data_ptr()),
         victim_slots.data_ptr<int64_t>(),
         victim_tids.data_ptr<int64_t>(),
-        init_entries.data_ptr<int64_t>(),
+        init_indices.data_ptr<int64_t>(),
         init_tids.data_ptr<int64_t>(),
-        inplace ? nullptr : reinterpret_cast<Key *>(init_keys.data_ptr()),
-        can_reject ? rejected.data_ptr<int64_t>() : nullptr,
-        ready.numel() ? ready.data_ptr<int64_t>() : nullptr,
-        pending.data_ptr<int64_t>()};
+        init_in_place ? nullptr : reinterpret_cast<Key *>(init_keys.data_ptr()),
+        can_reject ? non_admitted_positions.data_ptr<int64_t>() : nullptr,
+        ready_slots.numel() ? ready_slots.data_ptr<int64_t>() : nullptr,
+        pending_slots.data_ptr<int64_t>()};
     compact_placement_worklists<<<blocks, kBlock, 0, stream.stream()>>>(
         placement.hits.data_ptr<bool>(), placement.status.data_ptr<uint8_t>(),
-        checked_key_ptr(placement.old), placement.slots.data_ptr<int64_t>(),
+        checked_key_ptr(placement.previous_keys), placement.slots.data_ptr<int64_t>(),
         placement.rows.data_ptr<int64_t>(), tids.data_ptr<int64_t>(),
-        checked_key_ptr(keys), n, placement.offsets.data_ptr<int64_t>(),
-        outputs);
+        checked_key_ptr(keys), n, placement.offsets.data_ptr<int64_t>(), outputs);
     DEMB_CUDA_KERNEL_LAUNCH_CHECK();
   }
   return std::make_tuple(
-      placement.slots, std::make_tuple(read_rows, miss_slots, miss_tids),
+      placement.slots, std::make_tuple(miss_read_rows, miss_slots, miss_tids),
       std::make_tuple(victim_keys, victim_slots, victim_tids),
-      std::make_tuple(init_entries, init_keys, init_tids), rejected,
-      std::make_tuple(ready, pending), counts[int(WorkList::Backfill)] != 0,
-      counts[kRefusedCount], counts[kFullCount],
+      std::make_tuple(init_indices, init_keys, init_tids), non_admitted_positions,
+      std::make_tuple(ready_slots, pending_slots), counts[int(WorkList::Backfill)] != 0,
+      counts[kRefusedCount], counts[kUnplacedCount],
       retain ? counts[kCountWords] : int64_t(0));
 }
 
@@ -82,7 +82,7 @@ struct NeedsWork {
   WorkList list;
   const bool *hits;
   const uint8_t *status;
-  const Key *old;
+  const Key *previous_keys;
   __host__ __device__ bool operator()(int64_t i) const {
     switch (list) {
     case WorkList::Miss:
@@ -94,7 +94,7 @@ struct NeedsWork {
     case WorkList::Rejected:
       return !hits[i] && status[i] == ProbeStatus::Skipped;
     case WorkList::Victim:
-      return (old[i] & Bucket::ReserveKeyMask) != Bucket::ReserveKeyMask;
+      return (previous_keys[i] & Bucket::ReserveKeyMask) != Bucket::ReserveKeyMask;
     default:
       return false;
     }
@@ -105,18 +105,19 @@ struct NeedsWork {
 // including the failure count, with one device-to-host transfer for the Python
 // value path.
 auto compact_placement(const Tensor &hits, const Tensor &status,
-                       const Tensor &old, const Tensor &refused,
+                       const Tensor &previous_keys, const Tensor &refused,
                        bool can_reject, const OptionalTensor &work_counts) {
-  const Key *previous = checked_key_ptr(old);
-  auto device = old.device();
+  const Key *previous_keys_ptr = checked_key_ptr(previous_keys);
+  auto device = previous_keys.device();
   c10::cuda::CUDAGuard guard(device);
-  const auto n = old.numel();
-  auto h = check_tensor_vector(hits, device, at::kBool, n, "cache hits")
-               .data_ptr<bool>();
-  auto st = check_tensor_vector(status, device, at::kByte, n, "storage status")
-                .data_ptr<uint8_t>();
+  const auto n = previous_keys.numel();
+  auto cache_hits =
+      check_tensor_vector(hits, device, at::kBool, n, "cache hits").data_ptr<bool>();
+  auto storage_status =
+      check_tensor_vector(status, device, at::kByte, n, "storage status")
+          .data_ptr<uint8_t>();
   constexpr int lists = kLists;
-  auto options = old.options().dtype(at::kLong);
+  auto options = previous_keys.options().dtype(at::kLong);
   bool retaining = work_counts && work_counts->numel() == kCountWords + 1;
   auto counts =
       work_counts
@@ -132,9 +133,9 @@ auto compact_placement(const Tensor &hits, const Tensor &status,
     bool enabled = can_reject || list != WorkList::Rejected;
     auto offsets = at::empty({enabled ? n : 0}, options);
     if (enabled && n) {
-      auto flags =
-          thrust::make_transform_iterator(thrust::counting_iterator<int64_t>(0),
-                                          NeedsWork{list, h, st, previous});
+      auto flags = thrust::make_transform_iterator(
+          thrust::counting_iterator<int64_t>(0),
+          NeedsWork{list, cache_hits, storage_status, previous_keys_ptr});
       select_index_async<int64_t, int64_t>(
           n, flags, offsets.data_ptr<int64_t>(), counts.data_ptr<int64_t>() + i,
           device, stream);
@@ -145,7 +146,7 @@ auto compact_placement(const Tensor &hits, const Tensor &status,
   const auto *lengths = host.data_ptr<int64_t>();
   for (int i = 0; i < lists; ++i)
     output[i] = output[i].narrow(0, 0, lengths[i]);
-  return std::make_tuple(output, lengths[kRefusedCount], lengths[kFullCount],
+  return std::make_tuple(output, lengths[kRefusedCount], lengths[kUnplacedCount],
                          retaining ? lengths[kCountWords] : int64_t{0});
 }
 
@@ -200,13 +201,14 @@ auto gather_cache_miss_rows(const Tensor &positions, const Tensor &slots,
 void bind_compact_placement_results(pybind11::module &m) {
   m.def("compact_placement_results", &compact_placement_results);
   m.def("compact_placement", &compact_placement);
-  m.def("compact_placement", [](const Tensor &hits, const Tensor &status,
-                                const Tensor &old, const Tensor &refused,
-                                bool can_reject) {
-    auto [work, failures, full, failed] =
-        compact_placement(hits, status, old, refused, can_reject, std::nullopt);
-    return std::make_tuple(work, failures);
-  });
+  m.def("compact_placement",
+        [](const Tensor &hits, const Tensor &status, const Tensor &previous_keys,
+           const Tensor &refused, bool can_reject) {
+          auto [work, num_refused, num_eviction_requests, num_failed_evictions] =
+              compact_placement(hits, status, previous_keys, refused, can_reject,
+                                std::nullopt);
+          return std::make_tuple(work, num_refused);
+        });
   m.def("gather_cache_miss_rows", &gather_cache_miss_rows);
 }
 } // namespace dyn_emb::placement

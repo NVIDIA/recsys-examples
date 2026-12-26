@@ -67,7 +67,7 @@ def segmented_unique(
 
     Returns:
         Tuple of (unique_keys, reverse_indices, unique_keys_table_range,
-                  output_scores, unique_size_per_table).
+                  unique_frequencies, unique_size_per_table).
         The per-table counts are on CPU by default for the expansion check.
         With keep_num_valid they stay on the input device.
     """
@@ -166,7 +166,13 @@ def deduplicate_batch(
             "deduplicate_batch expects exact-sized input keys without embeddings"
         )
     frequencies = batch.frequencies
-    keys, reverse, offsets, counts, sizes = segmented_unique(
+    (
+        unique_keys,
+        reverse_indices,
+        unique_offsets,
+        unique_frequencies,
+        num_unique_per_table,
+    ) = segmented_unique(
         batch.keys,
         table_offsets,
         evict_strategy,
@@ -175,14 +181,14 @@ def deduplicate_batch(
     )
     scores = batch.customized_scores
     unique_batch = EmbeddingBatch(
-        keys=keys,
-        tids=expand_table_ids_cuda(offsets, keys.numel()),
-        frequencies=counts,
-        num_valid=offsets[-1:] if keep_num_valid else None,
+        keys=unique_keys,
+        tids=expand_table_ids_cuda(unique_offsets, unique_keys.numel()),
+        frequencies=unique_frequencies,
+        num_valid=unique_offsets[-1:] if keep_num_valid else None,
         customized_scores=(
-            largest_score_per_unique_key(scores, reverse, keys.numel())
+            largest_score_per_unique_key(scores, reverse_indices, unique_keys.numel())
             if scores is not None
             else None
         ),
     )
-    return unique_batch, reverse, sizes
+    return unique_batch, reverse_indices, num_unique_per_table

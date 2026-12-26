@@ -14,9 +14,10 @@ struct MappedHostTable {
 };
 
 // An empty result selects the ordinary GPU exchange.
-std::vector<MappedHostTable> writeback_destinations(
-    const std::vector<at::Tensor> &tables, const at::Tensor &values,
-    int64_t num_tables, int64_t row_width, c10::cuda::CUDAStream producer);
+std::vector<MappedHostTable>
+writeback_destinations(const std::vector<at::Tensor> &tables, const at::Tensor &values,
+                       int64_t num_tables, int64_t row_elements,
+                       c10::cuda::CUDAStream producer);
 
 void writeback_host_rows(const std::vector<MappedHostTable> &tables,
                          const at::Tensor &rows, const at::Tensor &table_ids,

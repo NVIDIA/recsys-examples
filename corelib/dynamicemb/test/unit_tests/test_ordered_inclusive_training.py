@@ -32,15 +32,15 @@ def _evict_frequent(scores, cur_timestamp):
     return -float(scores[1])
 
 
-def make_model(optimizer, mapping, admission):
+def make_model(optimizer, mapping, placement_case):
     strategy = None
     score = Score.LFU
-    if admission in ("counter", "custom"):
+    if placement_case in ("counter", "custom"):
         score = (Score.TIMESTAMP, Score.LFU)
         strategy = FrequencyAdmissionStrategy(
             threshold=2, counter=KVCounter(capacity=2048, bucket_capacity=1024)
         )
-    elif admission == "probability":
+    elif placement_case == "probability":
         strategy = ProbabilisticAdmissionStrategy(probability=0.6)
     row_width = DIM * (3 if optimizer == EmbOptimType.ADAM else 1)
     option = DynamicEmbTableOptions(
@@ -56,7 +56,7 @@ def make_model(optimizer, mapping, admission):
         admit_strategy=strategy,
         value_row_mapping=mapping,
         score_strategy=score,
-        score_function=_evict_frequent if admission == "custom" else None,
+        score_function=_evict_frequent if placement_case == "custom" else None,
         evicted_item_mode=EvictedItemMode.RETAIN_KEY,
         initializer_args=DynamicEmbInitializerArgs(
             mode=DynamicEmbInitializerMode.NORMAL, mean=0.0, std_dev=0.1
@@ -108,9 +108,9 @@ def snapshot(model):
     return {name: value.clone() for name, value in state.items()}
 
 
-def train(optimizer, mapping, admission, pipeline):
+def train(optimizer, mapping, placement_case, pipeline):
     torch.manual_seed(429)
-    model = make_model(optimizer, mapping, admission)
+    model = make_model(optimizer, mapping, placement_case)
     forward = torch.cuda.current_stream()
     producer = torch.cuda.Stream() if pipeline else forward
     # Each batch repeats hot keys and most of its new keys. Revisit old batches
@@ -166,9 +166,9 @@ def train(optimizer, mapping, admission, pipeline):
 
 @pytest.mark.parametrize("optimizer", [EmbOptimType.SGD, EmbOptimType.ADAM])
 @pytest.mark.parametrize("mapping", [RowMapping.SLOT, RowMapping.INDIRECT])
-@pytest.mark.parametrize("admission", [None, "counter", "custom", "probability"])
+@pytest.mark.parametrize("placement_case", [None, "counter", "custom", "probability"])
 @pytest.mark.parametrize("pipeline", [False, True])
-def test_ordered_training(monkeypatch, optimizer, mapping, admission, pipeline):
+def test_ordered_training(monkeypatch, optimizer, mapping, placement_case, pipeline):
     monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
     monkeypatch.setenv("DYNAMICEMB_PREFETCH_REFILL_STREAM", "1")
     calls = 0
@@ -180,8 +180,8 @@ def test_ordered_training(monkeypatch, optimizer, mapping, admission, pipeline):
         return native(*args, **kwargs)
 
     monkeypatch.setattr(inclusive_cache_path, "storage_key_placement", observe)
-    first = train(optimizer, mapping, admission, pipeline)
-    second = train(optimizer, mapping, admission, pipeline)
+    first = train(optimizer, mapping, placement_case, pipeline)
+    second = train(optimizer, mapping, placement_case, pipeline)
     assert calls == 2 * len(BLOCKS)
     for step, (expected, actual) in enumerate(zip(first, second)):
         assert actual.keys() == expected.keys()

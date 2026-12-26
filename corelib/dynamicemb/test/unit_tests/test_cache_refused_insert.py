@@ -398,7 +398,7 @@ def test_explicit_refill_waits_at_forward_and_flush(monkeypatch):
     with torch.cuda.stream(producer):
         model.prefetch(keys, offsets, forward_stream=forward)
         model.prefetch(keys, offsets, forward_stream=forward)
-        assert all(s.placement_ready is not None for s in model._prefetch_states)
+        assert all(s.batch_ready is not None for s in model._prefetch_states)
     first = model(keys, offsets)
     torch.testing.assert_close(first, expected, atol=0, rtol=0)
     first.sum().backward()

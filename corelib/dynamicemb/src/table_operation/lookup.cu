@@ -481,19 +481,30 @@ void table_lookup_single_score(
         const char *impl = std::getenv("DYNAMICEMB_STORAGE_LOOKUP_IMPL");
         // The caller selecting readonly_keys orders all writers to the key
         // array outside Const launches. A Const policy alone cannot ensure that.
-        const bool async4 = exclusive_unique && impl && std::strcmp(impl, "pipeline4_readonly_keys") == 0;
-        const bool use4 = async4 || (impl && std::strcmp(impl, "pipeline4") == 0);
-        const bool async8 = exclusive_unique && impl && std::strcmp(impl, "pipeline8_readonly_keys") == 0;
-        const bool async16 = exclusive_unique && impl && std::strcmp(impl, "pipeline16_readonly_keys") == 0;
-        const bool use16 = async16 || (impl && std::strcmp(impl, "pipeline16") == 0);
-        if (use4 || use16 || async8 || (impl && std::strcmp(impl, "pipeline8") == 0)) {
-          auto kernel = use16 ? storage_lookup_pipeline_kernel<Table, PolicyTypeV, 16>
-                              : storage_lookup_pipeline_kernel<Table, PolicyTypeV, 8>;
-          if (use4) kernel = storage_lookup_pipeline_kernel<Table, PolicyTypeV, 4>;
+        const bool async_keys4 = exclusive_unique && impl &&
+                                 std::strcmp(impl, "pipeline4_readonly_keys") == 0;
+        const bool use_pipeline4 =
+            async_keys4 || (impl && std::strcmp(impl, "pipeline4") == 0);
+        const bool async_keys8 = exclusive_unique && impl &&
+                                 std::strcmp(impl, "pipeline8_readonly_keys") == 0;
+        const bool async_keys16 = exclusive_unique && impl &&
+                                  std::strcmp(impl, "pipeline16_readonly_keys") == 0;
+        const bool use_pipeline16 =
+            async_keys16 || (impl && std::strcmp(impl, "pipeline16") == 0);
+        if (use_pipeline4 || use_pipeline16 || async_keys8 ||
+            (impl && std::strcmp(impl, "pipeline8") == 0)) {
+          auto kernel = use_pipeline16
+                            ? storage_lookup_pipeline_kernel<Table, PolicyTypeV, 16>
+                            : storage_lookup_pipeline_kernel<Table, PolicyTypeV, 8>;
+          if (use_pipeline4)
+            kernel = storage_lookup_pipeline_kernel<Table, PolicyTypeV, 4>;
           if constexpr (PolicyTypeV == ScorePolicyType::Const) {
-            if (async4) kernel = storage_lookup_pipeline_kernel<Table, PolicyTypeV, 4, true>;
-            if (async16) kernel = storage_lookup_pipeline_kernel<Table, PolicyTypeV, 16, true>;
-            if (async8) kernel = storage_lookup_pipeline_kernel<Table, PolicyTypeV, 8, true>;
+            if (async_keys4)
+              kernel = storage_lookup_pipeline_kernel<Table, PolicyTypeV, 4, true>;
+            if (async_keys16)
+              kernel = storage_lookup_pipeline_kernel<Table, PolicyTypeV, 16, true>;
+            if (async_keys8)
+              kernel = storage_lookup_pipeline_kernel<Table, PolicyTypeV, 8, true>;
           }
           kernel
               <<<(num_total + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
@@ -505,12 +516,15 @@ void table_lookup_single_score(
         auto kernel = impl && std::strcmp(impl, "direct") == 0
             ? storage_lookup_four_lane_kernel<Table, PolicyTypeV, false>
             : storage_lookup_four_lane_kernel<Table, PolicyTypeV, true>;
-        const bool both = impl && std::strcmp(impl, "shared32_skip_zero_unlocked") == 0;
-        const bool skip_zero = both || (impl && std::strcmp(impl, "shared32_skip_zero") == 0);
+        const bool skip_zero_unlocked =
+            impl && std::strcmp(impl, "shared32_skip_zero_unlocked") == 0;
+        const bool skip_zero = skip_zero_unlocked ||
+                               (impl && std::strcmp(impl, "shared32_skip_zero") == 0);
         if (skip_zero) kernel = storage_lookup_four_lane_kernel<Table, PolicyTypeV, true, true>;
         if constexpr (PolicyTypeV != ScorePolicyType::Const) {
           if (exclusive_unique &&
-              (both || (impl && std::strcmp(impl, "shared32_unlocked") == 0))) {
+              (skip_zero_unlocked ||
+               (impl && std::strcmp(impl, "shared32_unlocked") == 0))) {
             kernel = skip_zero
                 ? storage_lookup_four_lane_kernel<Table, PolicyTypeV, true, true, true>
                 : storage_lookup_four_lane_kernel<Table, PolicyTypeV, true, false, true>;

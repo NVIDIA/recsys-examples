@@ -287,7 +287,9 @@ def test_custom_initializer_keeps_placement_and_uses_padded_rows(monkeypatch):
     submit = placement.ExchangeExecutor.submit
 
     def observe(self, backing, plan, **kwargs):
-        assert plan.initialize and not plan.inplace and plan.num_reads == 0
+        assert (
+            plan.initialize and not plan.init_in_place and plan.num_backing_reads == 0
+        )
         calls.append("padded")
         return submit(self, backing, plan, **kwargs)
 
@@ -471,17 +473,19 @@ def test_effective_frequencies_preserve_batch_increments(resident):
     unique_batch = EmbeddingBatch(keys, torch.zeros_like(keys), keys.new_tensor([3, 2]))
     with model._table_gate():
         original = prepare_admission(backing, unique_batch, None)
-        plan = prepare_admission(backing, unique_batch, CountingAdmitter())
-        score = prepare_placement_score(backing, unique_batch, plan)
+        admission_plan = prepare_admission(backing, unique_batch, CountingAdmitter())
+        score_arg = prepare_placement_score(backing, unique_batch, admission_plan)
     assert original.effective_frequencies is unique_batch.frequencies
     assert unique_batch.frequencies.tolist() == [3, 2]
-    assert score.value is plan.effective_frequencies
+    assert score_arg.value is admission_plan.effective_frequencies
     expected = [3 if 3 in resident else 10, 2 if 5 in resident else 9]
-    assert score.value.tolist() == expected
+    assert score_arg.value.tolist() == expected
     if len(resident) == 2:
-        assert plan.mask is None and score.value is unique_batch.frequencies
+        assert (
+            admission_plan.mask is None and score_arg.value is unique_batch.frequencies
+        )
     else:
-        assert plan.mask.tolist() == [True, False]
+        assert admission_plan.mask.tolist() == [True, False]
 
 
 def test_backward_keeps_locations_without_retaining_forward_inputs():
