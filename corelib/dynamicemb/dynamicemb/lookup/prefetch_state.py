@@ -19,6 +19,7 @@ from dynamicemb.state.table_execution import TableExecution
 class PrefetchState:
     # Generic storage defers placement until forward.
     data: Union[EmbeddingBatch, BatchPlacement]
+    offsets: torch.Tensor
     reverse_indices: torch.Tensor
     storage_layout: StorageLayout
     table_gate: Optional[Callable[[], ContextManager]] = None
@@ -51,6 +52,7 @@ class PrefetchState:
         backward read them on another, past the point where the caching
         allocator would otherwise hand their blocks to the next prefetch."""
         self.data.record_stream(stream)
+        self.offsets.record_stream(stream)
         self.reverse_indices.record_stream(stream)
         if self.prefetched is not None:
             for tensor in self.prefetched:

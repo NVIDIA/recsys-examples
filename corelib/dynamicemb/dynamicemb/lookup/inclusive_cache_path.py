@@ -412,7 +412,6 @@ def prefetch_inclusive_cache_path(
 def forward_inclusive_cache_path(
     prefetch_state: PrefetchState,
     output_spec: OutputSpec,
-    offsets: torch.Tensor,
     pooling_weights: Optional[torch.Tensor],
     initializer,
     admitter,
@@ -429,7 +428,7 @@ def forward_inclusive_cache_path(
             else None
         )
         return forward_placed_batch(
-            prefetch_state, output_spec, offsets, pooling_weights, initializer, admitter,
+            prefetch_state, output_spec, pooling_weights, initializer, admitter,
             initialization_stream=initialization_stream,
         )
 
@@ -446,5 +445,6 @@ def forward_inclusive_cache_path(
         return output_embs, None
     assert unique_embs is not None
     return output_from_unique(
-        unique_embs, prefetch_state.reverse_indices, output_spec, offsets, pooling_weights
+        unique_embs, prefetch_state.reverse_indices, output_spec,
+        prefetch_state.offsets, pooling_weights,
     )

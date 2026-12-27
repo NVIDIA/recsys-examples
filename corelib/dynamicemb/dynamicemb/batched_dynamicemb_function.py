@@ -931,7 +931,6 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
     def forward(
         ctx,
         prefetch_state: PrefetchState,
-        offsets: torch.Tensor,
         cache: Optional[Cache],
         storage: Storage,
         output_spec: OutputSpec,
@@ -951,11 +950,11 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
             unique_values = persisted_unique_indices = None
             if prefetch_state.storage_layout.local_inclusive:
                 output_embs, output_row_indices = forward_inclusive_cache_path(
-                    prefetch_state, output_spec, offsets, pooling_weights, initializer, admitter
+                    prefetch_state, output_spec, pooling_weights, initializer, admitter
                 )
             elif placement is not None:
                 output_embs, output_row_indices = forward_placed_batch(
-                    prefetch_state, output_spec, offsets, pooling_weights, initializer, admitter
+                    prefetch_state, output_spec, pooling_weights, initializer, admitter
                 )
             else:
                 assert not prefetch_state.storage_layout.caching
@@ -978,7 +977,7 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
                     )
                 output_embs, output_row_indices = output_from_unique(
                     unique_values.emb(), prefetch_state.reverse_indices, output_spec,
-                    offsets, pooling_weights,
+                    prefetch_state.offsets, pooling_weights,
                 )
 
             ctx.execution = prefetch_state.execution
@@ -999,7 +998,7 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
             )
             ctx.optimizer = optimizer
             ctx.layout = output_spec.layout
-            ctx.offsets = offsets
+            ctx.offsets = prefetch_state.offsets if ctx.layout.is_pooling else None
             ctx.padded_view = padded_view
             ctx.emb_dtype = emb_dtype
             ctx.pooling_weights = pooling_weights

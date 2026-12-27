@@ -1186,8 +1186,11 @@ Other layouts update a private row copy and require the previous backward
 before another training forward. They can still queue the next prefetch.
 Order training updates and dependent reads on the same stream or provide an
 explicit stream dependency. A prefetched batch waits for its own placement
-when consumed. Explicit prefetch leaves output allocation and gathering to
-forward so the lookup sees updates from earlier batches.
+when consumed. Call forward in prefetch order with the same keys and bag
+boundaries. Training reuses the offsets saved by prefetch. Keep them unchanged
+through the pooled backward, or through forward if no backward will run.
+Explicit prefetch leaves output allocation and gathering to forward so the
+lookup sees updates from earlier batches.
 
 ## DynamicEmbDump
 

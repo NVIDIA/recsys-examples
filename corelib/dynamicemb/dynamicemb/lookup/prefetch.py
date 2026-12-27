@@ -230,6 +230,7 @@ def dynamicemb_prefetch(
 
         return PrefetchState(
             data=data,
+            offsets=offsets,
             reverse_indices=reverse_indices,
             storage_layout=storage_layout,
             table_gate=table_gate,

@@ -241,7 +241,6 @@ def output_from_unique(
 def forward_placed_batch(
     prefetch_state: "PrefetchState",
     output_spec: OutputSpec,
-    offsets: torch.Tensor,
     pooling_weights: Optional[torch.Tensor],
     initializer,
     admitter,
@@ -284,6 +283,6 @@ def forward_placed_batch(
         unique_embs,
         reverse_indices,
         output_spec,
-        offsets,
+        prefetch_state.offsets,
         pooling_weights,
     )

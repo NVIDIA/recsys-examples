@@ -344,6 +344,39 @@ def test_queued_prefetch_reads_hits_after_previous_backward(monkeypatch, pdl, su
     torch.testing.assert_close(actual, expected[:, None].expand(-1, DIM), rtol=0, atol=0)
 
 
+def test_queued_pooling_reuses_normalized_offsets_across_streams():
+    model = make_model(DynamicEmbPoolingMode.SUM)
+    keys = torch.tensor([3, 5, 3], device="cuda")
+    offsets = torch.tensor([0, 1, 3], dtype=torch.int32, device="cuda")
+    weights = torch.tensor([2.0, 3.0, 4.0], device="cuda")
+    consumer = torch.cuda.current_stream()
+    producer = torch.cuda.Stream()
+    producer.wait_stream(consumer)
+    with torch.cuda.stream(producer):
+        model.prefetch(keys, offsets, forward_stream=consumer)
+    queued_offsets = model._prefetch_states[0].offsets
+    assert queued_offsets.dtype == torch.int64
+
+    # A mismatched forward must leave the queued batch available.
+    with pytest.raises(ValueError, match="prefetched batch"):
+        model(keys, offsets[::2])
+    with pytest.raises(ValueError, match="prefetched batch"):
+        model(keys[:2], torch.tensor([0, 1, 2], device="cuda"))
+
+    output = model(keys, offsets, pooling_weights=weights)
+    assert output.grad_fn.offsets is queued_offsets
+    expected = torch.tensor([6.0, 27.0], device="cuda")
+    torch.testing.assert_close(output, expected[:, None].expand(-1, DIM))
+    output.backward(torch.tensor([1.0, 2.0], device="cuda")[:, None].expand_as(output))
+
+    # SGD updates keys 3 and 5 with weighted gradients 10 and 6.
+    rows = model(keys, offsets, unpooled=True)
+    assert rows.grad_fn.offsets is None
+    updated = torch.tensor([0.5, 3.5, 0.5], device="cuda")
+    torch.testing.assert_close(rows, updated[:, None].expand(-1, DIM))
+    rows.sum().backward()
+
+
 @pytest.mark.parametrize("pdl", ["0", "1"])
 def test_queued_pooled_gather_observes_previous_backward(monkeypatch, pdl):
     monkeypatch.setenv("DYNAMICEMB_SEQUENCE_PDL", pdl)

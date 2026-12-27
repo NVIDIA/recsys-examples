@@ -1278,8 +1278,6 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         self._check_scores(scores, indices)
         if indices.dtype != self.index_type:
             indices = indices.to(self.index_type)
-        if offsets.dtype != torch.int64:
-            offsets = offsets.long()
 
         for table_name in self._table_names:
             if table_name not in self._scores.keys():
@@ -1364,6 +1362,8 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                     "it would be treated as missing. Train with external_storage "
                     "unset, or do not call eval() on this module."
                 )
+            if offsets.dtype != torch.int64:
+                offsets = offsets.long()
             frequency_counters = self._counters_for_group(frequency_counters)
             table_scores = [self._scores[name] for name in self._table_names]
             fused_score = self._reduce_table_scores(table_scores)
@@ -1396,7 +1396,16 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
 
         self._execution.check_forward(self._storage_layout)
         output_spec = OutputSpec(layout, self.output_dtype, self.output_alloc)
-        if not self._prefetch_states:
+        if self._prefetch_states:
+            # The output layout must agree with the queued batch before we
+            # consume it. Checking tensor sizes does not synchronize CUDA.
+            queued = self._prefetch_states[0]
+            if (
+                queued.offsets.numel() != offsets.numel()
+                or queued.reverse_indices.numel() != indices.numel()
+            ):
+                raise ValueError("Forward input sizes do not match the prefetched batch.")
+        else:
             # Only a forward preparing its own batch may read hits early.
             # A queued prefetch can precede an earlier batch's backward.
             self._prefetch(
@@ -1415,7 +1424,6 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
 
             res = DynamicEmbeddingFunction.apply(
                 prefetch_state,
-                offsets,
                 self._cache,
                 self._storage,
                 output_spec,
@@ -1488,7 +1496,11 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         frequency_counters: Optional[Tensor] = None,
         scores: Optional[Tensor] = None,
     ) -> None:
-        """Queue placements for forward without reading the batch's output."""
+        """Queue placements and offsets for the matching forward in FIFO order.
+
+        Forward must receive the same keys and bag boundaries. Keep the input
+        offsets unchanged until the batch has finished using them.
+        """
         self._execution.check()
         self._prefetch(
             indices,
