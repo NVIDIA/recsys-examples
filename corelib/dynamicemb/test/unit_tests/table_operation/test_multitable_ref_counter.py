@@ -5,6 +5,7 @@
 
 import pytest
 import torch
+from dynamicemb import scored_hashtable
 from dynamicemb.scored_hashtable import ScoreArg, ScoreSpec, get_scored_table
 from dynamicemb_extensions import InsertResult, ScorePolicy
 
@@ -170,3 +171,63 @@ def test_lookup_pins_main_and_overflow_once_per_hit(impl, policy, exclusive_uniq
     torch.testing.assert_close(table._ref_counter, expected)
     table.decrement_counter(pinned_slots, qt)
     torch.testing.assert_close(table._ref_counter, before)
+
+
+@pytest.mark.parametrize("key_type", [torch.int64, torch.uint64])
+def test_deterministic_waves_preserve_slots_and_existing_pins(monkeypatch, key_type):
+    monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
+    cap = 128
+    table = get_scored_table(
+        capacity=[cap, cap],
+        bucket_capacity=cap,
+        key_type=key_type,
+        score_specs=[ScoreSpec(name="score", policy=ScorePolicy.ASSIGN)],
+        enable_overflow=True,
+    )
+    insert = table.insert_and_evict_with_counter_and_overflow
+    score = ScoreArg(name="score", policy=ScorePolicy.CONST)
+    resident = torch.tensor([1], device="cuda").to(key_type)
+    tid = torch.ones(1, dtype=torch.int64, device="cuda")
+    resident_slots, *_ = insert(resident, tid, score)
+    table.increment_counter(resident_slots, tid)
+    before = table._ref_counter.clone()
+
+    # Interleave tables and reverse the input order. Only table 1 needs
+    # overflow, and the last few waves have no input for table 0.
+    keys = torch.arange(2 * cap + 1, 1, -1, device="cuda")
+    tids = keys % 2
+    tids[-1] = 1
+    if key_type == torch.uint64:
+        keys += torch.iinfo(torch.int64).min
+    keys = keys.to(key_type)
+    values = torch.arange(keys.numel(), device="cuda").to(torch.uint64)
+    slots, count, *_ = insert(keys, tids, ScoreArg(name="score", value=values))
+    assert count == 0
+    assert (slots[tids == 0] < cap).all()
+    assert (slots[tids == 1] >= cap).sum().item() == 2
+    scores, hits, actual = table.lookup_with_overflow(keys, tids, score)
+    assert hits.all()
+    assert torch.equal(scores.view(torch.int64), values.view(torch.int64))
+    assert torch.equal(slots, actual)
+    assert torch.equal(table._ref_counter, before)
+    table.decrement_counter(resident_slots, tid)
+
+
+def test_deterministic_wave_failure_releases_temporary_pins(monkeypatch):
+    monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
+    table = get_scored_table(capacity=[128], bucket_capacity=128, enable_overflow=True)
+    keys = torch.tensor([1, 2], device="cuda")
+    tids = torch.zeros_like(keys)
+    score = ScoreArg(name="timestamp", policy=ScorePolicy.CONST)
+
+    insert = scored_hashtable.table_insert_and_evict
+
+    def fail_second_wave(*args, **kwargs):
+        if table._ref_counter.sum().item():
+            raise RuntimeError("injected wave failure")
+        return insert(*args, **kwargs)
+
+    monkeypatch.setattr(scored_hashtable, "table_insert_and_evict", fail_second_wave)
+    with pytest.raises(RuntimeError, match="injected wave failure"):
+        table.insert_and_evict_with_counter_and_overflow(keys, tids, score)
+    assert torch.count_nonzero(table._ref_counter).item() == 0

@@ -2270,7 +2270,8 @@ class LinearBucketTable(ScoredHashTable):
             (num_buckets, max_len), -1, dtype=keys.dtype, device=device
         )
         pad_tids = torch.zeros((num_buckets, max_len), dtype=torch.int64, device=device)
-        pad_keys[bucket_idx, positions] = bkt_keys
+        # CUDA index_put does not support uint64. Preserve the key bits.
+        pad_keys.view(torch.int64)[bucket_idx, positions] = bkt_keys.view(torch.int64)
         pad_tids[bucket_idx, positions] = bkt_tids
 
         pad_scores = None
@@ -2447,11 +2448,7 @@ class LinearBucketTable(ScoredHashTable):
         policy: ScorePolicy,
         report_refused: bool = False,
     ) -> Tuple:
-        """Like ``_deterministic_insert_and_evict`` but passes overflow
-        parameters to ``table_insert_and_evict`` and uses
-        ``lookup_with_overflow``-style lookup for final indices. With
-        ``report_refused``, the keys the waves could not place follow, as in
-        ``insert_and_evict_with_counter_and_overflow``."""
+        """Protect the batch across waves and return slots in input order."""
         n = keys.numel()
         device = keys.device
         if n == 0:
@@ -2470,68 +2467,65 @@ class LinearBucketTable(ScoredHashTable):
         evicted_tids_buf = torch.empty(n, dtype=torch.int64, device=device)
         num_evicted_accum = 0
 
-        keys_t, tids_t, scores_t, _ = self._bucketize_and_pad(keys, table_ids, score_value)
-        for i in range(keys_t.size(0)):
-            valid = keys_t[i] != -1
-            if not valid.any():
-                continue
-            vk = keys_t[i][valid].contiguous()
-            vt = tids_t[i][valid].contiguous()
-            vs = (
-                scores_t[i][valid].contiguous().to(torch.uint64)
-                if scores_t is not None
-                else None
-            )
-            (
-                _wave_idx,
-                num_ev,
-                ev_keys,
-                ev_indices,
-                ev_scores,
-                ev_tids,
-            ) = table_insert_and_evict(
-                self.table_storage_,
-                self.table_bucket_offsets_,
-                self.bucket_capacity_,
-                self.bucket_sizes,
-                vk,
-                vt,
-                vs,
-                policy,
-                self._ref_counter,
-                ovf_storage=self.overflow_table_storage_,
-                ovf_bucket_capacity=self.overflow_bucket_capacity_,
-                ovf_bucket_sizes=self.overflow_bucket_sizes,
-                ovf_counter=self._ovf_counter,
-                ovf_output_offsets=self.overflow_output_offsets_,
-                refused=refused,
-                table_global_capacities=self.table_global_capacities_,
-            )
-            h_num_ev = num_ev.cpu().item()
-            if h_num_ev > 0:
-                s = num_evicted_accum
-                e = s + h_num_ev
-                evicted_keys_buf[s:e].copy_(ev_keys[:h_num_ev], non_blocking=True)
-                evicted_indices_buf[s:e].copy_(ev_indices[:h_num_ev], non_blocking=True)
-                evicted_scores_buf[s:e].copy_(ev_scores[:h_num_ev], non_blocking=True)
-                evicted_tids_buf[s:e].copy_(ev_tids[:h_num_ev], non_blocking=True)
-                num_evicted_accum = e
-
-        _, _, indices = table_lookup(
-            self.table_storage_,
-            self.table_bucket_offsets_,
-            self.bucket_capacity_,
-            keys,
-            table_ids,
-            None,
-            ScorePolicy.CONST,
-            ovf_storage=self.overflow_table_storage_,
-            ovf_bucket_capacity=self.overflow_bucket_capacity_,
-            ovf_output_offsets=self.overflow_output_offsets_,
-            table_global_capacities=self.table_global_capacities_,
+        keys_t, tids_t, scores_t, positions_t = self._bucketize_and_pad(
+            keys, table_ids, score_value, return_positions=True
         )
+        # Each wave unlocks its slots before the next wave starts. Keep one
+        # temporary reference per placement so later waves cannot evict it.
+        # Refused and unprocessed inputs stay at -1, which both updates skip.
+        slots = torch.full((n,), -1, dtype=torch.int64, device=device)
+        try:
+            for i in range(keys_t.size(0)):
+                columns = torch.nonzero(positions_t[i] >= 0, as_tuple=True)[0]
+                positions = positions_t[i][columns]
+                wave_keys = keys_t[i].view(torch.int64)[columns].view(keys.dtype)
+                wave_tids = tids_t[i][columns]
+                wave_scores = (
+                    scores_t[i][columns].view(torch.uint64)
+                    if scores_t is not None
+                    else None
+                )
+                (
+                    wave_slots,
+                    num_ev,
+                    ev_keys,
+                    ev_indices,
+                    ev_scores,
+                    ev_tids,
+                ) = table_insert_and_evict(
+                    self.table_storage_,
+                    self.table_bucket_offsets_,
+                    self.bucket_capacity_,
+                    self.bucket_sizes,
+                    wave_keys,
+                    wave_tids,
+                    wave_scores,
+                    policy,
+                    self._ref_counter,
+                    ovf_storage=self.overflow_table_storage_,
+                    ovf_bucket_capacity=self.overflow_bucket_capacity_,
+                    ovf_bucket_sizes=self.overflow_bucket_sizes,
+                    ovf_counter=self._ovf_counter,
+                    ovf_output_offsets=self.overflow_output_offsets_,
+                    refused=refused,
+                    table_global_capacities=self.table_global_capacities_,
+                )
+                slots.index_copy_(0, positions, wave_slots)
+                self.increment_counter(wave_slots, wave_tids)
+                h_num_ev = num_ev.cpu().item()
+                if h_num_ev > 0:
+                    s = num_evicted_accum
+                    e = s + h_num_ev
+                    evicted_keys_buf[s:e].copy_(ev_keys[:h_num_ev], non_blocking=True)
+                    evicted_indices_buf[s:e].copy_(ev_indices[:h_num_ev], non_blocking=True)
+                    evicted_scores_buf[s:e].copy_(ev_scores[:h_num_ev], non_blocking=True)
+                    evicted_tids_buf[s:e].copy_(ev_tids[:h_num_ev], non_blocking=True)
+                    num_evicted_accum = e
+        finally:
+            self.decrement_counter(slots, table_ids)
+
         result = (
-            indices,
+            slots,
             num_evicted_accum,
             evicted_keys_buf[:num_evicted_accum],
             evicted_indices_buf[:num_evicted_accum],

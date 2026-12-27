@@ -112,7 +112,12 @@ def test_a_batch_that_fits_is_not_refused():
     assert counter.sum().item() == keys.numel()
 
 
-def test_the_insert_counts_the_keys_it_refuses():
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_the_insert_counts_the_keys_it_refuses(monkeypatch, deterministic):
+    if deterministic:
+        monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
+    else:
+        monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
     model = make_model()
     state = model._cache._state
     km = state.key_index_map
@@ -120,9 +125,9 @@ def test_the_insert_counts_the_keys_it_refuses():
     table_ids = torch.zeros_like(keys)
     score = get_insert_score_arg(state, keys.numel(), keys.device, None)
     (
-        _,
+        slots,
         num_evicted,
-        _,
+        evicted_keys,
         evicted_indices,
         _,
         _,
@@ -135,6 +140,10 @@ def test_the_insert_counts_the_keys_it_refuses():
     assert num_refused == keys.numel() - CACHE_SLOTS
     assert num_evicted == num_refused
     assert int((evicted_indices < 0).sum()) == num_refused
+    expected_slots = torch.arange(CACHE_SLOTS, device="cuda")
+    assert torch.equal(slots[slots >= 0].sort().values, expected_slots)
+    assert torch.equal(keys[slots < 0], evicted_keys.sort().values)
+    assert torch.count_nonzero(km._ref_counter).item() == 0
 
     # Not asked for the count, the insert returns what it always did.
     more = torch.arange(10001, 10011, dtype=torch.int64, device="cuda")
