@@ -15,6 +15,7 @@ from .storage_layout import StorageLayout
 from .table_access import TableAccessGate, table_section
 
 if TYPE_CHECKING:
+    from dynamicemb.lookup.prefetch_executor import PrefetchStreams
     from dynamicemb.lookup.prefetch_state import PrefetchState
 
 
@@ -52,9 +53,12 @@ class TableRuntime:
         storage_layout: StorageLayout,
         device_id: int,
         writeback_waits: Iterable[Callable[[], None]] = (),
+        *,
+        prefetch_streams: Optional["PrefetchStreams"],
     ):
         self.device_id = device_id
         self._writeback_waits = tuple(writeback_waits)
+        self.prefetch_streams = prefetch_streams
         self._prefetch_queue: Deque["PrefetchState"] = deque()
         self._allows_multiple_forwards = (
             storage_layout.caching or storage_layout.hbm_direct

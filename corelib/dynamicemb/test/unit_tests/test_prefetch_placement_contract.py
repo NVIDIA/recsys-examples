@@ -263,7 +263,7 @@ def test_size_refresh_is_ordered_across_streams(
         model.prefetch(*inputs, forward_stream=forward)
     assert order == ["async", "unique"] + (["blocking"] if erase_during_unique else [])
     assert state.estimated_table_sizes.tolist() == [2 if erase_during_unique else 3]
-    assert (state.buffers._refill_stream is not None) == separate_refill
+    assert (model.runtime.table_gate._refill_stream is not None) == separate_refill
     model(*inputs)
     with model.exclusive_access():
         assert model.runtime.num_queued_batches == 0
@@ -394,13 +394,13 @@ def test_initialized_rows_can_be_gathered_without_exchange(monkeypatch, pdl):
         PrefetchExecutor,
         GatherPlan,
     )
-    from dynamicemb.state import mixed_dim_buffers
+    from dynamicemb.state import exchange
 
     def unexpected_exchange(*args, **kwargs):
         pytest.fail("no transfer was requested")
 
     monkeypatch.setenv("DYNAMICEMB_SEQUENCE_PDL", pdl)
-    monkeypatch.setattr(mixed_dim_buffers, "exchange_rows", unexpected_exchange)
+    monkeypatch.setattr(exchange, "exchange_rows", unexpected_exchange)
     model = make_model(cache=True)
     executor = PrefetchExecutor(
         model.cache._state.buffers, model.tables._state.buffers, model._initializer, model.optimizer
@@ -471,7 +471,8 @@ def test_inline_unique_gather_with_partial_admission(monkeypatch, pdl, mode):
     finish = ops.forward_inclusive_cache_path
     observed = []
 
-    def inspect(state, *args):
+    def inspect(state, *args, streams):
+        assert streams is model.runtime.prefetch_streams
         assert not allocations
         early = state.prefetched_embs
         assert early.output_embs is None and early.unique_embs.shape == (4, DIM)
@@ -482,7 +483,7 @@ def test_inline_unique_gather_with_partial_admission(monkeypatch, pdl, mode):
         values = torch.where(unique_keys == 9, -7, unique_keys).float()
         torch.testing.assert_close(early.unique_embs[ready], values[ready, None].expand(-1, DIM))
         observed.append(True)
-        return finish(state, *args)
+        return finish(state, *args, streams=streams)
 
     monkeypatch.setattr(ops, "forward_inclusive_cache_path", inspect)
     output = model(keys, offsets, pooling_weights=weights, unpooled=mode == "unpooled")
@@ -508,12 +509,13 @@ def test_inline_all_admitted_skips_pending_gather(monkeypatch, dtype):
     keys = torch.tensor([8, 12, 8], device="cuda")
     finish = ops.forward_inclusive_cache_path
 
-    def inspect(state, *args):
+    def inspect(state, *args, streams):
+        assert streams is model.runtime.prefetch_streams
         early = state.prefetched_embs
         assert early.pending_slots is None
         assert (early.output_embs is not None) == (dtype == torch.float32)
         assert (early.unique_embs is not None) == (dtype == torch.float16)
-        return finish(state, *args)
+        return finish(state, *args, streams=streams)
 
     monkeypatch.setattr(ops, "forward_inclusive_cache_path", inspect)
     output = model(*batch(keys))
@@ -541,7 +543,7 @@ def test_all_cache_hits_leave_the_full_gather_to_forward(monkeypatch):
 def test_exchange_plan_filters_both_source_and_destination(monkeypatch, cpu, valid):
     from types import SimpleNamespace
 
-    from dynamicemb.state import mixed_dim_buffers
+    from dynamicemb.state import exchange
     from dynamicemb.lookup.prefetch_executor import PrefetchExecutor
     from dynamicemb.state.exchange import CacheRefill, CacheWriteback, ExchangePlan
 
@@ -553,7 +555,7 @@ def test_exchange_plan_filters_both_source_and_destination(monkeypatch, cpu, val
     empty = tids[:0]
     calls = []
 
-    def reader(cache, count, ahead):
+    def reader(storage, cache, count, ahead):
         assert count == valid and ahead
         return object() if cpu and count else None
 
@@ -565,11 +567,11 @@ def test_exchange_plan_filters_both_source_and_destination(monkeypatch, cpu, val
             assert kwargs["host_reader"] is not None
             torch.testing.assert_close((r, t, s), (rows[mask], tids[mask], slots[mask]))
         else:
-            assert "host_reader" not in kwargs
+            assert kwargs["host_reader"] is None
             torch.testing.assert_close((r, t, s), (rows, tids, slots))
 
-    monkeypatch.setattr(mixed_dim_buffers, "exchange_rows", transfer)
-    backing = SimpleNamespace(_reader_for=reader, _background_writeback=False)
+    monkeypatch.setattr(exchange, "exchange_rows", transfer)
+    backing = SimpleNamespace(host_reader=SimpleNamespace(select=reader))
     plan = ExchangePlan(
         CacheRefill(rows, slots, tids, valid), CacheWriteback(empty, empty, empty)
     )

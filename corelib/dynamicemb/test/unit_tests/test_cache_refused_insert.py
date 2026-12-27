@@ -417,7 +417,10 @@ def test_inline_sequence_reads_fresh_rows_after_initialization(monkeypatch, pdl)
     gather = buffers.gather_emb_by_entry
     pending = []
 
-    def finish(rows, tids, reverse, output, out_rows=None):
+    def finish(rows, tids, reverse, output, out_rows=None, *, max_blocks=0):
+        if max_blocks:
+            assert max_blocks == 264
+            return gather(rows, tids, reverse, output, out_rows, max_blocks=max_blocks)
         pending.append((rows[reverse] >= 0).tolist())
         # Inspect prefilled rows before forward handles the backing read.
         expected = torch.tensor([47., 10.75, 47.], device="cuda")
@@ -434,7 +437,7 @@ def test_inline_sequence_reads_fresh_rows_after_initialization(monkeypatch, pdl)
 
 
 def test_explicit_refill_waits_at_forward_and_flush(monkeypatch):
-    from dynamicemb.state import mixed_dim_buffers
+    from dynamicemb.state import exchange as row_io
 
     monkeypatch.setenv("DYNAMICEMB_PREFETCH_REFILL_STREAM", "1")
     model = make_model()
@@ -446,14 +449,14 @@ def test_explicit_refill_waits_at_forward_and_flush(monkeypatch):
     producer = torch.cuda.Stream()
     forward = torch.cuda.current_stream()
     producer.wait_stream(forward)
-    exchange = mixed_dim_buffers.exchange_rows
+    exchange = row_io.exchange_rows
 
     def delayed(*args, **kwargs):
         assert torch.cuda.current_stream() not in (forward, producer)
         torch.cuda._sleep(5_000_000)
         return exchange(*args, **kwargs)
 
-    monkeypatch.setattr(mixed_dim_buffers, "exchange_rows", delayed)
+    monkeypatch.setattr(row_io, "exchange_rows", delayed)
     with torch.cuda.stream(producer):
         model.prefetch(keys, offsets, forward_stream=forward)
         model.prefetch(keys, offsets, forward_stream=forward)
@@ -473,32 +476,32 @@ def test_explicit_refill_waits_at_forward_and_flush(monkeypatch):
 def test_cpu_refill_compacts_only_storage_hits(monkeypatch):
     import os
 
-    from dynamicemb.state import host_read, mixed_dim_buffers
+    from dynamicemb.state import exchange as row_io, host_io
 
     monkeypatch.setenv("DYNAMICEMB_HOST_READ", "cpu")
     monkeypatch.setenv("DYNAMICEMB_SEQUENCE_PDL", "0")
-    monkeypatch.setattr(host_read, "gather_cores", lambda device: [min(os.sched_getaffinity(0))])
+    monkeypatch.setattr(host_io, "gather_cores", lambda device: [min(os.sched_getaffinity(0))])
     model = make_model()
     backing = model._storage._state.buffers
     known = torch.tensor([11], device="cuda")
     model._storage.insert(
         known, torch.zeros_like(known), torch.full((1, DIM), -11., device="cuda")
     )
-    choose_reader = backing._reader_for
-    exchange = mixed_dim_buffers.exchange_rows
+    choose_reader = backing.host_reader.select
+    exchange = row_io.exchange_rows
     transferred = []
 
-    def small_batch(cache, count, read_ahead):
+    def small_batch(storage, cache, count, read_ahead):
         assert count == 1
-        return choose_reader(cache, 1 << 20, read_ahead)
+        return choose_reader(storage, cache, 1 << 20, read_ahead)
 
     def check_transfer(storage, cache, rows, *args, **kwargs):
         assert kwargs["host_reader"] is not None
         transferred.append(rows.numel())
         return exchange(storage, cache, rows, *args, **kwargs)
 
-    monkeypatch.setattr(backing, "_reader_for", small_batch)
-    monkeypatch.setattr(mixed_dim_buffers, "exchange_rows", check_transfer)
+    monkeypatch.setattr(backing.host_reader, "select", small_batch)
+    monkeypatch.setattr(row_io, "exchange_rows", check_transfer)
     keys = torch.tensor([11, 29, 11], device="cuda")
     with torch.no_grad():
         actual = model(keys, torch.arange(4, device="cuda"))

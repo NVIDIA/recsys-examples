@@ -93,6 +93,7 @@ def dynamicemb_prefetch(
                 initializer,
                 optimizer,
                 table_gate=table_gate,
+                streams=runtime.prefetch_streams,
                 forward_stream=forward_stream,
                 pending_prefetches=runtime.num_queued_batches,
             )

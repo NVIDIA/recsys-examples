@@ -44,6 +44,7 @@ from dynamicemb.lookup.prefetch_executor import (
     GatherPlan,
     InitializationPlan,
     PrefetchExecutor,
+    PrefetchStreams,
 )
 from dynamicemb.lookup.prefetch_state import PrefetchState
 from dynamicemb.scored_hashtable import LinearBucketTable
@@ -421,6 +422,7 @@ def forward_inclusive_cache_path(
     output_spec: OutputSpec,
     initializer,
     admitter,
+    streams: PrefetchStreams,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Finish backing reads into the same destination used for ready rows."""
     placement = prefetch_state.placement
@@ -429,7 +431,7 @@ def forward_inclusive_cache_path(
     prefetched_embs = prefetch_state.prefetched_embs
     if prefetched_embs is None:
         initialization_stream = (
-            buffers._sequence_reader()
+            streams.auxiliary(buffers.device)
             if placement.non_admitted_positions is not None
             else None
         )

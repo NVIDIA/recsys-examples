@@ -639,7 +639,7 @@ def test_exclusive_access_finishes_all_waits_after_an_erase_fails(monkeypatch):
     failed.wait.side_effect = RuntimeError("erase failed")
     writeback = Mock()
     writeback.result.side_effect = RuntimeError("writeback failed")
-    monkeypatch.setattr(model.tables.tables[0].buffers, "_pending_writeback", writeback)
+    monkeypatch.setattr(model.tables.tables[0].buffers.host_writeback, "_pending", writeback)
     model.runtime.track_erase(pending)
     model.runtime.track_erase(failed)
 
@@ -652,20 +652,23 @@ def test_exclusive_access_finishes_all_waits_after_an_erase_fails(monkeypatch):
         model.flush()
 
 
-def test_runtime_waits_for_every_tier_after_growth():
+def test_runtime_waits_for_every_tier_after_growth(monkeypatch):
     from unittest.mock import Mock
 
     model, _ = make_model(DynamicEmbPoolingMode.NONE, "hybrid")
     device, host = model.tables.tables
     assert host.buffers.grow_to(0, host.buffers.num_rows(0) + 128)
-    writers = [Mock(), Mock()]
-    for tier, writer in zip((device, host), writers):
-        tier.buffers._submit_writeback(writer)
+    # Only the host tier owns a writer. Inject a second wait to check that
+    # the runtime still visits every tier, including the device tier.
+    assert device.buffers.host_writeback is None
+    device_wait = Mock()
+    monkeypatch.setattr(device.buffers, "host_writeback", device_wait)
+    writer = Mock()
+    host.buffers.host_writeback.submit(writer)
     with model.exclusive_access():
-        for writer in writers:
-            writer.assert_called_once_with()
-        for tier in (device, host):
-            assert tier.buffers._pending_writeback is None
+        device_wait.wait.assert_called_once_with()
+        writer.assert_called_once_with()
+        assert host.buffers.host_writeback._pending is None
 
 
 def test_runtime_tracks_fifo_until_each_batch_finishes():
@@ -695,7 +698,7 @@ def test_exclusive_access_propagates_last_writeback_failure():
     def fail():
         raise RuntimeError("last writer failed")
 
-    storage._submit_writeback(fail)
+    storage.host_writeback.submit(fail)
     for action in (model.flush, lambda: model(*batch(0)), model.reset_cache_states):
         with pytest.raises(RuntimeError, match="last writer failed"):
             action()

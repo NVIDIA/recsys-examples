@@ -976,7 +976,8 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
             unique_values = persisted_unique_indices = None
             if prefetch_state.storage_layout.local_inclusive:
                 output_embs, output_row_indices = forward_inclusive_cache_path(
-                    prefetch_state, pooling_weights, output_spec, initializer, admitter
+                    prefetch_state, pooling_weights, output_spec, initializer, admitter,
+                    streams=runtime.prefetch_streams,
                 )
             elif placement is not None:
                 output_embs, output_row_indices = forward_placed_batch(

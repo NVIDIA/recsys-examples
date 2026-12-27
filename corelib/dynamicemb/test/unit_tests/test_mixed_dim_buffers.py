@@ -18,13 +18,8 @@ from dynamicemb.lookup.prefetch_executor import (
     PrefetchExecutor,
     GatherPlan,
 )
-from dynamicemb.state.exchange import CacheRefill, CacheWriteback, ExchangePlan
-from dynamicemb.state.mixed_dim_buffers import (
-    MixedDimBuffers,
-    PaddedBuffer,
-    can_exchange_rows,
-    exchange_rows,
-)
+from dynamicemb.state.exchange import CacheRefill, CacheWriteback, ExchangePlan, exchange_rows
+from dynamicemb.state.mixed_dim_buffers import MixedDimBuffers, PaddedBuffer
 from dynamicemb.types import CopyMode
 from dynamicemb_extensions import PaddedBufferView
 
@@ -400,9 +395,9 @@ def test_exchange_rows_reads_into_the_cache_and_writes_back_in_one_kernel(
 ):
     storage = make("host", (200, 300), emb_dims, value_dims)
     cache = make("fixed", (60, 70), emb_dims, value_dims)
-    assert can_exchange_rows(storage, cache)
-    assert not can_exchange_rows(
-        storage, make("fixed", (60, 70), (4, 8), (8 + value_dims[0], 8))
+    assert storage.same_layout_as(cache)
+    assert not storage.same_layout_as(
+        make("fixed", (60, 70), (4, 8), (8 + value_dims[0], 8))
     )
     for t in range(2):
         storage.store(
@@ -548,14 +543,14 @@ def test_background_writeback_is_visible_to_next_backing_access(monkeypatch, nex
     tids = torch.zeros_like(rows)
     values = torch.randn(n, 128, device="cuda")
     started, release = Event(), Event()
-    run = storage._run_writeback
+    run = storage.host_writeback._run
 
     def delayed(finish):
         started.set()
         assert release.wait(20)
         run(finish)
 
-    monkeypatch.setattr(storage, "_run_writeback", delayed)
+    monkeypatch.setattr(storage.host_writeback, "_run", delayed)
     consumer = torch.cuda.Stream()
     try:
         exchange_rows(
@@ -563,7 +558,7 @@ def test_background_writeback_is_visible_to_next_backing_access(monkeypatch, nex
             background_writeback=True,
         )
         assert started.wait(5)
-        assert not storage._pending_writeback.done()
+        assert not storage.host_writeback._pending.done()
         consumer.wait_stream(torch.cuda.current_stream())
     finally:
         release.set()
@@ -572,7 +567,7 @@ def test_background_writeback_is_visible_to_next_backing_access(monkeypatch, nex
             assert storage.grow_to(0, n + 3)
         elif next_access == "export":
             exported = storage.tensor(0)
-            assert not storage._background_writeback
+            assert not storage.host_writeback.background
             torch.testing.assert_close(exported, values, rtol=0, atol=0)
         # The just-evicted last row is immediately requested on another stream.
         exchange_rows(
@@ -608,11 +603,11 @@ def test_host_writeback_auto_selects_narrow_rows(monkeypatch):
     monkeypatch.delenv("DYNAMICEMB_HOST_WRITEBACK", raising=False)
     storage = make("host", (8,), (128,), (128,))
     wide = make("host", (8,), (128,), (384,))
-    assert storage._writeback_tables and not wide._writeback_tables
+    assert storage.host_writeback.tables and not wide.host_writeback.tables
     monkeypatch.setenv("DYNAMICEMB_HOST_WRITEBACK", "0")
-    assert not make("host", (8,), (128,), (128,))._writeback_tables
+    assert not make("host", (8,), (128,), (128,)).host_writeback.tables
     assert storage.grow_to(0, 16)
-    table = storage._writeback_tables[0]
+    table = storage.host_writeback.tables[0]
     assert table.shape == (16, 128) and table.data_ptr() == storage.tensor(0).data_ptr()
 
 
@@ -728,11 +723,11 @@ def test_pdl_gather_waits_for_fresh_rows(dim, exchange_active, wait, monkeypatch
 
 @pytest.mark.parametrize("cache_kind", ["fixed", "device"])
 def test_chunked_host_read_preserves_skipped_slots_and_grown_rows(monkeypatch, cache_kind):
-    from dynamicemb.state import host_read
+    from dynamicemb.state import host_io
 
     # This tests row movement and stream ordering even on small CPU allocations.
     import os
-    monkeypatch.setattr(host_read, "gather_cores", lambda device: [min(os.sched_getaffinity(0))])
+    monkeypatch.setattr(host_io, "gather_cores", lambda device: [min(os.sched_getaffinity(0))])
     monkeypatch.setenv("DYNAMICEMB_HOST_READ", "cpu")
     n = 65539  # two complete chunks and a partial one that reuses the first buffer
     st = make("host", rows=(n - 7,), emb_dims=(128,), value_dims=(128,))
@@ -747,7 +742,7 @@ def test_chunked_host_read_preserves_skipped_slots_and_grown_rows(monkeypatch, c
         if length == n:
             assert st.grow_to(0, n)
             st.tensor(0)[-7:].copy_(ids[-7:, None].float())
-        reader = st._reader_for(cache, length, True)
+        reader = st.host_reader.select(st, cache, length, True)
         assert reader is not None
         empty = tids[:0]
         values = torch.empty((0, 128), device="cuda")
@@ -757,4 +752,36 @@ def test_chunked_host_read_preserves_skipped_slots_and_grown_rows(monkeypatch, c
         assert torch.equal(cache.tensor(0)[:length], expected)
     if cache_kind == "device":
         assert cache.grow_to(0, n + 1)
-        assert st._reader_for(cache, n, True) is not reader
+        assert st.host_reader.select(st, cache, n, True) is not reader
+
+
+@pytest.mark.parametrize("background", [False, True])
+def test_deferred_writeback_runs_once_after_auxiliary_failure(monkeypatch, background):
+    """A failed initializer must not strand the victim snapshot or drop its writer."""
+    from dynamicemb.state import exchange
+
+    monkeypatch.setenv("DYNAMICEMB_BACKGROUND_WRITEBACK", str(int(background)))
+    storage = make("host")
+    cache = make()
+    executor = PrefetchExecutor(cache, storage, None, None)
+    empty = idx([])
+    plan = ExchangePlan(
+        CacheRefill(empty, empty, empty, 0),
+        CacheWriteback(idx([1]), idx([0]), torch.zeros(1, 12, device="cuda")),
+    )
+    order = []
+
+    def transfer(*args, **kwargs):
+        assert kwargs["defer_host_writeback"]
+        order.append("exchange")
+        return lambda: order.append("writeback")
+
+    def fail():
+        order.append("initialize")
+        raise RuntimeError("initializer failed")
+
+    monkeypatch.setattr(exchange, "_exchange_rows", transfer)
+    with pytest.raises(RuntimeError, match="initializer failed"):
+        executor.submit(exchange=plan, initialize_rejected=fail)
+    storage.wait_for_writeback()
+    assert order == ["exchange", "initialize", "writeback"]
