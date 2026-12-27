@@ -7,7 +7,6 @@ import torch
 
 from dynamicemb.key_ownership import murmur3_fmix64
 from dynamicemb.scored_hashtable import ScoreArg, get_scored_table, table_partition
-from dynamicemb.state.key_placement import _table_layout
 from dynamicemb_extensions import ScorePolicy, cache_lookup_insert_evict
 
 
@@ -22,16 +21,8 @@ def place(table, keys, tids=None, status=None, prefer_sorted=False):
         tids = torch.zeros_like(keys)
     if status is None:
         status = torch.ones_like(keys, dtype=torch.uint8)
-    layout = (
-        _table_layout(table),
-        table.overflow_table_storage_,
-        table.overflow_bucket_capacity_,
-        table.overflow_output_offsets_,
-        table._ref_counter,
-    )
     return cache_lookup_insert_evict(
-        layout, table.bucket_sizes, table.overflow_bucket_sizes,
-        keys, tids, status, prefer_sorted,
+        table.key_table, keys, tids, status, prefer_sorted,
     )
 
 
@@ -238,17 +229,15 @@ def test_wide_bucket_zero_capacity():
     # The Python table constructor needs nonempty storage to partition.
     # Exercise the native layout with no main buckets and one overflow area.
     table = get_scored_table([1024], 1024, enable_overflow=True)
-    storage, offsets, width, scores, _ = _table_layout(table)
-    layout = (
-        (storage[:0], torch.zeros_like(offsets), width, scores, None),
-        table.overflow_table_storage_,
-        table.overflow_bucket_capacity_,
-        torch.zeros_like(table.overflow_output_offsets_),
-        table._ovf_counter,
-    )
+    table.table_storage_ = table.table_storage_[:0]
+    table.table_bucket_offsets_ = torch.zeros_like(table.table_bucket_offsets_)
+    table.bucket_sizes = table.bucket_sizes[:0]
+    table.overflow_output_offsets_ = torch.zeros_like(table.overflow_output_offsets_)
+    table._ref_counter = table._ovf_counter
+    native = table._make_key_table()
     keys = torch.arange(16, device="cuda")
     hits, slots, _, refused = cache_lookup_insert_evict(
-        layout, table.bucket_sizes[:0], table.overflow_bucket_sizes,
+        native,
         keys, torch.zeros_like(keys), torch.ones_like(keys, dtype=torch.uint8), False,
     )
     assert not hits.any() and (slots == -1).all()

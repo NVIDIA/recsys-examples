@@ -4,7 +4,6 @@ import pytest
 import torch
 from dynamicemb.key_ownership import murmur3_fmix64
 from dynamicemb.scored_hashtable import ScoreArg, ScoreSpec, get_scored_table
-from dynamicemb.state.key_placement import PlacementTable, _table_layout
 from dynamicemb_extensions import (
     ScorePolicy,
     new_placement_counts,
@@ -39,29 +38,27 @@ def lookup_insert(
     allow_eviction=True,
 ):
     # Simulate low and high cached load factors to exercise each specialization.
-    storage = PlacementTable.from_table(table)
-    if four_lanes is not None:
-        storage = storage._replace(get_load_factor=lambda: float(four_lanes))
+    # Some tests also replace the policy or callback after construction.
+    storage = table._make_key_table(
+        table.cached_load_factor if four_lanes is None else lambda: float(four_lanes)
+    )
     if counter is not None:
         counter_table, threshold = counter
-        descriptor = PlacementTable.from_table(counter_table)
-        if counter_load_factor is not None:
-            descriptor = descriptor._replace(
-                get_load_factor=lambda: counter_load_factor
-            )
+        descriptor = counter_table._make_key_table(
+            counter_table.cached_load_factor
+            if counter_load_factor is None
+            else lambda: counter_load_factor
+        )
         counter = descriptor, threshold
     return storage_key_placement(
+        storage,
         keys,
         ids,
-        storage,
-        table.rows_,
         scores,
         policy,
         counter,
         increments,
         mask,
-        table.row_counters_,
-        table.row_limits_,
         new_placement_counts(ids, retained is not None) if counts is None else counts,
         retained=retained,
         allow_eviction=allow_eviction,
@@ -322,18 +319,10 @@ def test_cache_placement_keeps_batch_hits_in_main_and_overflow(impl, monkeypatch
     table = get_scored_table(
         capacity=[1024, 1024], bucket_capacity=1024, enable_overflow=True
     )
-    layout = (
-        _table_layout(table),
-        table.overflow_table_storage_,
-        table.overflow_bucket_capacity_,
-        table.overflow_output_offsets_,
-        table._ref_counter,
-    )
 
     def place(keys, ids, stored, admitted):
-        args = (layout, table.bucket_sizes, table.overflow_bucket_sizes, keys, ids)
         status = stored.to(torch.uint8) + 2 * admitted.to(torch.uint8)
-        result = cache_lookup_insert_evict(*args, status, True)
+        result = cache_lookup_insert_evict(table.key_table, keys, ids, status, True)
         assert result[-1].item() == 0
         return result[:3]
 
@@ -742,22 +731,56 @@ def test_placement_queries_only_needed_load_factors(
     assert calls == expected
 
 
+def test_key_table_owns_tensors_without_retaining_python_table():
+    import weakref
+
+    table = make_table(torch.int64)
+    native = table.key_table
+    assert native is table.key_table
+    owner = weakref.ref(table)
+    del table
+    assert owner() is None
+
+    keys = torch.arange(8, device="cuda")
+    tids = torch.zeros_like(keys)
+    for expected_hit in (False, True):
+        status, slots, rows = storage_key_placement(
+            native, keys, tids, None, ScorePolicy.CONST, None, None, None,
+            new_placement_counts(tids),
+        )
+        assert (slots >= 0).all() and (rows >= 0).all()
+        assert ((status == 1) == expected_hit).all()
+
+
+def test_key_table_rejects_incompatible_counter_before_mutation():
+    table = make_table(torch.int64)
+    counter = get_scored_table([128, 128], 128)
+    keys = torch.arange(8, device="cuda")
+    tids = torch.zeros_like(keys)
+    with pytest.raises(RuntimeError, match="same number of tables"):
+        storage_key_placement(
+            table.key_table, keys, tids, None, ScorePolicy.CONST,
+            (counter.key_table, 3), None, None, new_placement_counts(tids),
+        )
+    assert not table.bucket_sizes.any() and not counter.bucket_sizes.any()
+
+
 def test_placement_and_lookup_share_cached_load_factor():
     table = make_table(torch.int64)
     keys = torch.arange(128, device="cuda")
     ids = torch.zeros_like(keys)
     score = torch.ones_like(keys)
     table.insert(keys[:-1], ids[:-1], ScoreArg(name="count", value=score[:-1]))
-    storage = PlacementTable.from_table(table)
-    assert storage.get_load_factor() == 0
+    storage = table.key_table
+    assert storage.cached_load_factor() == 0
     torch.cuda.synchronize()
     assert table._prefer_four_lane_lookup()
-    assert storage.get_load_factor() == 127 / 128
+    assert storage.cached_load_factor() == 127 / 128
 
     table.insert(keys[-1:], ids[-1:], ScoreArg(name="count", value=score[-1:]))
-    assert storage.get_load_factor() == 127 / 128
+    assert storage.cached_load_factor() == 127 / 128
     torch.cuda.synchronize()
-    assert storage.get_load_factor() == 1.0
+    assert storage.cached_load_factor() == 1.0
 
 
 @pytest.mark.parametrize("vacancies", [0, 5, 16])
@@ -822,18 +845,11 @@ def test_cache_rows_require_the_placement_wait_and_producer_stream():
     table = get_scored_table(
         capacity=[1024], bucket_capacity=128, enable_overflow=True
     )
-    layout = (
-        _table_layout(table),
-        table.overflow_table_storage_,
-        table.overflow_bucket_capacity_,
-        table.overflow_output_offsets_,
-        table._ref_counter,
-    )
     keys = torch.arange(32, device="cuda")
     tids = torch.zeros_like(keys)
     counts = new_placement_counts(tids)
     placement = cache_key_placement(
-        layout, table.bucket_sizes, table.overflow_bucket_sizes, keys, tids,
+        table.key_table, keys, tids,
         torch.ones_like(keys, dtype=torch.uint8), keys, False, counts,
     )
     # A later use of the device counters must not change this batch's lengths.
@@ -869,13 +885,6 @@ def test_compacted_exchange_rows_stay_in_input_order(
         key_type=torch.uint64,
         enable_overflow=True,
     )
-    layout = (
-        _table_layout(table),
-        table.overflow_table_storage_,
-        table.overflow_bucket_capacity_,
-        table.overflow_output_offsets_,
-        table._ref_counter,
-    )
     indices = torch.arange(n, device="cuda")
     keys = ((indices // 2) ^ -(1 << 63)).view(torch.uint64)
     tids = indices % 2
@@ -884,9 +893,7 @@ def test_compacted_exchange_rows_stay_in_input_order(
 
     def place(k, t, state, storage_rows):
         placement = cache_key_placement(
-            layout,
-            table.bucket_sizes,
-            table.overflow_bucket_sizes,
+            table.key_table,
             k,
             t,
             state,
@@ -1029,9 +1036,11 @@ def test_block_row_allocator_table_limit(num_tables):
 def test_partial_row_allocator_is_rejected():
     table = make_table(torch.int64)
     table.row_limits_ = None
-    keys = torch.tensor([42], device="cuda")
-    with pytest.raises(RuntimeError, match="row limits together"):
-        lookup_insert(table, keys, torch.zeros_like(keys), False)
+    with pytest.raises(TypeError, match="RowAllocator"):
+        table._make_key_table()
+    table.row_limits_ = table.row_counters_[:0]
+    with pytest.raises(RuntimeError, match="row limits"):
+        table._make_key_table()
 
 
 def test_no_capacity_is_fatal_only_for_admitted_no_eviction_keys():

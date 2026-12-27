@@ -135,6 +135,7 @@ from dynamicemb.utils import (  # noqa: F401 (re-exported)
 )
 from dynamicemb_extensions import (
     EvictStrategy,
+    KeyTable,
     device_timestamp,
     flagged_compact,
     select_insert_failed_values,
@@ -309,6 +310,11 @@ class DynamicEmbCache:
     def key_index_map(self):
         return self._state.key_index_map
 
+    @property
+    def key_table(self) -> KeyTable:
+        """Return the current native table. Reacquire after expansion."""
+        return self.key_index_map.key_table
+
 
 # ---------------------------------------------------------------------------
 # DynamicEmbStorage – Storage interface (find with values, insert, dump, load)
@@ -367,6 +373,11 @@ class DynamicEmbStorage:
     @property
     def key_index_map(self):
         return self._state.key_index_map
+
+    @property
+    def key_table(self) -> KeyTable:
+        """Return the current native table. Reacquire after expansion."""
+        return self.key_index_map.key_table
 
     def erase_by_score(
         self,

@@ -17,7 +17,7 @@
 import math
 import warnings
 from copy import copy
-from typing import List, Optional
+from typing import List, NamedTuple, Optional
 
 import torch
 from dynamicemb.initializer import MultiTableInitializer
@@ -28,7 +28,6 @@ from dynamicemb.scored_hashtable import (
     ScoreSpec,
     get_scored_table,
 )
-from dynamicemb.state.key_placement import CounterLayout
 from dynamicemb.types import (
     DEFAULT_UNIFORM_LOWER,
     DEFAULT_UNIFORM_UPPER,
@@ -40,7 +39,7 @@ from dynamicemb.types import (
     MultiTableAdmitter,
     group_key_of,
 )
-from dynamicemb_extensions import flagged_compact
+from dynamicemb_extensions import KeyTable, flagged_compact
 
 
 class KVCounter:
@@ -104,6 +103,13 @@ class MultiTableKVCounter(Counter):
             self.score_specs_,
             device,
         )
+
+    @property
+    def key_table(self) -> KeyTable:
+        return self.table_.key_table
+
+    def invalidate_occupancy(self) -> None:
+        self.table_.invalidate_occupancy()
 
     def add(
         self,
@@ -272,6 +278,11 @@ class FrequencyAdmissionStrategy(AdmissionStrategy):
         )
 
 
+class FrequencyAdmission(NamedTuple):
+    counter: MultiTableKVCounter
+    threshold: int
+
+
 class MultiTableFrequencyAdmitter(MultiTableAdmitter):
     """What :class:`FrequencyAdmissionStrategy` becomes for one fused module."""
 
@@ -285,14 +296,13 @@ class MultiTableFrequencyAdmitter(MultiTableAdmitter):
         self._counter = counter
         self._non_admitted_initializer = non_admitted_initializer
 
-    def placement_counter(self) -> Optional[CounterLayout]:
+    def placement_counter(self) -> Optional[FrequencyAdmission]:
         """Expose a fusible counter only when placement can implement add and erase."""
         if type(self._counter) is not MultiTableKVCounter:
             return None
-        table = self._counter.table_
-        if not isinstance(table, LinearBucketTable):
+        if not isinstance(self._counter.table_, LinearBucketTable):
             return None
-        return CounterLayout(table, self._threshold)
+        return FrequencyAdmission(self._counter, self._threshold)
 
     def admit(
         self,

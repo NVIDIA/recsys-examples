@@ -54,7 +54,8 @@ BatchedDynamicEmbeddingTablesV2._prefetch
 | [lookup](../corelib/dynamicemb/dynamicemb/lookup) | 组织去重、准入、安置和搬运。[embedding_batch.py](../corelib/dynamicemb/dynamicemb/lookup/embedding_batch.py) 用 `EmbeddingBatch` 描述输入，用 `BatchPlacement` 关联 slot、物理行及未准入位置，并统一输出分配与 gather |
 | [lookup/admission.py](../corelib/dynamicemb/dynamicemb/lookup/admission.py) | 选择融合 counter、概率准入或自定义回调。内置频次准入器通过 `placement_counter()` 提供可融合的表和阈值。自定义 counter 的累计频次只替换 LFU 未命中位置的输入，保留命中位置的批内增量 |
 | [score/args.py](../corelib/dynamicemb/dynamicemb/score/args.py) | `get_placement_score_arg` 根据表策略选择有效频次、自定义分数或表分数。安置使用同一份参数更新命中和初始化新 key 的分数，FLAG 策略只标记新 key |
-| [key_placement.py](../corelib/dynamicemb/dynamicemb/state/key_placement.py) | 封装 storage、counter 和 cache 的原生布局与安置调用。两次安置共享 GPU 计数，调用方在压缩结果前显式等待计数 |
+| [KeyTable](../corelib/dynamicemb/src/table_operation/key_table.cuh) | 每个 `LinearBucketTable` 创建一个持久化的 C++ 对象，持有表布局、桶计数和淘汰策略，按需包含行分配器、溢出区和 pin 计数。Storage、Cache 和内置 Counter 都通过 `key_table` 暴露当前对象 |
+| [key_placement.py](../corelib/dynamicemb/dynamicemb/state/key_placement.py) | 扩容后取得当前 `key_table`，将表和本批输入传给安置操作。两次安置共享 GPU 计数，调用方在压缩结果前显式等待计数 |
 | [placement](../corelib/dynamicemb/src/table_operation/placement) | 组织 storage、counter 和 cache 的探测、写入及结果压缩。普通和确定性调度共享安置契约 |
 | [state](../corelib/dynamicemb/dynamicemb/state) | 管理扩容、表访问、异步传输、行寻址和淘汰记录 |
 | [ExchangePlan](../corelib/dynamicemb/dynamicemb/state/exchange.py) | 只描述缓存与 backing 之间的行传输。`CacheRefill` 指定来源行和目标槽，`CacheWriteback` 指定目标行和 victim 快照 |
@@ -63,6 +64,8 @@ BatchedDynamicEmbeddingTablesV2._prefetch
 | [PrefetchState](../corelib/dynamicemb/dynamicemb/lookup/prefetch.py) | 每批保存 `unique_batch`、`offsets` 和 `reverse_indices`，按需附带 `placement` 和 `prefetched_embs`。通用存储路径在 forward 时才做安置，入队时 `placement` 为空 |
 
 ### 本批的值操作如何调度
+
+表扩容并 rehash 后，调用方必须重新取得 `key_table`。原地 reset 和更新 `row_limits` 保持对象不变。Storage 和 Counter 继续按需查询 Python 的负载率采样器，Cache 每批判断是否采用排序查找。
 
 进入表访问保护前选定 refill 流，让同一条流上的回填有序执行。扩容完成后，入口将两级 buffers、initializer、optimizer 和当批调度选项交给执行器。placement 先保存 victim，再提交独立的任务。回填与初始化写不同的槽，允许并行。提前 gather 只读命中和初始化完成的行。PDL 通过现有 native launcher 提交 exchange 和 gather，保留两者的发射顺序。
 

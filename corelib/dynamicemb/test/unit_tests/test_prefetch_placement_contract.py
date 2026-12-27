@@ -119,7 +119,7 @@ def test_placement_protects_batch_hits(monkeypatch, mapping, tmp_path):
     native = key_placement.storage_key_placement
 
     def observe(*args, **kwargs):
-        calls.append(args[0].numel())
+        calls.append(args[1].numel())
         return native(*args, **kwargs)
 
     monkeypatch.setattr(key_placement, "storage_key_placement", observe)
@@ -327,7 +327,7 @@ def test_custom_admission_sees_only_storage_misses(monkeypatch):
     native = key_placement.storage_key_placement
 
     def observe(*args, **kwargs):
-        placements.append(args[0].numel())
+        placements.append(args[1].numel())
         return native(*args, **kwargs)
 
     class CustomAdmitter(MultiTableProbabilisticAdmitter):
@@ -664,8 +664,8 @@ def test_mixed_capacity_group_uses_rows_for_every_table(monkeypatch, optimizer):
     native = key_placement.storage_key_placement
 
     def observe(*args, **kwargs):
-        assert args[3] is not None
-        calls.append(args[3].numel())
+        assert args[0] is model.tables.key_table
+        calls.append((args[0], model.tables.key_index_map.rows_.numel()))
         return native(*args, **kwargs)
 
     monkeypatch.setattr(key_placement, "storage_key_placement", observe)
@@ -674,7 +674,9 @@ def test_mixed_capacity_group_uses_rows_for_every_table(monkeypatch, optimizer):
         torch.testing.assert_close(
             model(*batch(keys)), keys.float()[:, None].expand(-1, DIM)
         )
-    assert len(calls) == 10 and calls[-1] > calls[0]
+    assert len(calls) == 10 and calls[-1][1] > calls[0][1]
+    assert calls[0][0] is not calls[-1][0]
+    assert calls[0][0] is calls[1][0]
     assert model.tables.key_index_map.capacity(0) == CAPACITY
     model.reset_cache_states()
     torch.testing.assert_close(
@@ -816,7 +818,9 @@ def test_dual_score_placement_with_counter(monkeypatch):
     calls = []
 
     def observe(*args, **kwargs):
-        calls.append(args[0].numel())
+        assert args[0] is model.tables.key_table
+        assert args[5][0] is model._admission_counter.key_table
+        calls.append(args[1].numel())
         return native(*args, **kwargs)
 
     monkeypatch.setattr(key_placement, "storage_key_placement", observe)
@@ -857,7 +861,7 @@ def test_dual_score_custom_ranking_protects_batch_hit(monkeypatch, ordered):
     calls = []
 
     def observe(*args, **kwargs):
-        calls.append(args[2].eviction_policy)
+        calls.append(args[0].eviction_policy)
         return native(*args, **kwargs)
 
     monkeypatch.setattr(key_placement, "storage_key_placement", observe)

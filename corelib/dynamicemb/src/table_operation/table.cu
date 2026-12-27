@@ -18,6 +18,8 @@ All rights reserved. # SPDX-License-Identifier: Apache-2.0
 #include "jit/jit_link.h"
 #include "placement/bindings.h"
 #include "table.cuh"
+#include "key_table.cuh"
+#include <pybind11/functional.h>
 
 namespace dyn_emb {
 
@@ -89,14 +91,50 @@ namespace py = pybind11;
 
 void bind_deterministic_rehash(py::module &m);
 
+static void bind_key_table(py::module &m) {
+  using namespace dyn_emb::table;
+  using py::arg;
+  py::class_<RowAllocator>(m, "RowAllocator")
+      .def(py::init<Tensor, Tensor, Tensor>(), arg("rows"), arg("counters"),
+           arg("limits"));
+  py::class_<OverflowTable>(m, "OverflowTable")
+      .def(py::init<Tensor, Tensor, Tensor, int64_t>(), arg("storage"),
+           arg("bucket_sizes"), arg("output_offsets"), arg("bucket_capacity"));
+  py::class_<KeyTable, std::shared_ptr<KeyTable>>(m, "KeyTable")
+      .def(py::init([](Tensor storage, Tensor bucket_offsets, Tensor bucket_sizes,
+                       int64_t bucket_capacity, int64_t num_scores,
+                       std::function<double()> cached_load_factor,
+                       OptionalTensor global_capacities,
+                       std::shared_ptr<dyn_emb::EvictionPolicy> eviction_policy,
+                       std::optional<RowAllocator> row_allocator,
+                       std::optional<OverflowTable> overflow, OptionalTensor ref_counts) {
+             KeyTable table{storage, bucket_offsets, bucket_sizes, bucket_capacity,
+                            num_scores, global_capacities, eviction_policy,
+                            row_allocator, overflow, ref_counts, cached_load_factor};
+             table.validate();
+             return table;
+           }),
+           arg("storage"), arg("bucket_offsets"), arg("bucket_sizes"),
+           arg("bucket_capacity"), arg("num_scores"), arg("cached_load_factor"),
+           arg("global_capacities") = std::nullopt, arg("eviction_policy") = nullptr,
+           arg("row_allocator") = std::nullopt, arg("overflow") = std::nullopt,
+           arg("ref_counts") = std::nullopt)
+      .def_readonly("eviction_policy", &KeyTable::eviction_policy)
+      .def("cached_load_factor", [](const KeyTable &table) {
+        return table.cached_load_factor();
+      });
+}
+
 void bind_table_operation(py::module &m) {
 
-  py::class_<dyn_emb::EvictionPolicy>(m, "EvictionPolicy")
+  py::class_<dyn_emb::EvictionPolicy, std::shared_ptr<dyn_emb::EvictionPolicy>>(
+      m, "EvictionPolicy")
       .def(py::init<const std::string &, const std::string &>(),
            py::arg("fatbin"), py::arg("ltoir") = py::bytes())
       .def_property_readonly("is_custom", &dyn_emb::EvictionPolicy::is_custom)
       .def_property_readonly("device_index", &dyn_emb::EvictionPolicy::device_index);
 
+  bind_key_table(m);
   dyn_emb::placement::bind_storage_key_placement(m);
   dyn_emb::placement::bind_cache_key_placement(m);
   dyn_emb::placement::bind_compact_placement_results(m);

@@ -34,6 +34,9 @@ from dynamicemb.score.spec import (  # noqa: F401 (re-exported)
 from dynamicemb.types import KEY_TYPE, SCORE_TYPE, MemoryType, torch_dtype_to_np_dtype
 from dynamicemb_extensions import (
     EvictionPolicy,
+    KeyTable,
+    OverflowTable,
+    RowAllocator,
     ScorePolicy,
     bucketize_keys,
     device_timestamp,
@@ -601,6 +604,45 @@ class LinearBucketTable(ScoredHashTable):
                 else None
             )
             self._ovf_counter = None
+
+        self._key_table = self._make_key_table()
+
+    @property
+    def key_table(self) -> KeyTable:
+        """Native tensors and layout for this generation of the hash table."""
+        return self._key_table
+
+    def _make_key_table(self, cached_load_factor=None) -> KeyTable:
+        # Holding self.cached_load_factor in C++ would keep the table alive
+        # through its own KeyTable. Share only the tracker and its inputs.
+        if cached_load_factor is None:
+            cached_load_factor = functools.partial(
+                self._load_factor_tracker.get, self.bucket_sizes, self.capacity_
+            )
+        allocator = None
+        if self.use_rows_:
+            allocator = RowAllocator(self.rows_, self.row_counters_, self.row_limits_)
+        overflow = None
+        if self.enable_overflow_:
+            overflow = OverflowTable(
+                self.overflow_table_storage_,
+                self.overflow_bucket_sizes,
+                self.overflow_output_offsets_,
+                self.overflow_bucket_capacity_,
+            )
+        return KeyTable(
+            storage=self.table_storage_,
+            bucket_offsets=self.table_bucket_offsets_,
+            bucket_sizes=self.bucket_sizes,
+            bucket_capacity=self.bucket_capacity_,
+            num_scores=self.num_scores_,
+            cached_load_factor=cached_load_factor,
+            global_capacities=self.table_global_capacities_,
+            eviction_policy=self.eviction_policy_,
+            row_allocator=allocator,
+            overflow=overflow,
+            ref_counts=self._ref_counter,
+        )
 
     def _init_table(
         self,

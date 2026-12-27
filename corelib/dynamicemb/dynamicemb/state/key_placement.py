@@ -3,58 +3,26 @@
 
 """Place a unique batch in storage and cache under the same table gate."""
 
-from typing import Callable, NamedTuple, Optional, Tuple
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, NamedTuple, Optional, Tuple
 
 import torch
 from dynamicemb.dynamicemb_config import EvictedItemMode
 from dynamicemb.score.args import ScoreArg
-from dynamicemb.scored_hashtable import LinearBucketTable
 from dynamicemb.state.evicted_items import _append_evicted
 from dynamicemb.state.table_state import DynamicEmbTableState
 from dynamicemb_extensions import (
     CachePlacement,
-    EvictionPolicy,
     ScorePolicy,
     cache_key_placement,
     new_placement_counts,
     storage_key_placement,
 )
 
-
-def _table_layout(key_map):
-    return (
-        key_map.table_storage_,
-        key_map.table_bucket_offsets_,
-        key_map.bucket_capacity_,
-        key_map.num_scores_,
-        key_map.table_global_capacities_,
-    )
-
-
-class PlacementTable(NamedTuple):
-    """Native placement metadata. Dispatch queries the load factor only if needed."""
-
-    layout: tuple
-    bucket_sizes: torch.Tensor
-    get_load_factor: Callable[[], float]
-    eviction_policy: Optional[EvictionPolicy]
-
-    @classmethod
-    def from_table(cls, table: LinearBucketTable):
-        return cls(
-            _table_layout(table),
-            table.bucket_sizes,
-            table.cached_load_factor,
-            table.eviction_policy_,
-        )
-
-
-class CounterLayout(NamedTuple):
-    table: LinearBucketTable
-    threshold: int
-
-    def as_native(self):
-        return PlacementTable.from_table(self.table), self.threshold
+if TYPE_CHECKING:
+    from dynamicemb.embedding_admission import FrequencyAdmission
+    from dynamicemb.key_value_table import DynamicEmbCache, DynamicEmbStorage
 
 
 class StoragePlacement(NamedTuple):
@@ -98,18 +66,20 @@ def _retained_victims(buffers, key_dtype, num_eviction_requests, num_failed_evic
 
 
 def place_storage_keys(
-    storage: DynamicEmbTableState,
+    storage: DynamicEmbStorage,
     keys: torch.Tensor,
     tids: torch.Tensor,
     score_arg: ScoreArg,
     *,
-    counter: Optional[CounterLayout],
+    frequency_admission: Optional[FrequencyAdmission],
     frequencies: Optional[torch.Tensor],
     admission_mask: Optional[torch.Tensor],
 ) -> StoragePlacement:
     """Update scores and admission counters, then publish admitted keys and their rows."""
-    table = storage.key_index_map
-    score_values, score_policy = table._parse_score(score_arg)
+    score_values, score_policy = storage.key_index_map._parse_score(score_arg)
+    counter = None
+    if frequency_admission is not None:
+        counter = frequency_admission.counter.key_table, frequency_admission.threshold
     # Frequency-based policies share their score input with the counter.
     counter_increments = (
         frequencies
@@ -117,54 +87,42 @@ def place_storage_keys(
         and score_policy not in (ScorePolicy.ACCUMULATE, ScorePolicy.LRU_LFU)
         else None
     )
-    retain = EvictedItemMode.RETAIN_KEY in storage.evicted_item_mode
+    retain = EvictedItemMode.RETAIN_KEY in storage._state.evicted_item_mode
     with torch.cuda.nvtx.range("op:storage_key_placement"):
         work_counts = new_placement_counts(tids, retain)
         victim_buffers = (torch.empty_like(tids), torch.empty_like(tids)) if retain else None
         status, _, rows = storage_key_placement(
+            storage.key_table,
             keys,
             tids,
-            PlacementTable.from_table(table),
-            table.rows_,
             score_values,
             score_policy,
-            counter.as_native() if counter is not None else None,
+            counter,
             counter_increments,
             admission_mask,
-            table.row_counters_,
-            table.row_limits_,
             work_counts,
             retained=victim_buffers,
-            allow_eviction=not storage.no_eviction,
+            allow_eviction=not storage._state.no_eviction,
         )
-        if counter is not None:
-            counter.table.invalidate_occupancy()
+        if frequency_admission is not None:
+            frequency_admission.counter.invalidate_occupancy()
     return StoragePlacement(status, rows, work_counts, victim_buffers)
 
 
 def place_cache_keys(
-    table: LinearBucketTable,
+    cache: DynamicEmbCache,
     keys: torch.Tensor,
     tids: torch.Tensor,
     storage: StoragePlacement,
 ) -> CachePlacement:
     """Publish and pin cache slots. The caller waits for counts before compaction."""
-    layout = (
-        _table_layout(table),
-        table.overflow_table_storage_,
-        table.overflow_bucket_capacity_,
-        table.overflow_output_offsets_,
-        table._ref_counter,
-    )
     with torch.cuda.nvtx.range("op:cache_key_placement"):
         return cache_key_placement(
-            layout,
-            table.bucket_sizes,
-            table.overflow_bucket_sizes,
+            cache.key_table,
             keys,
             tids,
             storage.status,
             storage.rows,
-            table.nearly_full(),
+            cache.key_index_map.nearly_full(),
             storage.work_counts,
         )

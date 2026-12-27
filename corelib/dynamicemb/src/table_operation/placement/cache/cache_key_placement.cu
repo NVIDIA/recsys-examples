@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #ifdef DEMB_USE_PYBIND11
 #include "table_operation/placement/bindings.h"
+#include "table_operation/key_table.cuh"
 #include "reservation.cuh"
 #include "publish.cuh"
 #include "../cache_placement.h"
@@ -11,34 +12,18 @@
 
 namespace dyn_emb::placement {
 namespace {
-struct CacheArgs {
-  CacheView cache;
-  int *sizes, *overflow_sizes;
-};
-CacheArgs make_cache_view(const CacheLayout &layout, const Tensor &sizes,
-                          const Tensor &overflow_bucket_sizes, const c10::Device &dev) {
-  const auto &[main, overflow, width, offsets, pins] = layout;
-  auto num_tables = std::get<1>(main).numel() - 1;
-  auto map = make_view(main, dev, num_tables);
-  TORCH_CHECK(map.table.num_scores_ == 1, "cache must use timestamps");
-  auto ov = make_table(overflow, width, 1, dev);
-  TORCH_CHECK(ov.num_buckets_ == num_tables,
-              "expected one overflow bucket per table");
-  return {{map, ov,
-           check_tensor_vector(offsets, dev, at::kLong, num_tables, "overflow offsets")
-               .data_ptr<int64_t>(),
-           check_tensor_vector(pins, dev, at::kInt,
-                               table_capacity(map.table) + table_capacity(ov), "pins")
-               .data_ptr<int>()},
-          check_tensor_vector(sizes, dev, at::kInt, map.table.num_buckets_, "sizes")
-              .data_ptr<int>(),
-          check_tensor_vector(overflow_bucket_sizes, dev, at::kInt, num_tables,
-                              "overflow sizes")
-              .data_ptr<int>()};
+using table::KeyTable;
+
+CacheView make_cache_view(const KeyTable &table, const c10::Device &device) {
+  TORCH_CHECK(table.overflow, "cache placement requires an overflow table");
+  TORCH_CHECK(table.num_scores == 1, "cache must use timestamps");
+  const auto &overflow = *table.overflow;
+  return {table.view(device),
+          make_table(overflow.storage, overflow.bucket_capacity, 1, device),
+          overflow.output_offsets.data_ptr<int64_t>(), table.ref_counts->data_ptr<int>()};
 }
 
-auto place_cache_keys(const CacheLayout &layout, const Tensor &sizes,
-                      const Tensor &overflow_bucket_sizes, const Tensor &keys,
+auto place_cache_keys(const KeyTable &table, const Tensor &keys,
                       const Tensor &tids, const Tensor &status, bool prefer_sorted,
                       const Tensor &refused, uint64_t *block_counts) {
   const auto *keys_ptr = checked_key_ptr(keys);
@@ -49,8 +34,10 @@ auto place_cache_keys(const CacheLayout &layout, const Tensor &sizes,
       check_tensor_vector(tids, dev, at::kLong, n, "table IDs").data_ptr<int64_t>();
   auto storage_status = check_tensor_vector(status, dev, at::kByte, n, "storage status")
                             .data_ptr<uint8_t>();
-  auto [cache, bucket_sizes, overflow_sizes] =
-      make_cache_view(layout, sizes, overflow_bucket_sizes, dev);
+  const auto cache = make_cache_view(table, dev);
+  const auto &sizes = table.bucket_sizes;
+  auto *bucket_sizes = sizes.data_ptr<int>();
+  auto *overflow_sizes = table.overflow->bucket_sizes.data_ptr<int>();
   auto hits = at::empty_like(status, at::kBool), slots = at::empty_like(tids),
        previous_keys = at::empty_like(keys);
   if (n) {
@@ -125,16 +112,14 @@ auto place_cache_keys(const CacheLayout &layout, const Tensor &sizes,
   return std::make_tuple(hits, slots, previous_keys, refused);
 }
 
-auto cache_lookup_insert_evict(const CacheLayout &layout, const Tensor &sizes,
-                               const Tensor &overflow_bucket_sizes, const Tensor &keys,
+auto cache_lookup_insert_evict(const KeyTable &table, const Tensor &keys,
                                const Tensor &tids, const Tensor &status,
                                bool prefer_sorted) {
-  return place_cache_keys(layout, sizes, overflow_bucket_sizes, keys, tids, status,
-                          prefer_sorted, at::zeros({1}, tids.options()), nullptr);
+  return place_cache_keys(table, keys, tids, status, prefer_sorted,
+                          at::zeros({1}, tids.options()), nullptr);
 }
 
-CachePlacement cache_key_placement(const CacheLayout &layout, const Tensor &sizes,
-                                   const Tensor &overflow_bucket_sizes,
+CachePlacement cache_key_placement(const KeyTable &table,
                                    const Tensor &keys, const Tensor &tids,
                                    const Tensor &status, const Tensor &rows,
                                    bool prefer_sorted, const Tensor &work_counts) {
@@ -152,7 +137,7 @@ CachePlacement cache_key_placement(const CacheLayout &layout, const Tensor &size
   auto packed_counts = longs(blocks);
   auto packed_ptr = reinterpret_cast<uint64_t *>(packed_counts.data_ptr<int64_t>());
   auto [hits, slots, previous_keys, refused] = place_cache_keys(
-      layout, sizes, overflow_bucket_sizes, keys, tids, status, prefer_sorted,
+      table, keys, tids, status, prefer_sorted,
       work_counts.narrow(0, kRefusedCount, 1), packed_ptr);
   auto stream = at::cuda::getCurrentCUDAStream();
   auto offsets = longs(kLists * blocks);

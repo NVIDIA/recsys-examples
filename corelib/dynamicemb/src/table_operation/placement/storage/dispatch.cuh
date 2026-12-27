@@ -3,47 +3,42 @@
 #pragma once
 
 #include "probe.cuh"
-#include "jit/jit_link.h"
-#include <functional>
-#include <pybind11/functional.h>
+#include "table_operation/key_table.cuh"
 
 namespace dyn_emb::placement {
 namespace {
 // Host metadata only. Query load factors lazily to avoid reducing bucket
 // sizes or copying counts for tables that cannot affect dispatch.
-using PlacementTable = std::tuple<TableLayout, Tensor, std::function<double()>,
-                                  const EvictionPolicy *>;
-using PlacementCounter = std::pair<PlacementTable, int64_t>;
+using table::KeyTable;
+using PlacementCounter = std::pair<std::shared_ptr<KeyTable>, int64_t>;
 
 enum class ProbeStrategy {
   Scalar, CooperativeCounter, CooperativeBoth, SplitCounter
 };
 
 ProbeStrategy select_probe_strategy(
-    int64_t n, const PlacementTable &storage,
+    int64_t n, const KeyTable &storage,
     const std::optional<PlacementCounter> &counter) {
-  const auto &[layout, sizes, get_storage_load_factor, eviction_policy] = storage;
-  if (std::get<2>(layout) != 128)
+  if (storage.bucket_capacity != 128)
     return ProbeStrategy::Scalar;
 
   // H100: short batches with frequency admission benefit from the larger
   // grid when either table is busy. Otherwise widen storage near saturation.
   const bool small = counter && n <= 32768;
-  if (get_storage_load_factor() >= (small ? 0.90 : 0.9999))
+  if (storage.cached_load_factor() >= (small ? 0.90 : 0.9999))
     return ProbeStrategy::CooperativeBoth;
   if (!counter)
     return ProbeStrategy::Scalar;
 
-  const auto &[counter_layout, counter_sizes, get_counter_load_factor, counter_policy] =
-      counter->first;
+  const auto &counter_table = *counter->first;
   if (small)
-    return get_counter_load_factor() >= 0.80 ? ProbeStrategy::CooperativeBoth
+    return counter_table.cached_load_factor() >= 0.80 ? ProbeStrategy::CooperativeBoth
                                              : ProbeStrategy::Scalar;
   // Wide buckets develop long miss chains before saturation.
-  const double cutoff = std::get<2>(counter_layout) >= 512 ? 0.875 : 0.95;
-  if (get_counter_load_factor() < cutoff)
+  const double cutoff = counter_table.bucket_capacity >= 512 ? 0.875 : 0.95;
+  if (counter_table.cached_load_factor() < cutoff)
     return ProbeStrategy::Scalar;
-  return std::get<2>(counter_layout) == kWideCounter
+  return counter_table.bucket_capacity == kWideCounter
              ? ProbeStrategy::SplitCounter
              : ProbeStrategy::CooperativeCounter;
 }

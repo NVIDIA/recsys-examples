@@ -8,12 +8,12 @@ from typing import Optional
 
 import torch
 from dynamicemb.embedding_admission import (
+    FrequencyAdmission,
     MultiTableFrequencyAdmitter,
     MultiTableProbabilisticAdmitter,
 )
 from dynamicemb.lookup.embedding_batch import EmbeddingBatch
 from dynamicemb.state.key_index_ops import _find_keys
-from dynamicemb.state.key_placement import CounterLayout
 from dynamicemb.state.table_state import DynamicEmbTableState
 from dynamicemb.types import MultiTableAdmitter
 from dynamicemb_extensions import EvictStrategy, flagged_compact
@@ -27,7 +27,7 @@ class AdmissionPlan:
     has already computed the initial LFU score for a storage miss.
     """
 
-    counter: Optional[CounterLayout] = None
+    frequency_admission: Optional[FrequencyAdmission] = None
     mask: Optional[torch.Tensor] = None
     effective_frequencies: Optional[torch.Tensor] = None
 
@@ -42,9 +42,11 @@ def prepare_admission(
     if admitter is None:
         return AdmissionPlan(effective_frequencies=frequencies)
     if type(admitter) is MultiTableFrequencyAdmitter:
-        counter = admitter.placement_counter()
-        if counter is not None:
-            return AdmissionPlan(counter=counter, effective_frequencies=frequencies)
+        frequency_admission = admitter.placement_counter()
+        if frequency_admission is not None:
+            return AdmissionPlan(
+                frequency_admission=frequency_admission, effective_frequencies=frequencies
+            )
     if type(admitter) is MultiTableProbabilisticAdmitter:
         mask = admitter.admit(unique_batch.keys, unique_batch.tids, frequencies)
         return AdmissionPlan(mask=mask, effective_frequencies=frequencies)

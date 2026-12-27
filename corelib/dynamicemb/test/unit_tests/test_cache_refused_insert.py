@@ -238,17 +238,13 @@ def test_storage_insertion_is_visible_before_cache_lookup(monkeypatch):
     cache_op = key_placement.cache_key_placement
     checked = []
 
-    def check_storage(
-        layout, sizes, overflow_sizes, keys, tids, status, *place_args
-    ):
+    def check_storage(key_table, keys, tids, status, *place_args):
         assert (status >= 2).all()
         score = ScoreArg(name=table.score_names_[0], policy=ScorePolicy.CONST)
         _, present, rows = table.lookup(keys, tids, score)
         assert present.all() and (rows >= 0).all()
         checked.append(len(keys))
-        return cache_op(
-            layout, sizes, overflow_sizes, keys, tids, status, *place_args
-        )
+        return cache_op(key_table, keys, tids, status, *place_args)
 
     monkeypatch.setattr(key_placement, "cache_key_placement", check_storage)
     prefetch(model, torch.arange(128, device="cuda"))
@@ -272,9 +268,7 @@ def test_early_storage_eviction_propagates_placement_failure(monkeypatch, cache_
     observed = []
     cache_op = key_placement.cache_key_placement
 
-    def check_replaced(
-        layout, sizes, overflow, keys, tids, status, *place_args
-    ):
+    def check_replaced(key_table, keys, tids, status, *place_args):
         from dynamicemb.scored_hashtable import ScoreArg
         from dynamicemb_extensions import ScorePolicy
 
@@ -286,9 +280,7 @@ def test_early_storage_eviction_propagates_placement_failure(monkeypatch, cache_
         values = backing.buffers.load_to_padded(rows, tids, CopyMode.VALUE)
         assert (values[:, 0] < len(residents)).all()
         observed.append(keys.numel())
-        return cache_op(
-            layout, sizes, overflow, keys, tids, status, *place_args
-        )
+        return cache_op(key_table, keys, tids, status, *place_args)
 
     def fail_before_write(*args):
         raise MemoryError("injected cache value write failure")

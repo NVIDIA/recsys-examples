@@ -74,12 +74,11 @@ publish_storage_and_counter(Table table, int64_t n, const int64_t *slots,
 }
 
 auto storage_key_placement(
-    const Tensor &keys, const Tensor &tids, const PlacementTable &table,
-    const OptionalTensor &rows, const OptionalTensor &scores, ScorePolicyType policy,
+    const KeyTable &table, const Tensor &keys, const Tensor &tids,
+    const OptionalTensor &scores, ScorePolicyType policy,
     const std::optional<PlacementCounter> &frequency_admission,
     const OptionalTensor &increments, const OptionalTensor &admission_mask,
-    const OptionalTensor &row_counts,
-    const OptionalTensor &row_limits, const Tensor &work_counts,
+    const Tensor &work_counts,
     const OptionalTensor &retry_offsets,
     const std::optional<std::pair<Tensor, Tensor>> &retained,
     bool allow_eviction) {
@@ -87,10 +86,10 @@ auto storage_key_placement(
   const bool deterministic = std::getenv("DEMB_DETERMINISM_MODE") != nullptr;
   const auto *keys_ptr = checked_key_ptr(keys);
   c10::cuda::CUDAGuard guard(keys.device());
-  const auto &[layout, bucket_sizes, get_storage_load_factor, eviction_policy] = table;
-  const auto n = keys.numel(), num_tables = std::get<1>(layout).numel() - 1;
+  const auto *eviction_policy = table.eviction_policy.get();
+  const auto n = keys.numel(), num_tables = table.num_tables();
   const auto dev = keys.device();
-  auto map = make_view(layout, dev, num_tables);
+  auto map = table.view(dev);
   const bool dual_score = policy == ScorePolicyType::LruLfu;
   TORCH_CHECK(map.table.num_scores_ == score_policy_num_scores(policy),
               "storage score layout does not match the placement policy");
@@ -98,19 +97,12 @@ auto storage_key_placement(
               "two-column placement requires a matching EvictionPolicy");
   if (eviction_policy)
     eviction_policy->check_context();
-  auto sizes = check_tensor_vector(bucket_sizes, dev, at::kInt,
-                                   map.table.num_buckets_, "bucket sizes")
-                   .data_ptr<int>();
+  auto sizes = table.bucket_sizes.data_ptr<int>();
   TORCH_CHECK(!increments ||
                   (frequency_admission && !uses_frequency(policy)),
               "separate increments require a counter and a non-LFU score");
-  TORCH_CHECK(rows.has_value() == row_counts.has_value() &&
-                  rows.has_value() == row_limits.has_value(),
-              "provide rows, row counts and row limits together");
-  auto *rows_by_slot = rows ? check_tensor_vector(*rows, dev, at::kLong,
-                                                  table_capacity(map.table), "rows")
-                                  .data_ptr<int64_t>()
-                            : nullptr;
+  const auto &allocator = table.row_allocator;
+  auto *rows_by_slot = allocator ? allocator->rows.data_ptr<int64_t>() : nullptr;
   StorageView storage{map, rows_by_slot};
   auto tids_ptr =
       check_tensor_vector(tids, dev, at::kLong, n, "table IDs").data_ptr<int64_t>();
@@ -146,14 +138,8 @@ auto storage_key_placement(
   auto saved_scores = at::empty_like(tids, at::kUInt64);
   InsertBatch insert{sizes,
                      rows_by_slot,
-                     row_counts ? check_tensor_vector(*row_counts, dev, at::kLong,
-                                                      num_tables, "row counters")
-                                      .data_ptr<int64_t>()
-                                : nullptr,
-                     row_limits ? check_tensor_vector(*row_limits, dev, at::kLong,
-                                                      num_tables, "row limits")
-                                      .data_ptr<int64_t>()
-                                : nullptr,
+                     allocator ? allocator->counters.data_ptr<int64_t>() : nullptr,
+                     allocator ? allocator->limits.data_ptr<int64_t>() : nullptr,
                      saved_scores.data_ptr<ScoreType>(),
                      output_rows.data_ptr<int64_t>(),
                      slot_indices.data_ptr<int64_t>(),
@@ -168,14 +154,12 @@ auto storage_key_placement(
   Tensor counter_slots, pending_counter_positions;
   if (frequency_admission) {
     const auto &[counter_table, threshold] = *frequency_admission;
-    const auto &[counter_layout, counter_sizes, get_counter_load_factor,
-                 counter_policy] = counter_table;
-    counter.map = make_view(counter_layout, dev, num_tables);
-    TORCH_CHECK(counter.map.table.num_scores_ == 1 && !counter_policy,
+    TORCH_CHECK(counter_table && counter_table->num_tables() == num_tables,
+                "counter and storage must have the same number of tables");
+    counter.map = counter_table->view(dev);
+    TORCH_CHECK(counter_table->num_scores == 1 && !counter_table->eviction_policy,
                 "invalid counter score layout");
-    counter.sizes = check_tensor_vector(counter_sizes, dev, at::kInt,
-                                        counter.map.table.num_buckets_, "counter sizes")
-                        .data_ptr<int>();
+    counter.sizes = counter_table->bucket_sizes.data_ptr<int>();
     counter.threshold = threshold;
     counter_slots = at::empty_like(tids);
     counter.slots = counter_slots.data_ptr<int64_t>();
@@ -337,10 +321,9 @@ void bind_storage_key_placement(pybind11::module &m) {
   using pybind11::arg;
   m.def("storage_key_placement", &storage_key_placement,
         "Use ordered storage placement when DEMB_DETERMINISM_MODE is set.",
-        arg("keys"), arg("tids"), arg("table"), arg("rows"), arg("scores"),
+        arg("table"), arg("keys"), arg("tids"), arg("scores"),
         arg("policy"), arg("frequency_admission"), arg("increments"),
-        arg("admission_mask"),
-        arg("row_counts"), arg("row_limits"), arg("work_counts"),
+        arg("admission_mask"), arg("work_counts"),
         arg("retry_offsets") = std::nullopt, arg("retained") = std::nullopt,
         arg("allow_eviction") = true);
   m.def(

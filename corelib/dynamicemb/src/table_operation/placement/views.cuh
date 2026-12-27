@@ -8,16 +8,12 @@
 namespace dyn_emb::placement {
 using table::Home;
 using table::OptionalTensor;
-using table::TableLayout;
 using table::TableView;
 using table::Tensor;
 using table::get_home_bucket;
 using table::make_table;
-using table::make_view;
 using table::table_capacity;
 using table::check_tensor_vector;
-
-using CacheLayout = std::tuple<TableLayout, Tensor, int64_t, Tensor, Tensor>;
 
 struct CounterView {
   TableView map;

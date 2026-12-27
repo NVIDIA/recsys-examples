@@ -93,15 +93,15 @@ def prefetch_inclusive_cache_path(
         table_score=table_score,
     )
     storage_placement = place_storage_keys(
-        storage_state,
+        storage,
         keys,
         tids,
         score_arg,
-        counter=admission_plan.counter,
+        frequency_admission=admission_plan.frequency_admission,
         frequencies=admission_plan.effective_frequencies,
         admission_mask=admission_plan.mask,
     )
-    cache_placement = place_cache_keys(cache.key_index_map, keys, tids, storage_placement)
+    cache_placement = place_cache_keys(cache, keys, tids, storage_placement)
 
     with torch.cuda.nvtx.range("op:wait_placement_counts"):
         cache_placement.synchronize()

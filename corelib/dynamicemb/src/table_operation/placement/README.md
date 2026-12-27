@@ -22,6 +22,18 @@ The three CUDA translation units register their Python bindings in
 
 ## Implementation boundaries
 
+- [KeyTable](../key_table.cuh) holds the tensors and eviction policy of one
+  physical hash table. Storage, cache and the built-in counter expose it as
+  `key_table`. Fetch it after expansion for each batch. Rehash creates a new
+  object, while reset and in-place changes to row limits keep the same one.
+  The constructor checks tensor layouts. Keep tensor shapes and backing
+  allocations stable for that generation. Each launch checks the input
+  device and builds short-lived views for its kernels.
+- The optional `RowAllocator` groups the slot-to-row map, allocation counters
+  and row limits. Cache placement uses `OverflowTable` and pin counts.
+  Storage and counter dispatch query the existing Python load factor tracker
+  lazily. Its callback retains the tracker and bucket sizes without retaining
+  the Python table. Cache dispatch still receives a per-batch sorting hint.
 - The [storage](storage/deterministic.cuh) and [cache](cache/deterministic.cuh)
   deterministic schedules share [ordered probing](ordered_probe.cuh). The
   storage schedule groups storage and counter requests together. Its ordering
