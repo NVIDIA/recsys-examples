@@ -229,13 +229,13 @@ def test_cache_publishes_before_exchange_and_orders_next_prefetch(monkeypatch):
 
 
 def test_storage_insertion_is_visible_before_cache_lookup(monkeypatch):
-    from dynamicemb.lookup import inclusive_cache_path as placement
+    from dynamicemb.state import key_placement
     from dynamicemb.scored_hashtable import ScoreArg
     from dynamicemb_extensions import ScorePolicy
 
     model = make_model()
     table = model._storage._state.key_index_map
-    cache_op = placement.cache_key_placement
+    cache_op = key_placement.cache_key_placement
     checked = []
 
     def check_storage(
@@ -250,14 +250,14 @@ def test_storage_insertion_is_visible_before_cache_lookup(monkeypatch):
             layout, sizes, overflow_sizes, keys, tids, status, *place_args
         )
 
-    monkeypatch.setattr(placement, "cache_key_placement", check_storage)
+    monkeypatch.setattr(key_placement, "cache_key_placement", check_storage)
     prefetch(model, torch.arange(128, device="cuda"))
     assert checked == [128]
 
 
 @pytest.mark.parametrize("cache_refuses", [False, True])
 def test_early_storage_eviction_propagates_placement_failure(monkeypatch, cache_refuses):
-    from dynamicemb.lookup import inclusive_cache_path as placement
+    from dynamicemb.state import key_placement
 
     model = make_model()
     backing = model._storage._state
@@ -270,7 +270,7 @@ def test_early_storage_eviction_propagates_placement_failure(monkeypatch, cache_
             batch.float()[:, None].expand(-1, DIM).contiguous(),
         )
     observed = []
-    cache_op = placement.cache_key_placement
+    cache_op = key_placement.cache_key_placement
 
     def check_replaced(
         layout, sizes, overflow, keys, tids, status, *place_args
@@ -293,7 +293,7 @@ def test_early_storage_eviction_propagates_placement_failure(monkeypatch, cache_
     def fail_before_write(*args):
         raise MemoryError("injected cache value write failure")
 
-    monkeypatch.setattr(placement, "cache_key_placement", check_replaced)
+    monkeypatch.setattr(key_placement, "cache_key_placement", check_replaced)
     monkeypatch.setattr(model._cache._state.buffers, "store_from_padded", fail_before_write)
     if cache_refuses:
         failure = pytest.raises(RuntimeError, match="could not place")

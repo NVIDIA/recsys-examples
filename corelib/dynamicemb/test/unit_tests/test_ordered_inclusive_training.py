@@ -19,7 +19,7 @@ from dynamicemb import (
     RowMapping,
 )
 from dynamicemb.batched_dynamicemb_tables import BatchedDynamicEmbeddingTablesV2
-from dynamicemb.lookup import inclusive_cache_path
+from dynamicemb.state import key_placement
 from dynamicemb.scored_hashtable import table_partition
 from dynamicemb.state.key_index_ops import _find_keys
 
@@ -172,14 +172,14 @@ def test_ordered_training(monkeypatch, optimizer, mapping, placement_case, pipel
     monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
     monkeypatch.setenv("DYNAMICEMB_PREFETCH_REFILL_STREAM", "1")
     calls = 0
-    native = inclusive_cache_path.storage_key_placement
+    native = key_placement.storage_key_placement
 
     def observe(*args, **kwargs):
         nonlocal calls
         calls += 1
         return native(*args, **kwargs)
 
-    monkeypatch.setattr(inclusive_cache_path, "storage_key_placement", observe)
+    monkeypatch.setattr(key_placement, "storage_key_placement", observe)
     first = train(optimizer, mapping, placement_case, pipeline)
     second = train(optimizer, mapping, placement_case, pipeline)
     assert calls == 2 * len(BLOCKS)

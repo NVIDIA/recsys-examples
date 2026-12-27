@@ -12,7 +12,7 @@ from dynamicemb_extensions import gather_embedding, gather_embedding_pooled
 
 if TYPE_CHECKING:
     from dynamicemb.key_value_table import DynamicEmbCache, DynamicEmbStorage
-    from dynamicemb.lookup.prefetch_state import PrefetchState
+    from dynamicemb.lookup.prefetch import PrefetchState
     from dynamicemb.state.mixed_dim_buffers import MixedDimBuffers
 
 

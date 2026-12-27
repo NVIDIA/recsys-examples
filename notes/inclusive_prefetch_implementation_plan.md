@@ -43,7 +43,7 @@ BatchedDynamicEmbeddingTablesV2._prefetch
 
 ### 索引和数值的依赖
 
-1. [准入与安置](../corelib/dynamicemb/dynamicemb/lookup/inclusive_cache_path.py)为本批准备 `AdmissionPlan`。自定义准入先只读探测 storage，只把 miss 交给回调。正式安置负责更新命中分数，处理准入、插入和允许的淘汰。
+1. [准入](../corelib/dynamicemb/dynamicemb/lookup/admission.py)为本批准备 `AdmissionPlan`。自定义准入先只读探测 storage，只把 miss 交给回调。[本地 inclusive 路径](../corelib/dynamicemb/dynamicemb/lookup/inclusive_cache_path.py)根据准入结果准备评分参数，再调用 storage 安置更新命中分数、处理准入、插入和允许的淘汰。
 2. [Cache 安置](../corelib/dynamicemb/src/table_operation/placement/README.md)先 pin 命中并为新 key 保留 slot。发布索引时，slot 仍可能保存旧值。Python 等待计数后生成搬运列表并检查拒绝数。
 3. 覆盖 slot 前保存 victim 的完整值，按最新 storage 成员关系解析写回行。回填与初始化写入互斥的 slot。全 cache hit 时，即使没有读取任务，仍须处理 storage 重新准入和统计。
 
@@ -52,11 +52,15 @@ BatchedDynamicEmbeddingTablesV2._prefetch
 | 模块 | 职责 |
 |---|---|
 | [lookup](../corelib/dynamicemb/dynamicemb/lookup) | 组织去重、准入、安置和搬运。[embedding_batch.py](../corelib/dynamicemb/dynamicemb/lookup/embedding_batch.py) 用 `EmbeddingBatch` 描述输入，用 `BatchPlacement` 关联 slot、物理行及未准入位置，并统一输出分配与 gather |
+| [lookup/admission.py](../corelib/dynamicemb/dynamicemb/lookup/admission.py) | 选择融合 counter、概率准入或自定义回调。内置频次准入器通过 `placement_counter()` 提供可融合的表和阈值。自定义 counter 的累计频次只替换 LFU 未命中位置的输入，保留命中位置的批内增量 |
+| [score/args.py](../corelib/dynamicemb/dynamicemb/score/args.py) | `get_placement_score_arg` 根据表策略选择有效频次、自定义分数或表分数。安置使用同一份参数更新命中和初始化新 key 的分数，FLAG 策略只标记新 key |
+| [key_placement.py](../corelib/dynamicemb/dynamicemb/state/key_placement.py) | 封装 storage、counter 和 cache 的原生布局与安置调用。两次安置共享 GPU 计数，调用方在压缩结果前显式等待计数 |
 | [placement](../corelib/dynamicemb/src/table_operation/placement) | 组织 storage、counter 和 cache 的探测、写入及结果压缩。普通和确定性调度共享安置契约 |
 | [state](../corelib/dynamicemb/dynamicemb/state) | 管理扩容、表访问、异步传输、行寻址和淘汰记录 |
 | [ExchangePlan](../corelib/dynamicemb/dynamicemb/state/exchange.py) | 只描述缓存与 backing 之间的行传输。`CacheRefill` 指定来源行和目标槽，`CacheWriteback` 指定目标行和 victim 快照 |
-| [PrefetchExecutor](../corelib/dynamicemb/dynamicemb/lookup/prefetch_executor.py) | 分别接收交换、初始化和提前 gather 任务。调度 CPU 或 GPU 读、后台写回、辅助流及 PDL，确保新行写入完成后才读取 |
-| [PrefetchState](../corelib/dynamicemb/dynamicemb/lookup/prefetch_state.py) | 每批保存 `unique_batch`、`offsets` 和 `reverse_indices`，按需附带 `placement` 和 `prefetched_embs`。通用存储路径在 forward 时才做安置，入队时 `placement` 为空 |
+| [RowExchange](../corelib/dynamicemb/dynamicemb/state/exchange.py) | 提交双向搬运。[host_io.py](../corelib/dynamicemb/dynamicemb/state/host_io.py) 管理 CPU 读取和后台写回 |
+| [PrefetchExecutor](../corelib/dynamicemb/dynamicemb/lookup/prefetch_executor.py) | 用 `PrefetchStreams` 跨批复用辅助流和回填流，安排交换、初始化和提前 gather 的执行顺序与 PDL 依赖 |
+| [PrefetchState](../corelib/dynamicemb/dynamicemb/lookup/prefetch.py) | 每批保存 `unique_batch`、`offsets` 和 `reverse_indices`，按需附带 `placement` 和 `prefetched_embs`。通用存储路径在 forward 时才做安置，入队时 `placement` 为空 |
 
 ### 本批的值操作如何调度
 

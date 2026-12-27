@@ -299,13 +299,13 @@ class _CountingStrategy(FrequencyAdmissionStrategy):
     "admission", ["none", "frequency", "probability", "custom_counter"]
 )
 def test_readmitted_cache_hit_preserves_value_through_reset(admission, monkeypatch):
-    from dynamicemb.lookup import inclusive_cache_path
+    from dynamicemb.lookup import admission as admission_ops
 
     def unexpected_probe(*args):
         pytest.fail("Built-in admission must not run a second storage probe")
 
     if admission != "custom_counter":
-        monkeypatch.setattr(inclusive_cache_path, "_custom_admission", unexpected_probe)
+        monkeypatch.setattr(admission_ops, "_custom_admission", unexpected_probe)
     strategy = None
     frequency = admission in ("frequency", "custom_counter")
     if frequency:

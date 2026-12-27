@@ -41,7 +41,7 @@ from dynamicemb.state.extendable_buffer import (
     HostExtendableBuffer,
 )
 from dynamicemb.state.host_io import HostReader, HostWriteback
-from dynamicemb.types import CopyMode
+from dynamicemb.types import CopyMode, Storage
 from dynamicemb.utils import encode_table_values
 from dynamicemb_extensions import FlatTablesView, PaddedBufferView
 from dynamicemb_extensions import load_from_flat_table_contiguous as _load_contiguous
@@ -109,6 +109,23 @@ class PaddedBuffer:
         """The optimizer-state columns, as a writable view. Slicing, not indexing, so that
         writing to it writes to ``values``."""
         return self.values[:, self.view.max_emb_dim :]
+
+
+def padded_view_for_storage(storage: Storage) -> PaddedBufferView:
+    """The dims of the padded rows ``storage`` hands out, for the whole batch.
+
+    Per-table embedding dims (on the CUDA device) let the padded-buffer kernels place each
+    row's optimizer state at the max_emb_dim offset using the row's own width.
+    ``all_dims_vec4`` must reflect per-table dims, not just max_emb_dim: a vec4 store on a
+    row whose edim % 4 != 0 would run past its m region into v. ``storage.all_dims_vec4()``
+    is the per-table-correct flag used by load/store too.
+    """
+    return PaddedBufferView(
+        storage.embedding_dims(on_device=True),
+        storage.max_embedding_dim(),
+        storage.max_value_dim(),
+        storage.all_dims_vec4(),
+    )
 
 
 def padded_values(rows) -> torch.Tensor:

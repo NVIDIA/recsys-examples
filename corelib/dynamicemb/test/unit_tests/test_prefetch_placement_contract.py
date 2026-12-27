@@ -113,16 +113,16 @@ def test_standalone_insert_score_is_independent_of_training_batches():
 @pytest.mark.parametrize("mapping", [RowMapping.AUTO, RowMapping.INDIRECT])
 @torch.no_grad()
 def test_placement_protects_batch_hits(monkeypatch, mapping, tmp_path):
-    from dynamicemb.lookup import inclusive_cache_path
+    from dynamicemb.state import key_placement
 
     calls = []
-    native = inclusive_cache_path.storage_key_placement
+    native = key_placement.storage_key_placement
 
     def observe(*args, **kwargs):
         calls.append(args[0].numel())
         return native(*args, **kwargs)
 
-    monkeypatch.setattr(inclusive_cache_path, "storage_key_placement", observe)
+    monkeypatch.setattr(key_placement, "storage_key_placement", observe)
     model = make_model(
         cache=True, score=Score.PRECISE_CUSTOMIZED, retain=True, value_row_mapping=mapping
     )
@@ -320,11 +320,11 @@ def test_inclusive_prefetch_requires_exclusive_access_before_growth(monkeypatch,
 @torch.no_grad()
 def test_custom_admission_sees_only_storage_misses(monkeypatch):
     from dynamicemb.embedding_admission import MultiTableProbabilisticAdmitter
-    from dynamicemb.lookup import inclusive_cache_path
+    from dynamicemb.state import key_placement
 
     calls = []
     placements = []
-    native = inclusive_cache_path.storage_key_placement
+    native = key_placement.storage_key_placement
 
     def observe(*args, **kwargs):
         placements.append(args[0].numel())
@@ -335,7 +335,7 @@ def test_custom_admission_sees_only_storage_misses(monkeypatch):
             calls.append(sorted(keys.tolist()))
             return keys != 7
 
-    monkeypatch.setattr(inclusive_cache_path, "storage_key_placement", observe)
+    monkeypatch.setattr(key_placement, "storage_key_placement", observe)
     model = make_model(
         cache=True, admission=ProbabilisticAdmissionStrategy(probability=1.0)
     )
@@ -350,6 +350,28 @@ def test_custom_admission_sees_only_storage_misses(monkeypatch):
     keys = torch.tensor([5, 6, 7], device="cuda")
     assert lookup(model, keys)[5].tolist() == [True, True, False]
     assert model.cache.lookup(keys, torch.zeros_like(keys))[1].tolist() == [True, True, False]
+
+
+@torch.no_grad()
+def test_custom_frequency_admitter_keeps_its_callback_with_builtin_counter():
+    from dynamicemb import FrequencyAdmissionStrategy, KVCounter
+    from dynamicemb.embedding_admission import MultiTableFrequencyAdmitter
+
+    calls = []
+
+    class CustomAdmitter(MultiTableFrequencyAdmitter):
+        def admit(self, keys, table_ids, frequencies=None):
+            calls.append(sorted(keys.tolist()))
+            return keys != 7
+
+    strategy = FrequencyAdmissionStrategy(threshold=1, counter=KVCounter(capacity=CAPACITY))
+    model = make_model(cache=True, admission=strategy)
+    model._admitter = CustomAdmitter(threshold=1, counter=model._admitter.state())
+    keys = torch.tensor([5, 7], device="cuda")
+    model(*batch(keys))
+    model(*batch(keys))
+    assert calls == [[5, 7], [7]]
+    assert lookup(model, keys)[5].tolist() == [True, False]
 
 
 @torch.no_grad()
@@ -610,7 +632,7 @@ def test_no_eviction_conflict_survives_actual_growth():
 @pytest.mark.parametrize("optimizer", [EmbOptimType.SGD, EmbOptimType.ADAM])
 @torch.no_grad()
 def test_mixed_capacity_group_uses_rows_for_every_table(monkeypatch, optimizer):
-    from dynamicemb.lookup import inclusive_cache_path as placement
+    from dynamicemb.state import key_placement
 
     options = [
         DynamicEmbTableOptions(
@@ -639,14 +661,14 @@ def test_mixed_capacity_group_uses_rows_for_every_table(monkeypatch, optimizer):
         learning_rate=0.0,
     )
     calls = []
-    native = placement.storage_key_placement
+    native = key_placement.storage_key_placement
 
     def observe(*args, **kwargs):
         assert args[3] is not None
         calls.append(args[3].numel())
         return native(*args, **kwargs)
 
-    monkeypatch.setattr(placement, "storage_key_placement", observe)
+    monkeypatch.setattr(key_placement, "storage_key_placement", observe)
     for start in [0, 128, 256, 384, 512, 640, 768, 896, 1024, 0]:
         keys = torch.arange(start, start + 128, device="cuda").repeat(2)
         torch.testing.assert_close(
@@ -689,11 +711,9 @@ def test_unique_batch_keeps_table_local_counts_and_max_scores(keep_num_valid):
 @pytest.mark.parametrize("resident", [[], [3], [3, 5]])
 @torch.no_grad()
 def test_effective_frequencies_preserve_batch_increments(resident):
+    from dynamicemb.lookup.admission import prepare_admission
     from dynamicemb.lookup.embedding_batch import EmbeddingBatch
-    from dynamicemb.lookup.inclusive_cache_path import (
-        prepare_admission,
-        prepare_placement_score,
-    )
+    from dynamicemb.score.args import get_placement_score_arg
 
     class CountingAdmitter:
         def admit(self, keys, tids, frequencies):
@@ -710,8 +730,13 @@ def test_effective_frequencies_preserve_batch_increments(resident):
     with model.runtime.table_gate():
         original = prepare_admission(backing, unique_batch, None)
         admission_plan = prepare_admission(backing, unique_batch, CountingAdmitter())
-        score_arg = prepare_placement_score(
-            backing, unique_batch, admission_plan, table_score=1
+        score_arg = get_placement_score_arg(
+            backing,
+            keys.numel(),
+            keys.device,
+            effective_frequencies=admission_plan.effective_frequencies,
+            customized_scores=unique_batch.customized_scores,
+            table_score=1,
         )
     assert original.effective_frequencies is unique_batch.frequencies
     assert unique_batch.frequencies.tolist() == [3, 2]
@@ -785,16 +810,16 @@ def test_frequency_counter_width_resolved_per_model(explicit):
 @torch.no_grad()
 def test_dual_score_placement_with_counter(monkeypatch):
     from dynamicemb import FrequencyAdmissionStrategy, KVCounter
-    from dynamicemb.lookup import inclusive_cache_path
+    from dynamicemb.state import key_placement
 
-    native = inclusive_cache_path.storage_key_placement
+    native = key_placement.storage_key_placement
     calls = []
 
     def observe(*args, **kwargs):
         calls.append(args[0].numel())
         return native(*args, **kwargs)
 
-    monkeypatch.setattr(inclusive_cache_path, "storage_key_placement", observe)
+    monkeypatch.setattr(key_placement, "storage_key_placement", observe)
     model = make_model(
         cache=True,
         score=(Score.TIMESTAMP, Score.LFU),
@@ -822,20 +847,20 @@ def _evict_highest_frequency(scores, cur_timestamp):
 @torch.no_grad()
 @pytest.mark.parametrize("ordered", [False, True])
 def test_dual_score_custom_ranking_protects_batch_hit(monkeypatch, ordered):
-    from dynamicemb.lookup import inclusive_cache_path
+    from dynamicemb.state import key_placement
 
     if ordered:
         monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
     else:
         monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
-    native = inclusive_cache_path.storage_key_placement
+    native = key_placement.storage_key_placement
     calls = []
 
     def observe(*args, **kwargs):
         calls.append(args[2].eviction_policy)
         return native(*args, **kwargs)
 
-    monkeypatch.setattr(inclusive_cache_path, "storage_key_placement", observe)
+    monkeypatch.setattr(key_placement, "storage_key_placement", observe)
     model = make_model(
         cache=True,
         score=(Score.LFU, Score.TIMESTAMP),

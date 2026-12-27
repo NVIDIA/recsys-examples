@@ -16,7 +16,7 @@ from .table_access import TableAccessGate, table_section
 
 if TYPE_CHECKING:
     from dynamicemb.lookup.prefetch_executor import PrefetchStreams
-    from dynamicemb.lookup.prefetch_state import PrefetchState
+    from dynamicemb.lookup.prefetch import PrefetchState
 
 
 class _SubmissionGuard:

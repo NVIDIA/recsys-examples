@@ -7,7 +7,7 @@ import torch
 
 from dynamicemb.key_ownership import murmur3_fmix64
 from dynamicemb.scored_hashtable import ScoreArg, get_scored_table, table_partition
-from dynamicemb.state.key_index_ops import _table_layout
+from dynamicemb.state.key_placement import _table_layout
 from dynamicemb_extensions import ScorePolicy, cache_lookup_insert_evict
 
 

@@ -15,6 +15,7 @@
 
 """Prepare one training batch and publish its placement under the table gate."""
 
+from dataclasses import dataclass
 from typing import Optional, cast
 
 import torch
@@ -25,19 +26,60 @@ from dynamicemb.key_value_table import (
     DynamicEmbStorage,
     Storage,
 )
-from dynamicemb.lookup.embedding_batch import BatchPlacement, EmbeddingBatch, OutputSpec
+from dynamicemb.lookup.embedding_batch import (
+    BatchPlacement,
+    EmbeddingBatch,
+    OutputSpec,
+    PrefetchedEmbeddings,
+)
 from dynamicemb.lookup.inclusive_cache_path import prefetch_inclusive_cache_path
 from dynamicemb.lookup.nine_cache_path import prefetch_nine_cache_path
 from dynamicemb.lookup.prefetch_executor import PrefetchExecutor
-from dynamicemb.lookup.prefetch_state import PrefetchState
-from dynamicemb.lookup.row_io import _padded_buffer_view
 from dynamicemb.lookup.unique import deduplicate_batch
 from dynamicemb.optimizer import BaseDynamicEmbeddingOptimizer
 from dynamicemb.state.expansion import prepare_expansion
+from dynamicemb.state.mixed_dim_buffers import padded_view_for_storage
 from dynamicemb.state.storage_layout import CachePolicy, StorageLayout
 from dynamicemb.state.table_runtime import TableRuntime
 from dynamicemb.types import MultiTableAdmitter
 from dynamicemb_extensions import EvictStrategy, get_table_range
+
+
+@dataclass
+class PrefetchState:
+    """Batch-owned tensors and completion event transferred to forward."""
+
+    unique_batch: EmbeddingBatch
+    offsets: torch.Tensor
+    reverse_indices: torch.Tensor
+    storage_layout: StorageLayout
+    # Captured before STEP advances. Generic lookup consumes it in forward.
+    table_score: int
+
+    # Generic storage defers placement until forward.
+    placement: Optional[BatchPlacement] = None
+    prefetched_embs: Optional[PrefetchedEmbeddings] = None
+
+    batch_ready: Optional[torch.cuda.Event] = None
+
+    def wait_on(self, stream: torch.cuda.Stream) -> None:
+        if self.batch_ready is not None:
+            stream.wait_event(self.batch_ready)
+
+    def record_stream(self, stream: torch.cuda.Stream) -> None:
+        """Marks the per-batch tensors used on ``stream``: a prefetch pipeline
+        makes them on its own stream, and the forward that takes them and its
+        backward read them on another, past the point where the caching
+        allocator would otherwise hand their blocks to the next prefetch."""
+        self.unique_batch.record_stream(stream)
+        self.offsets.record_stream(stream)
+        self.reverse_indices.record_stream(stream)
+        if self.placement is not None:
+            self.placement.record_stream(stream)
+        if self.prefetched_embs is not None:
+            for tensor in self.prefetched_embs:
+                if tensor is not None:
+                    tensor.record_stream(stream)
 
 
 def dynamicemb_prefetch(
@@ -187,7 +229,7 @@ def dynamicemb_prefetch(
                         hbm,
                         unique_batch.keys,
                         unique_batch.tids,
-                        _padded_buffer_view(hbm),
+                        padded_view_for_storage(hbm),
                         initializer,
                         native_evict_strategy,
                         unique_batch.frequencies,

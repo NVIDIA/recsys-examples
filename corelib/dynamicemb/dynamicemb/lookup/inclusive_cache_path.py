@@ -15,23 +15,17 @@
 
 """Inclusive cache prefetch with a single backing storage tier."""
 
-from dataclasses import dataclass
 from functools import partial
-from typing import Callable, NamedTuple, Optional, Tuple
+from typing import TYPE_CHECKING, NamedTuple, Optional, Tuple
 
 import torch
-from dynamicemb.dynamicemb_config import EvictedItemMode
-from dynamicemb.embedding_admission import (
-    MultiTableFrequencyAdmitter,
-    MultiTableKVCounter,
-    MultiTableProbabilisticAdmitter,
-)
 from dynamicemb.key_value_table import (
     CacheMetrics,
     DynamicEmbCache,
     DynamicEmbStorage,
     _resolve_writeback_rows,
 )
+from dynamicemb.lookup.admission import prepare_admission
 from dynamicemb.lookup.embedding_batch import (
     EmbeddingBatch,
     OutputSpec,
@@ -46,163 +40,14 @@ from dynamicemb.lookup.prefetch_executor import (
     PrefetchExecutor,
     PrefetchStreams,
 )
-from dynamicemb.lookup.prefetch_state import PrefetchState
-from dynamicemb.scored_hashtable import LinearBucketTable
-from dynamicemb.score.args import ScoreArg, get_find_score_arg, score_source
-from dynamicemb.state.evicted_items import _append_evicted
+from dynamicemb.score.args import get_placement_score_arg
 from dynamicemb.state.exchange import CacheRefill, CacheWriteback, ExchangePlan
-from dynamicemb.state.key_index_ops import _find_keys, _table_layout
+from dynamicemb.state.key_placement import place_cache_keys, place_storage_keys
 from dynamicemb.types import CopyMode, MultiTableAdmitter
-from dynamicemb_extensions import (
-    EvictionPolicy,
-    EvictStrategy,
-    ScorePolicy,
-    cache_key_placement,
-    compact_placement_results,
-    flagged_compact,
-    new_placement_counts,
-    storage_key_placement,
-)
+from dynamicemb_extensions import compact_placement_results
 
-
-class PlacementTable(NamedTuple):
-    """Native placement metadata. Dispatch queries the load factor only if needed."""
-
-    layout: tuple
-    bucket_sizes: torch.Tensor
-    get_load_factor: Callable[[], float]
-    eviction_policy: Optional[EvictionPolicy]
-
-    @classmethod
-    def from_table(cls, table: LinearBucketTable):
-        return cls(
-            _table_layout(table),
-            table.bucket_sizes,
-            table.cached_load_factor,
-            table.eviction_policy_,
-        )
-
-
-def _retained_victims(buffers, key_dtype, num_eviction_requests, num_failed_evictions):
-    keys, tids = (buf[:num_eviction_requests] for buf in buffers)
-    if num_failed_evictions:
-        # Failed evictions have no victim and carry table ID -1.
-        victim_positions = torch.nonzero_static(
-            tids >= 0, size=num_eviction_requests - num_failed_evictions
-        ).flatten()
-        keys, tids = keys[victim_positions], tids[victim_positions]
-    return keys.view(key_dtype), tids
-
-
-class CounterLayout(NamedTuple):
-    table: LinearBucketTable
-    threshold: int
-
-    def as_native(self):
-        return PlacementTable.from_table(self.table), self.threshold
-
-
-@dataclass(frozen=True)
-class AdmissionPlan:
-    """Use either a fused counter or a precomputed mask. With neither, admit all.
-
-    Effective frequencies are batch increments except where a custom counter
-    has already computed the initial LFU score for a storage miss.
-    """
-
-    counter: Optional[CounterLayout] = None
-    mask: Optional[torch.Tensor] = None
-    effective_frequencies: Optional[torch.Tensor] = None
-
-
-def prepare_admission(backing, unique_batch: EmbeddingBatch, admitter) -> AdmissionPlan:
-    frequencies = unique_batch.frequencies
-    if admitter is None:
-        return AdmissionPlan(effective_frequencies=frequencies)
-    if (
-        type(admitter) is MultiTableFrequencyAdmitter
-        and type(admitter._counter) is MultiTableKVCounter
-        and isinstance(admitter._counter.table_, LinearBucketTable)
-    ):
-        counter = CounterLayout(admitter._counter.table_, admitter._threshold)
-        return AdmissionPlan(counter=counter, effective_frequencies=frequencies)
-    if type(admitter) is MultiTableProbabilisticAdmitter:
-        mask = admitter.admit(unique_batch.keys, unique_batch.tids, frequencies)
-        return AdmissionPlan(mask=mask, effective_frequencies=frequencies)
-
-    return _custom_admission(backing, unique_batch, admitter)
-
-
-def _custom_admission(backing, unique_batch: EmbeddingBatch, admitter) -> AdmissionPlan:
-    """Run the public admitter once on exactly the storage misses, including cache hits."""
-    frequencies = unique_batch.frequencies
-    # Only placement updates hit scores. The same gate covers both probes.
-    storage_hits = _find_keys(
-        backing,
-        unique_batch.keys,
-        unique_batch.tids,
-        update_scores=False,
-        compact_missing=False,
-    )[5]
-    uses_lfu = backing.evict_strategy == EvictStrategy.KLfu
-    if uses_lfu and frequencies is None:
-        frequencies = torch.ones_like(unique_batch.tids)
-    # A const lookup has no score input to compact. Collect the batch counts
-    # alongside the missing keys so the admitter can overwrite its private copy.
-    (
-        num_misses,
-        miss_positions,
-        (miss_keys, miss_tids, miss_frequencies),
-    ) = flagged_compact(
-        ~storage_hits, [unique_batch.keys, unique_batch.tids, frequencies]
-    )
-    if not num_misses:
-        return AdmissionPlan(effective_frequencies=frequencies)
-
-    miss_decisions = admitter.admit(miss_keys, miss_tids, miss_frequencies)
-    if num_misses == unique_batch.keys.numel():
-        # Stable compaction kept the original order.
-        return AdmissionPlan(
-            mask=miss_decisions.contiguous(),
-            effective_frequencies=miss_frequencies if uses_lfu else frequencies,
-        )
-    # Reuse the hit mask. Hits bypass admission and keep their true bits.
-    admission_mask = storage_hits
-    admission_mask[miss_positions] = miss_decisions
-    if uses_lfu:
-        assert frequencies is not None
-        frequencies = frequencies.index_copy(0, miss_positions, miss_frequencies)
-    return AdmissionPlan(mask=admission_mask, effective_frequencies=frequencies)
-
-
-def prepare_placement_score(
-    backing,
-    unique_batch: EmbeddingBatch,
-    admission_plan: AdmissionPlan,
-    *,
-    table_score: int,
-) -> ScoreArg:
-    """Choose how to update hits and obtain the initial score for new keys.
-
-    Placement always assigns the initial score, even for ACCUMULATE. A new
-    LFU key starts with its admission total when available, otherwise its
-    batch frequency. FLAG preserves hits and sets new slots to one.
-    """
-    if backing.score_policy.policy == ScorePolicy.FLAG:
-        return ScoreArg(name=backing.score_policy.name, policy=ScorePolicy.FLAG)
-    score_input = score_source(
-        backing.evict_strategy,
-        admission_plan.effective_frequencies,
-        unique_batch.customized_scores,
-    )
-    return get_find_score_arg(
-        backing,
-        unique_batch.keys.numel(),
-        unique_batch.keys.device,
-        score_input,
-        update_scores=True,
-        table_score=table_score,
-    )
+if TYPE_CHECKING:
+    from dynamicemb.lookup.prefetch import PrefetchState
 
 
 class CachePrefetchResult(NamedTuple):
@@ -238,68 +83,25 @@ def prefetch_inclusive_cache_path(
         return CachePrefetchResult(torch.empty(0, dtype=torch.int64, device=keys.device), None)
 
     storage_state = storage._state
-    storage_map = storage_state.key_index_map
-    cache_map = cache._state.key_index_map
-    cache_layout = (
-        _table_layout(cache_map),
-        cache_map.overflow_table_storage_,
-        cache_map.overflow_bucket_capacity_,
-        cache_map.overflow_output_offsets_,
-        cache_map._ref_counter,
-    )
     admission_plan = prepare_admission(storage_state, unique_batch, admitter)
-    score_arg = prepare_placement_score(
-        storage_state, unique_batch, admission_plan, table_score=table_score
+    score_arg = get_placement_score_arg(
+        storage_state,
+        keys.numel(),
+        keys.device,
+        effective_frequencies=admission_plan.effective_frequencies,
+        customized_scores=unique_batch.customized_scores,
+        table_score=table_score,
     )
-    score_values, score_policy = storage_map._parse_score(score_arg)
-    counter_layout = admission_plan.counter
-    # Both frequency-based policies share the input with the counter.
-    counter_increments = (
-        admission_plan.effective_frequencies
-        if counter_layout is not None
-        and score_policy not in (ScorePolicy.ACCUMULATE, ScorePolicy.LRU_LFU)
-        else None
+    storage_placement = place_storage_keys(
+        storage_state,
+        keys,
+        tids,
+        score_arg,
+        counter=admission_plan.counter,
+        frequencies=admission_plan.effective_frequencies,
+        admission_mask=admission_plan.mask,
     )
-    retain_evicted_keys = EvictedItemMode.RETAIN_KEY in storage_state.evicted_item_mode
-    with torch.cuda.nvtx.range("op:storage_key_placement"):
-        work_counts = new_placement_counts(tids, retain_evicted_keys)
-        victim_buffers = (
-            (torch.empty_like(tids), torch.empty_like(tids))
-            if retain_evicted_keys
-            else None
-        )
-        storage_status, storage_slots, storage_rows = storage_key_placement(
-            keys,
-            tids,
-            PlacementTable.from_table(storage_map),
-            storage_map.rows_,
-            score_values,
-            score_policy,
-            counter_layout.as_native() if counter_layout is not None else None,
-            counter_increments,
-            admission_plan.mask,
-            storage_map.row_counters_,
-            storage_map.row_limits_,
-            work_counts,
-            retained=victim_buffers,
-            allow_eviction=not storage_state.no_eviction,
-        )
-        if counter_layout is not None:
-            counter_layout.table.invalidate_occupancy()
-        del storage_slots
-
-    with torch.cuda.nvtx.range("op:cache_key_placement"):
-        cache_placement = cache_key_placement(
-            cache_layout,
-            cache_map.bucket_sizes,
-            cache_map.overflow_bucket_sizes,
-            keys,
-            tids,
-            storage_status,
-            storage_rows,
-            cache_map.nearly_full(),
-            work_counts,
-        )
+    cache_placement = place_cache_keys(cache.key_index_map, keys, tids, storage_placement)
 
     with torch.cuda.nvtx.range("op:wait_placement_counts"):
         cache_placement.synchronize()
@@ -387,22 +189,14 @@ def prefetch_inclusive_cache_path(
             initialize_rejected=initialize_rejected,
         )
 
-    # Cache owns the full value until eviction or flush. A readmitted cache
-    # hit already has its trained embedding and optimizer state in its slot.
-    if num_fresh or has_readmitted_hits:
-        storage_map.invalidate_occupancy()
-    if retain_evicted_keys and num_eviction_requests > num_failed_evictions:
-        # Only storage replacements produce evictions. A missing writeback
-        # row can also belong to a key that never obtained a storage slot.
-        evicted_keys, evicted_tids = _retained_victims(
-            victim_buffers, keys.dtype, num_eviction_requests, num_failed_evictions
-        )
-        _append_evicted(
-            storage_state,
-            evicted_keys,
-            evicted_tids,
-            torch.tensor(evicted_keys.numel()),
-        )
+    # Readmitted hits already have trained values in cache. They still add storage keys.
+    storage_placement.record_changes(
+        storage_state,
+        keys.dtype,
+        has_new_keys=num_fresh > 0 or has_readmitted_hits,
+        num_eviction_requests=num_eviction_requests,
+        num_failed_evictions=num_failed_evictions,
+    )
     if cache._record_cache_metrics:
         cache.record_metrics(
             CacheMetrics(
@@ -412,12 +206,12 @@ def prefetch_inclusive_cache_path(
                 num_evicted=num_cache_victims,
             )
         )
-    cache_map.record_cache_insert(num_cache_inserts, num_cache_victims)
+    cache.key_index_map.record_cache_insert(num_cache_inserts, num_cache_victims)
     return CachePrefetchResult(cache_slots, non_admitted_positions, prefetched_embs)
 
 
 def forward_inclusive_cache_path(
-    prefetch_state: PrefetchState,
+    prefetch_state: "PrefetchState",
     pooling_weights: Optional[torch.Tensor],
     output_spec: OutputSpec,
     initializer,

@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""What a find or an insert is given for the score: the input it comes from, and the ``ScoreArg``."""
+"""Build score arguments for table lookups, inserts and placement."""
 
 from __future__ import annotations
 
@@ -150,3 +150,28 @@ def get_insert_score_arg(
         policy = ScorePolicy.ASSIGN
 
     return ScoreArg(name=state.score_policy.name, value=scores, policy=policy)
+
+
+def get_placement_score_arg(
+    state: DynamicEmbTableState,
+    num_keys: int,
+    device: torch.device,
+    *,
+    effective_frequencies: Optional[torch.Tensor],
+    customized_scores: Optional[torch.Tensor],
+    table_score: int,
+) -> ScoreArg:
+    """Select hit updates and initial scores for a combined lookup and insert.
+
+    Placement assigns the initial score even for ACCUMULATE. New LFU keys
+    start with the admission total when available, otherwise their batch
+    frequency. FLAG preserves hits and sets new slots to one.
+    """
+    if state.score_policy.policy == ScorePolicy.FLAG:
+        return ScoreArg(name=state.score_policy.name, policy=ScorePolicy.FLAG)
+    score_input = score_source(
+        state.evict_strategy, effective_frequencies, customized_scores
+    )
+    return get_find_score_arg(
+        state, num_keys, device, score_input, update_scores=True, table_score=table_score
+    )

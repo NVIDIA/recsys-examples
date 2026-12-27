@@ -46,12 +46,17 @@ from dynamicemb.lookup.embedding_batch import (
 from dynamicemb.lookup.inclusive_cache_path import forward_inclusive_cache_path
 from dynamicemb.lookup.embedding_layout import EmbeddingLayout
 from dynamicemb.lookup.initialization import create_initialized_rows
-from dynamicemb.lookup.prefetch import dynamicemb_prefetch  # noqa: F401 - legacy import
-from dynamicemb.lookup.prefetch_state import PrefetchState
-from dynamicemb.lookup.row_io import _load_storage_values, _padded_buffer_view
+from dynamicemb.lookup.prefetch import (
+    PrefetchState,
+    dynamicemb_prefetch,  # noqa: F401 - legacy import
+)
 from dynamicemb.lookup.unique import segmented_unique
 from dynamicemb.optimizer import BaseDynamicEmbeddingOptimizer
-from dynamicemb.state.mixed_dim_buffers import PaddedBuffer, padded_values
+from dynamicemb.state.mixed_dim_buffers import (
+    PaddedBuffer,
+    padded_values,
+    padded_view_for_storage,
+)
 from dynamicemb.state.table_access import table_section
 from dynamicemb.state.table_runtime import TableRuntime
 from dynamicemb.types import CopyMode, MultiTableAdmitter
@@ -189,6 +194,21 @@ def _apply_admission(
             positions_in_unique,
             indices_to_init,
         )
+
+
+def _load_storage_values(
+    storage: DynamicEmbStorage,
+    storage_rows: torch.Tensor,
+    miss_tids: torch.Tensor,
+) -> torch.Tensor:
+    """Values of the misses, from the rows a key-only storage lookup found.
+
+    A miss storage lacks has a -1 row, which the load skips: its row is left
+    unwritten.
+    """
+    return storage._state.buffers.load_to_padded(
+        storage_rows, miss_tids, copy_mode=CopyMode.VALUE
+    )
 
 
 def _lookup_next_tier(
@@ -969,7 +989,7 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
         autograd_anchor: Optional[torch.Tensor] = None,
     ):
         with torch.cuda.nvtx.range("DynamicEmbeddingFunction.forward"):
-            padded_view = _padded_buffer_view(storage)
+            padded_view = padded_view_for_storage(storage)
             emb_dtype = storage.embedding_dtype()
             unique_batch = prefetch_state.unique_batch
             placement = prefetch_state.placement

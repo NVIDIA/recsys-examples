@@ -502,7 +502,7 @@ def test_forward_handoff_failure_preserves_queued_batch(monkeypatch):
 
 
 def test_handoff_failure_after_early_gather_stops_training(monkeypatch):
-    from dynamicemb.lookup.prefetch_state import PrefetchState
+    from dynamicemb.lookup.prefetch import PrefetchState
 
     model, _ = make_model(DynamicEmbPoolingMode.NONE, "cache")
 

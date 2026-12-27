@@ -22,11 +22,13 @@ from typing import List, Optional
 import torch
 from dynamicemb.initializer import MultiTableInitializer
 from dynamicemb.scored_hashtable import (
+    LinearBucketTable,
     ScoreArg,
     ScorePolicy,
     ScoreSpec,
     get_scored_table,
 )
+from dynamicemb.state.key_placement import CounterLayout
 from dynamicemb.types import (
     DEFAULT_UNIFORM_LOWER,
     DEFAULT_UNIFORM_UPPER,
@@ -282,6 +284,15 @@ class MultiTableFrequencyAdmitter(MultiTableAdmitter):
         self._threshold = threshold
         self._counter = counter
         self._non_admitted_initializer = non_admitted_initializer
+
+    def placement_counter(self) -> Optional[CounterLayout]:
+        """Expose a fusible counter only when placement can implement add and erase."""
+        if type(self._counter) is not MultiTableKVCounter:
+            return None
+        table = self._counter.table_
+        if not isinstance(table, LinearBucketTable):
+            return None
+        return CounterLayout(table, self._threshold)
 
     def admit(
         self,
