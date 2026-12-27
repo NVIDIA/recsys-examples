@@ -65,7 +65,15 @@ BatchedDynamicEmbeddingTablesV2._prefetch
 
 ### 本批的值操作如何调度
 
-表扩容并 rehash 后，调用方必须重新取得 `key_table`。原地 reset 和更新 `row_limits` 保持对象不变。Storage 和 Counter 继续按需查询 Python 的负载率采样器，Cache 每批判断是否采用排序查找。
+表扩容并 rehash 后，调用方必须重新取得 `key_table`。原地 reset 和更新 `row_limits` 保持对象不变。每个 `KeyTable` 持有独立的 [TableOccupancy](../corelib/dynamicemb/src/table_operation/table_occupancy.h)，只用于选择 kernel。Storage 和 Counter 按需发起异步采样，直接使用最近一次完成的结果。每张表最多有一次采样在途，其间发生修改会在消费结果后重新采样。
+
+Cache 自动选择查找 kernel 时，若占用量未知或估计值首次达到 95%，就异步采样主桶计数。当前批直接按 CPU 估计值选择，未知时先走未排序路径。确定性 placement、固定查找实现和不支持排序的布局跳过采样。CUDA Graph 捕获期间延后采样和查询。
+
+`CachePlacement.synchronize()` 仍需等待本批的 D2H 计数，首次成功等待后用插入数减去淘汰数更新估计值。采样在途时单独累加净增量，样本返回后再加回，避免丢掉后续批次的更新。若 overflow 导致估计偏高，主桶采样会修正它。
+
+按 key 删除时，先假设每个请求都删掉了一条记录，下一次自动选择 kernel 时异步核实。这样满表少量删除后仍可选排序路径，未命中和重复请求造成的低估会由删除后的采样修正。按 score 批量删除、reset 或插入被拒绝时废弃旧估计和在途样本对 Cache 的修正。
+
+EOS H100 上与同步核实版本配对测试，每组 20 批。增长期额外的 `cudaStreamSynchronize` 从 2 次降至 0 次，每批按 key 删除时从 20 次降至 0 次。两种场景的 D2H 次数分别保持 22 和 40，每批仍有一次 placement 计数的 event 等待。满表容量 16,384、每批放置 1,024 个新 key 时，若每批只删 1 个 key 就丢弃估计，反复走未排序路径会使 placement 耗时从 2.72 ms 增至 4.76 ms。保留临时估计后复测，同步版和异步版分别为 2.702 和 2.696 ms。常规 SGD 和 Adam 稳态未观察到稳定的端到端加速。
 
 进入表访问保护前选定 refill 流，让同一条流上的回填有序执行。扩容完成后，入口将两级 buffers、initializer、optimizer 和当批调度选项交给执行器。placement 先保存 victim，再提交独立的任务。回填与初始化写不同的槽，允许并行。提前 gather 只读命中和初始化完成的行。PDL 通过现有 native launcher 提交 exchange 和 gather，保留两者的发射顺序。
 

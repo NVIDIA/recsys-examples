@@ -4,7 +4,7 @@
 
 #include "table_view.cuh"
 #include "jit/jit_link.h"
-#include <functional>
+#include "table_occupancy.h"
 #include <memory>
 
 namespace dyn_emb::table {
@@ -28,7 +28,18 @@ struct KeyTable {
   std::optional<RowAllocator> row_allocator;
   std::optional<OverflowTable> overflow;
   OptionalTensor ref_counts;
-  std::function<double()> cached_load_factor;
+  mutable TableOccupancy occupancy;
+
+  int64_t capacity() const { return bucket_sizes.numel() * bucket_capacity; }
+  double cached_load_factor() const {
+    return occupancy.cached_load_factor(bucket_sizes, capacity());
+  }
+  bool nearly_full() const { return occupancy.nearly_full(bucket_sizes, capacity()); }
+  void record_cache_insert(int64_t inserted, int64_t evicted) {
+    occupancy.record_cache_insert(inserted, evicted, capacity());
+  }
+  void invalidate_occupancy() { occupancy.invalidate(); }
+  void record_key_erase(int64_t num_keys) { occupancy.record_key_erase(num_keys); }
 
   int64_t num_tables() const { return bucket_offsets.numel() - 1; }
 
@@ -71,7 +82,6 @@ struct KeyTable {
     }
     if (ref_counts)
       check_tensor_vector(*ref_counts, device, at::kInt, slots, "pins");
-    TORCH_CHECK(cached_load_factor, "missing load factor callback");
   }
 };
 } // namespace dyn_emb::table

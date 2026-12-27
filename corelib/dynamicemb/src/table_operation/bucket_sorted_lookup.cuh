@@ -140,9 +140,9 @@ __global__ void __launch_bounds__(kThreads) warp_lookup(
 // at the first free slot) and says so with `prefer_sorted`; the layout has to be
 // the one the warp reads. DYNAMICEMB_CACHE_LOOKUP_IMPL = scalar | sorted
 // overrides the caller (for tests and measurements).
-template <typename Table>
-bool use_sorted_lookup(const Table &table, bool prefer_sorted,
-                       int64_t num_keys) {
+template <typename Table, typename PreferSorted>
+bool use_sorted_lookup(const Table &table, int64_t num_keys,
+                       PreferSorted prefer_sorted) {
   if (num_keys <= 0 || table.bucket_capacity_ != 1024 || table.num_scores_ != 1)
     return false;
   const char *env = std::getenv("DYNAMICEMB_CACHE_LOOKUP_IMPL");
@@ -151,7 +151,7 @@ bool use_sorted_lookup(const Table &table, bool prefer_sorted,
     return false;
   if (impl == "sorted")
     return true;
-  return prefer_sorted;
+  return prefer_sorted();
 }
 
 // The lookup of a batch sorted by bucket, if use_sorted_lookup says so (and the
@@ -164,7 +164,7 @@ bool launch_sorted_lookup(
     int64_t *score_output, Table &ovf_table,
     const int64_t *ovf_output_offsets,
     bool prefer_sorted, cudaStream_t stream, int32_t *pin_counter = nullptr) {
-  if (!use_sorted_lookup(table, prefer_sorted, num_keys))
+  if (!use_sorted_lookup(table, num_keys, [=] { return prefer_sorted; }))
     return false;
   bucket_sorted_evict::SortedBatch batch;
   if (!bucket_sorted_evict::sort_batch_by_bucket(

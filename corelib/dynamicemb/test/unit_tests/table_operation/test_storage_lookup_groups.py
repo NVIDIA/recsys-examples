@@ -87,33 +87,70 @@ def test_storage_lookup_refreshes_load_factor_after_mutations():
 
 
 def test_load_factor_tracker_defers_refresh_during_capture():
-    from dynamicemb.load_factor import AsyncLoadFactorTracker
-
-    tracker = AsyncLoadFactorTracker()
-    sizes = torch.tensor([32, 96], device="cuda", dtype=torch.int32)
-    assert tracker.get(sizes, 256) == 0.0
+    table = get_scored_table(capacity=[256], bucket_capacity=128)
+    sizes = table.bucket_sizes
+    sizes.copy_(torch.tensor([32, 96], device="cuda", dtype=torch.int32))
+    assert table.cached_load_factor() == 0.0
     torch.cuda.synchronize()
-    assert tracker.get(sizes, 256) == 0.5
+    assert table.cached_load_factor() == 0.5
 
     sizes.fill_(128)
-    tracker.invalidate()
+    table.invalidate_occupancy()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        assert tracker.get(sizes, 256) == 0.5
+        assert table.cached_load_factor() == 0.5
         result = sizes.clone()
     graph.replay()
     torch.cuda.synchronize()
     torch.testing.assert_close(result, sizes)
     # No copy was scheduled during capture. The first eager call starts it.
-    assert tracker.get(sizes, 256) == 0.5
+    assert table.cached_load_factor() == 0.5
     torch.cuda.synchronize()
-    assert tracker.get(sizes, 256) == 1.0
+    assert table.cached_load_factor() == 1.0
+
+
+def test_load_factor_refresh_survives_mutation_before_consumption():
+    table = get_scored_table(capacity=[128], bucket_capacity=128)
+    native = table.key_table
+    table.bucket_sizes.fill_(64)
+    assert native.cached_load_factor() == 0.0
+    assert native.has_pending_sample
+    table.reset()
+    torch.cuda.synchronize()
+    assert native.cached_load_factor() == 0.5
+    assert native.has_pending_sample
+    torch.cuda.synchronize()
+    assert native.cached_load_factor() == 0.0
+    assert not native.has_pending_sample
+
+
+def test_cache_nearly_full_defers_sample_during_capture():
+    table = get_scored_table(capacity=[128], bucket_capacity=128, enable_overflow=True)
+    table.bucket_sizes.fill_(128)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        assert not table.nearly_full()
+        captured = table.bucket_sizes.clone()
+    graph.replay()
+    torch.testing.assert_close(captured, table.bucket_sizes)
+    assert table.key_table.estimated_size is None
+    assert not table.key_table.has_pending_sample
+    assert not table.nearly_full() and table.key_table.has_pending_sample
+    torch.cuda.synchronize()
+    assert table.nearly_full() and not table.key_table.has_pending_sample
 
 
 def test_load_factor_tracker_zero_capacity_and_reset():
-    from dynamicemb.load_factor import AsyncLoadFactorTracker
+    from dynamicemb_extensions import KeyTable
 
-    assert AsyncLoadFactorTracker().get(torch.empty(0, device="cuda"), 0) == 0.0
+    empty = KeyTable(
+        storage=torch.empty(0, device="cuda", dtype=torch.uint8),
+        bucket_offsets=torch.zeros(2, device="cuda", dtype=torch.int64),
+        bucket_sizes=torch.empty(0, device="cuda", dtype=torch.int32),
+        bucket_capacity=128,
+        num_scores=1,
+    )
+    assert empty.cached_load_factor() == 0.0 and not empty.has_pending_sample
     table = get_scored_table(
         capacity=[128], bucket_capacity=128, use_rows=True, key_type=torch.int64,
         score_specs=[ScoreSpec(name="score", policy=ScorePolicy.ACCUMULATE)],

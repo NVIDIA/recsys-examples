@@ -4,7 +4,11 @@
 
 #include <ATen/core/Tensor.h>
 #include <ATen/cuda/CUDAEvent.h>
-#include <pybind11/pybind11.h>
+#include <memory>
+
+namespace dyn_emb::table {
+struct KeyTable;
+}
 
 namespace dyn_emb::placement {
 // Keep the exact lengths with the offsets that produced them. Mixing counts
@@ -12,15 +16,10 @@ namespace dyn_emb::placement {
 struct CachePlacement {
   at::Tensor keys, tids, status, rows, hits, slots, previous_keys, offsets, host_counts;
   c10::cuda::CUDAStream stream;
+  std::shared_ptr<table::KeyTable> cache;
   at::cuda::CUDAEvent counts_ready;
   bool synchronized = false;
 
-  void synchronize() {
-    {
-      pybind11::gil_scoped_release release;
-      counts_ready.synchronize();
-    }
-    synchronized = true;
-  }
+  void synchronize();
 };
 } // namespace dyn_emb::placement

@@ -31,9 +31,23 @@ The three CUDA translation units register their Python bindings in
   device and builds short-lived views for its kernels.
 - The optional `RowAllocator` groups the slot-to-row map, allocation counters
   and row limits. Cache placement uses `OverflowTable` and pin counts.
-  Storage and counter dispatch query the existing Python load factor tracker
-  lazily. Its callback retains the tracker and bucket sizes without retaining
-  the Python table. Cache dispatch still receives a per-batch sorting hint.
+- [TableOccupancy](../table_occupancy.h) belongs to one `KeyTable`. Storage
+  and counter dispatch poll the latest completed main-bucket count only when
+  it affects kernel selection. One reduction and pinned host copy can be
+  outstanding per table. Mutations during a copy request another sample.
+  CUDA graph capture defers sampling.
+- Cache placement chooses sorted lookup at an estimated 95% occupancy.
+  Automatic dispatch requests an asynchronous main-bucket count when the
+  estimate is unknown, crosses the threshold or follows a keyed erase.
+  It uses the current estimate
+  immediately, defaulting to unsorted lookup when unknown. Fixed dispatch
+  skips sampling. CUDA graph capture defers sampling and polling.
+  The first successful placement wait adds inserts minus victims using
+  counts already available for compaction. When a sample arrives, the
+  estimate includes all net inserts since that snapshot. A keyed erase
+  temporarily subtracts the number of requests until the next snapshot
+  accounts for missing keys. Reset, bulk erase and refusal invalidate the
+  estimate and discard any pending correction.
 - The [storage](storage/deterministic.cuh) and [cache](cache/deterministic.cuh)
   deterministic schedules share [ordered probing](ordered_probe.cuh). The
   storage schedule groups storage and counter requests together. Its ordering

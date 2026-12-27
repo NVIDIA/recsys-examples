@@ -1,5 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+import math
+
 import pytest
 import torch
 from dynamicemb.key_ownership import murmur3_fmix64
@@ -21,6 +23,29 @@ def make_table(dtype, rows=True, bucket_capacity=128, policy=ScorePolicy.ACCUMUL
     )
 
 
+def sample_load_factor(table, native, fraction):
+    # Exercise the real sampler without changing the bucket counts seen by
+    # placement. The count, restore and next probe share the table's stream.
+    sizes = table.bucket_sizes
+    saved = sizes.clone()
+    sizes.fill_(math.ceil(fraction * table.bucket_capacity_))
+    native.invalidate_occupancy()
+    native.cached_load_factor()
+    sizes.copy_(saved)
+    torch.cuda.current_stream(sizes.device).synchronize()
+    return native.cached_load_factor()
+
+
+def placement_table(table, load_factor):
+    if load_factor is None:
+        return table.key_table
+    # A fresh descriptor starts at zero and also picks up injected policies.
+    native = table._make_key_table()
+    if load_factor:
+        assert sample_load_factor(table, native, load_factor) == load_factor
+    return native
+
+
 def lookup_insert(
     table,
     keys,
@@ -37,19 +62,10 @@ def lookup_insert(
     retained=None,
     allow_eviction=True,
 ):
-    # Simulate low and high cached load factors to exercise each specialization.
-    # Some tests also replace the policy or callback after construction.
-    storage = table._make_key_table(
-        table.cached_load_factor if four_lanes is None else lambda: float(four_lanes)
-    )
+    storage = placement_table(table, four_lanes)
     if counter is not None:
         counter_table, threshold = counter
-        descriptor = counter_table._make_key_table(
-            counter_table.cached_load_factor
-            if counter_load_factor is None
-            else lambda: counter_load_factor
-        )
-        counter = descriptor, threshold
+        counter = placement_table(counter_table, counter_load_factor), threshold
     return storage_key_placement(
         storage,
         keys,
@@ -706,18 +722,10 @@ def test_placement_queries_only_needed_load_factors(
         monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
     table = make_table(torch.int64, bucket_capacity=width)
     counter = make_table(torch.int64, rows=False, bucket_capacity=1024)
-    calls = []
-
-    def get_storage_load_factor():
-        calls.append("storage")
-        return load_factor
-
-    def get_counter_load_factor():
-        calls.append("counter")
-        return 1.0
-
-    monkeypatch.setattr(table, "cached_load_factor", get_storage_load_factor)
-    monkeypatch.setattr(counter, "cached_load_factor", get_counter_load_factor)
+    sample_load_factor(table, table.key_table, load_factor)
+    # Force a refresh on the next actual query. A skipped query leaves no
+    # sample outstanding, even if the previous count was nonzero.
+    table.invalidate_occupancy()
     keys = torch.full((n,), -1, device="cuda")
     keys[-1] = 1
     lookup_insert(
@@ -728,7 +736,8 @@ def test_placement_queries_only_needed_load_factors(
         counter=(counter, 3),
         counter_load_factor=None,
     )
-    assert calls == expected
+    assert table.key_table.has_pending_sample == ("storage" in expected)
+    assert counter.key_table.has_pending_sample == ("counter" in expected)
 
 
 def test_key_table_owns_tensors_without_retaining_python_table():
@@ -839,24 +848,56 @@ def test_eviction_count_and_launch_for_full_mixed_and_reserved_batches(
     torch.testing.assert_close(kept_scores.long()[kept], residents[kept])
 
 
-def test_cache_rows_require_the_placement_wait_and_producer_stream():
+@pytest.mark.parametrize(
+    "width,ordered,impl", [(128, False, ""), (1024, True, ""),
+                            (1024, False, "scalar"), (1024, False, "sorted")]
+)
+def test_fixed_cache_dispatch_skips_sampling(monkeypatch, width, ordered, impl):
+    from dynamicemb_extensions import cache_key_placement
+
+    if ordered:
+        monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
+    else:
+        monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
+    monkeypatch.setenv("DYNAMICEMB_CACHE_LOOKUP_IMPL", impl)
+    table = get_scored_table(
+        capacity=[1024], bucket_capacity=width, enable_overflow=True
+    )
+    keys = torch.arange(32, device="cuda")
+    tids = torch.zeros_like(keys)
+    placement = cache_key_placement(
+        table.key_table, keys, tids, torch.ones_like(keys, dtype=torch.uint8),
+        keys, new_placement_counts(tids),
+    )
+    placement.synchronize()
+    assert not table.key_table.has_pending_sample
+    assert table.key_table.estimated_size is None
+
+
+def test_cache_rows_require_the_placement_wait_and_producer_stream(monkeypatch):
     from dynamicemb_extensions import cache_key_placement, compact_placement_results
 
+    monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
+    monkeypatch.delenv("DYNAMICEMB_CACHE_LOOKUP_IMPL", raising=False)
     table = get_scored_table(
-        capacity=[1024], bucket_capacity=128, enable_overflow=True
+        capacity=[1024], bucket_capacity=1024, enable_overflow=True
     )
     keys = torch.arange(32, device="cuda")
     tids = torch.zeros_like(keys)
     counts = new_placement_counts(tids)
     placement = cache_key_placement(
         table.key_table, keys, tids,
-        torch.ones_like(keys, dtype=torch.uint8), keys, False, counts,
+        torch.ones_like(keys, dtype=torch.uint8), keys, counts,
     )
     # A later use of the device counters must not change this batch's lengths.
     counts.zero_()
     with pytest.raises(RuntimeError, match="placement.synchronize"):
         compact_placement_results(placement, False, False)
+    assert table.key_table.estimated_size == 0
     placement.synchronize()
+    assert table.key_table.estimated_size == keys.numel()
+    placement.synchronize()
+    assert table.key_table.estimated_size == keys.numel()
     with torch.cuda.stream(torch.cuda.Stream()):
         with pytest.raises(RuntimeError, match="cache_key_placement stream"):
             compact_placement_results(placement, False, False)
@@ -898,7 +939,6 @@ def test_compacted_exchange_rows_stay_in_input_order(
             t,
             state,
             storage_rows,
-            False,
             new_placement_counts(t, False),
         )
         placement.synchronize()
@@ -1195,6 +1235,7 @@ def test_missing_eviction_policy_preserves_storage_and_counter(monkeypatch):
     policy = ScorePolicy.LRU_LFU
     table = make_table(torch.int64, policy=policy)
     table.eviction_policy_ = None
+    table._key_table = table._make_key_table()
     counters = make_table(torch.int64, rows=False)
     keys = torch.arange(8, device="cuda")
     ids = torch.zeros_like(keys)
@@ -1222,13 +1263,10 @@ def test_missing_eviction_policy_preserves_storage_and_counter(monkeypatch):
 def test_bound_eviction_policy_follows_determinism_mode(monkeypatch):
     table = make_table(torch.int64, policy=ScorePolicy.LRU_LFU)
     table.eviction_policy_ = _custom_eviction_policy()
-    load_queries = []
-    monkeypatch.setattr(
-        table, "cached_load_factor", lambda: load_queries.append(1) or 0.0
-    )
+    table._key_table = table._make_key_table()
     keys = torch.arange(8, device="cuda")
     for value in (None, "0", "", None):
-        load_queries.clear()
+        table.invalidate_occupancy()
         if value is None:
             monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
         else:
@@ -1238,7 +1276,10 @@ def test_bound_eviction_policy_follows_determinism_mode(monkeypatch):
             policy=ScorePolicy.LRU_LFU, scores=torch.ones_like(keys),
         )
         # Only ordinary placement queries the load factor.
-        assert bool(load_queries) == (value is None)
+        assert table.key_table.has_pending_sample == (value is None)
+        if value is None:
+            torch.cuda.synchronize()
+            table.cached_load_factor()
 
 
 def test_ordered_counter_uses_its_own_table_offsets(monkeypatch):

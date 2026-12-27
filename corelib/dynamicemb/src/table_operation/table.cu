@@ -19,7 +19,6 @@ All rights reserved. # SPDX-License-Identifier: Apache-2.0
 #include "placement/bindings.h"
 #include "table.cuh"
 #include "key_table.cuh"
-#include <pybind11/functional.h>
 
 namespace dyn_emb {
 
@@ -103,25 +102,32 @@ static void bind_key_table(py::module &m) {
   py::class_<KeyTable, std::shared_ptr<KeyTable>>(m, "KeyTable")
       .def(py::init([](Tensor storage, Tensor bucket_offsets, Tensor bucket_sizes,
                        int64_t bucket_capacity, int64_t num_scores,
-                       std::function<double()> cached_load_factor,
                        OptionalTensor global_capacities,
                        std::shared_ptr<dyn_emb::EvictionPolicy> eviction_policy,
                        std::optional<RowAllocator> row_allocator,
                        std::optional<OverflowTable> overflow, OptionalTensor ref_counts) {
              KeyTable table{storage, bucket_offsets, bucket_sizes, bucket_capacity,
                             num_scores, global_capacities, eviction_policy,
-                            row_allocator, overflow, ref_counts, cached_load_factor};
+                            row_allocator, overflow, ref_counts, {}};
              table.validate();
              return table;
            }),
            arg("storage"), arg("bucket_offsets"), arg("bucket_sizes"),
-           arg("bucket_capacity"), arg("num_scores"), arg("cached_load_factor"),
+           arg("bucket_capacity"), arg("num_scores"),
            arg("global_capacities") = std::nullopt, arg("eviction_policy") = nullptr,
            arg("row_allocator") = std::nullopt, arg("overflow") = std::nullopt,
            arg("ref_counts") = std::nullopt)
       .def_readonly("eviction_policy", &KeyTable::eviction_policy)
-      .def("cached_load_factor", [](const KeyTable &table) {
-        return table.cached_load_factor();
+      .def("cached_load_factor", &KeyTable::cached_load_factor)
+      .def("nearly_full", &KeyTable::nearly_full)
+      .def("record_cache_insert", &KeyTable::record_cache_insert)
+      .def("record_key_erase", &KeyTable::record_key_erase)
+      .def("invalidate_occupancy", &KeyTable::invalidate_occupancy)
+      .def_property_readonly("has_pending_sample", [](const KeyTable &table) {
+        return table.occupancy.has_pending_sample();
+      })
+      .def_property_readonly("estimated_size", [](const KeyTable &table) {
+        return table.occupancy.estimated_size();
       });
 }
 

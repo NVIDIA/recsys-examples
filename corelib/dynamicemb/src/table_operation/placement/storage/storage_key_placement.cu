@@ -306,6 +306,8 @@ auto storage_key_placement(
         status.data_ptr<uint8_t>(), tids_ptr, counter_evictions);
     DEMB_CUDA_KERNEL_LAUNCH_CHECK();
   }
+  if (n && frequency_admission)
+    frequency_admission->first->invalidate_occupancy();
   if (n && !allow_eviction) {
     // Table-wide growth cannot guarantee a free slot in every bucket.
     // Only this policy needs a host decision before cache publication.

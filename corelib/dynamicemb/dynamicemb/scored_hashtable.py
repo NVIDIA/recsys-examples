@@ -25,7 +25,6 @@ import torch
 import torch.distributed as dist
 from dynamicemb.dynamicemb_config import dtype_to_bytes
 from dynamicemb.key_ownership import OwnershipRule, murmur3_hash_64bits
-from dynamicemb.load_factor import AsyncLoadFactorTracker
 from dynamicemb.score.args import ScoreArg  # noqa: F401 (re-exported)
 from dynamicemb.score.spec import (  # noqa: F401 (re-exported)
     ScoreSpec,
@@ -519,13 +518,6 @@ class LinearBucketTable(ScoredHashTable):
         self.bucket_sizes = torch.zeros(
             self.num_buckets_, dtype=torch.int32, device=self.device
         )
-        # How many slots hold a key, as far as the host knows (None: not known),
-        # and whether it was read from the device while the table was that full.
-        # See ``nearly_full``.
-        self._occupied: Optional[int] = None
-        self._full_checked = False
-        self._load_factor_tracker = AsyncLoadFactorTracker()
-
         # Value rows: one int64 per slot, -1 until a key first occupies it.
         self.use_rows_ = use_rows
         if self.use_rows_:
@@ -612,13 +604,7 @@ class LinearBucketTable(ScoredHashTable):
         """Native tensors and layout for this generation of the hash table."""
         return self._key_table
 
-    def _make_key_table(self, cached_load_factor=None) -> KeyTable:
-        # Holding self.cached_load_factor in C++ would keep the table alive
-        # through its own KeyTable. Share only the tracker and its inputs.
-        if cached_load_factor is None:
-            cached_load_factor = functools.partial(
-                self._load_factor_tracker.get, self.bucket_sizes, self.capacity_
-            )
+    def _make_key_table(self) -> KeyTable:
         allocator = None
         if self.use_rows_:
             allocator = RowAllocator(self.rows_, self.row_counters_, self.row_limits_)
@@ -636,7 +622,6 @@ class LinearBucketTable(ScoredHashTable):
             bucket_sizes=self.bucket_sizes,
             bucket_capacity=self.bucket_capacity_,
             num_scores=self.num_scores_,
-            cached_load_factor=cached_load_factor,
             global_capacities=self.table_global_capacities_,
             eviction_policy=self.eviction_policy_,
             row_allocator=allocator,
@@ -1247,51 +1232,18 @@ class LinearBucketTable(ScoredHashTable):
 
     def invalidate_occupancy(self) -> None:
         """Mark both occupancy estimates stale after a key mutation."""
-        self._occupied = None
-        self._load_factor_tracker.invalidate()
-
-    def record_cache_insert(self, num_keys: int, num_evicted: int) -> None:
-        """Update the cache occupancy estimate without reading the device."""
-        self._load_factor_tracker.invalidate()
-        if self._occupied is not None:
-            # Hits and overflow slots can inflate this estimate. nearly_full()
-            # checks the main table when it first appears to be full.
-            self._occupied = min(self.capacity_, self._occupied + num_keys - num_evicted)
+        self.key_table.invalidate_occupancy()
 
     def cached_load_factor(self) -> float:
-        """Return the last completed main-table load factor, initially zero."""
-        return self._load_factor_tracker.get(self.bucket_sizes, self.capacity_)
+        """Poll the latest main-table sample without waiting for the device."""
+        return self.key_table.cached_load_factor()
 
     def _prefer_four_lane_lookup(self) -> bool:
         return self.cached_load_factor() >= 0.95
 
-    # A lookup or an insert that sorts the batch by bucket and gives a warp the
-    # keys of a bucket (src/table_operation/bucket_sorted_lookup.cuh,
-    # bucket_sorted_evict.cuh) beats the one that probes each key from its hash
-    # only when the buckets are nearly full: a probe then runs through the
-    # bucket, and nearly every insert evicts. A bucket that has free slots is
-    # probed up to the first of them, and the sort and the ranking of the victims
-    # cost more than they save.
-    SORTED_LOAD_FACTOR = 0.95
-
     def nearly_full(self) -> bool:
-        """Whether the table is full enough for the sorted lookup and insert.
-
-        The host follows the occupancy: ``insert_and_evict_with_counter_and_overflow``
-        (the cache's insert) adds the keys it was given less the ones it evicted,
-        and anything else that changes the keys forgets it. A table that is not
-        known, or that the host takes to be full but has not looked at since it
-        got there, is read from the device (one sync); after that, the lookups
-        cost none.
-        """
-        slots = self.num_buckets_ * self.bucket_capacity_
-        threshold = self.SORTED_LOAD_FACTOR * slots
-        if self._occupied is None or (
-            self._occupied >= threshold and not self._full_checked
-        ):
-            self._occupied = int(self.bucket_sizes.sum().item())
-            self._full_checked = self._occupied >= threshold
-        return self._occupied >= threshold
+        """Check whether bucket-sorted cache lookup and insertion are worthwhile."""
+        return self.key_table.nearly_full()
 
     def lookup_with_overflow(
         self,
@@ -1323,7 +1275,13 @@ class LinearBucketTable(ScoredHashTable):
             ovf_output_offsets=self.overflow_output_offsets_,
             num_scores=num_scores,
             table_global_capacities=self.table_global_capacities_,
-            sorted_lookup=self.nearly_full(),
+            sorted_lookup=(
+                keys.numel() > 0
+                and self.bucket_capacity_ == 1024
+                and num_scores == 1
+                and os.getenv("DYNAMICEMB_CACHE_LOOKUP_IMPL") not in ("scalar", "sorted")
+                and self.nearly_full()
+            ),
             pin_counter=self._ref_counter if pin else None,
             exclusive_unique=exclusive_unique,
         )
@@ -1352,7 +1310,6 @@ class LinearBucketTable(ScoredHashTable):
         ), "insert_and_evict_with_counter_and_overflow requires enable_overflow=True"
         score_value, policy = self._parse_score(score)
         num_scores = self.num_scores_
-        sorted_insert = self.nearly_full()
 
         if os.environ.get("DEMB_DETERMINISM_MODE") is not None:
             assert (
@@ -1396,11 +1353,17 @@ class LinearBucketTable(ScoredHashTable):
             eviction_policy=self.eviction_policy_,
             refused=refused,
             table_global_capacities=self.table_global_capacities_,
-            sorted_insert=sorted_insert,
+            sorted_insert=(
+                keys.numel() > 0
+                and self.bucket_capacity_ == 1024
+                and num_scores == 1
+                and not os.getenv("DYNAMICEMB_CACHE_EVICT_IMPL")
+                and self.nearly_full()
+            ),
         )
 
         h_num_evicted = num_evicted.cpu().item()
-        self.record_cache_insert(keys.numel(), h_num_evicted)
+        self.key_table.record_cache_insert(keys.numel(), h_num_evicted)
         result = (
             indices,
             h_num_evicted,
@@ -1416,7 +1379,6 @@ class LinearBucketTable(ScoredHashTable):
         )
         return (*result, h_refused)
 
-    @_changes_occupancy
     def erase(
         self,
         keys: torch.Tensor,
@@ -1438,6 +1400,7 @@ class LinearBucketTable(ScoredHashTable):
             that slot for whichever key takes it next). Callers only test it for
             presence.
         """
+        self.key_table.record_key_erase(keys.numel())
         indices = (
             torch.empty(keys.numel(), dtype=self.index_type, device=keys.device)
             if return_indices

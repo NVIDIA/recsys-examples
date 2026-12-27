@@ -77,13 +77,10 @@ def place_storage_keys(
 ) -> StoragePlacement:
     """Update scores and admission counters, then publish admitted keys and their rows."""
     score_values, score_policy = storage.key_index_map._parse_score(score_arg)
-    counter = None
-    if frequency_admission is not None:
-        counter = frequency_admission.counter.key_table, frequency_admission.threshold
     # Frequency-based policies share their score input with the counter.
     counter_increments = (
         frequencies
-        if counter is not None
+        if frequency_admission is not None
         and score_policy not in (ScorePolicy.ACCUMULATE, ScorePolicy.LRU_LFU)
         else None
     )
@@ -97,15 +94,13 @@ def place_storage_keys(
             tids,
             score_values,
             score_policy,
-            counter,
+            frequency_admission,
             counter_increments,
             admission_mask,
             work_counts,
             retained=victim_buffers,
             allow_eviction=not storage._state.no_eviction,
         )
-        if frequency_admission is not None:
-            frequency_admission.counter.invalidate_occupancy()
     return StoragePlacement(status, rows, work_counts, victim_buffers)
 
 
@@ -123,6 +118,5 @@ def place_cache_keys(
             tids,
             storage.status,
             storage.rows,
-            cache.key_index_map.nearly_full(),
             storage.work_counts,
         )

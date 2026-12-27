@@ -32,8 +32,9 @@ ProbeStrategy select_probe_strategy(
 
   const auto &counter_table = *counter->first;
   if (small)
-    return counter_table.cached_load_factor() >= 0.80 ? ProbeStrategy::CooperativeBoth
-                                             : ProbeStrategy::Scalar;
+    return counter_table.cached_load_factor() >= 0.80
+               ? ProbeStrategy::CooperativeBoth
+               : ProbeStrategy::Scalar;
   // Wide buckets develop long miss chains before saturation.
   const double cutoff = counter_table.bucket_capacity >= 512 ? 0.875 : 0.95;
   if (counter_table.cached_load_factor() < cutoff)

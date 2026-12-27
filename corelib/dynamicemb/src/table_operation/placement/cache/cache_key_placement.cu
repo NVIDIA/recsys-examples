@@ -24,7 +24,8 @@ CacheView make_cache_view(const KeyTable &table, const c10::Device &device) {
 }
 
 auto place_cache_keys(const KeyTable &table, const Tensor &keys,
-                      const Tensor &tids, const Tensor &status, bool prefer_sorted,
+                      const Tensor &tids, const Tensor &status,
+                      std::optional<bool> prefer_sorted,
                       const Tensor &refused, uint64_t *block_counts) {
   const auto *keys_ptr = checked_key_ptr(keys);
   auto dev = keys.device();
@@ -56,8 +57,9 @@ auto place_cache_keys(const KeyTable &table, const Tensor &keys,
       ordered::cache::reserve_slots(
           cache, bucket_sizes, tids, keys_ptr, storage_status,
           {hits_ptr, slots_ptr, previous_keys_ptr, refusal_count}, batch_time);
-    } else if (bucket_sorted_lookup::use_sorted_lookup(cache.map.table, prefer_sorted,
-                                                       n) &&
+    } else if (bucket_sorted_lookup::use_sorted_lookup(cache.map.table, n, [&] {
+                 return prefer_sorted ? *prefer_sorted : table.nearly_full();
+               }) &&
                bucket_sorted_evict::sort_batch_by_bucket(
                    cache.map.table, cache.map.offsets, keys_ptr, tids_ptr, n, true,
                    stream, batch)) {
@@ -119,10 +121,11 @@ auto cache_lookup_insert_evict(const KeyTable &table, const Tensor &keys,
                           at::zeros({1}, tids.options()), nullptr);
 }
 
-CachePlacement cache_key_placement(const KeyTable &table,
+CachePlacement cache_key_placement(const std::shared_ptr<KeyTable> &table,
                                    const Tensor &keys, const Tensor &tids,
                                    const Tensor &status, const Tensor &rows,
-                                   bool prefer_sorted, const Tensor &work_counts) {
+                                   const Tensor &work_counts) {
+  TORCH_CHECK(table, "missing cache key table");
   const auto dev = keys.device();
   c10::cuda::CUDAGuard guard(dev);
   const int64_t n = keys.numel(), blocks = (n + kBlock - 1) / kBlock;
@@ -137,7 +140,7 @@ CachePlacement cache_key_placement(const KeyTable &table,
   auto packed_counts = longs(blocks);
   auto packed_ptr = reinterpret_cast<uint64_t *>(packed_counts.data_ptr<int64_t>());
   auto [hits, slots, previous_keys, refused] = place_cache_keys(
-      table, keys, tids, status, prefer_sorted,
+      *table, keys, tids, status, std::nullopt,
       work_counts.narrow(0, kRefusedCount, 1), packed_ptr);
   auto stream = at::cuda::getCurrentCUDAStream();
   auto offsets = longs(kLists * blocks);
@@ -151,11 +154,28 @@ CachePlacement cache_key_placement(const KeyTable &table,
       work_counts, work_counts.options().device(at::kCPU).pinned_memory(true));
   host_counts.copy_(work_counts, /*non_blocking=*/true);
   CachePlacement placement{keys,  tids,          status,  rows,        hits,
-                           slots, previous_keys, offsets, host_counts, stream};
+                           slots, previous_keys, offsets, host_counts, stream, table};
   placement.counts_ready.record(stream);
   return placement;
 }
 } // namespace
+
+void CachePlacement::synchronize() {
+  {
+    pybind11::gil_scoped_release release;
+    counts_ready.synchronize();
+  }
+  if (synchronized)
+    return;
+  // Reuse the counts already copied for compaction, including on repeated waits.
+  const auto *counts = host_counts.data_ptr<int64_t>();
+  if (counts[kRefusedCount])
+    cache->invalidate_occupancy();
+  else
+    cache->record_cache_insert(counts[int(WorkList::Miss)],
+                               counts[int(WorkList::Victim)]);
+  synchronized = true;
+}
 
 void bind_cache_key_placement(pybind11::module &m) {
   pybind11::class_<CachePlacement>(m, "CachePlacement")

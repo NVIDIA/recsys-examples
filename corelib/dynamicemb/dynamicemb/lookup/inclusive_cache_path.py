@@ -206,7 +206,6 @@ def prefetch_inclusive_cache_path(
                 num_evicted=num_cache_victims,
             )
         )
-    cache.key_index_map.record_cache_insert(num_cache_inserts, num_cache_victims)
     return CachePrefetchResult(cache_slots, non_admitted_positions, prefetched_embs)
 
 

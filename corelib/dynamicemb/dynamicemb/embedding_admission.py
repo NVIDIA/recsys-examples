@@ -108,9 +108,6 @@ class MultiTableKVCounter(Counter):
     def key_table(self) -> KeyTable:
         return self.table_.key_table
 
-    def invalidate_occupancy(self) -> None:
-        self.table_.invalidate_occupancy()
-
     def add(
         self,
         keys: torch.Tensor,
@@ -279,7 +276,7 @@ class FrequencyAdmissionStrategy(AdmissionStrategy):
 
 
 class FrequencyAdmission(NamedTuple):
-    counter: MultiTableKVCounter
+    key_table: KeyTable
     threshold: int
 
 
@@ -302,7 +299,7 @@ class MultiTableFrequencyAdmitter(MultiTableAdmitter):
             return None
         if not isinstance(self._counter.table_, LinearBucketTable):
             return None
-        return FrequencyAdmission(self._counter, self._threshold)
+        return FrequencyAdmission(self._counter.key_table, self._threshold)
 
     def admit(
         self,

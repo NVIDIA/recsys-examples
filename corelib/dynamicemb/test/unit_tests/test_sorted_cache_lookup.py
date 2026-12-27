@@ -97,7 +97,10 @@ def test_sorted_lookup_answers_as_the_plain_one(buckets, fill, monkeypatch):
     # Left to the table, the lookup answers the same whichever kernel it takes:
     # the sorted one for the cache that has evicted, the plain one for the half
     # full cache.
-    assert cache._state.key_index_map.nearly_full() == (fill >= 1.0)
+    assert not cache.key_table.has_pending_sample  # both kernels were forced
+    assert not cache.key_table.nearly_full()  # unknown, schedule the first count
+    torch.cuda.synchronize()
+    assert cache.key_table.nearly_full() == (fill >= 1.0)
     auto_found, auto_slots = lookup(cache, keys, "", monkeypatch)
     assert torch.equal(plain_found, auto_found)
     assert torch.equal(plain_slots, auto_slots)
@@ -115,19 +118,20 @@ def test_the_table_follows_how_full_it_is(monkeypatch):
         keys = torch.arange(first, first + count, dtype=torch.int64, device=device)
         cache.insert_and_evict(keys, torch.zeros_like(keys))
 
-    assert not table.nearly_full()  # read from the device: empty
+    assert not table.nearly_full()  # initial estimate while the count is in flight
     insert(1, slots // 2)
-    assert table._occupied == slots // 2  # followed, not read
+    assert table.key_table.estimated_size == slots // 2  # followed, not read
     assert not table.nearly_full()
     insert(10**6, 2 * slots)  # it fills up and evicts
-    assert table._occupied == slots
-    assert table.nearly_full()  # read once, as it came to look full
-    assert table._full_checked
+    assert table.key_table.estimated_size == slots
+    assert table.nearly_full()  # use the estimate before confirmation
+    assert table.key_table.estimated_size == slots
     keys = torch.arange(10**6, 10**6 + 64, dtype=torch.int64, device=device)
     table.erase(keys, torch.zeros_like(keys))
-    assert table._occupied is None  # an erase makes it unknown again
+    assert table.key_table.estimated_size == slots - keys.numel()
+    assert table.nearly_full() and table.key_table.has_pending_sample
     table.reset()
-    assert table._occupied is None
+    assert table.key_table.estimated_size is None
     assert not table.nearly_full()
 
 
@@ -160,3 +164,70 @@ def test_sorted_training_lookup_matches_slots_and_stored_scores(buckets, monkeyp
         monkeypatch.setenv(IMPL, "scalar")
         stored_score = table.lookup_with_overflow(query, tids, read_only)[0]
         torch.testing.assert_close(score[hits], stored_score[hits])
+
+
+def test_cache_confirmation_keeps_inserts_after_snapshot():
+    cache = make_cache(1)
+    native = cache.key_table
+    table = cache.key_index_map
+    table.bucket_sizes.fill_(900)
+    assert not native.nearly_full()
+    assert native.has_pending_sample
+    # Simulate an overestimate from overflow entries and a capped estimate.
+    native.record_cache_insert(1024, 0)
+    torch.cuda.synchronize()
+    assert native.nearly_full()
+    assert native.has_pending_sample
+    # This count sampled 900 main slots. Subsequent inserts must survive
+    # correction even though the provisional estimate is already saturated.
+    table.bucket_sizes.fill_(920)
+    native.record_cache_insert(30, 10)
+    torch.cuda.synchronize()
+    assert not native.nearly_full()
+    assert native.estimated_size == 920
+    assert not native.has_pending_sample
+    table.bucket_sizes.fill_(975)
+    native.record_cache_insert(55, 0)
+    assert native.nearly_full() and native.has_pending_sample
+    torch.cuda.synchronize()
+    assert native.nearly_full() and not native.has_pending_sample
+    native.record_cache_insert(32, 32)
+    assert native.nearly_full() and not native.has_pending_sample
+
+
+def test_cache_discards_pre_reset_sample():
+    cache = make_cache(1)
+    native = cache.key_table
+    cache.key_index_map.bucket_sizes.fill_(BUCKET)
+    assert not native.nearly_full() and native.has_pending_sample
+    cache.reset()
+    torch.cuda.synchronize()
+    assert not native.nearly_full() and native.has_pending_sample
+    torch.cuda.synchronize()
+    assert not native.nearly_full() and not native.has_pending_sample
+    assert native.estimated_size == 0
+
+
+def test_cache_rechecks_erase_misses_without_losing_the_sorted_hint():
+    cache = make_cache(1)
+    table = cache.key_index_map
+    native = cache.key_table
+    keys = torch.arange(BUCKET, device="cuda")
+    cache.insert_and_evict(keys, torch.zeros_like(keys))
+    torch.cuda.synchronize()
+    assert native.nearly_full()
+    # The second erase of the same key misses. The estimate only needs
+    # to remain conservative until the next main-bucket count completes.
+    for count in (1, 2):
+        table.erase(keys[:1], torch.zeros_like(keys[:1]))
+        assert native.nearly_full()
+        assert native.estimated_size == BUCKET - count
+        torch.cuda.synchronize()
+    assert native.nearly_full()
+    assert native.estimated_size == BUCKET - 1
+    assert not native.has_pending_sample
+    table.erase(keys[:128], torch.zeros_like(keys[:128]))
+    assert not native.nearly_full()
+    torch.cuda.synchronize()
+    assert not native.nearly_full()
+    assert native.estimated_size == BUCKET - 128
