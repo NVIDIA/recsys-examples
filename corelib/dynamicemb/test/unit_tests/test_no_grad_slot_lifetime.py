@@ -37,7 +37,13 @@ PINNING_LAYOUTS = ["hbm", "cache"]
 ALL_LAYOUTS = ["hbm", "cache", "hybrid", "host"]
 
 
-def make_model(pooling, layout, admit=False, optim=EmbOptimType.SGD):
+def make_model(
+    pooling,
+    layout,
+    admit=False,
+    optim=EmbOptimType.SGD,
+    score_strategy=DynamicEmbScoreStrategy.TIMESTAMP,
+):
     assert torch.cuda.is_available()
     caching = layout == "cache"
     # Each table's HBM budget against its bytes picks the layout.
@@ -58,6 +64,7 @@ def make_model(pooling, layout, admit=False, optim=EmbOptimType.SGD):
             embedding_dtype=torch.float32,
             local_hbm_for_values=local_hbm,
             caching=caching,
+            score_strategy=score_strategy,
             initializer_args=DynamicEmbInitializerArgs(
                 mode=DynamicEmbInitializerMode.DEBUG
             ),
@@ -284,7 +291,7 @@ def test_no_grad_release_after_rehash_by_a_later_prefetch(grad_first, pooling, m
 
     *_, rows, slots = _find_keys(
         model.tables._state, first.unique_batch.keys, first.unique_batch.tids,
-        const_lookup=True, return_slots=True, compact_missing=False,
+        update_scores=False, return_slots=True, compact_missing=False,
     )
     assert (old_slots != slots).any()
     torch.testing.assert_close(rows, old_rows)
@@ -336,6 +343,44 @@ def test_single_backward_and_drain(layout, optim):
     if counter is not None:
         assert (counter == 0).all()
     model.drain()
+
+
+@pytest.mark.parametrize("layout", ALL_LAYOUTS)
+@pytest.mark.parametrize(
+    "strategy, expected",
+    [
+        (DynamicEmbScoreStrategy.STEP, (1, 2, 2)),
+        (DynamicEmbScoreStrategy.CUSTOMIZED, (7, 11, 11)),
+        (DynamicEmbScoreStrategy.LFU, (1, 2, 1)),
+    ],
+)
+@pytest.mark.parametrize("grad", [True, False])
+def test_queued_batches_update_their_own_scores(layout, strategy, expected, grad):
+    model, _ = make_model(DynamicEmbPoolingMode.NONE, layout, score_strategy=strategy)
+    # Each table has eight keys unique to each batch and eight shared hits.
+    keys, offsets = batch(0)
+    batches = [(keys, offsets), (keys + 8, offsets)]
+    for inputs, score in zip(batches, (7, 11)):
+        if strategy == DynamicEmbScoreStrategy.CUSTOMIZED:
+            model.set_score({"t0": score, "t1": score})
+        model.prefetch(*inputs)
+    with torch.set_grad_enabled(grad):
+        for inputs in batches:
+            output = model(*inputs)
+            if grad:
+                output.sum().backward()
+    model.drain()
+
+    model.eval()
+    with torch.no_grad():
+        model(*batches[0])
+    for tid in (0, 1):
+        actual = {}
+        for stored, _, _, scores in model.tables.export_keys_values(
+            keys.device, table_id=tid
+        ):
+            actual.update(zip(stored.tolist(), scores.flatten().tolist()))
+        assert actual == {tid * 10000 + i: expected[i // 8] for i in range(24)}
 
 
 @pytest.mark.parametrize("layout", ALL_LAYOUTS)

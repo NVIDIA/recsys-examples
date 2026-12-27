@@ -97,6 +97,7 @@ from dynamicemb.optimizer import (
     SGDDynamicEmbeddingOptimizer,
     get_optimizer_state_dim,
 )
+from dynamicemb.score.strategy import get_initial_table_score
 from dynamicemb.state.storage_layout import CachePolicy, StorageLayout, StorageTier
 from dynamicemb.types import ReplayStats
 from dynamicemb.utils import (
@@ -1365,14 +1366,6 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             if offsets.dtype != torch.int64:
                 offsets = offsets.long()
             frequency_counters = self._counters_for_group(frequency_counters)
-            table_scores = [self._scores[name] for name in self._table_names]
-            fused_score = self._reduce_table_scores(table_scores)
-            if isinstance(self._cache, DynamicEmbCache):
-                self._cache.training = False
-                self._cache.set_score(fused_score)
-            if isinstance(self._storage, (DynamicEmbStorage, HybridStorage)):
-                self._storage.training = False
-                self._storage.set_score(fused_score)
             with self._execution.values(self._cache):
                 return dynamicemb_eval_forward(
                     indices,
@@ -1444,10 +1437,6 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                         prefetch_state.table_gate,
                     )
                 self._execution.finish_batch()
-        if isinstance(self._cache, DynamicEmbCache):
-            self._cache.training = False
-        if isinstance(self._storage, (DynamicEmbStorage, HybridStorage)):
-            self._storage.training = False
 
         return output_embs
 
@@ -1561,14 +1550,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             frequencies.record_stream(current_stream)
 
         table_scores = [self._scores[name] for name in self._table_names]
-        fused_score = self._reduce_table_scores(table_scores)
-        if isinstance(self._cache, DynamicEmbCache):
-            self._cache.training = True
-            self._cache.set_score(fused_score)
-        if isinstance(self._storage, (DynamicEmbStorage, HybridStorage)):
-            self._storage.training = True
-            self._storage.set_score(fused_score)
-
+        table_score = self._reduce_table_scores(table_scores)
         input_batch = EmbeddingBatch(
             keys=indices, frequencies=frequencies, customized_scores=customized_scores
         )
@@ -1585,6 +1567,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             optimizer=self._optimizer,
             admitter=self._admitter,
             evict_strategy=self._evict_strategy,
+            table_score=table_score,
             pending_prefetches=len(self._prefetch_states),
             table_gate=self._table_gate,
             execution=self._execution,
@@ -1837,24 +1820,13 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             # automatically by the LruLfu policy). Single strategies map to
             # themselves.
             eviction_strategy = get_eviction_score_strategy(option.score_strategy)
+            self._scores[table_name] = get_initial_table_score(option.score_strategy)
             if eviction_strategy == DynamicEmbScoreStrategy.TIMESTAMP:
                 option.evict_strategy = DynamicEmbEvictStrategy.LRU
-                self._scores[table_name] = 0
-            elif eviction_strategy == DynamicEmbScoreStrategy.STEP:
-                option.evict_strategy = DynamicEmbEvictStrategy.CUSTOMIZED
-                self._scores[table_name] = 1
-            elif eviction_strategy in (
-                DynamicEmbScoreStrategy.CUSTOMIZED,
-                DynamicEmbScoreStrategy.PRECISE_CUSTOMIZED,
-            ):
-                option.evict_strategy = DynamicEmbEvictStrategy.CUSTOMIZED
-                self._scores[table_name] = 0
             elif eviction_strategy == DynamicEmbScoreStrategy.LFU:
                 option.evict_strategy = DynamicEmbEvictStrategy.LFU
-                self._scores[table_name] = 1
-            elif eviction_strategy == DynamicEmbScoreStrategy.NO_EVICTION:
+            else:
                 option.evict_strategy = DynamicEmbEvictStrategy.CUSTOMIZED
-                self._scores[table_name] = 0
 
     def _update_score(self):
         """Only STEP mode updates score; TIMESTAMP/LFU are not used by the underlying table or are constant."""

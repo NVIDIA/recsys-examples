@@ -136,7 +136,6 @@ def test_sorted_training_lookup_matches_slots_and_stored_scores(buckets, monkeyp
     from dynamicemb.score.args import get_find_score_arg
 
     cache = make_cache(buckets)
-    cache.training = True
     table = cache._state.key_index_map
     device = torch.device("cuda")
     keys = torch.arange(1, 1 + buckets * BUCKET, device=device)
@@ -148,11 +147,11 @@ def test_sorted_training_lookup_matches_slots_and_stored_scores(buckets, monkeyp
     for size in (1, 31, 32, 33, 511, queries.numel()):
         query = queries[:size]
         tids = torch.zeros_like(query)
-        read_only = get_find_score_arg(cache._state, size, device, const_lookup=True)
+        read_only = get_find_score_arg(cache._state, size, device, update_scores=False)
         monkeypatch.setenv(IMPL, "scalar")
         _, expected_hits, expected_slots = table.lookup_with_overflow(query, tids, read_only)
         monkeypatch.setenv(IMPL, "sorted")
-        score, hits, slots = cache.lookup(query, tids)
+        score, hits, slots = cache.lookup(query, tids, update_scores=True)
         torch.testing.assert_close(hits, expected_hits)
         torch.testing.assert_close(slots, expected_slots)
 

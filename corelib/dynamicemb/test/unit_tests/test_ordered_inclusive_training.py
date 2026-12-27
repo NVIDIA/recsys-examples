@@ -149,7 +149,7 @@ def train(optimizer, mapping, placement_case, pipeline):
     keys = table.keys_.flatten()[slots]
     cache = model.cache._state
     found = _find_keys(
-        cache, keys, torch.zeros_like(keys), const_lookup=True, compact_missing=False
+        cache, keys, torch.zeros_like(keys), update_scores=False, compact_missing=False
     )
     hits, cached = found[5], found[7]
     assert hits.any()

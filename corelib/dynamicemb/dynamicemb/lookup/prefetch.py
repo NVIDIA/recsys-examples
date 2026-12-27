@@ -57,6 +57,7 @@ def dynamicemb_prefetch(
     optimizer: BaseDynamicEmbeddingOptimizer,
     admitter: Optional[MultiTableAdmitter] = None,
     evict_strategy=None,
+    table_score: int,
     pending_prefetches: int = 0,
     table_gate: Optional[Callable[[], ContextManager]] = None,
     execution: TableExecution,
@@ -91,7 +92,7 @@ def dynamicemb_prefetch(
         )
         refill_stream = None
         if storage_layout.local_inclusive:
-            validate_inclusive_prefetch(cache, storage, table_gate)
+            validate_inclusive_prefetch(table_gate)
             if (
                 forward_stream is not None
                 and getattr(table_gate, "ordered_refill", False) is True
@@ -138,6 +139,7 @@ def dynamicemb_prefetch(
                         unique_batch.frequencies,
                         admitter,
                         key_scores=unique_batch.customized_scores,
+                        table_score=table_score,
                     )
                 elif storage_layout.local_inclusive:
                     executor = PrefetchExecutor(
@@ -152,6 +154,7 @@ def dynamicemb_prefetch(
                     with torch.cuda.nvtx.range("_prefetch_inclusive_cache_path"):
                         result = prefetch_inclusive_cache_path(
                             unique_batch, cache_owner, storage, admitter, executor,
+                            table_score=table_score,
                             output_spec=output_spec if forward_stream is None else None,
                             reverse_indices=reverse_indices,
                         )
@@ -178,6 +181,7 @@ def dynamicemb_prefetch(
                         admitter,
                         external_storage,
                         key_scores=unique_batch.customized_scores,
+                        table_score=table_score,
                     )
                 placement = BatchPlacement(
                     cache_owner,
@@ -204,6 +208,7 @@ def dynamicemb_prefetch(
                     unique_batch.frequencies,
                     admitter,
                     key_scores=unique_batch.customized_scores,
+                    table_score=table_score,
                 )
                 placement = BatchPlacement(
                     hbm,
@@ -223,6 +228,7 @@ def dynamicemb_prefetch(
             offsets=offsets,
             reverse_indices=reverse_indices,
             storage_layout=storage_layout,
+            table_score=table_score,
             placement=placement,
             prefetched_embs=prefetched_embs,
             table_gate=table_gate,

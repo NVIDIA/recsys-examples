@@ -22,6 +22,8 @@ class PrefetchState:
     reverse_indices: torch.Tensor
     storage_layout: StorageLayout
     execution: TableExecution
+    # Captured before STEP advances. Generic lookup consumes it in forward.
+    table_score: int
 
     # Generic storage defers placement until forward.
     placement: Optional[BatchPlacement] = None

@@ -44,6 +44,8 @@ def prefetch_nine_cache_path(
     accumulated_frequency: Optional[torch.Tensor],
     admitter: Optional[MultiTableAdmitter],
     key_scores: Optional[torch.Tensor] = None,
+    *,
+    table_score: int,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Cache prefetch with counter protection and overflow buffer (CachePolicy.NINE).
 
@@ -77,7 +79,12 @@ def prefetch_nine_cache_path(
         # 1. Lookup and pin hits in the main or overflow table.
         with torch.cuda.nvtx.range("op:cache_lookup"):
             _, founds, cache_indices = cache.lookup(
-                unique_keys, unique_table_ids, score_input, pin=True
+                unique_keys,
+                unique_table_ids,
+                score_input,
+                update_scores=True,
+                table_score=table_score,
+                pin=True,
             )
         slot_indices = cache_indices.clone()
 
@@ -186,7 +193,11 @@ def prefetch_nine_cache_path(
                 evicted_tids,
                 num_refused,
             ) = cache.insert_and_evict(
-                cache_keys, cache_tids, insert_scores, report_refused=True
+                cache_keys,
+                cache_tids,
+                insert_scores,
+                report_refused=True,
+                table_score=table_score,
             )
         if num_refused > 0:
             raise RuntimeError(

@@ -194,6 +194,8 @@ class DynamicEmbCache:
         table_ids: torch.Tensor,
         score_input: Optional[torch.Tensor] = None,
         *,
+        update_scores: bool = False,
+        table_score: Optional[int] = None,
         pin: bool = False,
         exclusive_unique: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -202,6 +204,7 @@ class DynamicEmbCache:
         ``score_input`` is what the cache's score is made from (see
         :func:`score_source`); only a cache that owns scores (the NINE path) takes
         one. The cache of the inclusive path ranks by timestamp and takes none.
+        Scores are read-only unless update_scores is enabled.
         With ``pin=True``, each hit acquires one reference for the caller to release.
         ``exclusive_unique`` allows a direct timestamp update when each key is
         unique per table and other key and score accesses are ordered.
@@ -212,6 +215,8 @@ class DynamicEmbCache:
             unique_keys.size(0),
             unique_keys.device,
             score_input,
+            update_scores=update_scores,
+            table_score=table_score,
         )
         result = state.key_index_map.lookup_with_overflow(
             unique_keys, table_ids, score_arg, pin=pin, exclusive_unique=exclusive_unique
@@ -229,11 +234,15 @@ class DynamicEmbCache:
         table_ids: torch.Tensor,
         scores: Optional[torch.Tensor] = None,
         report_refused: bool = False,
+        *,
+        table_score: Optional[int] = None,
     ) -> Tuple:
         """Insert with counter-aware eviction and overflow fallback; with
         ``report_refused`` the number of keys it could not place follows."""
         state = self._state
-        score_arg = get_insert_score_arg(state, keys.numel(), keys.device, scores)
+        score_arg = get_insert_score_arg(
+            state, keys.numel(), keys.device, scores, table_score=table_score
+        )
         result = state.key_index_map.insert_and_evict_with_counter_and_overflow(
             keys, table_ids, score_arg, report_refused=report_refused
         )
@@ -267,15 +276,7 @@ class DynamicEmbCache:
     # -- Score management --
 
     def set_score(self, score: int) -> None:
-        self._state.score = score
-
-    @property
-    def training(self) -> bool:
-        return self._state.training
-
-    @training.setter
-    def training(self, value: bool) -> None:
-        self._state.training = value
+        self._state.default_score = score
 
     # -- Convenience accessors --
 
@@ -508,7 +509,7 @@ class DynamicEmbStorage:
                     state,
                     keys.numel(),
                     device,
-                    score_input=score_source(state.evict_strategy, lfu_freq),
+                    update_scores=False,
                 )
                 _, founds, _ = km.lookup(keys, table_ids, score_find)
                 missing = torch.logical_not(founds)
@@ -580,6 +581,9 @@ class DynamicEmbStorage:
         table_ids: torch.Tensor,
         copy_mode: CopyMode,
         score_input: Optional[torch.Tensor] = None,
+        *,
+        update_scores: bool = False,
+        table_score: Optional[int] = None,
     ) -> Tuple[
         int,
         torch.Tensor,
@@ -595,6 +599,8 @@ class DynamicEmbStorage:
             unique_keys,
             table_ids,
             score_input,
+            update_scores=update_scores,
+            table_score=table_score,
         )
         (
             h_num_missing,
@@ -648,6 +654,8 @@ class DynamicEmbStorage:
         unique_values: torch.Tensor,
         scores: Optional[torch.Tensor] = None,
         preserve_existing: bool = False,
+        *,
+        table_score: Optional[int] = None,
     ) -> None:
         _insert_key_values(
             self._state,
@@ -656,6 +664,7 @@ class DynamicEmbStorage:
             unique_values,
             scores,
             preserve_existing,
+            table_score=table_score,
         )
 
     def dump(
@@ -785,7 +794,7 @@ class DynamicEmbStorage:
                 cache_state = resident_cache._state
                 tids = torch.full_like(keys, table_id, dtype=torch.int64)
                 score = get_find_score_arg(
-                    cache_state, keys.numel(), keys.device, const_lookup=True
+                    cache_state, keys.numel(), keys.device, update_scores=False
                 )
                 _, _, slots = cache_state.key_index_map.lookup_with_overflow(
                     keys, tids, score
@@ -1081,15 +1090,7 @@ class DynamicEmbStorage:
     # -- Score management --
 
     def set_score(self, score: int) -> None:
-        self._state.score = score
-
-    @property
-    def training(self) -> bool:
-        return self._state.training
-
-    @training.setter
-    def training(self, value: bool) -> None:
-        self._state.training = value
+        self._state.default_score = score
 
     def evict_strategy(self) -> EvictStrategy:
         return self._state.evict_strategy
@@ -1150,18 +1151,9 @@ class HybridStorage:
 
     # -- Score management --
 
-    @property
-    def training(self) -> bool:
-        return self._hbm.training
-
-    @training.setter
-    def training(self, value: bool) -> None:
-        self._hbm.training = value
-        self._host.training = value
-
     def set_score(self, score: int) -> None:
-        self._hbm.score = score
-        self._host.score = score
+        self._hbm.default_score = score
+        self._host.default_score = score
 
     def evict_strategy(self) -> EvictStrategy:
         return self._hbm.evict_strategy
@@ -1242,6 +1234,9 @@ class HybridStorage:
         table_ids: torch.Tensor,
         copy_mode: CopyMode,
         score_input: Optional[torch.Tensor] = None,
+        *,
+        update_scores: bool = False,
+        table_score: Optional[int] = None,
     ) -> Tuple[
         int,
         torch.Tensor,
@@ -1264,6 +1259,8 @@ class HybridStorage:
             unique_keys,
             table_ids,
             score_input,
+            update_scores=update_scores,
+            table_score=table_score,
         )
         (
             h_num_missing_hbm,
@@ -1299,6 +1296,8 @@ class HybridStorage:
             missing_keys_hbm,
             missing_table_ids_hbm,
             missing_scores_hbm,
+            update_scores=update_scores,
+            table_score=table_score,
         )
         (
             h_num_missing_both,
@@ -1336,7 +1335,8 @@ class HybridStorage:
         global_missing_scores = missing_scores_both
 
         if (
-            self._hbm.evict_strategy == EvictStrategy.KLfu
+            update_scores
+            and self._hbm.evict_strategy == EvictStrategy.KLfu
             and self._host.evict_strategy == EvictStrategy.KLfu
             and score_input is not None
         ):
@@ -1982,7 +1982,7 @@ def _resolve_writeback_rows(storage_state, keys, table_ids):
     """Resolve victim keys under the table gate before deferring row I/O."""
     if keys.numel():
         lookup_result = _find_keys(
-            storage_state, keys, table_ids, const_lookup=True, compact_missing=False
+            storage_state, keys, table_ids, update_scores=False, compact_missing=False
         )
         in_storage, rows = lookup_result[5], lookup_result[7]
         write_rows = torch.where(in_storage, rows, -1)

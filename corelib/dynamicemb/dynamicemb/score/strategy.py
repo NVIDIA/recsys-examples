@@ -35,12 +35,12 @@ class DynamicEmbScoreStrategy(enum.IntEnum):
           different scores may have slight differences.
         Users must not set scores under TIMESTAMP mode.
     STEP:
-        Each embedding table has a member `step` which will increment for every forward pass.
-        All scores in each forward pass are the same which is step's value.
+        Each training batch uses the step captured at prefetch. The step advances
+        once when the batch is queued, including when forward prefetches its own batch.
         Users must not set scores under STEP mode.
     CUSTOMIZED:
-        Each embedding table's score are managed by users.
-        Users have to set the score before every forward pass using `set_score` interface.
+        Call set_score before prefetch, or before forward when prefetch is implicit.
+        A later call to set_score leaves previously queued batches unchanged.
     LFU:
         If there are not enough slots inside the bucket to store new keys, the least used key in the bucket will be evicted.
     PRECISE_CUSTOMIZED:
@@ -211,6 +211,14 @@ def get_eviction_score_strategy(
         # Supported compounds always contain exactly one non-TIMESTAMP element.
         return non_timestamp[0] if non_timestamp else DynamicEmbScoreStrategy.TIMESTAMP
     return score_strategy
+
+
+def get_initial_table_score(score_strategy: ScoreStrategy) -> int:
+    """Initial STEP and the frequency of a single LFU insertion are both one."""
+    strategy = get_eviction_score_strategy(score_strategy)
+    if strategy in (DynamicEmbScoreStrategy.STEP, DynamicEmbScoreStrategy.LFU):
+        return 1
+    return 0
 
 
 def score_strategy_has_timestamp_column(score_strategy: ScoreStrategy) -> bool:

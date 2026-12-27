@@ -23,6 +23,7 @@ from dynamicemb.key_value_table import (
     DynamicEmbCache,
     DynamicEmbStorage,
     DynamicEmbTableState,
+    HybridStorage,
     Storage,
     _append_evicted,
     _find_keys,
@@ -83,7 +84,7 @@ def refresh_slots_after_rehash(
         state,
         unique_batch.keys,
         unique_batch.tids,
-        const_lookup=True,
+        update_scores=False,
         return_slots=True,
     )[-1]
     placement.slots = torch.where(placement.slots >= 0, slots, placement.slots)
@@ -224,10 +225,12 @@ def _insert_into_storage(
     table_ids: torch.Tensor,
     values: torch.Tensor,
     scores: Optional[torch.Tensor],
+    *,
+    table_score: int,
 ) -> None:
     """Insert new keys into ``storage``; what it evicts for room moves to ``next_tier``."""
     if next_tier is None:
-        storage.insert(keys, table_ids, values, scores)
+        storage.insert(keys, table_ids, values, scores, table_score=table_score)
         return
     # NO_EVICTION is deliberately not handled below: its storage never evicts
     # (it expands instead), so there is nothing to spill. The tables module
@@ -240,7 +243,7 @@ def _insert_into_storage(
         evicted_table_ids,
         evicted_slots,
         _,
-    ) = _insert_and_evict_keys(st, keys, table_ids, scores)
+    ) = _insert_and_evict_keys(st, keys, table_ids, scores, table_score=table_score)
     if num_evicted > 0:
         evicted_values = st.buffers.load_to_padded(
             evicted_slots, evicted_table_ids, copy_mode=CopyMode.VALUE
@@ -267,6 +270,8 @@ def _prefetch_inclusive_cache_path(
     admitter: Optional[MultiTableAdmitter],
     external_storage: Optional[Storage] = None,
     key_scores: Optional[torch.Tensor] = None,
+    *,
+    table_score: int,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Cache prefetch with counter protection and overflow buffer (CachePolicy.INCLUSIVE).
 
@@ -300,7 +305,9 @@ def _prefetch_inclusive_cache_path(
         # kernel skips the misses' slots (-1), so the hits need no compaction
         # (nor its sync).
         with torch.cuda.nvtx.range("op:cache_lookup"):
-            _, founds, cache_indices = cache.lookup(unique_keys, unique_table_ids)
+            _, founds, cache_indices = cache.lookup(
+                unique_keys, unique_table_ids, update_scores=True
+            )
         slot_indices = cache_indices.clone()
         cache.increment_counter(cache_indices, unique_table_ids)
 
@@ -319,6 +326,8 @@ def _prefetch_inclusive_cache_path(
                 unique_keys,
                 unique_table_ids,
                 score_input=score_input,
+                update_scores=True,
+                table_score=table_score,
             )
 
         # 3. The misses, with everything later steps need about them
@@ -417,6 +426,7 @@ def _prefetch_inclusive_cache_path(
                     st_tids,
                     _select(values, into_storage, num_st == values.size(0)),
                     st_score_input,
+                    table_score=table_score,
                 )
 
         # 7. Bring the keys into the cache, ranked by timestamp only. The insert
@@ -480,6 +490,8 @@ def _prefetch_hbm_direct_path(
     accumulated_frequency: Optional[torch.Tensor],
     admitter: Optional[MultiTableAdmitter],
     key_scores: Optional[torch.Tensor] = None,
+    *,
+    table_score: int,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
     """HBM-direct prefetch with counter protection.
 
@@ -523,6 +535,8 @@ def _prefetch_hbm_direct_path(
                 score_input=score_source(
                     state.evict_strategy, accumulated_frequency, key_scores
                 ),
+                update_scores=True,
+                table_score=table_score,
                 return_slots=True,
             )
 
@@ -772,6 +786,8 @@ def _generic_forward_path(
     accumulated_frequency: Optional[torch.Tensor],
     admitter: Optional[MultiTableAdmitter],
     key_scores: Optional[torch.Tensor] = None,
+    *,
+    table_score: int,
 ) -> Tuple[PaddedBuffer, torch.Tensor]:
     """Standalone forward for generic (DEFAULT) storage mode.
 
@@ -786,9 +802,23 @@ def _generic_forward_path(
     """
     with torch.cuda.nvtx.range("_generic_forward_path"):
         device = unique_keys.device
-        unique_keys.numel()
 
         with torch.cuda.nvtx.range("op:storage_find"):
+            score_input = score_source(evict_strategy, accumulated_frequency, key_scores)
+            if isinstance(storage, (DynamicEmbStorage, HybridStorage)):
+                result = storage.find(
+                    unique_keys,
+                    unique_table_ids,
+                    CopyMode.VALUE,
+                    score_input,
+                    update_scores=True,
+                    table_score=table_score,
+                )
+            else:
+                # External stores own their score policy and name the input themselves.
+                result = storage.find(
+                    unique_keys, unique_table_ids, CopyMode.VALUE, score_input
+                )
             (
                 h_num_missing,
                 missing_keys,
@@ -798,14 +828,7 @@ def _generic_forward_path(
                 founds,
                 _,
                 found_values,
-            ) = storage.find(
-                unique_keys,
-                unique_table_ids,
-                CopyMode.VALUE,
-                # The one input the table's score is made from, positionally: an
-                # external store keeps its own name for the parameter.
-                score_source(evict_strategy, accumulated_frequency, key_scores),
-            )
+            ) = result
 
         # Ours return the rows as a PaddedBuffer, an external storage a tensor.
         unique_values = (
@@ -919,7 +942,7 @@ def write_back_generic(
     km = state.key_index_map
     if keys.dtype != km.key_type:
         keys = keys.to(km.key_type)
-    score_arg = get_find_score_arg(state, keys.numel(), keys.device, const_lookup=True)
+    score_arg = get_find_score_arg(state, keys.numel(), keys.device, update_scores=False)
     if getattr(km, "enable_overflow_", False):
         _, founds, rows = km.lookup_with_overflow(keys, table_ids, score_arg)
     else:
@@ -975,6 +998,7 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
                         unique_batch.frequencies,
                         admitter,
                         key_scores=unique_batch.customized_scores,
+                        table_score=prefetch_state.table_score,
                     )
                 output_embs, output_row_indices = output_from_unique(
                     unique_values.emb(), prefetch_state, pooling_weights, output_spec

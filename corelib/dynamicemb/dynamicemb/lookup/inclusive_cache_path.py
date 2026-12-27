@@ -64,12 +64,10 @@ from dynamicemb_extensions import (
 )
 
 
-def validate_inclusive_prefetch(cache, storage, table_gate) -> None:
+def validate_inclusive_prefetch(table_gate) -> None:
     """Check placement requirements before growth or admission changes a table."""
     if getattr(table_gate, "exclusive_unique", False) is not True:
         raise ValueError("Inclusive prefetch requires exclusive access to the unique batch")
-    if not cache.training or not storage.training:
-        raise ValueError("Inclusive prefetch requires cache and storage in training mode")
 
 
 class PlacementTable(NamedTuple):
@@ -148,7 +146,7 @@ def _custom_admission(backing, unique_batch: EmbeddingBatch, admitter) -> Admiss
         backing,
         unique_batch.keys,
         unique_batch.tids,
-        const_lookup=True,
+        update_scores=False,
         compact_missing=False,
     )[5]
     uses_lfu = backing.evict_strategy == EvictStrategy.KLfu
@@ -183,7 +181,11 @@ def _custom_admission(backing, unique_batch: EmbeddingBatch, admitter) -> Admiss
 
 
 def prepare_placement_score(
-    backing, unique_batch: EmbeddingBatch, admission_plan: AdmissionPlan
+    backing,
+    unique_batch: EmbeddingBatch,
+    admission_plan: AdmissionPlan,
+    *,
+    table_score: int,
 ) -> ScoreArg:
     """Choose how to update hits and obtain the initial score for new keys.
 
@@ -199,7 +201,12 @@ def prepare_placement_score(
         unique_batch.customized_scores,
     )
     return get_find_score_arg(
-        backing, unique_batch.keys.numel(), unique_batch.keys.device, score_input
+        backing,
+        unique_batch.keys.numel(),
+        unique_batch.keys.device,
+        score_input,
+        update_scores=True,
+        table_score=table_score,
     )
 
 
@@ -216,6 +223,7 @@ def prefetch_inclusive_cache_path(
     admitter: Optional[MultiTableAdmitter],
     executor: PrefetchExecutor,
     *,
+    table_score: int,
     output_spec: Optional[OutputSpec] = None,
     reverse_indices: Optional[torch.Tensor] = None,
 ) -> CachePrefetchResult:
@@ -245,7 +253,9 @@ def prefetch_inclusive_cache_path(
         cache_map._ref_counter,
     )
     admission_plan = prepare_admission(storage_state, unique_batch, admitter)
-    score_arg = prepare_placement_score(storage_state, unique_batch, admission_plan)
+    score_arg = prepare_placement_score(
+        storage_state, unique_batch, admission_plan, table_score=table_score
+    )
     score_values, score_policy = storage_map._parse_score(score_arg)
     counter_layout = admission_plan.counter
     # Both frequency-based policies share the input with the counter.

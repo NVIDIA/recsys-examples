@@ -92,8 +92,22 @@ def batch(keys):
 
 def lookup(model, keys):
     return _find_keys(
-        model.tables._state, keys, torch.zeros_like(keys), const_lookup=True
+        model.tables._state, keys, torch.zeros_like(keys), update_scores=False
     )
+
+
+@torch.no_grad()
+def test_standalone_insert_score_is_independent_of_training_batches():
+    model = make_model(score=Score.STEP)
+    keys = torch.tensor([3, 5, 7], device="cuda")
+    tids = torch.zeros_like(keys)
+    values = torch.zeros((1, DIM), device="cuda")
+    model.tables.insert(keys[:1], tids[:1], values)
+    model.tables.set_score(17)
+    model(*batch(keys[1:2]))
+    model(*batch(keys[1:2]))
+    model.tables.insert(keys[2:], tids[2:], values)
+    assert lookup(model, keys)[6].flatten().tolist() == [1, 2, 17]
 
 
 @pytest.mark.parametrize("mapping", [RowMapping.AUTO, RowMapping.INDIRECT])
@@ -619,12 +633,13 @@ def test_effective_frequencies_preserve_batch_increments(resident):
     if resident:
         model(*batch(keys[: len(resident)]))
     backing = model.tables._state
-    model.tables.training = True
     unique_batch = EmbeddingBatch(keys, torch.zeros_like(keys), keys.new_tensor([3, 2]))
     with model._table_gate():
         original = prepare_admission(backing, unique_batch, None)
         admission_plan = prepare_admission(backing, unique_batch, CountingAdmitter())
-        score_arg = prepare_placement_score(backing, unique_batch, admission_plan)
+        score_arg = prepare_placement_score(
+            backing, unique_batch, admission_plan, table_score=1
+        )
     assert original.effective_frequencies is unique_batch.frequencies
     assert unique_batch.frequencies.tolist() == [3, 2]
     assert score_arg.value is admission_plan.effective_frequencies

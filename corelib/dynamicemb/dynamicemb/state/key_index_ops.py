@@ -41,7 +41,8 @@ def _find_keys(
     table_ids: torch.Tensor,
     score_input: Optional[torch.Tensor] = None,
     *,
-    const_lookup: bool = False,
+    update_scores: bool = False,
+    table_score: Optional[int] = None,
     return_slots: bool = False,
     compact_missing: bool = True,
     exclusive_unique: bool = False,
@@ -70,7 +71,8 @@ def _find_keys(
         batch,
         device,
         score_input,
-        const_lookup=const_lookup,
+        update_scores=update_scores,
+        table_score=table_score,
     )
 
     if batch == 0:
@@ -146,6 +148,8 @@ def _insert_key_values(
     unique_values: torch.Tensor,
     scores: Optional[torch.Tensor] = None,
     preserve_existing: bool = False,
+    *,
+    table_score: Optional[int] = None,
 ) -> None:
     score_arg = get_insert_score_arg(
         state,
@@ -153,6 +157,7 @@ def _insert_key_values(
         unique_keys.device,
         scores,
         preserve_existing,
+        table_score=table_score,
     )
     indices = _insert_storage_keys(state, unique_keys, table_ids, score_arg)
     state.buffers.store_from_padded(indices, table_ids, unique_values)
@@ -181,6 +186,8 @@ def _insert_and_evict_keys(
     table_ids: torch.Tensor,
     scores: Optional[torch.Tensor] = None,
     preserve_existing: bool = False,
+    *,
+    table_score: Optional[int] = None,
 ) -> Tuple[torch.Tensor, int, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Key-only insert_and_evict. Returns (indices, num_evicted, evicted_keys,
     evicted_table_ids, evicted_indices, evicted_scores).
@@ -195,6 +202,7 @@ def _insert_and_evict_keys(
         keys.device,
         scores,
         preserve_existing,
+        table_score=table_score,
     )
     (
         indices,

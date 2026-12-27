@@ -457,40 +457,35 @@ def _assert_cache_export_matches_lookup_embeddings(
 ) -> None:
     """Check GPU cache: exported (key, slot) rows match ``lookup`` + ``buffers.load_to_padded``.
 
-    Uses ``training=False`` on cache state so lookup does not mutate scores.
+    Lookup is read-only by default.
     No-op when ``bdebt.cache`` is None.
     """
     cache = bdebt.cache
     if not isinstance(cache, DynamicEmbCache):
         return
     state = cache._state
-    saved_training = state.training
-    cache.training = False
-    try:
-        for tid in range(state.num_tables):
-            for keys, emb_exp, _, _ in export_keys_values_iter(
-                state, device, batch_size=batch_size, table_id=tid
-            ):
-                if keys.numel() == 0:
-                    continue
-                tids = torch.full(
-                    (keys.numel(),), tid, dtype=torch.int64, device=keys.device
-                )
-                _, founds, indices = cache.lookup(keys, tids, None)
-                assert bool(
-                    founds.all()
-                ), f"cache table_id={tid}: every exported key must be found via lookup"
-                emb_slots = state.buffers.load_to_padded(
-                    indices, tids, copy_mode=CopyMode.EMBEDDING
-                )
-                torch.testing.assert_close(
-                    emb_exp.to(dtype=emb_slots.dtype),
-                    emb_slots,
-                    rtol=1e-5,
-                    atol=1e-5,
-                )
-    finally:
-        cache.training = saved_training
+    for tid in range(state.num_tables):
+        for keys, emb_exp, _, _ in export_keys_values_iter(
+            state, device, batch_size=batch_size, table_id=tid
+        ):
+            if keys.numel() == 0:
+                continue
+            tids = torch.full(
+                (keys.numel(),), tid, dtype=torch.int64, device=keys.device
+            )
+            _, founds, indices = cache.lookup(keys, tids, None)
+            assert bool(
+                founds.all()
+            ), f"cache table_id={tid}: every exported key must be found via lookup"
+            emb_slots = state.buffers.load_to_padded(
+                indices, tids, copy_mode=CopyMode.EMBEDDING
+            )
+            torch.testing.assert_close(
+                emb_exp.to(dtype=emb_slots.dtype),
+                emb_slots,
+                rtol=1e-5,
+                atol=1e-5,
+            )
 
 
 def _assert_storage_export_matches_find_embeddings(
@@ -502,7 +497,7 @@ def _assert_storage_export_matches_find_embeddings(
     """After flush/insert into backing ``DynamicEmbStorage``, check key↔embedding consistency.
 
     For each export batch, ``find(keys)`` must return the same embeddings as
-    ``export_keys_values_iter`` (read-only lookup via ``training=False``).
+    ``export_keys_values_iter`` (read-only lookup).
     If the table uses ``DynamicEmbInitializerMode.DEBUG``, also checks that both
     export and find embeddings equal ``key % DEBUG_EMB_INITIALIZER_MOD`` per dim.
     Skips non-``DynamicEmbStorage`` backends (e.g. ``HybridStorage``).
@@ -511,112 +506,107 @@ def _assert_storage_export_matches_find_embeddings(
     if not isinstance(storage, DynamicEmbStorage):
         return
     state = storage._state
-    saved_training = state.training
-    storage.training = False
-    try:
-        for tid in range(state.num_tables):
-            debug_table = (
-                state.options_list[tid].initializer_args.mode
-                == DynamicEmbInitializerMode.DEBUG
+    for tid in range(state.num_tables):
+        debug_table = (
+            state.options_list[tid].initializer_args.mode
+            == DynamicEmbInitializerMode.DEBUG
+        )
+        emb_dim_t = state.buffers.emb_dims_list[tid]
+        for keys, emb_exp, _, _ in storage.export_keys_values(
+            device, batch_size, tid
+        ):
+            if keys.numel() == 0:
+                continue
+            tids = torch.full(
+                (keys.numel(),), tid, dtype=torch.int64, device=keys.device
             )
-            emb_dim_t = state.buffers.emb_dims_list[tid]
-            for keys, emb_exp, _, _ in storage.export_keys_values(
-                device, batch_size, tid
-            ):
-                if keys.numel() == 0:
-                    continue
-                tids = torch.full(
-                    (keys.numel(),), tid, dtype=torch.int64, device=keys.device
+            (
+                h_miss,
+                _,
+                _,
+                _,
+                _,
+                founds,
+                _,
+                emb_find,
+            ) = storage.find(keys, tids, CopyMode.EMBEDDING)
+            emb_find = emb_find.values
+            assert h_miss == 0, (
+                f"storage table_id={tid}: find reports {h_miss} missing keys "
+                "that export still lists"
+            )
+            assert bool(
+                founds.all()
+            ), f"storage table_id={tid}: find must locate every exported key"
+            expected_dbg: Optional[torch.Tensor] = None
+            if debug_table:
+                mod = torch.tensor(
+                    float(DEBUG_EMB_INITIALIZER_MOD),
+                    device=keys.device,
+                    dtype=torch.float32,
                 )
-                (
-                    h_miss,
-                    _,
-                    _,
-                    _,
-                    _,
-                    founds,
-                    _,
-                    emb_find,
-                ) = storage.find(keys, tids, CopyMode.EMBEDDING)
-                emb_find = emb_find.values
-                assert h_miss == 0, (
-                    f"storage table_id={tid}: find reports {h_miss} missing keys "
-                    "that export still lists"
-                )
-                assert bool(
-                    founds.all()
-                ), f"storage table_id={tid}: find must locate every exported key"
-                expected_dbg: Optional[torch.Tensor] = None
-                if debug_table:
-                    mod = torch.tensor(
-                        float(DEBUG_EMB_INITIALIZER_MOD),
-                        device=keys.device,
-                        dtype=torch.float32,
+                kf = keys.to(dtype=torch.float32)
+                expected_dbg = (kf % mod).unsqueeze(1).expand(-1, emb_dim_t)
+            if os.environ.get("DYNAMICEMB_PRINT_STORAGE_EXPORT_FIND") == "1":
+                ze = emb_exp.to(dtype=emb_find.dtype)
+                parts = [
+                    "[storage export vs find]",
+                    f"table_id={tid}",
+                    f"batch_n={keys.numel()}",
+                    f"max_abs(exp-find)={(ze - emb_find).abs().max().item()}",
+                ]
+                if expected_dbg is not None:
+                    ee32 = emb_exp.to(device=keys.device, dtype=torch.float32)
+                    ef32 = emb_find.to(device=keys.device, dtype=torch.float32)
+                    parts.append(
+                        f"max_abs(exp-key%mod)={(ee32 - expected_dbg).abs().max().item()}"
                     )
-                    kf = keys.to(dtype=torch.float32)
-                    expected_dbg = (kf % mod).unsqueeze(1).expand(-1, emb_dim_t)
-                if os.environ.get("DYNAMICEMB_PRINT_STORAGE_EXPORT_FIND") == "1":
-                    ze = emb_exp.to(dtype=emb_find.dtype)
-                    parts = [
-                        "[storage export vs find]",
-                        f"table_id={tid}",
-                        f"batch_n={keys.numel()}",
-                        f"max_abs(exp-find)={(ze - emb_find).abs().max().item()}",
-                    ]
-                    if expected_dbg is not None:
-                        ee32 = emb_exp.to(device=keys.device, dtype=torch.float32)
-                        ef32 = emb_find.to(device=keys.device, dtype=torch.float32)
-                        parts.append(
-                            f"max_abs(exp-key%mod)={(ee32 - expected_dbg).abs().max().item()}"
-                        )
-                        parts.append(
-                            f"max_abs(find-key%mod)={(ef32 - expected_dbg).abs().max().item()}"
-                        )
-                    print(*parts, flush=True)
+                    parts.append(
+                        f"max_abs(find-key%mod)={(ef32 - expected_dbg).abs().max().item()}"
+                    )
+                print(*parts, flush=True)
 
-                torch.testing.assert_close(
-                    emb_exp.to(dtype=emb_find.dtype),
-                    emb_find,
-                    rtol=1e-5,
-                    atol=1e-5,
-                )
-                torch.testing.assert_close(
-                    emb_find.to(dtype=emb_find.dtype),
-                    expected_dbg,
-                    rtol=1e-5,
-                    atol=1e-5,
-                )
-                torch.testing.assert_close(
-                    emb_exp.to(dtype=emb_find.dtype),
-                    expected_dbg,
-                    rtol=1e-5,
-                    atol=1e-5,
-                )
+            torch.testing.assert_close(
+                emb_exp.to(dtype=emb_find.dtype),
+                emb_find,
+                rtol=1e-5,
+                atol=1e-5,
+            )
+            torch.testing.assert_close(
+                emb_find.to(dtype=emb_find.dtype),
+                expected_dbg,
+                rtol=1e-5,
+                atol=1e-5,
+            )
+            torch.testing.assert_close(
+                emb_exp.to(dtype=emb_find.dtype),
+                expected_dbg,
+                rtol=1e-5,
+                atol=1e-5,
+            )
 
-                if debug_table:
-                    assert expected_dbg is not None
-                    torch.testing.assert_close(
-                        emb_exp.to(device=keys.device, dtype=torch.float32),
-                        expected_dbg,
-                        rtol=0.0,
-                        atol=0.0,
-                        msg=lambda m: (
-                            f"storage table_id={tid}: export embedding != key % "
-                            f"{DEBUG_EMB_INITIALIZER_MOD}: {m}"
-                        ),
-                    )
-                    torch.testing.assert_close(
-                        emb_find.to(device=keys.device, dtype=torch.float32),
-                        expected_dbg,
-                        rtol=0.0,
-                        atol=0.0,
-                        msg=lambda m: (
-                            f"storage table_id={tid}: find embedding != key % "
-                            f"{DEBUG_EMB_INITIALIZER_MOD}: {m}"
-                        ),
-                    )
-    finally:
-        storage.training = saved_training
+            if debug_table:
+                assert expected_dbg is not None
+                torch.testing.assert_close(
+                    emb_exp.to(device=keys.device, dtype=torch.float32),
+                    expected_dbg,
+                    rtol=0.0,
+                    atol=0.0,
+                    msg=lambda m: (
+                        f"storage table_id={tid}: export embedding != key % "
+                        f"{DEBUG_EMB_INITIALIZER_MOD}: {m}"
+                    ),
+                )
+                torch.testing.assert_close(
+                    emb_find.to(device=keys.device, dtype=torch.float32),
+                    expected_dbg,
+                    rtol=0.0,
+                    atol=0.0,
+                    msg=lambda m: (
+                        f"storage table_id={tid}: find embedding != key % "
+                        f"{DEBUG_EMB_INITIALIZER_MOD}: {m}"
+                    ),
+                )
 
 
 def _kim_scan_keys_embeddings_dict(
@@ -679,80 +669,72 @@ def _assert_bdebt_storage_cache_merged_export_matches_lookup(
     ):
         return
 
-    saved_st = storage.training
-    saved_ca = cache.training
-    storage.training = False
-    cache.training = False
-    try:
-        storage_dict = _kim_scan_keys_embeddings_dict(
-            storage._state, device, batch_size=batch_size
-        )
-        cache_dict = _kim_scan_keys_embeddings_dict(
-            cache._state, device, batch_size=batch_size
-        )
-        merged: Dict[Tuple[int, int], torch.Tensor] = {**storage_dict, **cache_dict}
+    storage_dict = _kim_scan_keys_embeddings_dict(
+        storage._state, device, batch_size=batch_size
+    )
+    cache_dict = _kim_scan_keys_embeddings_dict(
+        cache._state, device, batch_size=batch_size
+    )
+    merged: Dict[Tuple[int, int], torch.Tensor] = {**storage_dict, **cache_dict}
 
-        for k, v in cache_dict.items():
-            assert k in merged, f"cache key {k} missing from merged dict"
+    for k, v in cache_dict.items():
+        assert k in merged, f"cache key {k} missing from merged dict"
+        torch.testing.assert_close(merged[k], v, rtol=1e-5, atol=1e-5)
+    for k, v in storage_dict.items():
+        if k in cache_dict:
+            torch.testing.assert_close(
+                merged[k], cache_dict[k], rtol=1e-5, atol=1e-5
+            )
+        else:
             torch.testing.assert_close(merged[k], v, rtol=1e-5, atol=1e-5)
-        for k, v in storage_dict.items():
-            if k in cache_dict:
-                torch.testing.assert_close(
-                    merged[k], cache_dict[k], rtol=1e-5, atol=1e-5
+
+    st = storage._state
+    ca = cache._state
+    key_type = st.key_index_map.key_type
+    by_tid: Dict[int, List[Tuple[int, torch.Tensor]]] = {}
+    for (tid, k_int), emb in merged.items():
+        by_tid.setdefault(tid, []).append((k_int, emb))
+
+    for tid, pairs in by_tid.items():
+        for s in range(0, len(pairs), verify_batch_size):
+            chunk = pairs[s : s + verify_batch_size]
+            ks = [p[0] for p in chunk]
+            ref = torch.stack([p[1] for p in chunk])
+            key_t = torch.tensor(ks, device=device, dtype=key_type)
+            tid_t = torch.full((len(ks),), tid, dtype=torch.int64, device=device)
+            _, founds_c, ix_c = cache.lookup(key_t, tid_t, None)
+            emb_live = torch.empty_like(ref)
+            if bool(founds_c.any()):
+                emb_live[founds_c] = ca.buffers.load_to_padded(
+                    ix_c[founds_c],
+                    tid_t[founds_c],
+                    copy_mode=CopyMode.EMBEDDING,
                 )
-            else:
-                torch.testing.assert_close(merged[k], v, rtol=1e-5, atol=1e-5)
-
-        st = storage._state
-        ca = cache._state
-        key_type = st.key_index_map.key_type
-        by_tid: Dict[int, List[Tuple[int, torch.Tensor]]] = {}
-        for (tid, k_int), emb in merged.items():
-            by_tid.setdefault(tid, []).append((k_int, emb))
-
-        for tid, pairs in by_tid.items():
-            for s in range(0, len(pairs), verify_batch_size):
-                chunk = pairs[s : s + verify_batch_size]
-                ks = [p[0] for p in chunk]
-                ref = torch.stack([p[1] for p in chunk])
-                key_t = torch.tensor(ks, device=device, dtype=key_type)
-                tid_t = torch.full((len(ks),), tid, dtype=torch.int64, device=device)
-                _, founds_c, ix_c = cache.lookup(key_t, tid_t, None)
-                emb_live = torch.empty_like(ref)
-                if bool(founds_c.any()):
-                    emb_live[founds_c] = ca.buffers.load_to_padded(
-                        ix_c[founds_c],
-                        tid_t[founds_c],
-                        copy_mode=CopyMode.EMBEDDING,
-                    )
-                miss = ~founds_c
-                if bool(miss.any()):
-                    (
-                        h_miss,
-                        _,
-                        _,
-                        _,
-                        _,
-                        sf,
-                        _,
-                        sv,
-                    ) = storage.find(
-                        key_t[miss],
-                        tid_t[miss],
-                        copy_mode=CopyMode.EMBEDDING,
-                    )
-                    assert h_miss == 0, (
-                        f"table_id={tid}: storage.find reports {h_miss} missing "
-                        f"among keys not in cache"
-                    )
-                    assert bool(
-                        sf.all()
-                    ), f"table_id={tid}: storage.find must hit all keys absent from cache"
-                    emb_live[miss] = sv.values
-                torch.testing.assert_close(ref, emb_live, rtol=1e-5, atol=1e-5)
-    finally:
-        storage.training = saved_st
-        cache.training = saved_ca
+            miss = ~founds_c
+            if bool(miss.any()):
+                (
+                    h_miss,
+                    _,
+                    _,
+                    _,
+                    _,
+                    sf,
+                    _,
+                    sv,
+                ) = storage.find(
+                    key_t[miss],
+                    tid_t[miss],
+                    copy_mode=CopyMode.EMBEDDING,
+                )
+                assert h_miss == 0, (
+                    f"table_id={tid}: storage.find reports {h_miss} missing "
+                    f"among keys not in cache"
+                )
+                assert bool(
+                    sf.all()
+                ), f"table_id={tid}: storage.find must hit all keys absent from cache"
+                emb_live[miss] = sv.values
+            torch.testing.assert_close(ref, emb_live, rtol=1e-5, atol=1e-5)
 
 
 def _compare_bdebt_export_to_stbe_weights(

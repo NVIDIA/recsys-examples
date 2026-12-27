@@ -104,7 +104,7 @@ def test_same_batch_storage_and_cache_victims_retained_once():
     module._storage.pop_evicted_keys(0)
     tids = torch.zeros_like(residents)
     old_keys = table.keys_.view(torch.int64).clone()
-    old_rows = _find_keys(backing, residents, tids, const_lookup=True)[7]
+    old_rows = _find_keys(backing, residents, tids, update_scores=False)[7]
     # Cache holds the live values. Mark the old backing rows to detect a
     # cache write landing in a row after storage has reassigned it.
     marker = torch.full((len(residents), DIM), -1.0, device=device)
@@ -112,13 +112,13 @@ def test_same_batch_storage_and_cache_victims_retained_once():
 
     keys = list(range(3 * capacity, 3 * capacity + CHUNK))
     train_step(module, keys, device, scores=keys)
-    in_storage = _find_keys(backing, residents, tids, const_lookup=True)[5]
+    in_storage = _find_keys(backing, residents, tids, update_scores=False)[5]
     in_cache = module._cache.lookup(residents, tids)[1]
     both_evicted = ~in_storage & ~in_cache
     assert both_evicted.any()
     incoming = torch.tensor(keys, device=device)
     _, _, _, _, _, found, _, new_rows = _find_keys(
-        backing, incoming, torch.zeros_like(incoming), const_lookup=True
+        backing, incoming, torch.zeros_like(incoming), update_scores=False
     )
     assert found.all()
     reused = old_rows[both_evicted]
@@ -226,7 +226,7 @@ def test_fresh_adam_rows_preserve_dirty_victims(monkeypatch, pdl):
     ]
     victim_tids = torch.zeros_like(victims)
     backing = model._storage._state
-    result = _find_keys(backing, victims, victim_tids, const_lookup=True)
+    result = _find_keys(backing, victims, victim_tids, update_scores=False)
     assert result[5].all()
     restored = backing.buffers.load_to_padded(result[7], victim_tids, CopyMode.VALUE)
     torch.testing.assert_close(restored, before[evicted], rtol=0, atol=0)
@@ -250,12 +250,12 @@ def test_adam_preserves_storage_hit_and_its_optimizer_state(mapping):
     values = torch.arange(BUCKET * width, device=keys.device).float().reshape(BUCKET, width)
     storage.insert(keys, tids, values, scores=scores)
     before = backing.buffers.tensor(0).clone()
-    original_row = _find_keys(backing, keys[:1], tids[:1], const_lookup=True)[7]
+    original_row = _find_keys(backing, keys[:1], tids[:1], update_scores=False)[7]
 
     batch = colliding[[0, BUCKET]]
     module.prefetch(batch, torch.arange(3, device=keys.device),
                     frequency_counters=torch.tensor([1, 1000], device=keys.device))
-    _, _, _, _, _, found, _, rows = _find_keys(backing, batch, tids[:2], const_lookup=True)
+    _, _, _, _, _, found, _, rows = _find_keys(backing, batch, tids[:2], update_scores=False)
     assert found.all()
     torch.testing.assert_close(rows[:1], original_row)
     assert rows[1].item() != original_row.item()
@@ -341,11 +341,11 @@ def test_readmitted_cache_hit_preserves_value_through_reset(admission, monkeypat
             first = module(keys, offsets, frequency_counters=torch.ones_like(keys))
             torch.testing.assert_close(first, cached[:, :DIM])
             assert not _find_keys(
-                module._storage._state, keys, table_ids, const_lookup=True
+                module._storage._state, keys, table_ids, update_scores=False
             )[5].any()
         actual = module(keys, offsets, frequency_counters=torch.full_like(keys, 2))
     torch.testing.assert_close(actual, cached[:, :DIM])
-    result = _find_keys(module._storage._state, keys, table_ids, const_lookup=True)
+    result = _find_keys(module._storage._state, keys, table_ids, update_scores=False)
     assert result[5].all()
     if frequency:
         assert result[6].tolist() == [3, 3]
@@ -376,7 +376,7 @@ def test_load_refreshes_resident_cache_rows_before_reset(tmp_path):
     offsets = torch.arange(keys.numel() + 1, device="cuda")
     module(keys, offsets).sum().backward()
     module.dump(str(tmp_path), optim=True)
-    row = _find_keys(module._storage._state, keys, tids, const_lookup=True)[7]
+    row = _find_keys(module._storage._state, keys, tids, update_scores=False)[7]
     buffers = module._storage._state.buffers
     saved = buffers.load_to_padded(row, tids, CopyMode.VALUE)
     module(keys, offsets).sum().backward()
@@ -387,7 +387,7 @@ def test_load_refreshes_resident_cache_rows_before_reset(tmp_path):
     module.load(str(tmp_path), optim=True)
     torch.testing.assert_close(cache.load_to_padded(slots, tids, CopyMode.VALUE), saved)
     module.reset_cache_states()
-    row = _find_keys(module._storage._state, keys, tids, const_lookup=True)[7]
+    row = _find_keys(module._storage._state, keys, tids, update_scores=False)[7]
     torch.testing.assert_close(buffers.load_to_padded(row, tids, CopyMode.VALUE), saved)
 
 
@@ -410,7 +410,6 @@ def test_lfu_insert_inherits_admission_total_without_explicit_frequencies(
         strategy(threshold=3, counter=KVCounter(capacity=1024))
     )
     cache, storage = module._cache, module._storage
-    cache.training = storage.training = True
     keys = torch.tensor([7], device="cuda")
     tids = torch.zeros_like(keys)
     assert not module._admitter.admit(keys, tids, torch.full_like(keys, 2)).item()
@@ -421,9 +420,10 @@ def test_lfu_insert_inherits_admission_total_without_explicit_frequencies(
                 PrefetchExecutor(
                     cache._state.buffers, storage._state.buffers, module._initializer, module.optimizer
                 ),
+                table_score=1,
             )
             cache.decrement_counter(result.cache_slots, tids)
-            result = _find_keys(storage._state, keys, tids, const_lookup=True)
+            result = _find_keys(storage._state, keys, tids, update_scores=False)
             assert result[5].item() and result[6].item() == expected_score
 
 
@@ -449,7 +449,7 @@ def test_flush_after_readmission_waits_for_optimizer_update():
     with torch.no_grad():
         actual = module(keys, offsets)
 
-    result = _find_keys(module._storage._state, keys, table_ids, const_lookup=True)
+    result = _find_keys(module._storage._state, keys, table_ids, update_scores=False)
     assert result[5].all()
     restored = module._storage._state.buffers.load_to_padded(
         result[7], table_ids, CopyMode.VALUE
@@ -473,7 +473,6 @@ def test_placement_probability_and_pins(monkeypatch, lookup_impl, probability):
         module(keys[:1032], offsets)
     assert storage.erase_keys(0, keys[:2]) == 2
     assert cache._state.key_index_map._ovf_counter is not None
-    cache.training = storage.training = True
 
     # A small p still has a substantial chance when a key occurred many times.
     increments = (keys % 5 + 1) * (100_000_000 if probability < 1e-7 else 1)
@@ -490,6 +489,7 @@ def test_placement_probability_and_pins(monkeypatch, lookup_impl, probability):
                 PrefetchExecutor(
                     cache._state.buffers, storage._state.buffers, module._initializer, module.optimizer
                 ),
+                table_score=1,
             )
     slots, rejected = result.cache_slots, result.non_admitted_positions
     assert result.prefetched_embs is None
@@ -497,7 +497,7 @@ def test_placement_probability_and_pins(monkeypatch, lookup_impl, probability):
     # hits stay pinned for forward regardless of the admission decision.
     resident = (keys > 2) & (keys <= 1032)
     expected_cache = (keys <= 1032) | decisions
-    stored = _find_keys(storage._state, keys, tids, const_lookup=True)[5]
+    stored = _find_keys(storage._state, keys, tids, update_scores=False)[5]
     torch.testing.assert_close(stored, resident | decisions)
     torch.testing.assert_close(slots >= 0, expected_cache)
     if rejected is None:
@@ -529,14 +529,14 @@ def test_prefetch_updates_each_original_key_once(monkeypatch):
         tids = torch.zeros_like(query)
         increments = query % 7 + 1
         _, _, _, _, _, hits, before, _ = _find_keys(
-            storage._state, query, tids, const_lookup=True, compact_missing=False
+            storage._state, query, tids, update_scores=False, compact_missing=False
         )
         expected = torch.where(hits, before.long(), 0) + increments
         offsets = torch.arange(size + 1, device=query.device)
         module.prefetch(query, offsets, frequency_counters=increments)
         module(query, offsets, frequency_counters=increments).sum().backward()
         _, _, _, _, _, found, after, _ = _find_keys(
-            storage._state, query, tids, const_lookup=True, compact_missing=False
+            storage._state, query, tids, update_scores=False, compact_missing=False
         )
         assert found.all()
         torch.testing.assert_close(after.long(), expected)
@@ -550,7 +550,6 @@ def test_frequency_admission_in_a_full_counter_bucket(monkeypatch):
         threshold=256, counter=KVCounter(capacity=128, bucket_capacity=128)
     )
     module = _make_backfill_model(strategy)
-    module._cache.training = module._storage.training = True
     admitter = module._admitter
     waiting = torch.arange(1, 129, dtype=torch.int64, device="cuda")
     assert not admitter.admit(waiting, torch.zeros_like(waiting), waiting.clone()).any()
@@ -565,7 +564,7 @@ def test_frequency_admission_in_a_full_counter_bucket(monkeypatch):
         frequencies = torch.full_like(keys, increment)
         module.prefetch(keys, offsets, frequency_counters=frequencies)
         module(keys, offsets, frequency_counters=frequencies).sum().backward()
-        result = _find_keys(module._storage._state, keys, tids, const_lookup=True)
+        result = _find_keys(module._storage._state, keys, tids, update_scores=False)
         assert result[5].item() == accepted
         if accepted:
             assert result[6].item() == 256
@@ -610,7 +609,7 @@ def test_placement_obeys_probability_decisions_for_mixed_hits(monkeypatch):
             assert rejected is not None and 0 < rejected.numel() < n
             expected = resident[:n] | decisions[:n]
             found = _find_keys(
-                model._storage._state, query, tids[:n], const_lookup=True
+                model._storage._state, query, tids[:n], update_scores=False
             )[5]
             torch.testing.assert_close(found, expected)
             torch.testing.assert_close(
