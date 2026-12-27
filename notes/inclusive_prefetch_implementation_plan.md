@@ -62,7 +62,7 @@ BatchedDynamicEmbeddingTablesV2._prefetch
 
 进入表访问保护前选定 refill 流，让同一条流上的回填有序执行。扩容完成后，入口将两级 buffers、initializer、optimizer 和当批调度选项交给执行器。placement 先保存 victim，再提交独立的任务。回填与初始化写不同的槽，允许并行。提前 gather 只读命中和初始化完成的行。PDL 通过现有 native launcher 提交 exchange 和 gather，保留两者的发射顺序。
 
-按需 forward 传入 `OutputSpec`，使用当次调用的实际 layout、输出 dtype 和分配器。`prefetch_inclusive_cache_path` 在压缩后根据实际未准入位置选目标。全命中、全量回填和没有 cache 插入的批次把读取留给 forward。显式 prefetch 也不提前读值，即使传入了 `sequence_output`。
+按需 forward 传入 `OutputSpec`，使用当次调用的实际 layout、输出 dtype 和分配器。`prefetch_inclusive_cache_path` 在压缩后根据实际未准入位置选目标。全命中、全量回填和没有 cache 插入的批次把读取留给 forward。显式 prefetch 将输出分配和 gather 留给 forward。
 
 | 情况 | 提前准备 | `forward_inclusive_cache_path` 完成的操作 |
 |---|---|---|

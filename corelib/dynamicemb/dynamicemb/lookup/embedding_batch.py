@@ -111,10 +111,8 @@ class OutputSpec:
         )
 
     def allocate_sequence(
-        self, device: torch.device, sequence_output: Optional[torch.Tensor] = None
+        self, device: torch.device
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-        if sequence_output is not None and sequence_output.dtype == self.dtype:
-            return sequence_output, None
         shape = self.layout.sequence_shape()
         if self.allocator is not None:
             allocated = self.allocator(*shape, self.dtype)
@@ -202,7 +200,6 @@ def output_from_unique(
     output_spec: OutputSpec,
     offsets: torch.Tensor,
     pooling_weights: Optional[torch.Tensor],
-    sequence_output: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Pool or expand unique embeddings in input order, converting dtype on output."""
     layout = output_spec.layout
@@ -228,11 +225,8 @@ def output_from_unique(
             )
             return output, None
 
-        output, output_row_indices = output_spec.allocate_sequence(
-            unique_embs.device, sequence_output
-        )
-        # The converting gather requires dense output. Explicit buffers can
-        # have padding at the end of each row.
+        output, output_row_indices = output_spec.allocate_sequence(unique_embs.device)
+        # The converting gather needs dense rows. The allocator may return padded rows.
         target = (
             output
             if output.is_contiguous()
@@ -258,14 +252,11 @@ def forward_placed_batch(
     placement = prefetch_state.placement
     assert placement is not None
     reverse_indices = prefetch_state.reverse_indices
-    sequence_output = prefetch_state.sequence_output
     buffers = placement.slot_owner._state.buffers
     unique_batch = placement.unique_batch
     rejected = placement.non_admitted_positions
     if output_spec.can_gather_directly(buffers.dtype, rejected):
-        output, output_row_indices = output_spec.allocate_sequence(
-            unique_batch.keys.device, sequence_output
-        )
+        output, output_row_indices = output_spec.allocate_sequence(unique_batch.keys.device)
         with torch.cuda.nvtx.range("op:load_from_flat"):
             buffers.gather_emb_by_entry(
                 placement.value_rows,
@@ -295,5 +286,4 @@ def forward_placed_batch(
         output_spec,
         offsets,
         pooling_weights,
-        sequence_output,
     )

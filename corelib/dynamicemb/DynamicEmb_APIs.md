@@ -1186,8 +1186,8 @@ Other layouts update a private row copy and require the previous backward
 before another training forward. They can still queue the next prefetch.
 Order training updates and dependent reads on the same stream or provide an
 explicit stream dependency. A prefetched batch waits for its own placement
-when consumed. A caller-supplied `sequence_output` is filled at forward, must
-be detached and row-major, and is mutually exclusive with `output_alloc`.
+when consumed. Explicit prefetch leaves output allocation and gathering to
+forward so the lookup sees updates from earlier batches.
 
 ## DynamicEmbDump
 

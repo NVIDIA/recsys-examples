@@ -59,7 +59,6 @@ def dynamicemb_prefetch(
     external_storage: Optional[Storage] = None,
     scores: Optional[torch.Tensor] = None,
     table_gate: Optional[Callable[[], ContextManager]] = None,
-    sequence_output: Optional[torch.Tensor] = None,
     *,
     optimizer: BaseDynamicEmbeddingOptimizer,
     output_spec: Optional[OutputSpec] = None,
@@ -237,6 +236,5 @@ def dynamicemb_prefetch(
             table_gate=table_gate,
             batch_ready=batch_ready,
             execution=execution,
-            sequence_output=sequence_output,
             prefetched=prefetched,
         )

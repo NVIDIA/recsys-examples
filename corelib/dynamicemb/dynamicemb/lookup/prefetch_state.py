@@ -22,8 +22,6 @@ class PrefetchState:
     reverse_indices: torch.Tensor
     storage_layout: StorageLayout
     table_gate: Optional[Callable[[], ContextManager]] = None
-    # Explicit prefetch may supply a destination but never fills it early.
-    sequence_output: Optional[torch.Tensor] = None
     prefetched: Optional[PrefetchedEmbeddings] = None
 
     # Explicit placement can finish its value transfer on a different stream.
@@ -54,8 +52,6 @@ class PrefetchState:
         allocator would otherwise hand their blocks to the next prefetch."""
         self.data.record_stream(stream)
         self.reverse_indices.record_stream(stream)
-        if self.sequence_output is not None:
-            self.sequence_output.record_stream(stream)
         if self.prefetched is not None:
             for tensor in self.prefetched:
                 if tensor is not None:

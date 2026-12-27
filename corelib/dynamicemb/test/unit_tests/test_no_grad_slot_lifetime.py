@@ -357,18 +357,22 @@ def test_second_forward_preserves_queued_batch(layout):
 
 
 @pytest.mark.parametrize("layout", ["cache", "host"])
-def test_output_owner_and_rejected_keys(layout):
+def test_forward_allocates_output_once_for_rejected_keys(layout):
     model, _ = make_model(DynamicEmbPoolingMode.NONE, layout, admit=True)
     inputs = batch(0)
     dest = torch.full((32, DIM), float("nan"), device="cuda")
-    model.output_alloc = lambda *args: pytest.fail("allocator called on conflict")
-    with pytest.raises(ValueError, match="output_alloc"):
-        model.prefetch(*inputs, sequence_output=dest)
-    assert not model._prefetch_states
-    model.output_alloc = None
+    allocations = []
+
+    def allocate(n, dim, dtype):
+        allocations.append((n, dim, dtype))
+        return dest, None
+
+    model.output_alloc = allocate
     with torch.no_grad():
-        model.prefetch(*inputs, sequence_output=dest)
+        model.prefetch(*inputs)
+        assert not allocations
         actual = model(*inputs)
+        assert allocations == [(32, DIM, dest.dtype)]
         assert actual.data_ptr() == dest.data_ptr()
         check_values(actual, inputs[0], DynamicEmbPoolingMode.NONE)
 
@@ -434,12 +438,13 @@ def test_drain_propagates_last_writeback_failure():
 
 
 @pytest.mark.parametrize("layout", ["cache", "host", "hbm"])
-def test_explicit_output_padded_rows(layout):
+def test_allocated_output_padded_rows(layout):
     model, _ = make_model(DynamicEmbPoolingMode.NONE, layout)
     inputs = batch(0)
     buf = torch.full((32, DIM + 4), -1.0, device="cuda")
     with torch.no_grad():
-        model.prefetch(*inputs, sequence_output=buf[:, :DIM])
+        model.prefetch(*inputs)
+        model.output_alloc = lambda *args: (buf[:, :DIM], None)
         out = model(*inputs)
     assert out.data_ptr() == buf.data_ptr()
     assert (buf[:, DIM:] == -1).all()

@@ -1405,14 +1405,8 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                 forward_stream=None,
                 frequency_counters=frequency_counters,
                 scores=scores,
-                sequence_output=None,
                 output_spec=output_spec,
             )
-        if (
-            self.output_alloc is not None
-            and self._prefetch_states[0].sequence_output is not None
-        ):
-            raise ValueError("sequence_output and output_alloc are mutually exclusive")
         with self._execution.submission():
             prefetch_state = self._prefetch_states.popleft()
             self._execution.num_active_batches += 1
@@ -1494,30 +1488,10 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         batch_size_per_feature_per_rank: Optional[List[List[int]]] = None,
         frequency_counters: Optional[Tensor] = None,
         scores: Optional[Tensor] = None,
-        sequence_output: Optional[Tensor] = None,
     ) -> None:
-        """Queue placements for forward. A supplied sequence buffer is filled by forward."""
+        """Queue placements for forward without reading the batch's output."""
         self._execution.check()
-        if sequence_output is not None:
-            if self.output_alloc is not None:
-                raise ValueError("sequence_output and output_alloc are mutually exclusive")
-            if not self.training or self.pooling_mode != DynamicEmbPoolingMode.NONE:
-                raise ValueError("sequence_output requires a training sequence lookup")
-            if (
-                sequence_output.device != indices.device
-                or sequence_output.dtype != self.output_dtype
-                or sequence_output.shape != (indices.numel(), self.common_D)
-                or sequence_output.stride(1) != 1
-                or (indices.numel() > 1 and sequence_output.stride(0) < self.common_D)
-                or sequence_output.requires_grad
-            ):
-                raise ValueError(
-                    "sequence_output must be a detached row-major buffer with the output dtype and "
-                    "one embedding row per input on the indices device"
-                )
-        self._prefetch(
-            indices, offsets, forward_stream, frequency_counters, scores, sequence_output,
-        )
+        self._prefetch(indices, offsets, forward_stream, frequency_counters, scores)
 
     def _prefetch(
         self,
@@ -1526,7 +1500,6 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         forward_stream: Optional[torch.cuda.Stream],
         frequency_counters: Optional[Tensor],
         scores: Optional[Tensor],
-        sequence_output: Optional[Tensor],
         *,
         output_spec: Optional[OutputSpec] = None,
     ) -> None:
@@ -1593,7 +1566,6 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             external_storage=self._external_storage,
             scores=scores,
             table_gate=self._table_gate,
-            sequence_output=sequence_output,
             output_spec=output_spec,
             execution=self._execution,
             pending_prefetches=len(self._prefetch_states),

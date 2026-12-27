@@ -291,7 +291,7 @@ ctx.backward_started = True
 
 `PrefetchState` 保存每批不可被后面批次覆盖的 `placement_ready` 事件。消费入口显式调用 `wait_on(stream)`，张量的 `record_stream` 专门处理分配器生命周期。`TableExecution` 跟踪已提交工作和未完成批次数，不保存训练输入或驱动 autograd。调度策略独立决定是否启用专用流、GPU 或 CPU 读、后台写回、PDL。改变深度或行宽阈值只会改变执行方式。
 
-**序列输出单独处理。** 显式 `sequence_output` 和已安装的 `output_alloc` 互斥，在入队前检查冲突、dtype、布局和支持的 stride。forward 统一确定目标和行映射，分层分配器只在窗口可用时调用一次，backward 沿用该映射。仅在可预填时提前申请内部输出。`ExchangePlan` 仅描述行交换。`GatherPlan` 携带可读槽位和目标，省略 `reverse_indices` 时按 unique 顺序读取。部分拒绝或转换精度时，forward 仍按约定写入外部输出。
+**序列输出单独处理。** 显式 prefetch 不分配输出。forward 统一确定目标和行映射，在分层通信窗口内调用一次 `output_alloc`，backward 沿用该映射。仅在可预填时提前申请内部输出。`ExchangePlan` 仅描述行交换。`GatherPlan` 携带可读槽位和目标，省略 `reverse_indices` 时按 unique 顺序读取。部分拒绝或转换精度时，forward 仍按约定写入外部输出。
 
 ### 调度器保存的状态和交接规则
 

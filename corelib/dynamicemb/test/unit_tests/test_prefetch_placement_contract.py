@@ -194,10 +194,9 @@ def test_default_no_eviction_cannot_replace_a_resident_for_backfill():
 def test_hbm_direct_rejected_duplicates_are_initialized():
     model = make_model(admission=ProbabilisticAdmissionStrategy(probability=0.0))
     keys = torch.tensor([13, 13], device="cuda")
-    dest = torch.full((2, DIM), float("nan"), device="cuda")
-    model.prefetch(*batch(keys), sequence_output=dest)
+    model.prefetch(*batch(keys))
     actual = model(*batch(keys))
-    torch.testing.assert_close(actual, torch.full_like(dest, 13))
+    torch.testing.assert_close(actual, keys.float()[:, None].expand(-1, DIM))
     assert not lookup(model, keys[:1])[5].any()
 
 

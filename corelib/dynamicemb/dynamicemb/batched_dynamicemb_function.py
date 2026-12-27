@@ -978,7 +978,7 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
                     )
                 output_embs, output_row_indices = output_from_unique(
                     unique_values.emb(), prefetch_state.reverse_indices, output_spec,
-                    offsets, pooling_weights, prefetch_state.sequence_output,
+                    offsets, pooling_weights,
                 )
 
             ctx.execution = prefetch_state.execution

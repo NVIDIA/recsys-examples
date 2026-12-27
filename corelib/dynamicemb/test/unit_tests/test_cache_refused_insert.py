@@ -314,12 +314,14 @@ def test_queued_prefetch_reads_hits_after_previous_backward(monkeypatch, pdl, su
     offsets = torch.arange(4, device=device)
     output = torch.full((3, DIM), -71.0, device=device) if supply_buffer else None
     previous = model(a, offsets[:2])
+    if supply_buffer:
+        model.output_alloc = lambda *args: (output, None)
 
     reader = torch.cuda.Stream()
     producer = torch.cuda.current_stream()
     reader.wait_stream(producer)
     with torch.cuda.stream(reader):
-        model.prefetch(b, offsets, sequence_output=output)
+        model.prefetch(b, offsets)
     producer.wait_stream(reader)
     if supply_buffer:
         assert (output == -71.0).all()
