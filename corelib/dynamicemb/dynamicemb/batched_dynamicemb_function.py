@@ -941,7 +941,7 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
         evict_strategy=None,
         pooling_weights: Optional[torch.Tensor] = None,
         # Requires grad so that autograd records the op and runs its backward.
-        empty_tensor: Optional[torch.Tensor] = None,
+        autograd_anchor: Optional[torch.Tensor] = None,
     ):
         with torch.cuda.nvtx.range("DynamicEmbeddingFunction.forward"):
             padded_view = _padded_buffer_view(storage)
