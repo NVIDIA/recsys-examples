@@ -5,7 +5,7 @@
 from typing import Optional, Tuple
 
 import torch
-from dynamicemb.lookup.batch import EmbeddingBatch
+from dynamicemb.lookup.embedding_batch import EmbeddingBatch
 from dynamicemb_extensions import (
     EvictStrategy,
     expand_table_ids_cuda,
@@ -161,10 +161,8 @@ def deduplicate_batch(
     keep_num_valid leaves the length and sizes on the GPU. Consumers must
     respect the prefix in unique_batch.num_valid, including when indexing by tid.
     """
-    if batch.num_valid is not None or batch.embs is not None:
-        raise ValueError(
-            "deduplicate_batch expects exact-sized input keys without embeddings"
-        )
+    if batch.num_valid is not None:
+        raise ValueError("deduplicate_batch expects exact-sized input keys")
     frequencies = batch.frequencies
     (
         unique_keys,

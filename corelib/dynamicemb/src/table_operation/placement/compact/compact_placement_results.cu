@@ -12,7 +12,7 @@
 namespace dyn_emb::placement {
 namespace {
 auto compact_placement_results(const CachePlacement &placement, bool can_reject,
-                               bool prefill_sequence) {
+                               bool early_gather) {
   TORCH_CHECK(placement.synchronized,
               "Call placement.synchronize() before compact_placement_results");
   const auto &keys = placement.keys;
@@ -44,7 +44,7 @@ auto compact_placement_results(const CachePlacement &placement, bool can_reject,
   auto init_slots = longs(num_fresh), init_tids = longs(num_fresh);
   auto init_keys = at::empty({num_fresh}, keys.options());
   auto non_admitted_positions = longs(can_reject ? length(WorkList::Rejected) : 0);
-  auto ready_slots = longs(prefill_sequence && num_inserts ? n : 0),
+  auto ready_slots = longs(early_gather && num_inserts ? n : 0),
        pending_slots = at::empty_like(ready_slots);
   if (num_inserts || non_admitted_positions.numel() || num_victims) {
     PlacementOutputs outputs{

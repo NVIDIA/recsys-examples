@@ -24,7 +24,7 @@ from dynamicemb import (
 from dynamicemb.batched_dynamicemb_tables import BatchedDynamicEmbeddingTablesV2
 from dynamicemb.embedding_admission import MultiTableFrequencyAdmitter, MultiTableKVCounter
 from dynamicemb.key_ownership import murmur3_fmix64
-from dynamicemb.lookup.batch import EmbeddingBatch
+from dynamicemb.lookup.embedding_batch import EmbeddingBatch
 from dynamicemb.lookup.inclusive_cache_path import prefetch_inclusive_cache_path
 from dynamicemb.lookup.prefetch_executor import PrefetchExecutor
 from dynamicemb.scored_hashtable import ScoreArg, ScorePolicy
@@ -492,7 +492,7 @@ def test_placement_probability_and_pins(monkeypatch, lookup_impl, probability):
                 ),
             )
     slots, rejected = result.cache_slots, result.non_admitted_positions
-    assert result.pending_slots is None
+    assert result.prefetched is None
     # Storage consults admission even for the two cache-only keys. Cache
     # hits stay pinned for forward regardless of the admission decision.
     resident = (keys > 2) & (keys <= 1032)

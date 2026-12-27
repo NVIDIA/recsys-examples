@@ -14,8 +14,7 @@
 # limitations under the License.
 
 from contextlib import nullcontext
-from dataclasses import replace
-from typing import Callable, Optional, Tuple
+from typing import Optional, Tuple
 
 import torch
 from dynamicemb.dynamicemb_config import EvictedItemMode
@@ -36,11 +35,19 @@ from dynamicemb.key_value_table import (
     get_insert_score_arg,
     score_source,
 )
-from dynamicemb.lookup.batch import BatchPlacement, EmbeddingBatch
+from dynamicemb.lookup.embedding_batch import (
+    BatchPlacement,
+    EmbeddingBatch,
+    OutputAlloc,
+    OutputSpec,
+    forward_placed_batch,
+    output_from_unique,
+)
+from dynamicemb.lookup.inclusive_cache_path import forward_inclusive_cache_path
 from dynamicemb.lookup.embedding_layout import EmbeddingLayout
 from dynamicemb.lookup.initialization import create_initialized_rows
 from dynamicemb.lookup.prefetch import dynamicemb_prefetch  # noqa: F401 - legacy import
-from dynamicemb.lookup.prefetch_state import PrefetchState, SequencePrefetch  # noqa: F401
+from dynamicemb.lookup.prefetch_state import PrefetchState
 from dynamicemb.lookup.row_io import _load_storage_values, _padded_buffer_view
 from dynamicemb.lookup.unique import segmented_unique
 from dynamicemb.optimizer import BaseDynamicEmbeddingOptimizer
@@ -53,21 +60,11 @@ from dynamicemb_extensions import (
     PaddedBufferView,
     expand_table_ids_cuda,
     flagged_compact,
-    gather_embedding,
     gather_embedding_pooled,
     get_table_range,
     reduce_grads,
     select_insert_failed_values,
 )
-
-# An output dist's allocator of a sequence lookup's rows (output_alloc): for
-# (rows, columns, dtype), None (no buffer: the lookup allocates its own), or a
-# buffer of those rows and the row of each key there (int32 [rows]), None when
-# key i takes row i. The hierarchical dist places the rows in the order its
-# GIN puts read and write them (shard/hier_output_dist.py, lookup_buffer).
-OutputAlloc = Callable[
-    [int, int, torch.dtype], Optional[Tuple[torch.Tensor, Optional[torch.Tensor]]]
-]
 
 
 def refresh_slots_after_rehash(
@@ -937,72 +934,29 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
         offsets: torch.Tensor,
         cache: Optional[Cache],
         storage: Storage,
-        output_dtype: torch.dtype,
+        output_spec: OutputSpec,
         initializer: MultiTableInitializer,
         optimizer: BaseDynamicEmbeddingOptimizer,
-        layout: EmbeddingLayout,
         admitter=None,
         evict_strategy=None,
         pooling_weights: Optional[torch.Tensor] = None,
-        # Not read: a parameter that requires grad, so that autograd records the
-        # op and runs its backward.
+        # Requires grad so that autograd records the op and runs its backward.
         empty_tensor: Optional[torch.Tensor] = None,
-        # Allocates the sequence output; an output dist may provide it (the
-        # hierarchical dist puts it in a window its node peers read in place,
-        # each key's row where its row map says).
-        output_alloc: Optional[OutputAlloc] = None,
     ):
         with torch.cuda.nvtx.range("DynamicEmbeddingFunction.forward"):
             padded_view = _padded_buffer_view(storage)
             emb_dtype = storage.embedding_dtype()
-
-            # pooling_weights is validated by the sole caller,
-            # BatchedDynamicEmbeddingTablesV2.forward (pooling mode, dtype,
-            # numel, and exclusivity with frequency_counters), and again by
-            # TORCH_CHECK in gather_embedding_pooled / reduce_grads.
-            is_pooling = layout.is_pooling
-
             unique_batch = prefetch_state.unique_batch
             placement = prefetch_state.placement
-            # A sequence lookup whose rows all come from the table, at its own
-            # dtype, loads each key's row straight into the output: no unique
-            # rows to write and read back in between.
-            direct = False
-            if placement is not None:
-                state = placement.slot_owner._state
-                direct = (
-                    not is_pooling
-                    and placement.non_admitted_positions is None
-                    and output_dtype == state.buffers.dtype
+            unique_values = persisted_unique_indices = None
+            if prefetch_state.storage_layout.local_inclusive:
+                output_embs, output_row_indices = forward_inclusive_cache_path(
+                    prefetch_state, output_spec, offsets, pooling_weights, initializer, admitter
                 )
-                if not direct:
-                    with torch.cuda.nvtx.range("op:load_from_flat"):
-                        # Value buffer: address by row (the slot, for a cache).
-                        embs = state.buffers.load_to_padded(
-                            placement.value_rows,
-                            unique_batch.tids,
-                            copy_mode=CopyMode.EMBEDDING,
-                        )
-                        unique_batch = replace(unique_batch, embs=embs)
-                if placement.non_admitted_positions is not None:
-                    assert unique_batch.embs is not None
-                    non_admitted_positions = placement.non_admitted_positions
-                    non_admitted_initializer = (
-                        admitter.non_admitted_initializer
-                        if admitter is not None
-                        else None
-                    )
-                    with torch.cuda.nvtx.range("op:initializer"):
-                        # Whichever initializer owns rejected rows was settled
-                        # at construction, so this is one call either way.
-                        (non_admitted_initializer or initializer)(
-                            unique_batch.embs[:, : padded_view.max_emb_dim],
-                            unique_batch.keys,
-                            unique_batch.tids,
-                            non_admitted_positions,
-                        )
-                unique_values = None
-                persisted_unique_indices = None
+            elif placement is not None:
+                output_embs, output_row_indices = forward_placed_batch(
+                    prefetch_state, output_spec, offsets, pooling_weights, initializer, admitter
+                )
             else:
                 assert not prefetch_state.storage_layout.caching
                 evict_strat = (
@@ -1022,83 +976,10 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
                         admitter,
                         key_scores=unique_batch.customized_scores,
                     )
-                # find() was asked for CopyMode.VALUE, so a row here is
-                # embedding ++ optimizer state; keep only the embedding.
-                unique_batch = replace(unique_batch, embs=unique_values.emb())
-
-            device = unique_batch.keys.device
-            out_rows = None  # each key's output row, None: key i's is row i
-            if is_pooling:
-                output_embs = torch.empty(
-                    *layout.pooled_shape(),
-                    dtype=output_dtype,
-                    device=device,
+                output_embs, output_row_indices = output_from_unique(
+                    unique_values.emb(), prefetch_state.reverse_indices, output_spec,
+                    offsets, pooling_weights, prefetch_state.sequence_output,
                 )
-                with torch.cuda.nvtx.range("op:gather_embedding"):
-                    gather_embedding_pooled(
-                        unique_batch.embs,
-                        output_embs,
-                        prefetch_state.reverse_indices,
-                        offsets,
-                        layout.pooling_mode,
-                        layout.total_D,
-                        layout.batch_size,
-                        layout.D_offsets,
-                        layout.max_D,
-                        pooling_weights,
-                        layout.feature_dims_vec4,
-                    )
-            else:
-                alloc = (
-                    output_alloc(*layout.sequence_shape(), output_dtype)
-                    if output_alloc is not None
-                    else None
-                )
-                sequence_output = prefetch_state.sequence_output
-                rows_to_gather = placement.value_rows if placement is not None else None
-                if (
-                    sequence_output is not None
-                    and sequence_output.dtype == output_dtype
-                ):
-                    output_embs = sequence_output
-                    if prefetch_state.sequence_pending_slots is not None:
-                        rows_to_gather = prefetch_state.sequence_pending_slots
-                elif alloc is not None:
-                    output_embs, out_rows = alloc
-                else:
-                    output_embs = torch.empty(
-                        *layout.sequence_shape(),
-                        dtype=output_dtype,
-                        device=device,
-                    )
-                if direct:
-                    with torch.cuda.nvtx.range("op:load_from_flat"):
-                        state.buffers.gather_emb_by_entry(
-                            rows_to_gather,
-                            unique_batch.tids,
-                            prefetch_state.reverse_indices,
-                            output_embs,
-                            out_rows,
-                        )
-                else:
-                    with torch.cuda.nvtx.range("op:gather_embedding"):
-                        # The generic gather expects a dense output. A caller
-                        # can supply padded rows via explicit sequence_output.
-                        padded = (
-                            sequence_output is not None and not output_embs.is_contiguous()
-                        )
-                        target = (
-                            torch.empty_like(output_embs, memory_format=torch.contiguous_format)
-                            if padded else output_embs
-                        )
-                        gather_embedding(
-                            unique_batch.embs,
-                            target,
-                            prefetch_state.reverse_indices,
-                            out_rows,
-                        )
-                        if padded:
-                            output_embs.copy_(target)
 
             ctx.execution = prefetch_state.execution
             ctx.backward_started = False
@@ -1110,14 +991,14 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
             )
             ctx.reverse_indices = prefetch_state.reverse_indices
             # The backward reads key i's gradient from the row its output took.
-            ctx.out_rows = out_rows
+            ctx.output_row_indices = output_row_indices
             ctx.storage = storage
             ctx.table_gate = prefetch_state.table_gate
             ctx.cache_value_gate = (
                 cache.value_gate if isinstance(cache, DynamicEmbCache) else None
             )
             ctx.optimizer = optimizer
-            ctx.layout = layout
+            ctx.layout = output_spec.layout
             ctx.offsets = offsets
             ctx.padded_view = padded_view
             ctx.emb_dtype = emb_dtype
@@ -1178,7 +1059,7 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
                         ctx.unique_batch.keys.numel(),
                         layout.batch_size,
                         ctx.padded_view.max_emb_dim,
-                        grad_rows=ctx.out_rows,
+                        grad_rows=ctx.output_row_indices,
                     )
 
             optimizer.step()
@@ -1228,4 +1109,4 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
                         ):
                             write_back_generic(storage, keys_c, tids_c, vals_c)
 
-            return (None,) * 18
+            return (None,) * len(ctx.needs_input_grad)

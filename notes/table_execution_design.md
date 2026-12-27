@@ -62,8 +62,8 @@ flowchart TD
 
 - **必须先保存 victim，再覆盖 slot。** cache 发布新 key 早于 value 就绪。victim 目标查询依赖本批 storage 更新及 cache 淘汰结果，逻辑上可与保存旧值并行。当前 `_exchange_with_storage` 先准备 write_rows，再提交整个 exchange。保持这项顺序作为第一次重构的基线。
 - **fresh 与 backing 回填目标互斥。** reserve 路径中 fresh 在 cache 初始化，重新准入的 cache hit 继续持有原值。cache 淘汰或 flush 才需要向仍存在的 storage 行写回。storage key 的存在不能证明 backing 已有最新值。
-- **按需 forward** 可以在 victim 快照后启动辅助流初始化和 hit/fresh gather，或在同流使用 PDL。最终 gather 只补 pending 行。PDL 触发点只能提前启动独立部分，不能当成整个 exchange 完成。
-- **显式 prefetch** 不预读 hit 到 sequence 输出。F 负责读取它们，允许早先批次的 backward 在此之前更新。拒绝准入的行在 F 初始化，pooling、类型转换、分层输出沿用各自的消费入口。输出 buffer 和行映射由一个调用方拥有。
+- **按需 forward** 可以在 victim 快照后启动辅助流初始化和 hit/fresh gather，或在同流使用 PDL。同精度且全部准入的普通 sequence 可直写最终输出。pooling、类型转换和部分拒绝先按 unique 行收集，拒绝行在 fresh 初始化之后单独初始化。forward 只补回填行，再按需展开或池化。PDL 触发点只能提前启动独立部分，不能当成整个 exchange 完成。
+- **显式 prefetch** 不提前读取 hit 到 sequence 或 unique 缓冲区。F 负责读取它们，允许早先批次的 backward 在此之前更新。拒绝准入的行由 F 发起初始化。对于本地 inclusive cache，F 在 fresh 所用的辅助流上提交这项工作，等待该流后再消费结果。这样 P2 的 fresh 与 F1 的拒绝行即使共用 cuRAND 状态，也按提交顺序取随机数。F1 无需等待 P2 的独立回填事件。输出 buffer 和行映射由一个调用方拥有。
 - **辅助工作** 中，retained、metrics、占用率更新不产生 forward 所需的值，但后续元数据操作、pop 和 dump 要看到一致的结果。retained 本身可能触发主机读取计数。初版仍把它们计入本批元数据完成点。
 
 ### 目前会阻塞 CPU 的位置
@@ -284,14 +284,14 @@ ctx.backward_started = True
 | `dynamicemb/state/table_execution.py` | 每个表模块一个 `TableExecution`。组合表 gate、value gate、批次 ready、refill 流、未完成批次计数、drain 和首错状态 |
 | `batched_dynamicemb_tables.py` 与模型级入口 | 暴露 `tables.drain()` 与 `DynamicEmbDrain(model)`。复用实例发现、预检与收尾逻辑，训练循环保留进批和计步权 |
 | `dynamicemb/state/exchange.py` | `ExchangePlan` 持有回填和写回所需的索引、有效读取数和 victim 快照 |
-| `dynamicemb/lookup/prefetch_executor.py` | `PrefetchExecutor` 按依赖调度行交换、初始化和 sequence 输出。表访问保护负责发布本批的完成事件 |
+| `dynamicemb/lookup/prefetch_executor.py` | `PrefetchExecutor` 按依赖调度行交换、初始化和 sequence 或 unique 行的读取。表访问保护负责发布本批的完成事件 |
 | `dynamicemb/state/mixed_dim_buffers.py` 与 native I/O | 持有实际映射和 view、读写实现、复用缓冲与 writer Future。地址变更刷新描述符。底层直接调用仍通过同一 I/O 对象落实等待，避免双份 Future |
 | `dynamicemb/state/expansion.py` | 计算增长计划、区分重哈希和映射增长、在变更边界调用调度器。计数和扩容策略仍由这里管理 |
 | `dynamicemb/async_erase.py` | 保留 worker、handle、流选择和扫描调度。只取得每块的访问上下文，移除对 prefetch 流和读写策略的了解 |
 
 `PrefetchState` 保存每批不可被后面批次覆盖的 `placement_ready` 事件。消费入口显式调用 `wait_on(stream)`，张量的 `record_stream` 专门处理分配器生命周期。`TableExecution` 跟踪已提交工作和未完成批次数，不保存训练输入或驱动 autograd。调度策略独立决定是否启用专用流、GPU 或 CPU 读、后台写回、PDL。改变深度或行宽阈值只会改变执行方式。
 
-**序列输出单独处理。** 显式 `sequence_output` 和已安装的 `output_alloc` 互斥，在入队前检查冲突、dtype、布局和支持的 stride。forward 统一确定目标和行映射，分层分配器只在窗口可用时调用一次，backward 沿用该映射。仅在可预填时提前申请内部输出。`ExchangePlan` 只接收允许提前写入的行和目标，部分拒绝或转换精度时普通 gather 也要兑现已接受的输出约定。
+**序列输出单独处理。** 显式 `sequence_output` 和已安装的 `output_alloc` 互斥，在入队前检查冲突、dtype、布局和支持的 stride。forward 统一确定目标和行映射，分层分配器只在窗口可用时调用一次，backward 沿用该映射。仅在可预填时提前申请内部输出。`ExchangePlan` 仅描述行交换。`GatherPlan` 携带可读槽位和目标，省略 `reverse_indices` 时按 unique 顺序读取。部分拒绝或转换精度时，forward 仍按约定写入外部输出。
 
 ### 调度器保存的状态和交接规则
 

@@ -1091,15 +1091,19 @@ std::function<void()> exchange_flat_table_rows(
         at::cuda::getCurrentDeviceProperties()->major >= 9;
 #endif
   if (seq_out) {
-    TORCH_CHECK(seq_slots && seq_tids && seq_reverse &&
+    // Without a reverse map, gather one padded embedding per unique key.
+    TORCH_CHECK(seq_slots && seq_tids &&
                     seq_out->scalar_type() == write_values.scalar_type() &&
                     seq_out->dim() == 2 && seq_out->stride(1) == 1,
-                "invalid sequence gather arguments");
-    for (const auto *t : {&*seq_slots, &*seq_tids, &*seq_reverse, &*seq_out})
-      TORCH_CHECK(t->device() == read_rows.device(), "sequence tensors must be on the exchange device");
+                "invalid gather arguments");
+    TORCH_CHECK(seq_slots->device() == read_rows.device() &&
+                    seq_tids->device() == read_rows.device() &&
+                    seq_out->device() == read_rows.device() &&
+                    (!seq_reverse || seq_reverse->device() == read_rows.device()),
+                "gather tensors must be on the exchange device");
     TORCH_CHECK(seq_slots->is_contiguous() && seq_tids->is_contiguous() &&
                     seq_slots->numel() == seq_tids->numel(),
-                "sequence slots and table IDs must have matching lengths");
+                "gather slots and table IDs must have matching lengths");
     if (!pdl || (num_read_entries == 0 && num_write_entries == 0)) {
       if (prepare_sequence) prepare_sequence();
       load_from_flat_table_emb(cache_view, *seq_slots, *seq_tids, *seq_out,

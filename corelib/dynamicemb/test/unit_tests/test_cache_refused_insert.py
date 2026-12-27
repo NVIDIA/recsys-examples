@@ -39,7 +39,7 @@ def nan_for_unwritten_memory():
     torch.use_deterministic_algorithms(deterministic, warn_only=warn_only)
 
 
-def make_model():
+def make_model(pooling_mode=DynamicEmbPoolingMode.NONE):
     assert torch.cuda.is_available()
     options = [
         DynamicEmbTableOptions(
@@ -64,7 +64,7 @@ def make_model():
         table_names=["t0"],
         feature_table_map=[0],
         output_dtype=torch.float32,
-        pooling_mode=DynamicEmbPoolingMode.NONE,
+        pooling_mode=pooling_mode,
         optimizer=EmbOptimType.SGD,
         learning_rate=0.25,
     )
@@ -106,7 +106,7 @@ def test_a_batch_that_fits_is_not_refused():
     state = prefetch(model, keys)
     torch.cuda.synchronize()
     assert state.placement.slots is state.placement.value_rows
-    assert state.unique_batch.embs is None
+    assert state.prefetched is None
     assert bool((state.placement.slots >= 0).all())
     counter = model._cache._state.key_index_map._ref_counter
     assert counter.sum().item() == keys.numel()
@@ -331,6 +331,21 @@ def test_queued_prefetch_reads_hits_after_previous_backward(monkeypatch, pdl, su
         assert actual.data_ptr() == output.data_ptr()
     expected = torch.tensor([36.75, 53.0, 36.75], device=device)
     torch.testing.assert_close(actual, expected[:, None].expand(-1, DIM), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("pdl", ["0", "1"])
+def test_queued_pooled_gather_observes_previous_backward(monkeypatch, pdl):
+    monkeypatch.setenv("DYNAMICEMB_SEQUENCE_PDL", pdl)
+    model = make_model(DynamicEmbPoolingMode.SUM)
+    keys = torch.tensor([37, 53, 37], device="cuda")
+    offsets = keys.new_tensor([0, 3])
+    previous = model(keys[:1], keys.new_tensor([0, 1]))
+    model.prefetch(keys, offsets)
+    assert model._prefetch_states[0].prefetched is None
+    previous.sum().backward()
+    with torch.no_grad():
+        result = model(keys, offsets)
+    torch.testing.assert_close(result, torch.full_like(result, 2 * 36.75 + 53))
 
 
 @pytest.mark.parametrize("pdl", ["0", "1"])

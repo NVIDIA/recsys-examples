@@ -474,17 +474,15 @@ class MixedDimBuffers:
         self,
         rows: torch.Tensor,
         table_ids: torch.Tensor,
-        entry_of_row: torch.Tensor,
+        entry_of_row: Optional[torch.Tensor],
         out: torch.Tensor,
         out_rows: Optional[torch.Tensor] = None,
     ) -> None:
-        """Into row ``i`` of ``out`` (``[entry_of_row.numel(), columns]``, of the buffers'
-        dtype; row ``out_rows[i]`` (int32) with ``out_rows``) the embedding of row
-        ``rows[entry_of_row[i]]`` of table ``table_ids[entry_of_row[i]]``. Rows whose
-        index is negative are left as they are.
+        """Read one embedding per entry or expand by entry_of_row.
 
-        This is ``load_to_padded`` (embedding only) followed by ``gather_embedding``
-        over ``entry_of_row``, in one kernel and without the intermediate buffer."""
+        Negative rows leave the destination unchanged. Optional int32 out_rows
+        maps each occurrence to its destination in the communication buffer.
+        """
         _load_emb(self._row_io_view(), rows, table_ids, out, entry_of_row, out_rows)
 
 
@@ -507,7 +505,9 @@ def exchange_rows(
     write_rows: torch.Tensor,
     write_tids: torch.Tensor,
     write_values: torch.Tensor,
-    sequence: Optional[Tuple[torch.Tensor, ...]] = None,
+    sequence: Optional[
+        Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], torch.Tensor]
+    ] = None,
     *,
     host_reader=None,
     background_writeback: bool = False,
@@ -532,8 +532,8 @@ def exchange_rows(
     Placement can request background writeback of its private victim snapshot.
     The next backing value access joins that job before using the rows.
 
-    Direct callers can also gather pinned sequence hits on the current stream by
-    passing ``(slots, table_ids, reverse_indices, out)``. Negative slots skip a row.
+    Pass ``(slots, table_ids, reverse_indices, out)`` to gather ready cache rows.
+    Omit the reverse map for one output per unique key. Negative slots skip a row.
     With ``pdl_sequence=True`` the gather can overlap the exchange on SM90+.
     Every nonnegative sequence slot must then be disjoint from the cache fill
     destinations. Its value must be ready before the gather starts. The optional

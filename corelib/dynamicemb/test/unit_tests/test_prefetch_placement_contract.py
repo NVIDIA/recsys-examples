@@ -33,6 +33,8 @@ Score = DynamicEmbScoreStrategy
 def make_model(
     *,
     cache=False,
+    pooling=Pooling.NONE,
+    output_dtype=torch.float32,
     score=Score.TIMESTAMP,
     score_function=None,
     retain=False,
@@ -65,8 +67,8 @@ def make_model(
         table_options=[option],
         table_names=["t"],
         feature_table_map=[0],
-        pooling_mode=Pooling.NONE,
-        output_dtype=torch.float32,
+        pooling_mode=pooling,
+        output_dtype=output_dtype,
         optimizer=EmbOptimType.SGD,
         learning_rate=0.0,
     )
@@ -285,7 +287,8 @@ def test_custom_initializer_keeps_placement_and_uses_padded_rows(monkeypatch):
     )
     submit = placement.PrefetchExecutor.submit
 
-    def observe(self, *, exchange, initialization, gather):
+    def observe(self, *, exchange, initialization, gather, initialize_rejected):
+        assert initialize_rejected is None
         assert initialization is not None and exchange.refill.num_reads == 0
         assert gather is not None
         calls.append("padded")
@@ -305,7 +308,7 @@ def test_initialized_rows_can_be_gathered_without_exchange(monkeypatch, pdl):
     from dynamicemb.lookup.prefetch_executor import (
         InitializationPlan,
         PrefetchExecutor,
-        SequenceGatherPlan,
+        GatherPlan,
     )
     from dynamicemb.state import mixed_dim_buffers
 
@@ -325,9 +328,113 @@ def test_initialized_rows_can_be_gathered_without_exchange(monkeypatch, pdl):
     output = torch.empty((3, DIM), device="cuda")
     executor.submit(
         initialization=InitializationPlan(keys, tids, slots),
-        gather=SequenceGatherPlan(slots, tids, reverse, output),
+        gather=GatherPlan(slots, tids, reverse, output),
     )
     torch.testing.assert_close(output, keys[reverse, None].float().expand_as(output))
+
+
+@pytest.mark.parametrize("pdl", ["0", "1"])
+@pytest.mark.parametrize("mode", ["sequence", "convert", "mean", "weighted", "unpooled"])
+def test_inline_unique_gather_with_partial_admission(monkeypatch, pdl, mode):
+    from dynamicemb import FrequencyAdmissionStrategy, KVCounter
+    from dynamicemb import batched_dynamicemb_function as ops
+
+    monkeypatch.setenv("DYNAMICEMB_SEQUENCE_PDL", pdl)
+    pooling = {"mean": Pooling.MEAN, "weighted": Pooling.SUM, "unpooled": Pooling.SUM}
+    dtype = torch.float16 if mode == "convert" else torch.float32
+    model = make_model(
+        cache=True,
+        pooling=pooling.get(mode, Pooling.NONE),
+        score=Score.LFU,
+        output_dtype=dtype,
+        admission=FrequencyAdmissionStrategy(
+            threshold=3,
+            counter=KVCounter(capacity=CAPACITY),
+            initializer_args=DynamicEmbInitializerArgs(
+                mode=DynamicEmbInitializerMode.CONSTANT, value=-7.0
+            ),
+        ),
+    )
+    with torch.no_grad():
+        model(*batch(torch.tensor([11, 11, 11], device="cuda")))
+    backing = torch.tensor([31], device="cuda")
+    model.tables.insert(
+        backing, torch.zeros_like(backing), torch.full((1, DIM), -31.0, device="cuda")
+    )
+    # Hit, backing refill, fresh and two occurrences of one rejected unique key.
+    keys = torch.tensor([11, 31, 5, 5, 5, 9, 9], device="cuda")
+    offsets = keys.new_tensor([0, 3, 7])
+    expected = torch.tensor([11, -31, 5, 5, 5, -7, -7], device="cuda", dtype=dtype)
+    weights = None
+    allocations = []
+    if mode == "mean":
+        expected = torch.stack([expected[:3].mean(), expected[3:].mean()])
+    elif mode == "weighted":
+        weights = torch.arange(1, 8, device="cuda", dtype=torch.float32)
+        weighted = expected * weights
+        expected = torch.stack([weighted[:3].sum(), weighted[3:].sum()])
+    elif mode == "unpooled":
+        weights = torch.zeros_like(expected)
+        output_rows = torch.arange(6, -1, -1, device="cuda", dtype=torch.int32)
+
+        def allocate(n, d, dtype):
+            allocations.append(torch.empty((n, d), device="cuda", dtype=dtype))
+            return allocations[-1], output_rows
+
+        model.output_alloc = allocate
+        expected = expected.flip(0)
+
+    finish = ops.forward_inclusive_cache_path
+    observed = []
+
+    def inspect(state, *args):
+        assert not allocations
+        early = state.prefetched
+        assert early.output_embs is None and early.unique_embs.shape == (4, DIM)
+        assert early.unique_embs.dtype == torch.float32
+        unique_keys = state.unique_batch.keys
+        torch.testing.assert_close(early.pending_slots >= 0, unique_keys == 31)
+        ready = unique_keys != 31
+        values = torch.where(unique_keys == 9, -7, unique_keys).float()
+        torch.testing.assert_close(early.unique_embs[ready], values[ready, None].expand(-1, DIM))
+        observed.append(True)
+        return finish(state, *args)
+
+    monkeypatch.setattr(ops, "forward_inclusive_cache_path", inspect)
+    output = model(keys, offsets, pooling_weights=weights, unpooled=mode == "unpooled")
+    assert observed == [True]
+    if mode == "unpooled":
+        assert len(allocations) == 1 and output.data_ptr() == allocations[0].data_ptr()
+        assert output.grad_fn.output_row_indices is output_rows
+    torch.testing.assert_close(output, expected[:, None].expand(-1, DIM))
+    output.sum().backward()
+    assert not lookup(model, keys[-1:])[5].any()
+    assert not model.cache._state.key_index_map._ref_counter.any()
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_inline_all_admitted_skips_pending_gather(monkeypatch, dtype):
+    from dynamicemb import batched_dynamicemb_function as ops
+
+    model = make_model(
+        cache=True,
+        admission=ProbabilisticAdmissionStrategy(probability=1.0),
+        output_dtype=dtype,
+    )
+    keys = torch.tensor([8, 12, 8], device="cuda")
+    finish = ops.forward_inclusive_cache_path
+
+    def inspect(state, *args):
+        early = state.prefetched
+        assert early.pending_slots is None
+        assert (early.output_embs is not None) == (dtype == torch.float32)
+        assert (early.unique_embs is not None) == (dtype == torch.float16)
+        return finish(state, *args)
+
+    monkeypatch.setattr(ops, "forward_inclusive_cache_path", inspect)
+    output = model(*batch(keys))
+    torch.testing.assert_close(output, keys.to(dtype)[:, None].expand(-1, DIM))
+    output.sum().backward()
 
 
 @torch.no_grad()
@@ -469,7 +576,7 @@ def test_mixed_capacity_group_uses_rows_for_every_table(monkeypatch, optimizer):
 
 @pytest.mark.parametrize("keep_num_valid", [False, True])
 def test_unique_batch_keeps_table_local_counts_and_max_scores(keep_num_valid):
-    from dynamicemb.lookup.batch import EmbeddingBatch
+    from dynamicemb.lookup.embedding_batch import EmbeddingBatch
     from dynamicemb.lookup.unique import deduplicate_batch
 
     raw = EmbeddingBatch(
@@ -491,13 +598,12 @@ def test_unique_batch_keeps_table_local_counts_and_max_scores(keep_num_valid):
     assert unique_batch.tids[reverse].tolist() == [0, 0, 0, 1, 1]
     assert unique_batch.frequencies[reverse].tolist() == [4, 2, 4, 9, 9]
     assert unique_batch.customized_scores[reverse].tolist() == [-5, 6, -5, 10, 10]
-    assert unique_batch.embs is None
 
 
 @pytest.mark.parametrize("resident", [[], [3], [3, 5]])
 @torch.no_grad()
 def test_effective_frequencies_preserve_batch_increments(resident):
-    from dynamicemb.lookup.batch import EmbeddingBatch
+    from dynamicemb.lookup.embedding_batch import EmbeddingBatch
     from dynamicemb.lookup.inclusive_cache_path import (
         prepare_admission,
         prepare_placement_score,
@@ -540,19 +646,19 @@ def test_backward_keeps_locations_without_retaining_forward_inputs():
     placement = model._prefetch_states[0].placement
     assert placement.slot_owner is model.cache
     assert placement.unique_batch.frequencies is not None
-    assert placement.unique_batch.embs is None
+    assert model._prefetch_states[0].prefetched is None
     output = model(*batch(keys))
     saved = output.grad_fn.placement
     assert saved.unique_batch.keys is placement.unique_batch.keys
     assert saved.unique_batch.tids is placement.unique_batch.tids
-    assert saved.unique_batch.frequencies is None and saved.unique_batch.embs is None
+    assert saved.unique_batch.frequencies is None
     assert saved.slots is saved.value_rows is placement.slots
     output.sum().backward()
     assert not model.cache._state.key_index_map._ref_counter.any()
 
 
 def test_device_count_empty_batch():
-    from dynamicemb.lookup.batch import EmbeddingBatch
+    from dynamicemb.lookup.embedding_batch import EmbeddingBatch
     from dynamicemb.lookup.unique import deduplicate_batch
 
     raw = EmbeddingBatch(torch.empty(0, device="cuda", dtype=torch.long))

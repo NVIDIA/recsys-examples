@@ -187,3 +187,38 @@ def test_ordered_training(monkeypatch, optimizer, mapping, placement_case, pipel
         assert actual.keys() == expected.keys()
         for name in expected:
             assert torch.equal(expected[name], actual[name]), (step, name)
+
+
+def test_queued_rejections_share_rng_order_with_later_fresh_rows(monkeypatch):
+    from dynamicemb.lookup import prefetch_executor
+
+    monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
+    monkeypatch.setenv("DYNAMICEMB_PREFETCH_REFILL_STREAM", "1")
+    initialize = prefetch_executor.create_initialized_rows
+
+    def run(delay):
+        torch.manual_seed(429)
+        model = make_model(EmbOptimType.SGD, RowMapping.SLOT, "counter")
+        consumer = torch.cuda.current_stream()
+        producer = torch.cuda.Stream()
+        keys = torch.tensor([1, 1, 2, 3, 3, 4], device="cuda")
+        offsets = torch.arange(4, device="cuda")
+        producer.wait_stream(consumer)
+        with torch.cuda.stream(producer):
+            model.prefetch(keys[:3], offsets, forward_stream=consumer)
+
+            def delayed(*args):
+                if delay:
+                    torch.cuda._sleep(20_000_000)
+                return initialize(*args)
+
+            monkeypatch.setattr(prefetch_executor, "create_initialized_rows", delayed)
+            model.prefetch(keys[3:], offsets, forward_stream=consumer)
+        if not delay:
+            consumer.wait_stream(producer)
+        with torch.no_grad():
+            result = torch.cat([model(batch, offsets) for batch in keys.chunk(2)])
+        model.drain()
+        return result
+
+    torch.testing.assert_close(run(False), run(True), rtol=0, atol=0)

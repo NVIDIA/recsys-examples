@@ -384,7 +384,10 @@ def test_drain_reports_first_failure_after_takeover(monkeypatch, where):
     if where == "allocator":
         model.output_alloc = fail
     else:
-        monkeypatch.setattr(ops, "gather_embedding" if where == "gather" else "reduce_grads", fail)
+        if where == "gather":
+            monkeypatch.setattr("dynamicemb.lookup.embedding_batch.gather_embedding", fail)
+        else:
+            monkeypatch.setattr(ops, "reduce_grads", fail)
     with pytest.raises(RuntimeError, match="injected failure"):
         model(*batch(0)).sum().backward()
     for action in (model.drain, model.flush, lambda: model(*batch(1))):

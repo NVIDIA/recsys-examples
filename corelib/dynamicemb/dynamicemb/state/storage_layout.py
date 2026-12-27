@@ -77,6 +77,13 @@ class StorageLayout:
         return self.cache_policy is not None
 
     @property
+    def local_inclusive(self) -> bool:
+        return (
+            self.cache_policy == CachePolicy.INCLUSIVE
+            and StorageTier.EXTERNAL not in self.tiers
+        )
+
+    @property
     def erasable(self) -> bool:
         """Whether an erase by score can scan this layout's keys.
 
@@ -87,10 +94,7 @@ class StorageLayout:
         """
         if self.cache_policy is None:
             return self.tiers in (StorageTier.HBM, StorageTier.DDR)
-        return (
-            self.cache_policy == CachePolicy.INCLUSIVE
-            and StorageTier.EXTERNAL not in self.tiers
-        )
+        return self.local_inclusive
 
     @property
     def hbm_direct(self) -> bool:

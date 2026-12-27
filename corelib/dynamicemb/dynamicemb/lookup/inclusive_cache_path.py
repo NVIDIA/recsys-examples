@@ -16,7 +16,8 @@
 """Inclusive cache prefetch with a single backing storage tier."""
 
 from dataclasses import dataclass
-from typing import Callable, NamedTuple, Optional
+from functools import partial
+from typing import Callable, NamedTuple, Optional, Tuple
 
 import torch
 from dynamicemb.dynamicemb_config import EvictedItemMode
@@ -31,13 +32,20 @@ from dynamicemb.key_value_table import (
     DynamicEmbStorage,
     _resolve_writeback_rows,
 )
-from dynamicemb.lookup.batch import EmbeddingBatch
+from dynamicemb.lookup.embedding_batch import (
+    EmbeddingBatch,
+    OutputSpec,
+    PrefetchedEmbeddings,
+    forward_placed_batch,
+    initialize_non_admitted,
+    output_from_unique,
+)
 from dynamicemb.lookup.prefetch_executor import (
+    GatherPlan,
     InitializationPlan,
     PrefetchExecutor,
-    SequenceGatherPlan,
 )
-from dynamicemb.lookup.prefetch_state import SequencePrefetch
+from dynamicemb.lookup.prefetch_state import PrefetchState
 from dynamicemb.scored_hashtable import LinearBucketTable
 from dynamicemb.score.args import ScoreArg, get_find_score_arg, score_source
 from dynamicemb.state.evicted_items import _append_evicted
@@ -198,8 +206,7 @@ def prepare_placement_score(
 class CachePrefetchResult(NamedTuple):
     cache_slots: torch.Tensor
     non_admitted_positions: Optional[torch.Tensor]
-    # None means forward gathers all rows. Negative slots were gathered early.
-    pending_slots: Optional[torch.Tensor] = None
+    prefetched: Optional[PrefetchedEmbeddings] = None
 
 
 def prefetch_inclusive_cache_path(
@@ -208,7 +215,9 @@ def prefetch_inclusive_cache_path(
     storage: DynamicEmbStorage,
     admitter: Optional[MultiTableAdmitter],
     executor: PrefetchExecutor,
-    sequence: Optional[SequencePrefetch] = None,
+    *,
+    output_spec: Optional[OutputSpec] = None,
+    reverse_indices: Optional[torch.Tensor] = None,
 ) -> CachePrefetchResult:
     """Place this unique batch while its caller holds the table access gate.
 
@@ -304,7 +313,7 @@ def prefetch_inclusive_cache_path(
         ) = compact_placement_results(
             cache_placement,
             admitter is not None or cache._record_cache_metrics,
-            sequence is not None,
+            output_spec is not None,
         )
     del cache_placement
     if num_cache_refusals:
@@ -316,7 +325,10 @@ def prefetch_inclusive_cache_path(
     num_cache_victims = victim_slots.numel()
     num_cache_inserts = miss_read_rows.numel()
     num_fresh = init_slots.numel()
-    pending_slots = None
+    num_non_admitted = non_admitted_positions.numel()
+    if not num_non_admitted:
+        non_admitted_positions = None
+    prefetched = None
     if num_cache_inserts:
         # Snapshot old values before either refill or initialization reuses the slots.
         victim_values = cache._state.buffers.load_to_padded(
@@ -338,13 +350,35 @@ def prefetch_inclusive_cache_path(
         initialization = (
             InitializationPlan(init_keys, init_tids, init_slots) if num_fresh else None
         )
-        gather = None
-        if sequence is not None:
-            gather = SequenceGatherPlan(
-                ready_slots, tids, sequence.reverse_indices, sequence.output
+        if output_spec is not None:
+            prefetched = PrefetchedEmbeddings.allocate(
+                output_spec, cache._state.buffers, non_admitted_positions,
+                refill_slots, exchange.refill.num_reads,
             )
-            pending_slots = refill_slots
-        executor.submit(exchange=exchange, initialization=initialization, gather=gather)
+        gather = initialize_rejected = None
+        if prefetched is not None:
+            assert prefetched.output_embs is None or reverse_indices is not None
+            gather = GatherPlan(
+                ready_slots,
+                tids,
+                reverse_indices if prefetched.output_embs is not None else None,
+                prefetched.destination,
+            )
+            if non_admitted_positions is not None:
+                initialize_rejected = partial(
+                    initialize_non_admitted,
+                    prefetched.unique_embs,
+                    unique_batch,
+                    non_admitted_positions,
+                    executor.initializer,
+                    admitter,
+                )
+        executor.submit(
+            exchange=exchange,
+            initialization=initialization,
+            gather=gather,
+            initialize_rejected=initialize_rejected,
+        )
 
     # Cache owns the full value until eviction or flush. A readmitted cache
     # hit already has its trained embedding and optimizer state in its slot.
@@ -363,7 +397,6 @@ def prefetch_inclusive_cache_path(
             torch.tensor(evicted_keys.numel()),
         )
     if cache._record_cache_metrics:
-        num_non_admitted = non_admitted_positions.numel()
         cache.record_metrics(
             CacheMetrics(
                 num_unique=keys.numel(),
@@ -373,6 +406,45 @@ def prefetch_inclusive_cache_path(
             )
         )
     cache_map.record_cache_insert(num_cache_inserts, num_cache_victims)
-    if admitter is None or not non_admitted_positions.numel():
-        non_admitted_positions = None
-    return CachePrefetchResult(cache_slots, non_admitted_positions, pending_slots)
+    return CachePrefetchResult(cache_slots, non_admitted_positions, prefetched)
+
+
+def forward_inclusive_cache_path(
+    prefetch_state: PrefetchState,
+    output_spec: OutputSpec,
+    offsets: torch.Tensor,
+    pooling_weights: Optional[torch.Tensor],
+    initializer,
+    admitter,
+) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """Finish backing reads into the same destination used for ready rows."""
+    placement = prefetch_state.placement
+    assert placement is not None
+    buffers = placement.slot_owner._state.buffers
+    prefetched = prefetch_state.prefetched
+    if prefetched is None:
+        initialization_stream = (
+            buffers._sequence_reader()
+            if placement.non_admitted_positions is not None
+            else None
+        )
+        return forward_placed_batch(
+            prefetch_state, output_spec, offsets, pooling_weights, initializer, admitter,
+            initialization_stream=initialization_stream,
+        )
+
+    output_embs, unique_embs, pending_slots = prefetched
+    if pending_slots is not None:
+        with torch.cuda.nvtx.range("op:load_from_flat"):
+            buffers.gather_emb_by_entry(
+                pending_slots,
+                placement.unique_batch.tids,
+                prefetch_state.reverse_indices if output_embs is not None else None,
+                prefetched.destination,
+            )
+    if output_embs is not None:
+        return output_embs, None
+    assert unique_embs is not None
+    return output_from_unique(
+        unique_embs, prefetch_state.reverse_indices, output_spec, offsets, pooling_weights
+    )

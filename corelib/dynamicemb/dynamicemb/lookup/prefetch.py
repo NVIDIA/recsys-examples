@@ -26,14 +26,14 @@ from dynamicemb.key_value_table import (
     DynamicEmbStorage,
     Storage,
 )
-from dynamicemb.lookup.batch import BatchPlacement, EmbeddingBatch
+from dynamicemb.lookup.embedding_batch import BatchPlacement, EmbeddingBatch, OutputSpec
 from dynamicemb.lookup.inclusive_cache_path import (
     prefetch_inclusive_cache_path,
     validate_inclusive_prefetch,
 )
 from dynamicemb.lookup.nine_cache_path import prefetch_nine_cache_path
 from dynamicemb.lookup.prefetch_executor import PrefetchExecutor
-from dynamicemb.lookup.prefetch_state import PrefetchState, SequencePrefetch
+from dynamicemb.lookup.prefetch_state import PrefetchState
 from dynamicemb.lookup.row_io import _padded_buffer_view
 from dynamicemb.lookup.unique import deduplicate_batch
 from dynamicemb.optimizer import BaseDynamicEmbeddingOptimizer
@@ -62,7 +62,7 @@ def dynamicemb_prefetch(
     sequence_output: Optional[torch.Tensor] = None,
     *,
     optimizer: BaseDynamicEmbeddingOptimizer,
-    prefill_sequence: bool = False,
+    output_spec: Optional[OutputSpec] = None,
     pending_prefetches: int = 0,
     execution: Optional[TableExecution] = None,
 ) -> PrefetchState:
@@ -73,7 +73,8 @@ def dynamicemb_prefetch(
     external store itself and ``external_storage`` is unused.
 
     Return the deduplicated inputs, row mappings and readiness information
-    needed by forward and backward. Values stay in the table buffers.
+    needed by forward and backward. Only an inline forward passes output_spec
+    to allow gathering ready embeddings while backing reads are in flight.
 
     ``scores`` are one int64 per key, for tables that take a score per key. They
     follow the keys through the dedup on a channel of their own, beside the
@@ -98,10 +99,7 @@ def dynamicemb_prefetch(
         )
 
         refill_stream = None
-        if (
-            storage_layout.cache_policy == CachePolicy.INCLUSIVE
-            and external_storage is None
-        ):
+        if storage_layout.local_inclusive:
             validate_inclusive_prefetch(cache, storage, table_gate)
             if (
                 forward_stream is not None
@@ -117,7 +115,7 @@ def dynamicemb_prefetch(
             input_batch, indices_table_range, native_evict_strategy
         )
         data: Union[EmbeddingBatch, BatchPlacement] = unique_batch
-        pending_slots = None
+        prefetched = None
         section = (
             table_gate(refill_stream=refill_stream)
             if refill_stream is not None
@@ -151,7 +149,7 @@ def dynamicemb_prefetch(
                         admitter,
                         key_scores=unique_batch.customized_scores,
                     )
-                elif external_storage is None:
+                elif storage_layout.local_inclusive:
                     executor = PrefetchExecutor(
                         cache_owner._state.buffers,
                         storage._state.buffers,
@@ -161,22 +159,15 @@ def dynamicemb_prefetch(
                         read_ahead=forward_stream is not None and pending_prefetches >= 4,
                         refill_stream=refill_stream,
                     )
-                    # Only inline forward requests early output. A queued prefetch
-                    # may still have an earlier backward updating its cache hits.
-                    sequence = None
-                    if (
-                        prefill_sequence
-                        and forward_stream is None
-                        and sequence_output is not None
-                    ):
-                        sequence = SequencePrefetch(sequence_output, reverse_indices)
                     with torch.cuda.nvtx.range("_prefetch_inclusive_cache_path"):
                         result = prefetch_inclusive_cache_path(
-                            unique_batch, cache_owner, storage, admitter, executor, sequence
+                            unique_batch, cache_owner, storage, admitter, executor,
+                            output_spec=output_spec if forward_stream is None else None,
+                            reverse_indices=reverse_indices,
                         )
                     slot_indices = result.cache_slots
                     non_admitted_positions = result.non_admitted_positions
-                    pending_slots = result.pending_slots
+                    prefetched = result.prefetched
                 else:
                     from dynamicemb.batched_dynamicemb_function import (
                         _prefetch_inclusive_cache_path,
@@ -247,5 +238,5 @@ def dynamicemb_prefetch(
             batch_ready=batch_ready,
             execution=execution,
             sequence_output=sequence_output,
-            sequence_pending_slots=pending_slots,
+            prefetched=prefetched,
         )

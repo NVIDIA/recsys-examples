@@ -6,17 +6,13 @@ from dataclasses import dataclass
 from typing import Callable, ContextManager, Optional, Union
 
 import torch
-from dynamicemb.lookup.batch import BatchPlacement, EmbeddingBatch
+from dynamicemb.lookup.embedding_batch import (
+    BatchPlacement,
+    EmbeddingBatch,
+    PrefetchedEmbeddings,
+)
 from dynamicemb.state.storage_layout import StorageLayout
 from dynamicemb.state.table_execution import TableExecution
-
-
-@dataclass(frozen=True)
-class SequencePrefetch:
-    """Inline sequence output and the input-to-unique mapping for early gather."""
-
-    output: torch.Tensor
-    reverse_indices: torch.Tensor
 
 
 @dataclass
@@ -26,10 +22,9 @@ class PrefetchState:
     reverse_indices: torch.Tensor
     storage_layout: StorageLayout
     table_gate: Optional[Callable[[], ContextManager]] = None
-    # Optional output destination. Only inline prefetch can have filled rows.
-    # With no pending-slot list, forward reads every value from its current slot.
+    # Explicit prefetch may supply a destination but never fills it early.
     sequence_output: Optional[torch.Tensor] = None
-    sequence_pending_slots: Optional[torch.Tensor] = None
+    prefetched: Optional[PrefetchedEmbeddings] = None
 
     # Explicit placement can finish its value transfer on a different stream.
     batch_ready: Optional[torch.cuda.Event] = None
@@ -59,9 +54,9 @@ class PrefetchState:
         allocator would otherwise hand their blocks to the next prefetch."""
         self.data.record_stream(stream)
         self.reverse_indices.record_stream(stream)
-        for tensor in (
-            self.sequence_output,
-            self.sequence_pending_slots,
-        ):
-            if tensor is not None:
-                tensor.record_stream(stream)
+        if self.sequence_output is not None:
+            self.sequence_output.record_stream(stream)
+        if self.prefetched is not None:
+            for tensor in self.prefetched:
+                if tensor is not None:
+                    tensor.record_stream(stream)

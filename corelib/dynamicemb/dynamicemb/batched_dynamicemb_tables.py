@@ -36,10 +36,10 @@ from dynamicemb.async_erase import (
 )
 from dynamicemb.batched_dynamicemb_function import (
     DynamicEmbeddingFunction,
-    OutputAlloc,
     dynamicemb_eval_forward,
     release_batch_pins,
 )
+from dynamicemb.lookup.embedding_batch import OutputAlloc, OutputSpec
 from dynamicemb.lookup.prefetch import dynamicemb_prefetch
 from dynamicemb.lookup.prefetch_state import PrefetchState
 from dynamicemb.checkpoint.files import (  # noqa: F401 - preserve checkpoint helper exports
@@ -1395,30 +1395,18 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             )
 
         self._execution.check_forward(self._storage_layout)
+        output_spec = OutputSpec(layout, self.output_dtype, self.output_alloc)
         if not self._prefetch_states:
-            # A forward that prefetches for itself has the output of a sequence
-            # lookup filled, for the keys the cache already has, by the prefetch.
-            sequence_output = None
-            if (
-                not layout.is_pooling
-                and self.output_alloc is None
-                and self._admitter is None
-                and isinstance(self._cache, DynamicEmbCache)
-                and self.output_dtype == self._cache._state.buffers.dtype
-            ):
-                sequence_output = torch.empty(
-                    *layout.sequence_shape(),
-                    dtype=self.output_dtype,
-                    device=indices.device,
-                )
+            # Only a forward preparing its own batch may read hits early.
+            # A queued prefetch can precede an earlier batch's backward.
             self._prefetch(
                 indices,
                 offsets,
                 forward_stream=None,
-                prefill_sequence=True,
                 frequency_counters=frequency_counters,
                 scores=scores,
-                sequence_output=sequence_output,
+                sequence_output=None,
+                output_spec=output_spec,
             )
         if (
             self.output_alloc is not None
@@ -1437,15 +1425,13 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                 offsets,
                 self._cache,
                 self._storage,
-                self.output_dtype,
+                output_spec,
                 self._initializer,
                 self._optimizer,
-                layout,
                 self._admitter,
                 self._evict_strategy,
                 pooling_weights,
                 self._empty_tensor,
-                self.output_alloc,
             )
             # Grad-mode forwards keep their slot pins until backward. Without an
             # autograd graph, release on this stream after the gather consumed them.
@@ -1531,7 +1517,6 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                 )
         self._prefetch(
             indices, offsets, forward_stream, frequency_counters, scores, sequence_output,
-            prefill_sequence=False,
         )
 
     def _prefetch(
@@ -1543,7 +1528,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         scores: Optional[Tensor],
         sequence_output: Optional[Tensor],
         *,
-        prefill_sequence: bool,
+        output_spec: Optional[OutputSpec] = None,
     ) -> None:
         """Prefetch keys into the cache/storage on the current CUDA stream.
 
@@ -1609,7 +1594,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             scores=scores,
             table_gate=self._table_gate,
             sequence_output=sequence_output,
-            prefill_sequence=prefill_sequence,
+            output_spec=output_spec,
             execution=self._execution,
             pending_prefetches=len(self._prefetch_states),
         )

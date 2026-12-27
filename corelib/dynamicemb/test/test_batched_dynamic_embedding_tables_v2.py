@@ -1444,6 +1444,7 @@ def init_embedding_tables(stbe, bdet):
         (DynamicEmbPoolingMode.MEAN, [7, 11, 13]),
     ],
 )
+@torch.no_grad()
 def test_forward_train_eval(
     opt_type,
     opt_params,

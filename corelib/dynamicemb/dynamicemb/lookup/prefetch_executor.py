@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Schedule row exchange, fresh cache rows and early sequence output."""
+"""Schedule row exchange, fresh cache rows and early embedding gathers."""
 
-from typing import NamedTuple, Optional
+from typing import Callable, NamedTuple, Optional
 
 import torch
 from dynamicemb.initializer import MultiTableInitializer
@@ -19,12 +19,12 @@ class InitializationPlan(NamedTuple):
     cache_slots: torch.Tensor
 
 
-class SequenceGatherPlan(NamedTuple):
-    """Read hits and initialized slots only. Negative slots await refill."""
+class GatherPlan(NamedTuple):
+    """Read only ready slots. Omit reverse_indices for a unique-row destination."""
 
     cache_slots: torch.Tensor
     table_ids: torch.Tensor
-    reverse_indices: torch.Tensor
+    reverse_indices: Optional[torch.Tensor]
     output: torch.Tensor
 
 
@@ -53,18 +53,19 @@ class PrefetchExecutor:
         *,
         exchange: Optional[ExchangePlan] = None,
         initialization: Optional[InitializationPlan] = None,
-        gather: Optional[SequenceGatherPlan] = None,
+        gather: Optional[GatherPlan] = None,
+        initialize_rejected: Optional[Callable[[], None]] = None,
     ) -> None:
-        if initialization is None and gather is None:
+        if initialization is None and gather is None and initialize_rejected is None:
             if exchange is not None:
                 self._exchange(exchange)
         elif exchange is not None and gather is not None and self.cache._sequence_pdl:
-            self._submit_pdl(exchange, initialization, gather)
+            self._submit_pdl(exchange, initialization, gather, initialize_rejected)
         else:
-            self._submit_streams(exchange, initialization, gather)
+            self._submit_streams(exchange, initialization, gather, initialize_rejected)
 
     def _exchange(
-        self, plan: ExchangePlan, *, pdl_gather: Optional[SequenceGatherPlan] = None, **options
+        self, plan: ExchangePlan, *, pdl_gather: Optional[GatherPlan] = None, **options
     ) -> None:
         refill, writeback = plan.refill, plan.writeback
         rows, slots, tids = refill.storage_rows, refill.cache_slots, refill.table_ids
@@ -109,7 +110,8 @@ class PrefetchExecutor:
         self,
         exchange: Optional[ExchangePlan],
         initialization: Optional[InitializationPlan],
-        gather: Optional[SequenceGatherPlan],
+        gather: Optional[GatherPlan],
+        initialize_rejected: Optional[Callable[[], None]],
     ) -> None:
         """Overlap exchange with initialization followed by gather on the auxiliary stream."""
         producer = torch.cuda.current_stream(self.cache.device)
@@ -122,6 +124,8 @@ class PrefetchExecutor:
             with torch.cuda.stream(auxiliary):
                 if initialization is not None:
                     self.initialize_cache_rows(initialization)
+                if initialize_rejected is not None:
+                    initialize_rejected()
                 if gather is not None:
                     sms = self.cache._sequence_sms
                     max_blocks = 4 * sms if writebacks else max(1, sms // 2)
@@ -148,36 +152,39 @@ class PrefetchExecutor:
         self,
         exchange: ExchangePlan,
         initialization: Optional[InitializationPlan],
-        gather: SequenceGatherPlan,
+        gather: GatherPlan,
+        initialize_rejected: Optional[Callable[[], None]],
     ) -> None:
-        """Publish fresh rows before the producer stream launches its PDL gather."""
-        if initialization is None:
+        """Only fresh slots must be visible to the PDL gather before it starts."""
+        if initialization is None and initialize_rejected is None:
             self._exchange(exchange, pdl_gather=gather)
             return
 
         producer = torch.cuda.current_stream(self.cache.device)
         auxiliary = self.cache._sequence_reader()
         auxiliary.wait_stream(producer)
-        if self.cache._combined_wait == "before":
-            try:
-                with torch.cuda.stream(auxiliary):
-                    self.initialize_cache_rows(initialization)
-            finally:
-                producer.wait_stream(auxiliary)
-            self._exchange(exchange, pdl_gather=gather)
-            return
 
-        def prepare_sequence():
-            # The native launcher calls this before gather, including its non-PDL fallback.
+        def prepare_gather():
             with torch.cuda.stream(auxiliary):
-                self.initialize_cache_rows(initialization)
-                init_done = auxiliary.record_event()
-            if self.cache._combined_wait == "event" or torch.cuda.is_current_stream_capturing():
+                if initialization is not None:
+                    self.initialize_cache_rows(initialization)
+                    init_done = auxiliary.record_event()
+                # These unique rows have negative slots in both gathers. They
+                # can finish independently, after fresh has consumed its RNG.
+                if initialize_rejected is not None:
+                    initialize_rejected()
+            if initialization is None:
+                return
+            if self.cache._combined_wait != "host" or torch.cuda.is_current_stream_capturing():
                 producer.wait_event(init_done)
             else:
                 init_done.synchronize()
 
         try:
-            self._exchange(exchange, pdl_gather=gather, prepare_sequence=prepare_sequence)
+            if self.cache._combined_wait == "before":
+                prepare_gather()
+                self._exchange(exchange, pdl_gather=gather)
+            else:
+                self._exchange(exchange, pdl_gather=gather, prepare_sequence=prepare_gather)
         finally:
             producer.wait_stream(auxiliary)

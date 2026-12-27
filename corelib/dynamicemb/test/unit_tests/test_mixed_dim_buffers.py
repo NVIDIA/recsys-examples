@@ -16,7 +16,7 @@ import torch
 from dynamicemb.lookup.prefetch_executor import (
     InitializationPlan,
     PrefetchExecutor,
-    SequenceGatherPlan,
+    GatherPlan,
 )
 from dynamicemb.state.exchange import CacheRefill, CacheWriteback, ExchangePlan
 from dynamicemb.state.mixed_dim_buffers import (
@@ -315,7 +315,7 @@ def test_sequence_hits_join_the_producer_before_cache_reuse(dim):
         output = torch.full((n, dim), -1.0, device="cuda")
         cache.tensor(0)[0].fill_(3.0)
         PrefetchExecutor(cache, cache, None, None).submit(
-            gather=SequenceGatherPlan(slots, tids, reverse, output)
+            gather=GatherPlan(slots, tids, reverse, output)
         )
         cache.tensor(0)[0].zero_()
     torch.cuda.current_stream().wait_stream(producer)
@@ -336,7 +336,7 @@ def test_pdl_sequence_only_reads_pinned_hits(dim, fill_miss, monkeypatch):
         cache.tensor(0).fill_(3)
         reverse = torch.arange(32769, device="cuda") % 2
         output = torch.full((reverse.numel(), dim), -7.0, device="cuda")
-        sequence = SequenceGatherPlan(idx([0, -1]), idx([0, 0]), reverse, output)
+        sequence = GatherPlan(idx([0, -1]), idx([0, 0]), reverse, output)
         empty = idx([])
         rows = idx([0]) if fill_miss else empty
         PrefetchExecutor(cache, storage, None, None).submit(
@@ -490,7 +490,7 @@ def test_host_writeback_across_chunks_after_growth(value_dim, schedule, monkeypa
         storage.store(t, idx([t]), source[t : t + 1])
         cache.store(t, idx([1]), hit[t : t + 1])
     output = torch.full((3, 128), -7.0, device="cuda")
-    sequence = SequenceGatherPlan(idx([1, -1]), idx([1, 0]), idx([0, 1, 0]), output)
+    sequence = GatherPlan(idx([1, -1]), idx([1, 0]), idx([0, 1, 0]), output)
     producer = torch.cuda.Stream()
     producer.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(producer):
@@ -716,7 +716,7 @@ def test_pdl_gather_waits_for_fresh_rows(dim, exchange_active, wait, monkeypatch
                 CacheWriteback(empty, empty, cache.tensor(0)[:0]),
             ),
             initialization=InitializationPlan(fresh, tids[1:-1], fresh),
-            gather=SequenceGatherPlan(visible, tids, reverse, output),
+            gather=GatherPlan(visible, tids, reverse, output),
         )
         expected = torch.full_like(output, mean)
         expected[reverse == 0] = -9

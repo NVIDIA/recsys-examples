@@ -26,7 +26,7 @@ BatchedDynamicEmbeddingTablesV2._prefetch
   └─ PrefetchState 入队 → forward 等待本批 → backward 更新并释放 pin
 ```
 
-[入口](../corelib/dynamicemb/dynamicemb/lookup/prefetch.py)在扩容前检查访问许可。缺少独占许可时直接报错。显式 prefetch 不提前 gather，只有 forward 内联预取才可提前写 sequence 输出。无梯度 forward 在读取结束后释放 pin。
+[入口](../corelib/dynamicemb/dynamicemb/lookup/prefetch.py)在扩容前检查访问许可。缺少独占许可时直接报错。显式 prefetch 不提前 gather，只有 forward 内联预取才可提前写 sequence 输出或 unique embeddings。无梯度 forward 在读取结束后释放 pin。
 
 ### 本地 inclusive 的逐 key 行为
 
@@ -51,7 +51,7 @@ BatchedDynamicEmbeddingTablesV2._prefetch
 
 | 模块 | 职责 |
 |---|---|
-| [lookup](../corelib/dynamicemb/dynamicemb/lookup) | 组织去重、准入、安置和搬运。`EmbeddingBatch` 描述输入，`BatchPlacement` 将输入与 slot、物理行及未准入位置关联 |
+| [lookup](../corelib/dynamicemb/dynamicemb/lookup) | 组织去重、准入、安置和搬运。[embedding_batch.py](../corelib/dynamicemb/dynamicemb/lookup/embedding_batch.py) 用 `EmbeddingBatch` 描述输入，用 `BatchPlacement` 关联 slot、物理行及未准入位置，并统一输出分配与 gather |
 | [placement](../corelib/dynamicemb/src/table_operation/placement) | 组织 storage、counter 和 cache 的探测、写入及结果压缩。普通和确定性调度共享安置契约 |
 | [state](../corelib/dynamicemb/dynamicemb/state) | 管理扩容、表访问、异步传输、行寻址和淘汰记录 |
 | [ExchangePlan](../corelib/dynamicemb/dynamicemb/state/exchange.py) | 只描述缓存与 backing 之间的行传输。`CacheRefill` 指定来源行和目标槽，`CacheWriteback` 指定目标行和 victim 快照 |
@@ -62,7 +62,17 @@ BatchedDynamicEmbeddingTablesV2._prefetch
 
 进入表访问保护前选定 refill 流，让同一条流上的回填有序执行。扩容完成后，入口将两级 buffers、initializer、optimizer 和当批调度选项交给执行器。placement 先保存 victim，再提交独立的任务。回填与初始化写不同的槽，允许并行。提前 gather 只读命中和初始化完成的行。PDL 通过现有 native launcher 提交 exchange 和 gather，保留两者的发射顺序。
 
-`SequencePrefetch` 只描述输出和反向索引。`CachePrefetchResult.pending_slots` 通过 `PrefetchState` 交给 forward。负值表示该行已写入输出，非负值指向回填后的 cache 槽。未提前 gather 时返回 `None`，forward 读取全部行。全命中批次跳过执行器，显式预取也将完整的 gather 留给 forward。
+按需 forward 传入 `OutputSpec`，使用当次调用的实际 layout、输出 dtype 和分配器。`prefetch_inclusive_cache_path` 在压缩后根据实际未准入位置选目标。全命中、全量回填和没有 cache 插入的批次把读取留给 forward。显式 prefetch 也不提前读值，即使传入了 `sequence_output`。
+
+| 情况 | 提前准备 | `forward_inclusive_cache_path` 完成的操作 |
+|---|---|---|
+| 同 dtype 的 sequence，全部准入，无外部分配器 | 按 `reverse_indices` 写最终 `output_embs` | 补齐回填槽对应的输出行 |
+| pooled、转换 dtype 或有拒绝行 | 按 unique 顺序写 `unique_embs`，拒绝行只初始化一次 | 补齐回填行，再做 pooling 或展开 |
+| 同 dtype 的 sequence，全部准入，分层通信分配器接管输出 | 不提前分配 | 在有效窗口调用一次分配器，按 `output_row_indices` 写出并为反向保存行映射 |
+
+`PrefetchState.prefetched` 为空表示 forward 需要完整读取。有值时，`PrefetchedEmbeddings` 的两个目标恰好一个有值。此时 `pending_slots` 为空表示无需补读，非空时只有非负槽位需要补读。被拒绝的 unique 行在两次 gather 中都跳过，不写入缓存或优化器状态。
+
+显式预取时，F1 开始消费第一批结果，P2 可能仍在初始化新行。如果两者共享初始化器，两个 CUDA 流独立更新 cuRAND 状态会导致重放结果随调度变化。因此 F1 在 fresh 所用的辅助流上初始化拒绝行，通过流事件保证目标缓冲区可用、完成后再消费。无拒绝行时省去这次交接。见[延迟第二批初始化的回归测试](../corelib/dynamicemb/test/unit_tests/test_ordered_inclusive_training.py)。
 
 ## 3. 分阶段提交与验收
 
@@ -149,6 +159,31 @@ EOS H100 上的边界检查确认，显式传入保留值时，placement 会跳�
 记录实际后端、吞吐、单步 P50/P95、CPU 等待、GPU 时间线、kernel 数、D2H 次数、峰值 HBM、pinned memory 与 CPU 核占用。计时覆盖最后一次 backward、写回和 drain。重复测量同一版本建立波动范围，持续超出波动的退化要定位到具体阶段。
 
 **回退边界**　纯重构可逐提交撤回。跨版本对照使用新实例。发生部分写入并封锁的实例从有效 checkpoint 重建，不在原表上重放失败批次。每阶段将实际通过的用例、未覆盖组合和测量配置另记入验证报告。
+
+### 按需 forward 的提前 gather 对照
+
+2026-12-26，EOS H100，`07e74bea` → 本次重构。相同模型、输入和 CUDA 扩展，轮换两版 Python forward 与 prefetch。扩展允许省略 reverse map，旧路径仍传原来的参数。使用 TestCaching 的 10 表、D=128、每步 1,048,570 个输入、cache footprint 比例 0.8、固定 SLOT 行映射。SUM 将同一批输入按表分组，每袋约 8 个 key，保留尾部。每组配置各占一张 GPU，并行运行。
+
+清空表后跑 100 批作为增长期，再重放同一批次测稳态。每个版本各跑四轮，取去除首步后的轮均值中位数。CUDA event 计时以毫秒为单位，训练包含 forward 和 backward，每步同步，区间外 drain。变化为训练耗时的相对变化。结果用于比较表级操作，不含 dense、显式流水线或训练框架开销。
+
+| 优化器 | 调度 | 输出 | 增长期 forward | 增长期训练 | 变化 | 稳态 forward | 稳态训练 | 变化 |
+|---|---|---|---|---:|---:|---|---:|---:|
+| SGD | 双流 | sequence | 2.944 → 2.921 | 3.640 → 3.618 | -0.6% | 6.246 → 6.348 | 6.924 → 7.026 | +1.5% |
+| SGD | 双流 | SUM | 2.699 → 2.898 | 3.302 → 3.506 | +6.2% | 6.409 → 6.291 | 7.012 → 6.895 | -1.7% |
+| SGD | 双流 + PDL | sequence | 3.083 → 3.040 | 3.772 → 3.730 | -1.1% | 6.297 → 6.325 | 6.974 → 7.002 | +0.4% |
+| SGD | 双流 + PDL | SUM | 2.837 → 2.932 | 3.443 → 3.538 | +2.8% | 6.356 → 6.319 | 6.961 → 6.924 | -0.5% |
+| Adam | 双流 | sequence | 4.473 → 4.419 | 5.461 → 5.408 | -1.0% | 12.162 → 12.162 | 13.153 → 13.152 | 0.0% |
+| Adam | 双流 | SUM | 3.984 → 4.285 | 4.902 → 5.203 | +6.1% | 12.321 → 12.176 | 13.238 → 13.093 | -1.1% |
+| Adam | 双流 + PDL | sequence | 4.354 → 4.318 | 5.343 → 5.308 | -0.6% | 12.153 → 12.151 | 13.145 → 13.143 | 0.0% |
+| Adam | 双流 + PDL | SUM | 3.989 → 4.182 | 4.909 → 5.101 | +3.9% | 12.228 → 12.173 | 13.148 → 13.091 | -0.4% |
+
+SUM 的收益集中在稳态。增长期第 11～50 步，双流的 SGD forward 从 1.741 增至 1.916 ms，Adam 从 1.890 增至 2.177 ms。新路径在 fresh 初始化前分配 unique 缓冲区，并在有回填时分两次扫描槽位。回填较少时，可用来重叠这些工作的时间也少。这里没有单独计时各项开销。
+
+按 PyTorch 相对阶段起点的峰值已分配显存统计，SUM 增长期 SGD 多用 113～120 MiB，Adam 多用 219～225 MiB。稳态 SGD 持平，Adam 多用约 142 MiB。sequence 两阶段峰值持平。后续可单独验证只在回填量足够时提前收集 unique 行，本次未引入经验阈值。
+
+**正确性复验**　14 组定向回归共 1,013 次通过，含普通模式和确定性模式的重复用例。双卡 `test_hier_pooling.py` 通过。对 P2 的 fresh 初始化注入延迟，`07e74bea` 两次均在首对批次观察到 768 行不同，当前实现两次均逐元素一致。
+
+完整 `test_batched_dynamic_embedding_tables_v2.py` 在 EOS 复测共 468 项，464 通过、4 跳过、0 失败。跳过的配置均为 HybridStorage 不支持的 `NO_EVICTION`。此前两版在 `test_forward_train_eval` 中均有 64 项触发 generic 路径的未完成反向检查。该测试只验证输出，给它加上 `@torch.no_grad()` 后，160 个配置全部通过。生产代码的生命周期检查保持不变。
 
 <a id="implementation-review"></a>
 
