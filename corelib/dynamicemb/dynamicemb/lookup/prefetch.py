@@ -15,7 +15,6 @@
 
 """Prepare one training batch and publish its placement under the table gate."""
 
-from contextlib import nullcontext
 from typing import Callable, ContextManager, Optional, cast
 
 import torch
@@ -60,7 +59,7 @@ def dynamicemb_prefetch(
     evict_strategy=None,
     pending_prefetches: int = 0,
     table_gate: Optional[Callable[[], ContextManager]] = None,
-    execution: Optional[TableExecution] = None,
+    execution: TableExecution,
     forward_stream: Optional[torch.cuda.Stream] = None,
 ) -> PrefetchState:
     """Unified prefetch for all storage types (cache, HBM-direct, generic).
@@ -115,8 +114,7 @@ def dynamicemb_prefetch(
         )
         # Validation and unique preprocessing have not changed table contents.
         # Growth and placement can mutate rows even if the batch never queues.
-        guard = execution.submission() if execution is not None else nullcontext()
-        with guard, section as batch_ready:
+        with execution.submission(), section as batch_ready:
             if refill_stream is not None:
                 # A growth estimate read by the CPU must reflect previous table metadata.
                 storage.collect_table_sizes(non_blocking=False)

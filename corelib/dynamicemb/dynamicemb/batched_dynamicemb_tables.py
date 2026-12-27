@@ -1417,7 +1417,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             )
         with self._execution.submission():
             prefetch_state = self._prefetch_states.popleft()
-            self._execution.num_active_batches += 1
+            self._execution.begin_batch()
             stream = torch.cuda.current_stream(indices.device)
             prefetch_state.wait_on(stream)
             prefetch_state.record_stream(stream)
@@ -1443,7 +1443,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                         prefetch_state.placement,
                         prefetch_state.table_gate,
                     )
-                self._execution.num_active_batches -= 1
+                self._execution.finish_batch()
         if isinstance(self._cache, DynamicEmbCache):
             self._cache.training = False
         if isinstance(self._storage, (DynamicEmbStorage, HybridStorage)):

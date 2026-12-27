@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from contextlib import nullcontext
 from typing import Optional, Tuple
 
 import torch
@@ -1009,22 +1008,19 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grads):
         execution = ctx.execution
-        if execution is not None:
-            execution.check()
         if ctx.backward_started:
             raise RuntimeError(
                 "DynamicEmb supports only one backward per table forward. "
                 "Combine losses before calling backward."
             )
-        ctx.backward_started = True
-        with execution.submission() if execution is not None else nullcontext():
-            result = DynamicEmbeddingFunction._update(ctx, grads)
-            if execution is not None:
-                execution.num_active_batches -= 1
-            return result
+        with execution.submission():
+            ctx.backward_started = True
+            DynamicEmbeddingFunction._update(ctx, grads)
+            execution.finish_batch()
+        return (None,) * len(ctx.needs_input_grad)
 
     @staticmethod
-    def _update(ctx, grads):
+    def _update(ctx, grads) -> None:
         with torch.cuda.nvtx.range("DynamicEmbeddingFunction.backward"):
             storage = ctx.storage
             optimizer = ctx.optimizer
@@ -1106,5 +1102,3 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
                             ctx.table_gate
                         ):
                             write_back_generic(storage, keys_c, tids_c, vals_c)
-
-            return (None,) * len(ctx.needs_input_grad)

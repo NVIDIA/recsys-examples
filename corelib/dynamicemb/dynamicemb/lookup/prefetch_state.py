@@ -21,6 +21,7 @@ class PrefetchState:
     offsets: torch.Tensor
     reverse_indices: torch.Tensor
     storage_layout: StorageLayout
+    execution: TableExecution
 
     # Generic storage defers placement until forward.
     placement: Optional[BatchPlacement] = None
@@ -28,7 +29,6 @@ class PrefetchState:
 
     table_gate: Optional[Callable[[], ContextManager]] = None
     batch_ready: Optional[torch.cuda.Event] = None
-    execution: Optional[TableExecution] = None
 
     def wait_on(self, stream: torch.cuda.Stream) -> None:
         if self.batch_ready is not None:

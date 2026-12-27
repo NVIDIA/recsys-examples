@@ -22,7 +22,7 @@ class TableExecution:
 
     def __init__(self):
         self.gate = TableAccessGate()
-        self.num_active_batches = 0
+        self._num_active_batches = 0
         self.error = None
         self.erase_handles = []
         self.maintenance_depth = 0
@@ -45,6 +45,20 @@ class TableExecution:
         except BaseException as error:
             self.fail(error)
             raise
+
+    @property
+    def num_active_batches(self) -> int:
+        return self._num_active_batches
+
+    def begin_batch(self) -> None:
+        """Forward has taken this batch out of the prefetch queue."""
+        self._num_active_batches += 1
+
+    def finish_batch(self) -> None:
+        """The last update or no-grad read and any pin releases are submitted."""
+        if not self._num_active_batches:
+            raise RuntimeError("DynamicEmb has no active batch to finish.")
+        self._num_active_batches -= 1
 
     def check_forward(self, layout):
         self.check()
