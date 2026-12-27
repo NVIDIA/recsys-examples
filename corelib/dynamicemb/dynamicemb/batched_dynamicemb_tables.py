@@ -1402,9 +1402,8 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             self._prefetch(
                 indices,
                 offsets,
-                forward_stream=None,
-                frequency_counters=frequency_counters,
-                scores=scores,
+                frequencies=frequency_counters,
+                customized_scores=scores,
                 output_spec=output_spec,
             )
         with self._execution.submission():
@@ -1491,31 +1490,35 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
     ) -> None:
         """Queue placements for forward without reading the batch's output."""
         self._execution.check()
-        self._prefetch(indices, offsets, forward_stream, frequency_counters, scores)
+        self._prefetch(
+            indices,
+            offsets,
+            frequencies=frequency_counters,
+            customized_scores=scores,
+            forward_stream=forward_stream,
+        )
 
     def _prefetch(
         self,
         indices: Tensor,
         offsets: Tensor,
-        forward_stream: Optional[torch.cuda.Stream],
-        frequency_counters: Optional[Tensor],
-        scores: Optional[Tensor],
         *,
+        frequencies: Optional[Tensor] = None,
+        customized_scores: Optional[Tensor] = None,
         output_spec: Optional[OutputSpec] = None,
+        forward_stream: Optional[torch.cuda.Stream] = None,
     ) -> None:
         """Prefetch keys into the cache/storage on the current CUDA stream.
 
         Args:
             indices: 1-D key tensor, normalized to ``self.index_type``.
             offsets: 1-D jagged offsets tensor, normalized to ``torch.int64``.
-            forward_stream: Stream on which ``forward`` will consume the
-                prefetched state, or ``None`` for synchronous prefetch.
-            frequency_counters: Optional per-key occurrence counts for LFU or
-                frequency admission.
-            scores: Optional per-key int64 scores for ``PRECISE_CUSTOMIZED``
-                tables.
+            frequencies: Per-key occurrence counts for LFU or frequency admission.
+            customized_scores: Per-key int64 scores for ``PRECISE_CUSTOMIZED`` tables.
+            output_spec: Only forward supplies this to allow early gathering.
+            forward_stream: Consumer stream for cross-stream prefetch, if any.
         """
-        self._check_scores(scores, indices)
+        self._check_scores(customized_scores, indices)
         if not self.training:
             return
         current_stream = torch.cuda.current_stream(indices.device)
@@ -1531,15 +1534,15 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         if offsets.dtype != torch.int64:
             offsets = offsets.long()
 
-        if scores is not None:
+        if customized_scores is not None:
             # The kernels below read the scores on this stream, possibly after the
             # caller has let go of them; a caller that made them on another stream
             # would otherwise see their memory reused underneath those kernels.
-            scores.record_stream(current_stream)
+            customized_scores.record_stream(current_stream)
 
-        frequency_counters = self._counters_for_group(frequency_counters)
-        if frequency_counters is not None and frequency_counters.is_cuda:
-            frequency_counters.record_stream(current_stream)
+        frequencies = self._counters_for_group(frequencies)
+        if frequencies is not None and frequencies.is_cuda:
+            frequencies.record_stream(current_stream)
 
         table_scores = [self._scores[name] for name in self._table_names]
         fused_score = self._reduce_table_scores(table_scores)
@@ -1558,17 +1561,17 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             self._storage_layout,
             self.feature_offsets,
             self._initializer,
-            forward_stream,
-            self._evict_strategy,
-            frequency_counters,
-            self._admitter,
             optimizer=self._optimizer,
+            evict_strategy=self._evict_strategy,
+            admitter=self._admitter,
             external_storage=self._external_storage,
-            scores=scores,
-            table_gate=self._table_gate,
+            frequencies=frequencies,
+            customized_scores=customized_scores,
             output_spec=output_spec,
-            execution=self._execution,
+            forward_stream=forward_stream,
             pending_prefetches=len(self._prefetch_states),
+            table_gate=self._table_gate,
+            execution=self._execution,
         )
         with self._execution.submission():
             self._prefetch_states.append(state)

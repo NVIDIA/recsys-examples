@@ -22,7 +22,6 @@ has no use for it, such as CUSTOMIZED tables next to LFU ones.
 asked for frequencies would have them misread as scores.
 """
 
-import inspect
 import logging
 from unittest.mock import Mock, patch
 
@@ -98,15 +97,12 @@ def _batch(device):
 
 
 def _spy_prefetch(monkeypatch):
-    """Record the ``frequency_counters`` each ``dynamicemb_prefetch`` call gets."""
+    """Record the ``frequencies`` each ``dynamicemb_prefetch`` call gets."""
     seen = []
     real = tables_module.dynamicemb_prefetch
-    signature = inspect.signature(real)
 
     def spy(*args, **kwargs):
-        # By name: the parameters' positions move with the signature.
-        bound = signature.bind(*args, **kwargs)
-        seen.append(bound.arguments.get("frequency_counters"))
+        seen.append(kwargs.get("frequencies"))
         return real(*args, **kwargs)
 
     monkeypatch.setattr(tables_module, "dynamicemb_prefetch", spy)

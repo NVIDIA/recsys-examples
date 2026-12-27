@@ -52,17 +52,17 @@ def dynamicemb_prefetch(
     storage_layout: StorageLayout,
     feature_offsets: torch.Tensor,
     initializer: MultiTableInitializer,
-    forward_stream: Optional[torch.cuda.Stream] = None,
-    evict_strategy=None,
-    frequency_counters: Optional[torch.Tensor] = None,
-    admitter: Optional[MultiTableAdmitter] = None,
-    external_storage: Optional[Storage] = None,
-    scores: Optional[torch.Tensor] = None,
-    table_gate: Optional[Callable[[], ContextManager]] = None,
     *,
     optimizer: BaseDynamicEmbeddingOptimizer,
+    evict_strategy=None,
+    admitter: Optional[MultiTableAdmitter] = None,
+    external_storage: Optional[Storage] = None,
+    frequencies: Optional[torch.Tensor] = None,
+    customized_scores: Optional[torch.Tensor] = None,
     output_spec: Optional[OutputSpec] = None,
+    forward_stream: Optional[torch.cuda.Stream] = None,
     pending_prefetches: int = 0,
+    table_gate: Optional[Callable[[], ContextManager]] = None,
     execution: Optional[TableExecution] = None,
 ) -> PrefetchState:
     """Unified prefetch for all storage types (cache, HBM-direct, generic).
@@ -75,10 +75,9 @@ def dynamicemb_prefetch(
     needed by forward and backward. Only an inline forward passes output_spec
     to allow gathering ready embeddings while backing reads are in flight.
 
-    ``scores`` are one int64 per key, for tables that take a score per key. They
-    follow the keys through the dedup on a channel of their own, beside the
-    frequency counters: where a key repeats in the batch, the largest of its
-    scores is the one the table gets.
+    ``frequencies`` and ``customized_scores`` are separate per-key inputs.
+    Deduplication sums frequencies and keeps the largest customized score
+    for each repeated key.
 
     ``table_gate`` is what an erase running beside the training takes too (see
     ``async_erase.TableAccessGate``). Prefetch holds it while it reads or changes the
@@ -94,7 +93,7 @@ def dynamicemb_prefetch(
             EvictStrategy(evict_strategy.value) if evict_strategy else None
         )
         input_batch = EmbeddingBatch(
-            keys=indices, frequencies=frequency_counters, customized_scores=scores
+            keys=indices, frequencies=frequencies, customized_scores=customized_scores
         )
 
         refill_stream = None
