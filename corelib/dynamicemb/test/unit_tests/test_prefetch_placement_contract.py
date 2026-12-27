@@ -214,6 +214,76 @@ def test_hbm_direct_rejected_duplicates_are_initialized():
     assert not lookup(model, keys[:1])[5].any()
 
 
+@pytest.mark.parametrize("separate_refill", [False, True])
+@pytest.mark.parametrize("erase_during_unique", [False, True])
+@torch.no_grad()
+def test_size_refresh_is_ordered_across_streams(
+    monkeypatch, separate_refill, erase_during_unique
+):
+    from dynamicemb.lookup import prefetch
+
+    monkeypatch.setenv("DYNAMICEMB_PREFETCH_REFILL_STREAM", str(int(separate_refill)))
+    model = make_model(cache=True)
+    storage = model.tables
+    state = storage._state
+    forward = torch.cuda.current_stream()
+    producer = torch.cuda.Stream()
+    writer = torch.cuda.Stream()
+    keys = torch.tensor([3, 5, 7], device="cuda")
+    tids = torch.zeros_like(keys)
+    values = torch.ones((3, DIM), device="cuda")
+    inputs = batch(keys[-1:])
+    producer.wait_stream(forward)
+    writer.wait_stream(forward)
+    order = []
+    collect = storage.collect_table_sizes
+    unique = prefetch.deduplicate_batch
+
+    def track_copy(non_blocking=True):
+        order.append("async" if non_blocking else "blocking")
+        collect(non_blocking=non_blocking)
+
+    def deduplicate(*args):
+        order.append("unique")
+        result = unique(*args)
+        assert state.estimated_table_sizes.tolist() == [2]
+        if erase_during_unique:
+            # Simulate the erase worker taking the gate between sampling and growth.
+            with torch.cuda.stream(writer), model._table_gate():
+                assert storage.erase_keys(0, keys[:1]) == 1
+        return result
+
+    monkeypatch.setattr(storage, "collect_table_sizes", track_copy)
+    monkeypatch.setattr(prefetch, "deduplicate_batch", deduplicate)
+    with torch.cuda.stream(writer), model._table_gate():
+        torch.cuda._sleep(10_000_000)
+        storage.insert(keys[:2], tids[:2], values[:2])
+    state.collect_table_sizes_flag = True
+    with torch.cuda.stream(producer):
+        model.prefetch(*inputs, forward_stream=forward)
+    assert order == ["async", "unique"] + (["blocking"] if erase_during_unique else [])
+    assert state.estimated_table_sizes.tolist() == [2 if erase_during_unique else 3]
+    assert (state.buffers._refill_stream is not None) == separate_refill
+    model(*inputs)
+    model.drain()
+
+
+@torch.no_grad()
+def test_empty_batch_preserves_pending_size_refresh(monkeypatch):
+    model = make_model(cache=True)
+    storage = model.tables
+    state = storage._state
+    state.collect_table_sizes_flag = True
+    with monkeypatch.context() as patch:
+        patch.setattr(storage, "collect_table_sizes", lambda **kw: pytest.fail("empty copy"))
+        keys = torch.empty(0, device="cuda", dtype=torch.long)
+        model(keys, keys.new_zeros(2))
+    assert state.collect_table_sizes_flag
+    model(*batch(torch.tensor([7], device="cuda")))
+    assert not state.collect_table_sizes_flag
+    assert state.estimated_table_sizes.tolist() == [1]
+
+
 @pytest.mark.parametrize("ordered", [False, True])
 def test_inclusive_prefetch_requires_exclusive_access_before_growth(monkeypatch, ordered):
     if ordered:

@@ -48,6 +48,40 @@ class PrefetchExecutor:
         self.read_ahead = read_ahead
         self.refill_stream = refill_stream
 
+    @classmethod
+    def for_inclusive(
+        cls,
+        cache,
+        storage,
+        initializer: MultiTableInitializer,
+        optimizer: BaseDynamicEmbeddingOptimizer,
+        *,
+        table_gate,
+        forward_stream: Optional[torch.cuda.Stream],
+        pending_prefetches: int,
+    ) -> "PrefetchExecutor":
+        """Select the streams before taking the gate or changing table capacity."""
+        if getattr(table_gate, "exclusive_unique", False) is not True:
+            raise ValueError(
+                "Inclusive prefetch requires exclusive access to the unique batch"
+            )
+        backing = storage._state.buffers
+        refill_stream = None
+        if (
+            forward_stream is not None
+            and getattr(table_gate, "ordered_refill", False) is True
+        ):
+            refill_stream = backing.refill_stream()
+        return cls(
+            cache._state.buffers,
+            backing,
+            initializer,
+            optimizer,
+            # Four queued batches give the host reader a depth-five schedule.
+            read_ahead=forward_stream is not None and pending_prefetches >= 4,
+            refill_stream=refill_stream,
+        )
+
     def submit(
         self,
         *,

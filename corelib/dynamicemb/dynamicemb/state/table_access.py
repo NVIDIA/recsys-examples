@@ -118,10 +118,32 @@ class TableAccessGate:
         self._lock = FairLock()
         self._last_access: Optional[torch.cuda.Event] = None
         self._last_metadata: Optional[torch.cuda.Event] = None
+        self._metadata_read: Optional[torch.cuda.Event] = None
         self._refill_stream: Optional[torch.cuda.Stream] = None
 
     exclusive_unique = True
     ordered_refill = True
+
+    def read_metadata(self, submit: Callable[[], None]) -> torch.cuda.Event:
+        """Order a metadata snapshot without joining or extending a value refill."""
+        with self._lock:
+            stream = torch.cuda.current_stream()
+            # A failed unique can leave a prior read writing the same CPU buffer.
+            previous = self._metadata_read
+            if previous is None:
+                previous = self._last_metadata
+            if previous is not None:
+                stream.wait_event(previous)
+            try:
+                submit()
+            finally:
+                snapshot = stream.record_event()
+                self._metadata_read = snapshot
+            return snapshot
+
+    def snapshot_is_current(self, snapshot: torch.cuda.Event) -> bool:
+        """Check under the gate, before another section can change the metadata."""
+        return self._metadata_read is snapshot
 
     @contextlib.contextmanager
     def __call__(self, *, refill_stream: Optional[torch.cuda.Stream] = None):
@@ -137,12 +159,18 @@ class TableAccessGate:
                 if refill_stream is not None and refill_stream == self._refill_stream
                 else self._last_access
             )
+            # A snapshot covers the preceding metadata but not outstanding values.
+            if self._metadata_read is not None:
+                stream.wait_event(self._metadata_read)
+                if previous is self._last_metadata:
+                    previous = None
             if previous is not None:
                 stream.wait_event(previous)
             ready = torch.cuda.Event()
             try:
                 yield ready
             finally:
+                self._metadata_read = None
                 self._last_metadata = stream.record_event(
                     ready if refill_stream is None else None
                 )
@@ -164,7 +192,11 @@ class TableAccessGate:
 
 
 def table_section(
-    gate: Optional[Callable[[], ContextManager]],
+    gate: Optional[Callable[..., ContextManager]],
+    *,
+    refill_stream: Optional[torch.cuda.Stream] = None,
 ) -> ContextManager:
-    """The section of a gate, or nothing where there is no gate."""
-    return contextlib.nullcontext() if gate is None else gate()
+    """Use the gate's ordered refill protocol only for a separate refill stream."""
+    if gate is None:
+        return contextlib.nullcontext()
+    return gate() if refill_stream is None else gate(refill_stream=refill_stream)

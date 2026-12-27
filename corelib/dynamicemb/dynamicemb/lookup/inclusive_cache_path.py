@@ -64,12 +64,6 @@ from dynamicemb_extensions import (
 )
 
 
-def validate_inclusive_prefetch(table_gate) -> None:
-    """Check placement requirements before growth or admission changes a table."""
-    if getattr(table_gate, "exclusive_unique", False) is not True:
-        raise ValueError("Inclusive prefetch requires exclusive access to the unique batch")
-
-
 class PlacementTable(NamedTuple):
     """Native placement metadata. Dispatch queries the load factor only if needed."""
 

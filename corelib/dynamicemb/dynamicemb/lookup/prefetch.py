@@ -26,16 +26,14 @@ from dynamicemb.key_value_table import (
     Storage,
 )
 from dynamicemb.lookup.embedding_batch import BatchPlacement, EmbeddingBatch, OutputSpec
-from dynamicemb.lookup.inclusive_cache_path import (
-    prefetch_inclusive_cache_path,
-    validate_inclusive_prefetch,
-)
+from dynamicemb.lookup.inclusive_cache_path import prefetch_inclusive_cache_path
 from dynamicemb.lookup.nine_cache_path import prefetch_nine_cache_path
 from dynamicemb.lookup.prefetch_executor import PrefetchExecutor
 from dynamicemb.lookup.prefetch_state import PrefetchState
 from dynamicemb.lookup.row_io import _padded_buffer_view
 from dynamicemb.lookup.unique import deduplicate_batch
 from dynamicemb.optimizer import BaseDynamicEmbeddingOptimizer
+from dynamicemb.state.expansion import prepare_expansion
 from dynamicemb.state.storage_layout import CachePolicy, StorageLayout
 from dynamicemb.state.table_access import table_section
 from dynamicemb.state.table_execution import TableExecution
@@ -59,7 +57,7 @@ def dynamicemb_prefetch(
     evict_strategy=None,
     table_score: int,
     pending_prefetches: int = 0,
-    table_gate: Optional[Callable[[], ContextManager]] = None,
+    table_gate: Optional[Callable[..., ContextManager]] = None,
     execution: TableExecution,
     forward_stream: Optional[torch.cuda.Stream] = None,
 ) -> PrefetchState:
@@ -90,17 +88,20 @@ def dynamicemb_prefetch(
         native_evict_strategy = (
             EvictStrategy(evict_strategy.value) if evict_strategy else None
         )
-        refill_stream = None
+        executor = None
         if storage_layout.local_inclusive:
-            validate_inclusive_prefetch(table_gate)
-            if (
-                forward_stream is not None
-                and getattr(table_gate, "ordered_refill", False) is True
-                and storage._state.buffers._separate_refill
-            ):
-                refill_stream = storage._state.buffers.refill_stream()
-        if refill_stream is None and hasattr(storage, "collect_table_sizes"):
-            storage.collect_table_sizes(non_blocking=True)
+            executor = PrefetchExecutor.for_inclusive(
+                cache,
+                storage,
+                initializer,
+                optimizer,
+                table_gate=table_gate,
+                forward_stream=forward_stream,
+                pending_prefetches=pending_prefetches,
+            )
+        expand_if_needed = prepare_expansion(
+            storage, table_gate, num_keys=input_batch.keys.numel()
+        )
 
         indices_table_range = get_table_range(offsets, feature_offsets)
         unique_batch, reverse_indices, unique_size_per_table = deduplicate_batch(
@@ -108,19 +109,13 @@ def dynamicemb_prefetch(
         )
         placement = None
         prefetched_embs = None
-        section = (
-            table_gate(refill_stream=refill_stream)
-            if refill_stream is not None
-            else table_section(table_gate)
+        # Only growth and placement can strand a batch or mutate the table.
+        section = table_section(
+            table_gate,
+            refill_stream=executor.refill_stream if executor is not None else None,
         )
-        # Validation and unique preprocessing have not changed table contents.
-        # Growth and placement can mutate rows even if the batch never queues.
         with execution.submission(), section as batch_ready:
-            if refill_stream is not None:
-                # A growth estimate read by the CPU must reflect previous table metadata.
-                storage.collect_table_sizes(non_blocking=False)
-            if hasattr(storage, "expand_if_need"):
-                storage.expand_if_need(unique_size_per_table)
+            expand_if_needed(unique_size_per_table)
 
             if storage_layout.caching:
                 cache_owner = cast(DynamicEmbCache, cache)
@@ -141,16 +136,7 @@ def dynamicemb_prefetch(
                         key_scores=unique_batch.customized_scores,
                         table_score=table_score,
                     )
-                elif storage_layout.local_inclusive:
-                    executor = PrefetchExecutor(
-                        cache_owner._state.buffers,
-                        storage._state.buffers,
-                        initializer,
-                        optimizer,
-                        # Four batches already queued gives the depth-five schedule.
-                        read_ahead=forward_stream is not None and pending_prefetches >= 4,
-                        refill_stream=refill_stream,
-                    )
+                elif executor is not None:
                     with torch.cuda.nvtx.range("_prefetch_inclusive_cache_path"):
                         result = prefetch_inclusive_cache_path(
                             unique_batch, cache_owner, storage, admitter, executor,

@@ -21,11 +21,12 @@ the cache write-back, the generic forward path and ``HybridStorage.load``.
 
 import math
 import os
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 import torch
 from dynamicemb.dynamicemb_config import align_to_table_size
 from dynamicemb.scored_hashtable import ScoreArg, ScorePolicy, get_scored_table
+from dynamicemb.state.table_access import TableAccessGate
 from dynamicemb.state.table_state import (
     NO_EVICTION_LOAD_FACTOR,
     DynamicEmbTableState,
@@ -398,6 +399,50 @@ def _expand_if_need_no_eviction(
         _grow_values_only(state, need_rows)
     keys_est.add_(unique_size_per_table)
     rows_est.add_(unique_size_per_table)
+
+
+def _skip_expansion(unique_size_per_table: torch.Tensor) -> None:
+    pass
+
+
+def prepare_expansion(
+    storage,
+    table_gate,
+    *,
+    num_keys: int,
+) -> Callable[[torch.Tensor], None]:
+    """Schedule a size refresh and return the expansion check to run under the gate.
+
+    A nonempty, exact-sized unique synchronizes the producer stream for its
+    per-table counts. Enqueue the size copy first so both CPU inputs are ready
+    at that point. Keep the gate only while submitting the metadata read.
+    """
+    expand = getattr(storage, "expand_if_need", _skip_expansion)
+    needs_refresh = getattr(storage, "needs_size_refresh", None)
+    if needs_refresh is None:
+        # External storage may implement either of the original hooks.
+        collect = getattr(storage, "collect_table_sizes", None)
+        if collect is not None:
+            collect(non_blocking=bool(num_keys))
+        return expand
+    if not num_keys:
+        # Empty unique has no CPU wait. Leave a pending refresh for the next batch.
+        return _skip_expansion
+    if not needs_refresh:
+        return expand
+
+    snapshot = None
+    if isinstance(table_gate, TableAccessGate):
+        snapshot = table_gate.read_metadata(storage.collect_table_sizes)
+
+    def expand_if_needed(unique_size_per_table: torch.Tensor) -> None:
+        # An erase may have run during unique. A custom gate may provide no
+        # completion event at all. In either case sample under the placement gate.
+        if snapshot is None or not table_gate.snapshot_is_current(snapshot):
+            storage.collect_table_sizes(non_blocking=False)
+        expand(unique_size_per_table)
+
+    return expand_if_needed
 
 
 def expand_if_need_impl(

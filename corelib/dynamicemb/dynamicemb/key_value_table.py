@@ -544,6 +544,10 @@ class DynamicEmbStorage:
                 if _lf_within_tol():
                     break
 
+    @property
+    def needs_size_refresh(self) -> bool:
+        return self._state.collect_table_sizes_flag
+
     def expand_if_need(self, unique_size_per_table: torch.Tensor) -> None:
         """Accumulate per-table unique counts, optionally collect size and expand."""
         expand_if_need_impl(self._state, unique_size_per_table)
@@ -1193,6 +1197,10 @@ class HybridStorage:
     @property
     def num_tables(self) -> int:
         return self._hbm.num_tables
+
+    @property
+    def needs_size_refresh(self) -> bool:
+        return self._host.collect_table_sizes_flag
 
     def expand_if_need(self, unique_size_per_table: torch.Tensor) -> None:
         """Accumulate per-table unique counts (on host), optionally collect size and expand."""
