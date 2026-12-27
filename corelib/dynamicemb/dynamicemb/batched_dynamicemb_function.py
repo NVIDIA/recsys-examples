@@ -931,14 +931,14 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
     def forward(
         ctx,
         prefetch_state: PrefetchState,
+        pooling_weights: Optional[torch.Tensor],
+        output_spec: OutputSpec,
         cache: Optional[Cache],
         storage: Storage,
-        output_spec: OutputSpec,
         initializer: MultiTableInitializer,
         optimizer: BaseDynamicEmbeddingOptimizer,
         admitter=None,
         evict_strategy=None,
-        pooling_weights: Optional[torch.Tensor] = None,
         # Requires grad so that autograd records the op and runs its backward.
         autograd_anchor: Optional[torch.Tensor] = None,
     ):
@@ -950,11 +950,11 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
             unique_values = persisted_unique_indices = None
             if prefetch_state.storage_layout.local_inclusive:
                 output_embs, output_row_indices = forward_inclusive_cache_path(
-                    prefetch_state, output_spec, pooling_weights, initializer, admitter
+                    prefetch_state, pooling_weights, output_spec, initializer, admitter
                 )
             elif placement is not None:
                 output_embs, output_row_indices = forward_placed_batch(
-                    prefetch_state, output_spec, pooling_weights, initializer, admitter
+                    prefetch_state, pooling_weights, output_spec, initializer, admitter
                 )
             else:
                 assert not prefetch_state.storage_layout.caching
@@ -976,8 +976,7 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
                         key_scores=unique_batch.customized_scores,
                     )
                 output_embs, output_row_indices = output_from_unique(
-                    unique_values.emb(), prefetch_state.reverse_indices, output_spec,
-                    prefetch_state.offsets, pooling_weights,
+                    unique_values.emb(), prefetch_state, pooling_weights, output_spec
                 )
 
             ctx.execution = prefetch_state.execution

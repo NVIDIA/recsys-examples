@@ -196,10 +196,9 @@ def initialize_non_admitted(
 
 def output_from_unique(
     unique_embs: torch.Tensor,
-    reverse_indices: torch.Tensor,
-    output_spec: OutputSpec,
-    offsets: torch.Tensor,
+    prefetch_state: "PrefetchState",
     pooling_weights: Optional[torch.Tensor],
+    output_spec: OutputSpec,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Pool or expand unique embeddings in input order, converting dtype on output."""
     layout = output_spec.layout
@@ -213,8 +212,8 @@ def output_from_unique(
             gather_embedding_pooled(
                 unique_embs,
                 output,
-                reverse_indices,
-                offsets,
+                prefetch_state.reverse_indices,
+                prefetch_state.offsets,
                 layout.pooling_mode,
                 layout.total_D,
                 layout.batch_size,
@@ -232,7 +231,9 @@ def output_from_unique(
             if output.is_contiguous()
             else torch.empty_like(output, memory_format=torch.contiguous_format)
         )
-        gather_embedding(unique_embs, target, reverse_indices, output_row_indices)
+        gather_embedding(
+            unique_embs, target, prefetch_state.reverse_indices, output_row_indices
+        )
         if target is not output:
             output.copy_(target)
         return output, output_row_indices
@@ -240,8 +241,8 @@ def output_from_unique(
 
 def forward_placed_batch(
     prefetch_state: "PrefetchState",
-    output_spec: OutputSpec,
     pooling_weights: Optional[torch.Tensor],
+    output_spec: OutputSpec,
     initializer,
     admitter,
     *,
@@ -250,7 +251,6 @@ def forward_placed_batch(
     """Read the current table rows when no embeddings were gathered early."""
     placement = prefetch_state.placement
     assert placement is not None
-    reverse_indices = prefetch_state.reverse_indices
     buffers = placement.slot_owner._state.buffers
     unique_batch = placement.unique_batch
     rejected = placement.non_admitted_positions
@@ -260,7 +260,7 @@ def forward_placed_batch(
             buffers.gather_emb_by_entry(
                 placement.value_rows,
                 unique_batch.tids,
-                reverse_indices,
+                prefetch_state.reverse_indices,
                 output,
                 output_row_indices,
             )
@@ -279,10 +279,4 @@ def forward_placed_batch(
             admitter,
             stream=initialization_stream,
         )
-    return output_from_unique(
-        unique_embs,
-        reverse_indices,
-        output_spec,
-        prefetch_state.offsets,
-        pooling_weights,
-    )
+    return output_from_unique(unique_embs, prefetch_state, pooling_weights, output_spec)

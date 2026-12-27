@@ -1274,10 +1274,8 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         total_unique_indices: Optional[int] = None,
         scores: Optional[Tensor] = None,
         unpooled: bool = False,
-    ) -> List[Tensor]:
+    ) -> Tensor:
         self._check_scores(scores, indices)
-        if indices.dtype != self.index_type:
-            indices = indices.to(self.index_type)
 
         for table_name in self._table_names:
             if table_name not in self._scores.keys():
@@ -1362,6 +1360,8 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                     "it would be treated as missing. Train with external_storage "
                     "unset, or do not call eval() on this module."
                 )
+            if indices.dtype != self.index_type:
+                indices = indices.to(self.index_type)
             if offsets.dtype != torch.int64:
                 offsets = offsets.long()
             frequency_counters = self._counters_for_group(frequency_counters)
@@ -1422,21 +1422,21 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             prefetch_state.wait_on(stream)
             prefetch_state.record_stream(stream)
 
-            res = DynamicEmbeddingFunction.apply(
+            output_embs = DynamicEmbeddingFunction.apply(
                 prefetch_state,
+                pooling_weights,
+                output_spec,
                 self._cache,
                 self._storage,
-                output_spec,
                 self._initializer,
                 self._optimizer,
                 self._admitter,
                 self._evict_strategy,
-                pooling_weights,
                 self._empty_tensor,
             )
             # Grad-mode forwards keep their slot pins until backward. Without an
             # autograd graph, release on this stream after the gather consumed them.
-            if not res.requires_grad:
+            if not output_embs.requires_grad:
                 if prefetch_state.placement is not None:
                     release_batch_pins(prefetch_state.placement, prefetch_state.table_gate)
                 self._execution.num_active_batches -= 1
@@ -1445,7 +1445,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         if isinstance(self._storage, (DynamicEmbStorage, HybridStorage)):
             self._storage.training = False
 
-        return res
+        return output_embs
 
     def _check_scores(self, scores: Optional[Tensor], indices: Tensor) -> None:
         """The scores must come exactly when the tables take a score per key.
@@ -1502,6 +1502,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         offsets unchanged until the batch has finished using them.
         """
         self._execution.check()
+        self._check_scores(scores, indices)
         self._prefetch(
             indices,
             offsets,
@@ -1530,7 +1531,6 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             output_spec: Only forward supplies this to allow early gathering.
             forward_stream: Consumer stream for cross-stream prefetch, if any.
         """
-        self._check_scores(customized_scores, indices)
         if not self.training:
             return
         current_stream = torch.cuda.current_stream(indices.device)

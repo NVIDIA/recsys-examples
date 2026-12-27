@@ -2,7 +2,7 @@
 
 **实现与评审记录 · 2026-12-21**。重构前性能基线为 `53bdb299`，含独立回填流和 CPU 读 backing。工作区已实现 `drain()`、`DynamicEmbDrain(model, pg=None)` 和维护预检。原设计中的用例和伪代码保留作对照，实际实现差异及测试范围见[验证记录](table_execution_validation.md)。见[第二轮评审决策与验收](#review-status)和[已纳入设计的意见](table_execution_design_review.md)。
 
-**上层 pipeline 负责跑完批次，DynamicEmb 负责确认批次已消费、等待表内异步工作完成并报告错误。** 每个 `BatchedDynamicEmbeddingTablesV2` 实例持有一个 `TableExecution`，每批持有自己的 `PrefetchState.placement_ready`。正常训练中 forward 只等待自己消费的批次。保留当前 kernel 发射顺序，不在每步训练后排空。
+**上层 pipeline 负责跑完批次，DynamicEmb 负责确认批次已消费、等待表内异步工作完成并报告错误。** 每个 `BatchedDynamicEmbeddingTablesV2` 实例持有一个 `TableExecution`，每批持有自己的 `PrefetchState.batch_ready`。正常训练中 forward 只等待自己消费的批次。保留当前 kernel 发射顺序，不在每步训练后排空。
 
 ## 评审决策
 
@@ -86,7 +86,7 @@ flowchart TD
 | `backing_written` | 后台 D2H 与 CPU scatter 完成，或对应 GPU 写入已被正确排序 | 下一次 backing 的读写、导出、重新映射 |
 | `pins_released` | 该批已发出并完成引用计数递减 | 淘汰选择、破坏性维护、需要搬移 slot 的操作 |
 
-这些是语义边界。沿用同流 FIFO、已有 gate event、ref counter 和 Future。无需给每个名称每批分配一个 event。当前修改区的 `_last_access` 和该批 `placement_ready` 在独立回填场景共用同一个 CUDA event，后台 CPU 写回有自己的 Future。
+这些是语义边界。沿用同流 FIFO、已有 gate event、ref counter 和 Future。无需给每个名称每批分配一个 event。`TableAccessGate._last_access` 和该批 `PrefetchState.batch_ready` 在独立回填场景共用同一个 CUDA event，后台 CPU 写回有自己的 Future。
 
 ```mermaid
 flowchart LR
@@ -289,7 +289,7 @@ ctx.backward_started = True
 | `dynamicemb/state/expansion.py` | 计算增长计划、区分重哈希和映射增长、在变更边界调用调度器。计数和扩容策略仍由这里管理 |
 | `dynamicemb/async_erase.py` | 保留 worker、handle、流选择和扫描调度。只取得每块的访问上下文，移除对 prefetch 流和读写策略的了解 |
 
-`PrefetchState` 保存每批不可被后面批次覆盖的 `placement_ready` 事件。消费入口显式调用 `wait_on(stream)`，张量的 `record_stream` 专门处理分配器生命周期。`TableExecution` 跟踪已提交工作和未完成批次数，不保存训练输入或驱动 autograd。调度策略独立决定是否启用专用流、GPU 或 CPU 读、后台写回、PDL。改变深度或行宽阈值只会改变执行方式。
+`PrefetchState` 保存当前批次的 `offsets`、`reverse_indices` 和独立的 `batch_ready` 事件。后续批次不会覆盖这个事件。消费入口显式调用 `wait_on(stream)`，张量的 `record_stream` 专门处理分配器生命周期。`TableExecution` 跟踪已提交工作和未完成批次数，不保存训练输入或驱动 autograd。调度策略独立决定是否启用专用流、GPU 或 CPU 读、后台写回、PDL。改变深度或行宽阈值只会改变执行方式。
 
 **序列输出单独处理。** 显式 prefetch 不分配输出。forward 统一确定目标和行映射，在分层通信窗口内调用一次 `output_alloc`，backward 沿用该映射。仅在可预填时提前申请内部输出。`ExchangePlan` 仅描述行交换。`GatherPlan` 携带可读槽位和目标，省略 `reverse_indices` 时按 unique 顺序读取。部分拒绝或转换精度时，forward 仍按约定写入外部输出。
 
@@ -313,7 +313,7 @@ ctx.backward_started = True
 |---|---|
 | 已提交的 `_table_gate`、`cache.value_gate` 和 erase 分块 guard | 保留公平性和分块粒度，移到公共访问组件。erase 继续管理每次扫描的 generation 和在途块数 |
 | 已提交的 `sequence_exchange`、`gather_sequence_hits`、PDL 调用和后台 writeback | 由 exchange 执行器组织快照后的分叉与汇合，底层保留 native 发射约束和对映射的强引用 |
-| 修改区的 `refill_stream` 跨层传参、`_last_metadata`、`_last_access` 和 `placement_ready` | 归入实例调度和每批 ready，取消在 `async_erase.py` 里做 placement 专用判断 |
+| 修改区的 `refill_stream` 跨层传参、`_last_metadata`、`_last_access` 和 `batch_ready` | 归入实例调度和每批 ready，取消在 `async_erase.py` 里做 placement 专用判断 |
 | 修改区的 CPU 读、GPU 直读选择和 `pending_prefetches >= 4` | 归入 exchange 策略。队列长度用于性能选路，正确性由依赖关系和 pin 决定 |
 
 ### 接口草案
