@@ -13,9 +13,12 @@ Covers every storage layout a training forward can run on:
 and a key that admission rejects (slot -1, nothing pinned).
 """
 
+from pathlib import Path
+
 import pytest
 import torch
 from dynamicemb import (
+    DynamicEmbExclusiveAccess,
     DynamicEmbInitializerArgs,
     DynamicEmbInitializerMode,
     DynamicEmbPoolingMode,
@@ -169,7 +172,7 @@ def test_admission_grad_forward_pins_only_admitted_keys(pooling, layout):
     # First sight: every key is rejected (slot -1). Nothing is pinned, and backward
     # has nothing to release.
     model.prefetch(keys, offsets)
-    placement = model._prefetch_states[0].placement
+    placement = model.runtime.peek_prefetch().placement
     assert placement.non_admitted_positions is not None
     output = model(keys, offsets)
     assert output.grad_fn.placement.non_admitted_positions is None
@@ -277,7 +280,7 @@ def test_no_grad_release_after_rehash_by_a_later_prefetch(grad_first, pooling, m
     counts = [len(names) * len(first_keys), len(names) * len(second_keys)]
 
     model.prefetch(*batches[0])
-    first = model._prefetch_states[0]
+    first = model.runtime.peek_prefetch()
     old_slots = first.placement.slots.clone()
     old_rows = first.placement.value_rows.clone()
     capacities = [capacity(t) for t in range(len(names))]
@@ -315,23 +318,24 @@ def test_no_grad_release_after_rehash_by_a_later_prefetch(grad_first, pooling, m
 
 @pytest.mark.parametrize("layout", ALL_LAYOUTS)
 @pytest.mark.parametrize("optim", [EmbOptimType.SGD, EmbOptimType.ADAM])
-def test_single_backward_and_drain(layout, optim):
+def test_single_backward_and_exclusive_access(layout, optim):
     model, counter = make_model(DynamicEmbPoolingMode.NONE, layout, optim=optim)
     inputs = batch(0)
     model.prefetch(*inputs)
-    state = model._prefetch_states[0]
+    state = model.runtime.peek_prefetch()
     assert state.unique_batch.tids is not None
     assert (state.placement is not None) == (layout in PINNING_LAYOUTS)
     with pytest.raises(RuntimeError, match="forward"):
-        model.drain()
+        with model.exclusive_access():
+            pytest.fail("exclusive entry should have failed")
     out = model(*inputs)
     with pytest.raises(RuntimeError, match="backward"):
-        model.drain()
+        with model.exclusive_access():
+            pytest.fail("exclusive entry should have failed")
     out.sum().backward(retain_graph=True)
-    model.drain()
-    model.drain()
-    if counter is not None:
-        assert (counter == 0).all()
+    with model.exclusive_access(), model.exclusive_access():
+        if counter is not None:
+            assert (counter == 0).all()
     with torch.no_grad():
         original = model(*inputs).clone()
     iterations = getattr(model._optimizer, "_iterations", None)
@@ -342,7 +346,8 @@ def test_single_backward_and_drain(layout, optim):
         torch.testing.assert_close(model(*inputs), original, rtol=0, atol=0)
     if counter is not None:
         assert (counter == 0).all()
-    model.drain()
+    with model.exclusive_access():
+        assert model.runtime.num_queued_batches == 0
 
 
 @pytest.mark.parametrize("layout", ALL_LAYOUTS)
@@ -369,9 +374,8 @@ def test_queued_batches_update_their_own_scores(layout, strategy, expected, grad
             output = model(*inputs)
             if grad:
                 output.sum().backward()
-    model.drain()
-
-    model.eval()
+    with model.exclusive_access():
+        model.eval()
     with torch.no_grad():
         model(*batches[0])
     for tid in (0, 1):
@@ -390,10 +394,10 @@ def test_second_forward_preserves_queued_batch(layout):
     first = model(*inputs)
     model.prefetch(*inputs)
     if counter is None:
-        queued = model._prefetch_states[0]
+        queued = model.runtime.peek_prefetch()
         with pytest.raises(RuntimeError, match="previous backward"):
             model(*inputs)
-        assert model._prefetch_states[0] is queued
+        assert model.runtime.peek_prefetch() is queued
         first.sum().backward()
         second = model(*inputs)
     else:
@@ -404,7 +408,8 @@ def test_second_forward_preserves_queued_batch(layout):
             first.sum().backward()
         assert torch.equal(counter * 2, both)
     (second.sum() * 2).backward()
-    model.drain()
+    with model.exclusive_access():
+        assert model.runtime.num_queued_batches == 0
     with torch.no_grad():
         torch.testing.assert_close(model(*inputs), first.detach() - 0.75)
 
@@ -430,8 +435,107 @@ def test_forward_allocates_output_once_for_rejected_keys(layout):
         check_values(actual, inputs[0], DynamicEmbPoolingMode.NONE)
 
 
+def test_eval_on_another_stream_reads_the_cache_update():
+    model, _ = make_model(DynamicEmbPoolingMode.NONE, "cache")
+    inputs = batch(0)
+    output = model(*inputs)
+    loss = output.sum()
+    training = torch.cuda.current_stream()
+    reader = torch.cuda.Stream()
+    reader.wait_stream(training)
+    # The reader has the forward output. Only the cache backward gate
+    # orders the subsequent SGD update before eval reads these same rows.
+    torch.cuda._sleep(80_000_000)
+    loss.backward()
+    model.eval()
+    with torch.cuda.stream(reader), torch.no_grad():
+        actual = model(*inputs)
+    training.wait_stream(reader)
+    torch.testing.assert_close(actual, output.detach() - 0.25, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("operation", ["prefetch", "flush"])
+def test_access_failure_before_submission_allows_retry(monkeypatch, operation):
+    from contextlib import contextmanager
+
+    model, _ = make_model(DynamicEmbPoolingMode.NONE, "cache")
+
+    @contextmanager
+    def unavailable():
+        raise RuntimeError("gate unavailable")
+        yield
+
+    unavailable.exclusive_unique = True
+    with monkeypatch.context() as patch:
+        patch.setattr(model.runtime, "table_gate", unavailable)
+        with pytest.raises(RuntimeError, match="gate unavailable"):
+            if operation == "prefetch":
+                model.prefetch(*batch(0))
+            else:
+                model.flush()
+    assert model.runtime.num_queued_batches == 0
+    model(*batch(0)).sum().backward()
+    with model.exclusive_access():
+        assert model.runtime.num_queued_batches == 0
+
+
+def test_forward_handoff_failure_preserves_queued_batch(monkeypatch):
+    model, counter = make_model(DynamicEmbPoolingMode.NONE, "cache")
+    inputs = batch(0)
+    model.prefetch(*inputs)
+    queued = model.runtime.peek_prefetch()
+    before = counter.clone()
+
+    def fail(stream):
+        raise RuntimeError("handoff failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(queued, "record_stream", fail)
+        with pytest.raises(RuntimeError, match="handoff failed"):
+            model(*inputs)
+    assert model.runtime.peek_prefetch() is queued
+    assert model.runtime.num_active_batches == 0
+    assert torch.equal(before, counter)
+    model(*inputs).sum().backward()
+    with model.exclusive_access():
+        assert not counter.any()
+
+
+def test_handoff_failure_after_early_gather_stops_training(monkeypatch):
+    from dynamicemb.lookup.prefetch_state import PrefetchState
+
+    model, _ = make_model(DynamicEmbPoolingMode.NONE, "cache")
+
+    def fail(state, stream):
+        assert state.prefetched_embs is not None
+        raise RuntimeError("handoff failed after gather")
+
+    monkeypatch.setattr(PrefetchState, "record_stream", fail)
+    with pytest.raises(RuntimeError, match="handoff failed after gather"):
+        model(*batch(0))
+    with pytest.raises(RuntimeError, match="handoff failed after gather"):
+        with model.exclusive_access():
+            pytest.fail("exclusive entry should have failed")
+
+
+def test_prefetch_publication_failure_after_pinning_stops_training(monkeypatch):
+    model, counter = make_model(DynamicEmbPoolingMode.NONE, "cache")
+
+    def fail(**kwargs):
+        raise RuntimeError("publication failed")
+
+    monkeypatch.setattr("dynamicemb.lookup.prefetch.PrefetchState", fail)
+    with pytest.raises(RuntimeError, match="publication failed"):
+        model.prefetch(*batch(0))
+    assert counter.any()
+    assert model.runtime.num_queued_batches == 0
+    with pytest.raises(RuntimeError, match="publication failed"):
+        with model.exclusive_access():
+            pytest.fail("exclusive entry should have failed")
+
+
 @pytest.mark.parametrize("where", ["allocator", "gather", "reduce"])
-def test_drain_reports_first_failure_after_takeover(monkeypatch, where):
+def test_exclusive_access_reports_first_failure_after_takeover(monkeypatch, where):
     from dynamicemb import batched_dynamicemb_function as ops
 
     def fail(*args, **kwargs):
@@ -447,13 +551,13 @@ def test_drain_reports_first_failure_after_takeover(monkeypatch, where):
             monkeypatch.setattr(ops, "reduce_grads", fail)
     with pytest.raises(RuntimeError, match="injected failure"):
         model(*batch(0)).sum().backward()
-    for action in (model.drain, model.flush, lambda: model(*batch(1))):
+    for action in (model.reset_cache_states, model.flush, lambda: model(*batch(1))):
         with pytest.raises(RuntimeError, match="injected failure"):
             action()
 
 
-def test_model_drain_checks_hidden_tables_before_maintenance(tmp_path):
-    from dynamicemb import DynamicEmbDrain, DynamicEmbDump
+def test_model_access_checks_hidden_tables_before_maintenance(tmp_path):
+    from dynamicemb import DynamicEmbDump
 
     model, _ = make_model(DynamicEmbPoolingMode.NONE, "cache")
     other, _ = make_model(DynamicEmbPoolingMode.NONE, "host")
@@ -472,12 +576,119 @@ def test_model_drain_checks_hidden_tables_before_maintenance(tmp_path):
     with pytest.raises(RuntimeError, match="1 backward"):
         model.reset_cache_states()
     first.sum().backward()
-    DynamicEmbDrain(wrapper)
-    model.reset_cache_states()
-    DynamicEmbDrain(wrapper)
+    with DynamicEmbExclusiveAccess(wrapper):
+        assert other.runtime.has_exclusive_access
+        model.reset_cache_states()
+    assert not other.runtime.has_exclusive_access
 
 
-def test_drain_propagates_last_writeback_failure():
+@pytest.mark.parametrize("layout", ["cache", "hybrid"])
+def test_invalid_first_shard_keeps_optimizer_and_allows_retry(tmp_path, layout):
+    from dynamicemb.checkpoint.files import encode_checkpoint_file_path
+
+    source, _ = make_model(DynamicEmbPoolingMode.NONE, layout, optim=EmbOptimType.ADAM)
+    source(*batch(0)).sum().backward()
+    source.dump(str(tmp_path), optim=True)
+    model, _ = make_model(DynamicEmbPoolingMode.NONE, layout, optim=EmbOptimType.ADAM)
+    original = model._optimizer.get_opt_args()
+    assert original["iters"] != source._optimizer.get_opt_args()["iters"]
+    scores = Path(encode_checkpoint_file_path(str(tmp_path), "t0", 0, 1, "scores"))
+    saved = scores.read_bytes()
+    scores.write_bytes(b"")
+    with pytest.raises(ValueError, match="number of scores"):
+        model.load(str(tmp_path), optim=True)
+    assert model._optimizer.get_opt_args() == original
+    scores.write_bytes(saved)
+    model.load(str(tmp_path), optim=True)
+    assert model._optimizer.get_opt_args() == source._optimizer.get_opt_args()
+    with model.exclusive_access():
+        assert model.runtime.num_queued_batches == 0
+
+
+@pytest.mark.parametrize("failure", ["second_table", "counter"])
+def test_partial_checkpoint_load_stops_training(tmp_path, monkeypatch, failure):
+    from dynamicemb.checkpoint.files import encode_meta_json_file_path
+
+    model, _ = make_model(DynamicEmbPoolingMode.NONE, "cache", admit=True)
+    model(*batch(0)).sum().backward()
+    model(*batch(0)).sum().backward()
+    model.dump(str(tmp_path), counter=True)
+    if failure == "second_table":
+        Path(encode_meta_json_file_path(str(tmp_path), "t1")).write_text("{")
+        message = "Error loading data"
+    else:
+        def fail(*args, **kwargs):
+            raise RuntimeError("counter write failed")
+
+        monkeypatch.setattr(model._admission_counter, "load", fail)
+        message = "counter write failed"
+    with pytest.raises(RuntimeError, match=message):
+        model.load(str(tmp_path), counter=True)
+    with pytest.raises(RuntimeError, match=message):
+        with model.exclusive_access():
+            pytest.fail("exclusive entry should have failed")
+
+
+def test_exclusive_access_finishes_all_waits_after_an_erase_fails(monkeypatch):
+    from unittest.mock import Mock
+
+    model, _ = make_model(DynamicEmbPoolingMode.NONE, "cache")
+    pending = Mock()
+    pending.done.return_value = False
+    failed = Mock()
+    failed.wait.side_effect = RuntimeError("erase failed")
+    writeback = Mock()
+    writeback.result.side_effect = RuntimeError("writeback failed")
+    monkeypatch.setattr(model.tables.tables[0].buffers, "_pending_writeback", writeback)
+    model.runtime.track_erase(pending)
+    model.runtime.track_erase(failed)
+
+    with pytest.raises(RuntimeError, match="erase failed"):
+        with model.exclusive_access():
+            pytest.fail("exclusive entry should have failed")
+    pending.wait.assert_called_once_with()
+    writeback.result.assert_called_once_with()
+    with pytest.raises(RuntimeError, match="erase failed"):
+        model.flush()
+
+
+def test_runtime_waits_for_every_tier_after_growth():
+    from unittest.mock import Mock
+
+    model, _ = make_model(DynamicEmbPoolingMode.NONE, "hybrid")
+    device, host = model.tables.tables
+    assert host.buffers.grow_to(0, host.buffers.num_rows(0) + 128)
+    writers = [Mock(), Mock()]
+    for tier, writer in zip((device, host), writers):
+        tier.buffers._submit_writeback(writer)
+    with model.exclusive_access():
+        for writer in writers:
+            writer.assert_called_once_with()
+        for tier in (device, host):
+            assert tier.buffers._pending_writeback is None
+
+
+def test_runtime_tracks_fifo_until_each_batch_finishes():
+    model, _ = make_model(DynamicEmbPoolingMode.NONE, "cache")
+    runtime = model.runtime
+    inputs = [batch(0), batch(1)]
+    model.prefetch(*inputs[0])
+    first = runtime.peek_prefetch()
+    model.prefetch(*inputs[1])
+    assert runtime.peek_prefetch() is first
+    assert (runtime.num_queued_batches, runtime.num_active_batches) == (2, 0)
+    output = model(*inputs[0])
+    assert runtime.peek_prefetch() is not first
+    assert (runtime.num_queued_batches, runtime.num_active_batches) == (1, 1)
+    with torch.no_grad():
+        model(*inputs[1])
+    assert runtime.peek_prefetch() is None
+    assert (runtime.num_queued_batches, runtime.num_active_batches) == (0, 1)
+    output.sum().backward()
+    assert (runtime.num_queued_batches, runtime.num_active_batches) == (0, 0)
+
+
+def test_exclusive_access_propagates_last_writeback_failure():
     model, _ = make_model(DynamicEmbPoolingMode.NONE, "cache")
     storage = model._storage._state.buffers
 
@@ -485,7 +696,7 @@ def test_drain_propagates_last_writeback_failure():
         raise RuntimeError("last writer failed")
 
     storage._submit_writeback(fail)
-    for action in (model.drain, lambda: model(*batch(0)), model.reset_cache_states):
+    for action in (model.flush, lambda: model(*batch(0)), model.reset_cache_states):
         with pytest.raises(RuntimeError, match="last writer failed"):
             action()
 
@@ -522,8 +733,8 @@ def test_adam_shared_key_updates_match_serial(layout):
     (-2 * second.sum()).backward()
     for scale in (1, -2):
         (scale * reference(*inputs).sum()).backward()
-    model.drain()
-    assert model._optimizer._iterations == 2
+    with model.exclusive_access():
+        assert model._optimizer._iterations == 2
     with torch.no_grad():
         torch.testing.assert_close(model(*inputs), reference(*inputs), rtol=0, atol=0)
 
@@ -549,3 +760,57 @@ def test_allocated_sequence_uses_mapped_rows_in_both_directions(layout, dtype):
         torch.testing.assert_close(
             model(*inputs), expected - 0.25 * grads[rows].float(), rtol=0, atol=0
         )
+
+
+def test_exclusive_access_reuses_wait_and_rejects_training(monkeypatch):
+    model, _ = make_model(DynamicEmbPoolingMode.NONE, "cache")
+    inputs = batch(0)
+    model(*inputs).sum().backward()
+    sync = torch.cuda.synchronize
+    devices = []
+
+    def count_sync(device=None):
+        devices.append(device)
+        sync(device=device)
+
+    monkeypatch.setattr(torch.cuda, "synchronize", count_sync)
+    with pytest.raises(ValueError, match="user error"):
+        with DynamicEmbExclusiveAccess(model):
+            with DynamicEmbExclusiveAccess(model), model.exclusive_access():
+                assert devices == [model.device_id]
+            for submit in (
+                lambda: model.prefetch(*inputs),
+                lambda: model(*inputs),
+                lambda: model.erase_by_score_async(DynamicEmbScoreStrategy.TIMESTAMP, 1),
+            ):
+                with pytest.raises(RuntimeError, match="exclusive table access"):
+                    submit()
+            assert model.runtime.num_queued_batches == 0
+            with torch.cuda.stream(torch.cuda.Stream()), pytest.raises(
+                RuntimeError, match="owning thread and CUDA stream"
+            ):
+                model.reset_cache_states()
+            model.eval()
+            with torch.no_grad():
+                model(*inputs)
+            model.train()
+            raise ValueError("user error")
+    assert not model.runtime.has_exclusive_access
+    model(*inputs).sum().backward()
+
+
+def test_device_failure_invalidates_all_local_tables(monkeypatch):
+    first, _ = make_model(DynamicEmbPoolingMode.NONE, "cache")
+    second, _ = make_model(DynamicEmbPoolingMode.NONE, "hbm")
+    model = torch.nn.ModuleList([first, second])
+
+    def fail(device):
+        raise RuntimeError("device sync failed")
+
+    monkeypatch.setattr(torch.cuda, "synchronize", fail)
+    with pytest.raises(RuntimeError, match="device sync failed"):
+        with DynamicEmbExclusiveAccess(model):
+            pytest.fail("entry must propagate device failure")
+    for table in model:
+        with pytest.raises(RuntimeError, match="device sync failed"):
+            table.flush()

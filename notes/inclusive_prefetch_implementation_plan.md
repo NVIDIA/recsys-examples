@@ -6,7 +6,7 @@
 
 - **保护本批 key**。storage 在选择 victim 时保护本批命中和已安置的行。cache 持有最新的 embedding 和优化器状态。仅在 cache 驻留的 key 无法保证在 flush、reset 或重载后恢复。
 - **禁止淘汰**。扩容只能降低全表负载，无法保证每个桶都有空位。`NO_EVICTION` 禁止替换旧 key，扩容后仍无法安置的已准入项会在 cache 安置前触发异常。实例记录首错，不重试或回滚已完成的写入。
-- **流水线排空**。沿用 [TableExecution](table_execution_design.md)。上层负责停止投递、消费预取并完成反向，维护入口负责检查在途状态和等待已提交的工作。
+- **流水线排空**。沿用 [TableRuntime](table_execution_design.md)。上层负责停止投递、消费预取并完成反向，维护入口负责检查在途状态和等待已提交的工作。
 
 ## 1. 一批数据如何执行
 
@@ -14,7 +14,7 @@
 BatchedDynamicEmbeddingTablesV2._prefetch
   └─ dynamicemb_prefetch
       ├─ 校验独占访问，选择 refill stream，去重并归约频率和分数
-      └─ TableExecution.submission + 表访问保护
+      └─ TableRuntime.guard_submission + 表访问保护
           ├─ 按需扩容
           ├─ prefetch_inclusive_cache_path
           │   ├─ prepare_admission → storage_key_placement
@@ -247,7 +247,7 @@ SUM 的收益集中在稳态。增长期第 11～50 步，双流的 SGD forward 
 | gate → 后端 | prefetch 编排层 | 扩容后的最新视图、unique 输入和许可。固定组与有 rows 的组共用行寻址规则，cache overflow 仍由 cache 解释 |
 | 后端 → 搬运 | 索引后端与 storage | 明确读写地址空间、有效读数、victim slot 与写回目标。快照只采一次。若拆分目的行解析和快照，保留原发射顺序或单独测量顺序变化 |
 | 搬运 → 后端 | ExchangeExecutor | 明确哪些读已排在后续插入之前、哪些写仍由 buffer 的 Future 跟踪。reference 再执行延迟插入、backfill 和补 pin。placement 不重复 pin |
-| 后端 → 消费者 | 批次编排层与现有 gate | 仅发布本批消费状态。gate 负责 ready，buffer 负责资源寿命和写回错误，TableExecution 负责首错及 drain |
+| 后端 → 消费者 | 批次编排层与现有 gate | 仅发布本批消费状态。gate 负责 ready，buffer 负责资源寿命和写回错误，TableRuntime 记录首错并参与 drain |
 
 ### 5.3 迁移顺序与模块化验收
 

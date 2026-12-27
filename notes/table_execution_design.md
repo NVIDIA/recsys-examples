@@ -1,14 +1,14 @@
 # DynamicEmb 训练依赖与并行调度重构方案
 
-**实现与评审记录 · 2026-12-21**。重构前性能基线为 `53bdb299`，含独立回填流和 CPU 读 backing。工作区已实现 `drain()`、`DynamicEmbDrain(model, pg=None)` 和维护预检。原设计中的用例和伪代码保留作对照，实际实现差异及测试范围见[验证记录](table_execution_validation.md)。见[第二轮评审决策与验收](#review-status)和[已纳入设计的意见](table_execution_design_review.md)。
+**实现与评审记录 · 2026-12-27**。重构前性能基线为 `53bdb299`，含独立回填流和 CPU 读 backing。工作区用 `tables.exclusive_access()` 和 `DynamicEmbExclusiveAccess(model, pg=None)` 统一管理维护前的等待和作用域内的独占访问。原设计中的用例和伪代码保留作对照，实际实现差异及测试范围见[验证记录](table_execution_validation.md)。见[第二轮评审决策与验收](#review-status)和[已纳入设计的意见](table_execution_design_review.md)。
 
-**上层 pipeline 负责跑完批次，DynamicEmb 负责确认批次已消费、等待表内异步工作完成并报告错误。** 每个 `BatchedDynamicEmbeddingTablesV2` 实例持有一个 `TableExecution`，每批持有自己的 `PrefetchState.batch_ready`。正常训练中 forward 只等待自己消费的批次。保留当前 kernel 发射顺序，不在每步训练后排空。
+**上层 pipeline 负责跑完批次，DynamicEmb 负责确认批次已消费、等待表内异步工作完成并报告错误。** 每个 `BatchedDynamicEmbeddingTablesV2` 实例持有一个 [`TableRuntime`](../corelib/dynamicemb/dynamicemb/state/table_runtime.py)（原名 `TableExecution`），每批持有自己的 `PrefetchState.batch_ready`。正常训练中 forward 只等待自己消费的批次。保留当前 kernel 发射顺序，不在每步训练后排空。
 
 ## 评审决策
 
 | 设计决策 | 建议 | 取舍 |
 |---|---|---|
-| 谁来排空 | 上层停止进新批，继续执行已接收批次。表级 `drain()` 检查尚未消费的批次，等待已提交的工作 | 尚缺 forward 或 backward 时立即报错，避免阻塞唯一能推进训练的线程 |
+| 谁来排空 | 上层停止进新批，继续执行已接收批次。进入独占作用域时 检查尚未消费的批次，等待已提交的工作 | 尚缺 forward 或 backward 时立即报错，避免阻塞唯一能推进训练的线程 |
 | 维护前是否统一排空 | reset、dump、export、incremental dump、load、replay 复用同一套排空检查。flush 保留独立语义 | HSTU 周期性 checkpoint 要先调整输入分段，才能启用严格检查 |
 | 同一 forward 能否再次更新 | [表层只允许一次更新，分层通信可重复反向](#backward) | 现有端到端重复反向用例拆成通信复用和表层拒绝两项，随实现同步更新兼容性说明 |
 | 调度放在哪里 | 将公共锁和事件移出 `async_erase.py`，由实例级调度器组合表访问、值更新和回填 | 每个入口都需要说明自己访问的资源，erase worker 只管理扫描 |
@@ -22,7 +22,7 @@
 | 问题 | 现有机制 | 能保证什么 |
 |---|---|---|
 | 哪个线程能改表或提交下一段 kernel | `FairLock` 和表访问区间 | 提交顺序、表对象和 generation 的一致性 |
-| 是否还有批次需要上层推进 | 现有 prefetch 队列和 autograd ctx，拟增加主机侧未完成批次数 | 覆盖从入队到最后一次读写提交的整个区间，包括没有 pin 的 generic 路径 |
+| 是否还有批次需要上层推进 | `runtime.num_queued_batches` 和 `runtime.num_active_batches` | 覆盖从入队到最后一次读写提交的整个区间，包括没有 pin 的 generic 路径 |
 | GPU 何时能读结果 | 同流顺序、CUDA event、算子内部 PDL | 已提交的 GPU 工作有序，跨流只等指定的完成点 |
 | 一个 slot 还属于哪一批 | cache 或 storage 的 ref counter | 未释放的 slot 不能被淘汰。共享同一 slot 的批次仍要处理值更新的先后关系 |
 | 地址和内容何时能再次使用 | 张量强引用、`record_stream`、后台写回 Future、VMM 所有者 | 分别负责对象存活、分配器复用、CPU scatter 完成、映射存活 |
@@ -119,18 +119,20 @@ flowchart LR
 
 <a id="drain"></a>
 
-### 4.1 两层排空接口
+### 4.1 排空训练流水线与独占访问
 
 以同一实例上的一次维护为例。上层保留批次及训练循环的控制权。初版支持一个训练提交方与现有异步 erase、reader、writer 并行，调用方串行发起维护和训练。多条 CUDA stream 仍可并行。维护期间不要从另一个线程提交训练、推理或新的 erase。
 
 | 接口 | 谁调用 | 成功时保证什么 |
 |---|---|---|
 | 上层的有限输入段，或可选的 `pipeline.drain()` | 训练循环 | 停止读取新输入，按原顺序跑完已经接收的批次，交付每一步的结果。上层处理 loss、指标、步数和 scheduler |
-| `tables.drain() -> None` | 使用单个 DynamicEmb 模块的调用方 | 该实例无待消费批次、无待提交更新，先前提交的 GPU 工作与 CPU 后台任务已完成，异步错误已检查 |
-| `DynamicEmbDrain(model) -> None` | 包含多个分片模块的模型 | 复用 dump 的模块发现逻辑，按实例去重并先检查本 rank 的全部模块，再收尾。默认只负责本 rank。显式传入 `pg` 时，组内所有 rank 共同确认成功，含无本地表的 rank |
-| 已有 `tables.flush()` | 需要读取 backing 最新值的调用方 | 按现有缓存策略写回有效数据。允许存在后续待消费批次。单独 drain 不写回所有驻留 cache 行，也不清空 cache |
+| `with tables.exclusive_access():` | 使用单个 DynamicEmb 模块的调用方 | 该实例无待消费批次、无待提交更新，先前提交的 GPU 工作与 CPU 后台任务已完成，异步错误已检查 |
+| `with DynamicEmbExclusiveAccess(model, pg=None):` | 包含多个分片模块的模型 | 复用 dump 的模块发现逻辑，按实例去重并先检查本 rank 的全部模块，再收尾。默认只负责本 rank。显式传入 `pg` 时，组内所有 rank 共同确认成功，含无本地表的 rank |
+| 已有 `tables.flush()` | 需要读取 backing 最新值的调用方 | 按现有缓存策略写回有效数据。允许存在后续待消费批次。进入独占作用域不写回所有驻留 cache 行，也不清空 cache |
 
-`prefetch()` 每次提交一批，forward 按序取走该批。一次 `drain()` 覆盖此前的所有提交。它不消费输入、不代跑 forward 或 backward、不丢弃队列，也不推进 score、optimizer step 或输出游标。空闲时重复调用应安全。返回后上层可恢复提交，单独调用 drain 不会长期锁住实例。
+`prefetch()` 每次提交一批，forward 按序消费。进入独占作用域只等待已提交的工作，不代跑 forward 或 backward，不清队列，不推进 score 或 optimizer step。下文的 drain 指进入作用域时的排空检查。退出作用域后上层可以继续提交。
+
+单次 dump、load、reset、export、增量导出与回放自动进入作用域。需要先处理文件目录或组合操作时，调用方可以显式使用 `with`。同一模型和进程组的嵌套调用复用预检，空表 rank 同样参与外层投票。作用域内保持模型结构、调用线程与 CUDA stream 不变，允许 eval 读取，拒绝训练、prefetch 与新的异步 erase。退出时释放 gate，不承诺回滚已写文件或已修改的表。
 
 ```mermaid
 sequenceDiagram
@@ -154,7 +156,7 @@ sequenceDiagram
     T->>P: 恢复进新批
 ```
 
-如果在 B1 后直接调用 `tables.drain()`，P2、P3 仍在队列中，应立即报告尚有两批需要 forward。即使 GPU 已完全空闲，这两批也只有上层能推进。
+如果在 B1 后进入 `tables.exclusive_access()`，P2、P3 仍在队列中，应立即报告尚有两批需要 forward。即使 GPU 已完全空闲，这两批也只有上层能推进。
 
 ### 4.2 HSTU 如何在指定 step 保存 checkpoint
 
@@ -174,9 +176,11 @@ for boundary in maintenance_steps:
         account_for_step(result)
         completed_steps += 1
     check_boundary_on_all_ranks(completed_steps, boundary)
-    drain_and_check_all_ranks(model)
-    if boundary in checkpoint_steps:
-        save_checkpoint(model, completed_steps)
+    with DynamicEmbExclusiveAccess(model, pg=dist.group.WORLD):
+        if boundary in checkpoint_steps:
+            save_checkpoint(model, completed_steps)
+        if boundary in evaluation_steps:
+            model.eval()
     if boundary in evaluation_steps:
         evaluate_and_drain(model)
 ```
@@ -190,6 +194,18 @@ for boundary in maintenance_steps:
 3. **收尾后台工作。** 在不持有表锁或 value 锁时等待此前提交的所有 [erase handle](../corelib/dynamicemb/dynamicemb/async_erase.py#L56)。单个 worker 仍要逐块拿表锁。增加对未完成 handle 和早期失败的跟踪，避免只等最后一项而漏掉首错。再等待各 backing 持有的 [writer Future](../corelib/dynamicemb/dynamicemb/state/mixed_dim_buffers.py#L214)。CPU 可能尚未发起 D2H，单次设备同步覆盖不了这部分工作。
 4. **等待设备完成。** 确认后台任务不会再提交该轮工作后，首版允许使用 `torch.cuda.synchronize(device=table_device)`，覆盖 placement、独立 refill、已汇合的 CPU reader 回填、辅助流、optimizer 更新和 unpin。模型级调用按设备合并等待。该做法可能等待同设备的无关任务，仅在低频排空时使用。后续再验证能否缩小到相关 event。
 5. **错误和资源。** 参数错误或维护冲突允许重试。表已被修改后发生的放置、初始化、exchange 或异步写回失败，实例保存首错并拒绝后续训练、旧队列消费、旧 ctx 更新和导出。失败实例的 drain 仍尽力收尾已提交任务，保留资源至安全释放，最终抛出首错。它不能把已失效的实例恢复为可训练状态。
+
+**记录首错的时机。** `TableRuntime.guard_submission()` 默认从进入时开始记录异常。包含只读准备步骤时，使用 `deferred=True`，在首次可能改变状态的操作之前调用 `submission.begin()`。此后即使抛出的是参数异常或中断，也会保留首错。同一次提交内无法退回可重试阶段。
+
+| 操作 | 允许在同一实例上重试 | 开始记录首错的时机 |
+|---|---|---|
+| Prefetch | 请求校验、去重、进入表访问区失败 | 尝试扩容之前。保护覆盖 placement、退出访问区、发布完成事件和构造批次状态，入队和更新分数也受保护 |
+| Forward | 没有提前 gather 时，流交接失败会保留队首，调用者应使用同一批输入重试 | 取出队首之前。已有提前 gather 的结果时，从流交接开始保护，避免重试时读取其他 backward 更新前的值 |
+| Backward | 重复调用在更新之前被拒绝，原实例仍可处理其他批次 | 首次接管该 ctx 之前 |
+| Flush | 取得表和 cache value 访问权限之前失败 | 调用写回之前 |
+| Load | 内置 storage 在首个分片的元数据和文件校验失败时保留原有表和 optimizer 参数 | 写入 optimizer 参数或表状态之前。一个 V2 实例的同一次 load 覆盖全部分片、逻辑表和 counter。外部 storage 只提供整体 load 接口，调用前开始保护 |
+
+这里的重试只涉及 DynamicEmb 实例的逻辑状态，前提是 CUDA 上下文和底层资源仍可用。排空不会回滚已提交的写入。
 
 <a id="backward"></a>
 
@@ -237,7 +253,7 @@ ctx.backward_started = True
 
 ### 4.4 维护操作约定
 
-下表为拟议行为。调用方先完成上层排空，维护入口内部统一执行表级排空检查。直接使用 `tables.drain()` 或 `DynamicEmbDrain(model)` 可以单独确认完成并观察最后一批的异步错误。调用标准维护入口时无需手工重复 drain。
+下表为拟议行为。调用方先完成上层排空，维护入口内部统一执行表级排空检查。调用方可在修改外部状态前显式进入独占作用域，确认最后一批的异步任务成功完成。
 
 | 操作 | 要求排空 | 排空后的行为或独立依赖 |
 |---|---|---|
@@ -281,15 +297,17 @@ ctx.backward_started = True
 | 拟议位置 | 职责 |
 |---|---|
 | `dynamicemb/state/table_access.py` | 迁出 `FairLock`、普通 `TableAccessGate`、`table_section`。提供公平提交、同设备 event 排序、异常退出时记录已经提交的工作。兼容旧导入和自定义 guard |
-| `dynamicemb/state/table_execution.py` | 每个表模块一个 `TableExecution`。组合表 gate、value gate、批次 ready、refill 流、未完成批次计数、drain 和首错状态 |
-| `batched_dynamicemb_tables.py` 与模型级入口 | 暴露 `tables.drain()` 与 `DynamicEmbDrain(model)`。复用实例发现、预检与收尾逻辑，训练循环保留进批和计步权 |
+| `dynamicemb/state/table_runtime.py` | 每个表模块一个 `TableRuntime`。持有 `table_gate` 和 `cache_backward_gate`，管理 prefetch 队列、活跃批次计数、异步 erase、写回等待、独占访问和首错状态。`wait_for_table_work` 等待本地任务，`propagate_rank_errors` 在进入下一阶段前传播错误 |
+| `batched_dynamicemb_tables.py` 与模型级入口 | 暴露 `tables.exclusive_access()` 与 `DynamicEmbExclusiveAccess(model, pg=None)`。通过只读属性 `module.runtime` 取得调度器，单表和模型入口共用 `exclusive_table_access`。训练循环保留进批和计步权 |
 | `dynamicemb/state/exchange.py` | `ExchangePlan` 持有回填和写回所需的索引、有效读取数和 victim 快照 |
 | `dynamicemb/lookup/prefetch_executor.py` | `PrefetchExecutor` 按依赖调度行交换、初始化和 sequence 或 unique 行的读取。表访问保护负责发布本批的完成事件 |
 | `dynamicemb/state/mixed_dim_buffers.py` 与 native I/O | 持有实际映射和 view、读写实现、复用缓冲与 writer Future。地址变更刷新描述符。底层直接调用仍通过同一 I/O 对象落实等待，避免双份 Future |
 | `dynamicemb/state/expansion.py` | 计算增长计划、区分重哈希和映射增长、在变更边界调用调度器。计数和扩容策略仍由这里管理 |
 | `dynamicemb/async_erase.py` | 保留 worker、handle、流选择和扫描调度。只取得每块的访问上下文，移除对 prefetch 流和读写策略的了解 |
 
-`PrefetchState` 保存当前批次的 `offsets`、`reverse_indices` 和独立的 `batch_ready` 事件。后续批次不会覆盖这个事件。消费入口显式调用 `wait_on(stream)`，张量的 `record_stream` 专门处理分配器生命周期。`TableExecution` 跟踪已提交工作和未完成批次数，不保存训练输入或驱动 autograd。调度策略独立决定是否启用专用流、GPU 或 CPU 读、后台写回、PDL。改变深度或行宽阈值只会改变执行方式。
+`TableRuntime` 按 FIFO 持有预取的 `PrefetchState`，每份状态各自保存 `offsets`、`reverse_indices` 和 `batch_ready`。forward 用 `peek_prefetch()` 检查输入尺寸，随后 `consume_prefetch()` 在消费流上完成 `wait_on` 和 `record_stream`，成功后才出队并增加活跃批次数。显式预取在交接失败时可以重试。按需预取若已提前 gather，失败则记录首错，防止重用旧值。no-grad 在读完并提交 unpin 后结束批次，训练在 backward 提交更新后结束。forward 将 runtime 单独传给 autograd，避免队列中的状态反向持有 runtime。
+
+V2 创建本地 storage 后，为每个 tier 登记 `buffers.wait_for_writeback`。回调在等待时读取最新的 Future。扩容会更新 buffer 内部的地址，保留同一个 buffer 对象。没有本地 storage 的外部服务无需登记。排空时先等所有后台任务，再按设备同步，最后在进程组内传播失败。
 
 **序列输出单独处理。** 显式 prefetch 不分配输出。forward 统一确定目标和行映射，在分层通信窗口内调用一次 `output_alloc`，backward 沿用该映射。仅在可预填时提前申请内部输出。`ExchangePlan` 仅描述行交换。`GatherPlan` 携带可读槽位和目标，省略 `reverse_indices` 时按 unique 顺序读取。部分拒绝或转换精度时，forward 仍按约定写入外部输出。
 
@@ -302,10 +320,17 @@ ctx.backward_started = True
 | 同一有序回填流的 reserve placement | 在生产流等前次 metadata。容量检查若发现物理增长，在覆盖旧地址前升级为映射维护 | 生产流记录 metadata。回填流排在前次回填之后，等本批所需的输入，结束时汇合本批生产流并记录 ready。即使没有新 exchange 也继承该流的完成顺序 |
 | 普通 placement、退出独立回填路径、erase chunk | 等上次完整 GPU 表访问。实际读写 backing 时再接入 writer 依赖 | 当前流记录完成，普通 placement 复用本次退出事件作为本批 ready。无事件的外部 guard 由调用方负责跨流交接 |
 | 新启用或切换独立回填流 | 等上次完整 GPU 表访问 | 新流汇合本批生产流，记录新的 ready，后续同流批次才可提前执行 metadata |
-| forward、backward | forward 等自己的 ready。更新按训练顺序提交，使用 value gate 与读 cache 值的维护操作互斥 | 更新完成点在 optimizer 之后。unpin 提交晚于最后一次读写，slot 迁移还要等旧代 pin 操作 |
+| forward、backward | forward 等自己的 ready。本地 inclusive cache 的原地更新通过 `cache_backward_gate` 排序 | 更新完成点在 optimizer 之后。unpin 提交晚于最后一次读写，slot 迁移还要等旧代 pin 操作 |
 | 映射维护 | 在表锁内停止发布旧描述符，等待旧映射相关工作真正完成。不能在 GPU 上排一个 wait 后就让 CPU 改地址 | 更新映射版本、ptrs、reader、writeback tables 和 row limits，新用户等发布完成 |
 
-通用 gate 负责锁和事件的底层操作。由 `TableExecution` 选择进入时的依赖、发布完成点，并在需要升级时复用已持有的锁。锁内只执行必要的提交和现有同步。后台 writer 仅依赖自己的输入就绪事件和私有快照。为了维持原本的并行度，普通 backward 只需要值的访问顺序，不能无条件通过整表维护入口。
+`TableRuntime` 按实际的 `StorageLayout` 创建 gate。所有布局都有 `table_gate`。只有 `local_inclusive` 使用独立的 `cache_backward_gate`，其他布局调用这个接口时直接进入上下文，不创建额外的 CUDA 事件。
+
+| 调用 | 访问顺序 |
+|---|---|
+| `runtime.table_access()` | 使用 `table_gate`。prefetch 可传入有序回填流，erase worker 逐块直接获取同一个 gate |
+| `runtime.cache_backward_gate()` | 为被 pin 的 cache 行提交 optimizer 更新，允许与后续 placement 并行 |
+| `runtime.table_access(include_cache_backward=True)` | flush 和 eval 先取得表访问权，再等待 cache 更新。退出时反序释放。读取完整值时不能使用仅等待 metadata 的回填路径 |
+| `DynamicEmbExclusiveAccess` | 在 gate 外完成后台等待，再获取各表的独占访问权。嵌套的表操作复用已有保护。单个 rank 进入失败时，其他 rank 也会退出并释放已取得的 gate |
 
 ### 已提交代码和修改区分别迁移什么
 
@@ -347,7 +372,7 @@ output = gather(state)
 | `execution.optimizer_update()` | backward 的 fused update 或 generic 写回 | 排序值更新与维护读取。最后一次写回和必要的 unpin 提交后才结束批次 |
 | `execution.release_pins()` | backward 和 no-grad forward | HBM-direct 在同一次 map 保护内重查和提交 unpin。先退出 value 访问再取得 map 保护，避免反向拿锁 |
 | `execution.erase_chunk()` | erase 每次扫描一个块时 | 在持锁期间取得当前 map 和 generation，允许下一块前插入训练任务 |
-| `execution.drain()` | 单表或模型级收尾 | 检查未完成批次，在表锁外等后台提交方，按设备等待并传播首错 |
+| `wait_for_table_work(modules)` | 单表或模型级收尾 | 检查未完成批次，在表锁外等后台提交方，按设备等待并传播首错 |
 | `execution.flush()`、`execution.exclusive_access()` | 独立 flush 和需要排空的维护入口 | 前者汇合已提交的访问，后者复用排空结果并保护整个维护区间 |
 
 - 进入 placement 时显式传递独占访问与有序 refill 的能力，输入唯一性仍由去重路径保证。替换现有两处 `isinstance(table_gate, TableAccessGate)` 判定，避免包装后误关快路径。未知 guard 保守回退。普通 gate 仍适用于 separate、external、NINE 和 generic。旧 separate 路径可能在 exchange 后才插入 storage，并通过 value gate 做 backfill，不能直接复用 reserve 的放行条件。
@@ -366,7 +391,7 @@ output = gather(state)
 | 1. 固定基线 | 保存当前工作区及未跟踪的 host read 源码，记录实际路径和时间线。标准回归加入 `test_storage_eviction_under_cache.py`、`test_inclusive_placement.py`、`test_storage_lookup_groups.py` | 三份测试各运行一次。记录普通流、独立 refill、reserve、无锁选择及现有 checkpoint 的队列状态 |
 | 2. 分开交付行为变更 | 输出所有权单独提交。表层一次更新检查、[两项回归](#backward)和兼容性说明一并提交 | 非恒等映射、部分拒绝、dtype 转换、输出地址和峰值显存正确。通信两次反向均正确，表层第二次反向在修改前拒绝，下一步训练正常。批次记账与 drain 断言在阶段 3、4 接入 |
 | 3. 迁移调度和首错处理 | 迁出公共 gate，接入 `TableExecution`、每批 ready 和主机批次计数。分离消费等待与 `record_stream` | 延迟 X1 时 P2 全命中正确，延迟 X2 时 F1 可先完成。覆盖普通跨流、切换回填流、外部 guard、B1 → F2 与 no-grad。注入 cache 拒绝和初始化失败，旧 ctx、eval、重试和 dump 都能观察首错 |
-| 4. 提供显式 drain | 先提供实例和模型级 API，暂不强制改变现有维护调用点 | 通过下方排空用例。最后一批的 writer 失败无须下一次 backing 访问也会在 drain 抛出 |
+| 4. 提供显式独占作用域 | 先提供实例和模型级 API，暂不强制改变现有维护调用点 | 通过下方排空用例。最后一批的 writer 失败无须下一次 backing 访问也会在 drain 抛出 |
 | 5. 接入上层与维护 | HSTU 先按 checkpoint 和 eval 边界分段，再启用维护入口统一预检。调整[只读指标测试](../corelib/dynamicemb/test/test_batched_dynamic_embedding_tables_v2.py#L3785)使用 no-grad，另测在途 reset 被拒绝 | 验证指定步保存、恢复后的下一批、导出和增量阈值。多 rank 任一方冲突时一致退出，无部分写入或 barrier 挂起 |
 | 6. 拆分 exchange 与扩容 | 分两次迁移。先提取具名计划和结果，保留发射顺序。再分开容量决策、map 迁移和物理增长 | 延迟 P1 读取并让 P2 复用 backing 行，比对 embedding 与 Adam 的 m、v。覆盖只换 map、只增 value、同时增长、load 扩容和跨代 unpin |
 | 7. EOS 配对验收 | 各阶段分别测稳态开销和排空耗时。固定输入、读写策略、CPU 亲和性和训练顺序 | P2 metadata 仍可与 X1 并行，F1 只等本批。稳态无新增设备同步、D2H 计数读取或每批 drain。记录 CPU 等待、event 数、GPU 暂存和 pinned 内存峰值 |

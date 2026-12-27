@@ -160,15 +160,12 @@ class DynamicEmbCache:
         self,
         options: List[DynamicEmbTableOptions],
         optimizer: BaseDynamicEmbeddingOptimizer,
-        value_gate: Optional[Callable[[], ContextManager]] = None,
     ):
         self._state = create_table_state(
             options, optimizer, enable_overflow=True, global_bucket_layout=False
         )
         self._cache_metrics = torch.zeros(10, dtype=torch.long, device="cpu")
         self._record_cache_metrics = False
-        # Orders cache-only backing snapshots with in-place optimizer updates.
-        self.value_gate = value_gate
 
     # -- Cache interface --
 
@@ -712,6 +709,7 @@ class DynamicEmbStorage:
         num_shards: Optional[int] = None,
         *,
         resident_cache: Optional[DynamicEmbCache] = None,
+        _before_write: Optional[Callable[[], None]] = None,
     ) -> Optional[int]:
         params = _validate_load_meta(
             self._state,
@@ -723,6 +721,11 @@ class DynamicEmbStorage:
             opt_file_path,
             include_optim,
         )
+
+        if _before_write is not None:
+            _before_write()
+        if params.include_optim:
+            self._state.optimizer.set_opt_args(params.meta_data)
 
         self._state.collect_table_sizes_flag = True
         collect_table_sizes_for_state(self._state, non_blocking=False)
@@ -1775,6 +1778,8 @@ class HybridStorage:
         timestamp: int = 0,
         shard_index: Optional[int] = None,
         num_shards: Optional[int] = None,
+        *,
+        _before_write: Optional[Callable[[], None]] = None,
     ) -> Optional[int]:
         if (
             self._host.key_index_map.num_scores_ > 1
@@ -1799,6 +1804,11 @@ class HybridStorage:
             # host tier kept the shard's, which the routing rule is stated in.
             routing_options=self._host.options_list[table_id],
         )
+        if _before_write is not None:
+            _before_write()
+        if params.include_optim:
+            self._hbm.optimizer.set_opt_args(params.meta_data)
+
         self._hbm.collect_table_sizes_flag = True
         collect_table_sizes_for_state(self._hbm, non_blocking=False)
 
@@ -2042,7 +2052,7 @@ def flush_cache(
     the cache owns the scores, so each entry goes down with its score.
     """
     if isinstance(storage, DynamicEmbStorage):
-        storage._state.buffers._await_writeback()
+        storage._state.buffers.wait_for_writeback()
     state = cache._state
     batch_size = state.threads_in_wave
 

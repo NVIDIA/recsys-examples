@@ -13,18 +13,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import inspect
 import logging
 import os
 import warnings
 from collections import deque
-from functools import wraps
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Dict, List, Optional, Set, Tuple
 
 import torch
 import torch.distributed as dist
 from dynamicemb.batched_dynamicemb_tables import BatchedDynamicEmbeddingTablesV2
-from dynamicemb.state.table_execution import collective_phase, drain_tables
+from dynamicemb.state.table_runtime import exclusive_table_access, propagate_rank_errors
 from torch import nn
 from torchrec.distributed.embedding import ShardedEmbeddingCollection
 from torchrec.distributed.embeddingbag import ShardedEmbeddingBagCollection
@@ -97,39 +97,35 @@ def get_dynamic_emb_module(model: nn.Module) -> List[nn.Module]:
     return dynamic_emb_module_list
 
 
-def DynamicEmbDrain(model: nn.Module, pg: Optional[dist.ProcessGroup] = None) -> None:
-    """Finish submitted DynamicEmb work after the caller drains its pipeline.
+# Match model scopes even on ranks that own no local tables. Deciding whether
+# to vote from the local table list would desynchronize the process group.
+_active_model_access = ContextVar("dynamicemb_model_access", default=None)
 
-    An outstanding forward or backward raises instead of blocking. This does
-    not flush cache rows. By default only this rank participates. With an
-    explicit process group every rank must call, including ranks with no tables.
+
+@contextmanager
+def DynamicEmbExclusiveAccess(model: nn.Module, pg: Optional[dist.ProcessGroup] = None):
+    """Finish submitted table work and reserve the model's tables until exit.
+
+    Finish the training pipeline first. All ranks in an explicit group must
+    enter, including those without tables. Without a group entry is local.
+    Keep the model structure, submitting thread and CUDA stream unchanged.
     """
-    drain_tables(get_dynamic_emb_module(model), pg)
+    active = _active_model_access.get()
+    if active is not None and active[0] is model and active[1] is pg:
+        yield
+        return
 
+    def model_runtimes():
+        # Discovery errors must also reach ranks without local tables.
+        for module in get_dynamic_emb_module(model):
+            yield module.runtime
 
-def _model_maintenance(*, distributed=False):
-    """Preflight the entire model once, before the first table or file changes."""
-    def decorate(fn):
-        signature = inspect.signature(fn)
-
-        @wraps(fn)
-        def checked(*args, **kwargs):
-            bound = signature.bind(*args, **kwargs)
-            modules = get_dynamic_emb_module(bound.arguments["model"])
-            pg = bound.arguments.get("pg")
-            if distributed and pg is None:
-                pg = dist.group.WORLD
-            drain_tables(modules, pg)
-            for module in modules:
-                module._execution.precheck_depth += 1
-            try:
-                return fn(*args, **kwargs)
-            finally:
-                for module in modules:
-                    module._execution.precheck_depth -= 1
-
-        return checked
-    return decorate
+    with exclusive_table_access(model_runtimes(), pg):
+        token = _active_model_access.set((model, pg))
+        try:
+            yield
+        finally:
+            _active_model_access.reset(token)
 
 
 # TODO: Now only support Row-Wise sharding, will support TW/TWRW in future.
@@ -138,7 +134,6 @@ def _model_maintenance(*, distributed=False):
 #      In order to allow users to set optimizer parameters more flexibly in the future,
 #      we need to add functionality for dumping and loading specific args,
 #      allowing for more flexible configuration of optimizer arguments
-@_model_maintenance(distributed=True)
 def DynamicEmbDump(
     path: str,
     model: nn.Module,
@@ -192,10 +187,15 @@ def DynamicEmbDump(
 
     if pg is None:
         pg = dist.group.WORLD
+    with DynamicEmbExclusiveAccess(model, pg):
+        _dump_model(path, model, table_names, optim, counter, pg, allow_overwrite)
+
+
+def _dump_model(path, model, table_names, optim, counter, pg, allow_overwrite):
     if isinstance(model, DMPCollection):
         mesh = model.device_mesh
         # Writers finish their shard-group votes before rejoining the parent.
-        with collective_phase(pg, "replica dump"):
+        with propagate_rank_errors(pg, "replica dump"):
             if dist.get_rank(mesh.get_group("replicate")) == 0:
                 DynamicEmbDump(
                     path,
@@ -209,7 +209,7 @@ def DynamicEmbDump(
         return
 
     # A discovery error must reach the peers before they exchange paths.
-    with collective_phase(pg, "dump collection discovery"):
+    with propagate_rank_errors(pg, "dump collection discovery"):
         collections_list = find_sharded_modules(model, "")
         paths = sorted(name for name, _, _ in collections_list)
     # Collection paths must agree. The tables owned locally can differ.
@@ -222,15 +222,15 @@ def DynamicEmbDump(
         return
 
     # Finish checking the root on all ranks before anyone creates subdirectories.
-    with collective_phase(pg, "dump directory preparation"):
+    with propagate_rank_errors(pg, "dump directory preparation"):
         _prepare_dump_directory(path, allow_overwrite)
-    with collective_phase(pg, "dump collection preparation"):
+    with propagate_rank_errors(pg, "dump collection preparation"):
         for collection_path in paths:
             os.makedirs(os.path.join(path, collection_path), exist_ok=True)
 
     # No collectives in the loop. An error creating a later table's directory
     # or writing a shard still reaches the same vote on every rank.
-    with collective_phase(pg, "checkpoint write"):
+    with propagate_rank_errors(pg, "checkpoint write"):
         for collection_path, _, current_collection_module in collections_list:
             full_collection_path = os.path.join(path, collection_path)
             current_dynamic_emb_module_list = get_dynamic_emb_module(
@@ -240,12 +240,11 @@ def DynamicEmbDump(
                 table_names.get(collection_path, None) if table_names else None
             )
             for dynamic_emb_module in current_dynamic_emb_module_list:
-                dynamic_emb_module.dump(
+                dynamic_emb_module._dump_local(
                     full_collection_path,
                     optim=optim,
                     counter=counter,
                     table_names=table_names_to_dump,
-                    pg=pg,
                 )
         if torch.cuda.is_available():
             torch.cuda.synchronize()
@@ -278,7 +277,6 @@ def _prepare_dump_directory(path, allow_overwrite):
 #      In order to allow users to set optimizer parameters more flexibly in the future,
 #      we need to add functionality for dumping and loading specific args,
 #      allowing for more flexible configuration of optimizer arguments
-@_model_maintenance(distributed=True)
 def DynamicEmbLoad(
     path: str,
     model: nn.Module,
@@ -325,6 +323,13 @@ def DynamicEmbLoad(
     None
     """
 
+    if pg is None:
+        pg = dist.group.WORLD
+    with DynamicEmbExclusiveAccess(model, pg):
+        _load_model(path, model, table_names, optim, counter, pg)
+
+
+def _load_model(path, model, table_names, optim, counter, pg):
     if not os.path.exists(path):
         raise Exception("can't find path to load, path:", path)
 

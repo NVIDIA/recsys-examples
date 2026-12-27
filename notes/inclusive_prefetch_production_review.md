@@ -33,11 +33,11 @@
 
 建议先隔离未验证组合。若对外承诺永不淘汰，满桶必须在改写旧 key 前报告冲突，扩容重哈希后只重试未安置项，或在无法保证时明确失败。不能对整批重复累加 LFU、counter 或 pin。只切回旧插入路径还不能证明满足承诺。
 
-### P1　分布式维护的错误传播仍有缺口
+### P1　分布式维护的错误传播与快照发布
 
-[drain_tables](../corelib/dynamicemb/dynamicemb/state/table_execution.py#L78-L128)已经覆盖跨 rank 预检。[DynamicEmbDump](../corelib/dynamicemb/dynamicemb/dump_load.py#L186-L244)随后仍有本地目录异常和无 collection 提前返回，后续还有 barrier。若各 rank 的 collection 可见性不一致或只有一侧准备目录失败，其他 rank 可能等不到对应 collective。某 rank 有分片 collection 但没有本地表，与根本没有 collection 是两个用例。该风险涉及上游已有代码，合入 2D 时需要一并处理。
+2026-12-27 复核。[DynamicEmbDump](../corelib/dynamicemb/dynamicemb/dump_load.py) 已通过 [propagate_rank_errors](../corelib/dynamicemb/dynamicemb/state/table_runtime.py) 传播独占访问预检、目录准备与分片写入的错误，并在写盘前比对各 rank 的 collection 路径。双卡测试覆盖全空、路径不一致、无本地表和单 rank 失败。四卡 2D 分片测试覆盖写入副本失败后跨组报错和重试。详见[验证记录](table_execution_validation.md)。
 
-建议按阶段在正确进程组中判断全空、局部失败和写入角色。验证空 rank、子组、单 rank 路径失败及超时退出。[HSTU 保存](../examples/hstu/training/trainer/training.py#L107-L132)在预检成功后先删旧目录，写盘失败会失去原快照。需要容错的部署应先写新版本，各方成功后发布完成标记或更新指针，最后回收旧版本。
+[HSTU 保存](../examples/hstu/training/trainer/training.py#L107-L132)在预检成功后先删旧目录，写盘失败会失去原快照。需要容错的部署应先写新版本，各方成功后发布完成标记或更新指针，最后回收旧版本。
 
 ### P1　固定表合并后会静默失去 placement
 

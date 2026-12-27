@@ -15,7 +15,7 @@
 
 """Prepare one training batch and publish its placement under the table gate."""
 
-from typing import Callable, ContextManager, Optional, cast
+from typing import Optional, cast
 
 import torch
 from dynamicemb.initializer import MultiTableInitializer
@@ -35,8 +35,7 @@ from dynamicemb.lookup.unique import deduplicate_batch
 from dynamicemb.optimizer import BaseDynamicEmbeddingOptimizer
 from dynamicemb.state.expansion import prepare_expansion
 from dynamicemb.state.storage_layout import CachePolicy, StorageLayout
-from dynamicemb.state.table_access import table_section
-from dynamicemb.state.table_execution import TableExecution
+from dynamicemb.state.table_runtime import TableRuntime
 from dynamicemb.types import MultiTableAdmitter
 from dynamicemb_extensions import EvictStrategy, get_table_range
 
@@ -56,9 +55,7 @@ def dynamicemb_prefetch(
     admitter: Optional[MultiTableAdmitter] = None,
     evict_strategy=None,
     table_score: int,
-    pending_prefetches: int = 0,
-    table_gate: Optional[Callable[..., ContextManager]] = None,
-    execution: TableExecution,
+    runtime: TableRuntime,
     forward_stream: Optional[torch.cuda.Stream] = None,
 ) -> PrefetchState:
     """Unified prefetch for all storage types (cache, HBM-direct, generic).
@@ -75,12 +72,11 @@ def dynamicemb_prefetch(
     customized scores. Deduplication sums frequencies and keeps the largest
     customized score for each repeated key.
 
-    ``table_gate`` is what an erase running beside the training takes too (see
-    ``async_erase.TableAccessGate``). Prefetch holds it while it reads or changes the
-    tables -- from the expansion through the find and the counter increment -- so
-    that a key it found is pinned before an erase can look at it. The generic
+    Training and async erase share the gate owned by the table runtime.
+    Prefetch holds it from expansion through lookup and the counter increment
+    so that every hit is pinned before an erase can inspect it. The generic
     (DEFAULT) path finds and inserts its keys in forward and writes them back in
-    backward instead, so the gate goes with the returned state and those take it too.
+    backward under the same gate.
     """
     with torch.cuda.nvtx.range("dynamicemb_prefetch"):
         num_tables = feature_offsets.numel() - 1
@@ -88,6 +84,7 @@ def dynamicemb_prefetch(
         native_evict_strategy = (
             EvictStrategy(evict_strategy.value) if evict_strategy else None
         )
+        table_gate = runtime.table_gate
         executor = None
         if storage_layout.local_inclusive:
             executor = PrefetchExecutor.for_inclusive(
@@ -97,7 +94,7 @@ def dynamicemb_prefetch(
                 optimizer,
                 table_gate=table_gate,
                 forward_stream=forward_stream,
-                pending_prefetches=pending_prefetches,
+                pending_prefetches=runtime.num_queued_batches,
             )
         expand_if_needed = prepare_expansion(
             storage, table_gate, num_keys=input_batch.keys.numel()
@@ -110,114 +107,113 @@ def dynamicemb_prefetch(
         placement = None
         prefetched_embs = None
         # Only growth and placement can strand a batch or mutate the table.
-        section = table_section(
-            table_gate,
+        section = runtime.table_access(
             refill_stream=executor.refill_stream if executor is not None else None,
         )
-        with execution.submission(), section as batch_ready:
-            expand_if_needed(unique_size_per_table)
+        with runtime.guard_submission(deferred=True) as submission:
+            with section as batch_ready:
+                submission.begin()
+                expand_if_needed(unique_size_per_table)
 
-            if storage_layout.caching:
-                cache_owner = cast(DynamicEmbCache, cache)
-                if storage_layout.cache_policy == CachePolicy.NINE:
-                    (
-                        slot_indices,
-                        non_admitted_positions,
-                    ) = prefetch_nine_cache_path(
-                        cache_owner,
-                        storage,
-                        unique_batch.keys,
-                        unique_batch.tids,
-                        initializer,
-                        optimizer,
-                        native_evict_strategy,
-                        unique_batch.frequencies,
-                        admitter,
-                        key_scores=unique_batch.customized_scores,
-                        table_score=table_score,
-                    )
-                elif executor is not None:
-                    with torch.cuda.nvtx.range("_prefetch_inclusive_cache_path"):
-                        result = prefetch_inclusive_cache_path(
-                            unique_batch, cache_owner, storage, admitter, executor,
+                if storage_layout.caching:
+                    cache_owner = cast(DynamicEmbCache, cache)
+                    if storage_layout.cache_policy == CachePolicy.NINE:
+                        (
+                            slot_indices,
+                            non_admitted_positions,
+                        ) = prefetch_nine_cache_path(
+                            cache_owner,
+                            storage,
+                            unique_batch.keys,
+                            unique_batch.tids,
+                            initializer,
+                            optimizer,
+                            native_evict_strategy,
+                            unique_batch.frequencies,
+                            admitter,
+                            key_scores=unique_batch.customized_scores,
                             table_score=table_score,
-                            output_spec=output_spec if forward_stream is None else None,
-                            reverse_indices=reverse_indices,
                         )
-                    slot_indices = result.cache_slots
-                    non_admitted_positions = result.non_admitted_positions
-                    prefetched_embs = result.prefetched_embs
-                else:
-                    from dynamicemb.batched_dynamicemb_function import (
-                        _prefetch_inclusive_cache_path,
+                    elif executor is not None:
+                        with torch.cuda.nvtx.range("_prefetch_inclusive_cache_path"):
+                            result = prefetch_inclusive_cache_path(
+                                unique_batch, cache_owner, storage, admitter, executor,
+                                table_score=table_score,
+                                output_spec=output_spec if forward_stream is None else None,
+                                reverse_indices=reverse_indices,
+                            )
+                        slot_indices = result.cache_slots
+                        non_admitted_positions = result.non_admitted_positions
+                        prefetched_embs = result.prefetched_embs
+                    else:
+                        from dynamicemb.batched_dynamicemb_function import (
+                            _prefetch_inclusive_cache_path,
+                        )
+
+                        (
+                            slot_indices,
+                            non_admitted_positions,
+                        ) = _prefetch_inclusive_cache_path(
+                            cache_owner,
+                            storage,
+                            unique_batch.keys,
+                            unique_batch.tids,
+                            initializer,
+                            optimizer,
+                            native_evict_strategy,
+                            unique_batch.frequencies,
+                            admitter,
+                            external_storage,
+                            key_scores=unique_batch.customized_scores,
+                            table_score=table_score,
+                        )
+                    placement = BatchPlacement(
+                        cache_owner,
+                        slots=slot_indices,
+                        value_rows=slot_indices,
+                        non_admitted_positions=non_admitted_positions,
                     )
+                elif storage_layout.hbm_direct:
+                    from dynamicemb.batched_dynamicemb_function import _prefetch_hbm_direct_path
+
+                    hbm = cast(DynamicEmbStorage, storage)
 
                     (
                         slot_indices,
                         non_admitted_positions,
-                    ) = _prefetch_inclusive_cache_path(
-                        cache_owner,
-                        storage,
+                        value_row_indices,
+                    ) = _prefetch_hbm_direct_path(
+                        hbm,
                         unique_batch.keys,
                         unique_batch.tids,
+                        _padded_buffer_view(hbm),
                         initializer,
-                        optimizer,
                         native_evict_strategy,
                         unique_batch.frequencies,
                         admitter,
-                        external_storage,
                         key_scores=unique_batch.customized_scores,
                         table_score=table_score,
                     )
-                placement = BatchPlacement(
-                    cache_owner,
-                    slots=slot_indices,
-                    value_rows=slot_indices,
-                    non_admitted_positions=non_admitted_positions,
-                )
-            elif storage_layout.hbm_direct:
-                from dynamicemb.batched_dynamicemb_function import _prefetch_hbm_direct_path
+                    placement = BatchPlacement(
+                        hbm,
+                        slots=slot_indices,
+                        value_rows=value_row_indices,
+                        non_admitted_positions=non_admitted_positions,
+                        key_map_generation=hbm._state.key_map_generation,
+                    )
 
-                hbm = cast(DynamicEmbStorage, storage)
+            # A custom guard may provide exclusion without publishing a CUDA
+            # event. Record this batch after its guard has released the stream.
+            if not isinstance(batch_ready, torch.cuda.Event):
+                batch_ready = torch.cuda.current_stream(input_batch.keys.device).record_event()
 
-                (
-                    slot_indices,
-                    non_admitted_positions,
-                    value_row_indices,
-                ) = _prefetch_hbm_direct_path(
-                    hbm,
-                    unique_batch.keys,
-                    unique_batch.tids,
-                    _padded_buffer_view(hbm),
-                    initializer,
-                    native_evict_strategy,
-                    unique_batch.frequencies,
-                    admitter,
-                    key_scores=unique_batch.customized_scores,
-                    table_score=table_score,
-                )
-                placement = BatchPlacement(
-                    hbm,
-                    slots=slot_indices,
-                    value_rows=value_row_indices,
-                    non_admitted_positions=non_admitted_positions,
-                    key_map_generation=hbm._state.key_map_generation,
-                )
-
-        # A custom guard may provide exclusion without publishing a CUDA
-        # event. Record this batch after its guard has released the stream.
-        if not isinstance(batch_ready, torch.cuda.Event):
-            batch_ready = torch.cuda.current_stream(input_batch.keys.device).record_event()
-
-        return PrefetchState(
-            unique_batch=unique_batch,
-            offsets=offsets,
-            reverse_indices=reverse_indices,
-            storage_layout=storage_layout,
-            table_score=table_score,
-            placement=placement,
-            prefetched_embs=prefetched_embs,
-            table_gate=table_gate,
-            batch_ready=batch_ready,
-            execution=execution,
-        )
+            return PrefetchState(
+                unique_batch=unique_batch,
+                offsets=offsets,
+                reverse_indices=reverse_indices,
+                storage_layout=storage_layout,
+                table_score=table_score,
+                placement=placement,
+                prefetched_embs=prefetched_embs,
+                batch_ready=batch_ready,
+            )

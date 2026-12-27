@@ -92,15 +92,12 @@ class FairLock:
 
 
 class TableAccessGate:
-    """Mutual exclusion on the tables of one ``BatchedDynamicEmbeddingTablesV2``, host side
-    and device side.
+    """Order submissions on the host and device for one group of table operations.
 
-    A lock orders the *launches*, not the kernels: two threads that launch on two
-    streams in lock order may still run out of that order on the device. So the
-    holder, on leaving, records an event on the stream it launched on, and the next
-    holder's stream waits for it before anything it launches. The kernels of the
-    ordinary holders are then one chain on the device, in the order of the lock, while the
-    streams of forward and backward (which never enter) are not part of it.
+    Each gate has its own lock and CUDA events. On exit the holder records an
+    event on its stream. The next ordinary holder waits on that event before
+    launching work. TableRuntime uses separate gates for table operations and
+    in-place cache updates so placement and backward can run concurrently.
 
     The lock is held while launching, not while waiting for the device, and it is fair
     (:class:`FairLock`): a thread that waits for it is let in after the section that

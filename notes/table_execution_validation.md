@@ -4,9 +4,9 @@
 
 ## 实现与设计的对应关系
 
-- [TableExecution](../corelib/dynamicemb/dynamicemb/state/table_execution.py) 管理已接管批次、首个失败、待收尾的 erase、表访问和维护边界。prefetch 队列仍由表模块持有。普通访问和有序回填共用 [TableAccessGate](../corelib/dynamicemb/dynamicemb/state/table_access.py)。每批直接使用自己的 `placement_ready` 事件，`wait_on` 负责执行顺序，`record_stream` 负责张量寿命。
+- [TableRuntime](../corelib/dynamicemb/dynamicemb/state/table_runtime.py)（验证时名为 `TableExecution`）现统一管理 prefetch 队列、已接管批次、首个失败、待收尾的 erase 和写回、表访问及维护边界。普通访问和有序回填共用 [TableAccessGate](../corelib/dynamicemb/dynamicemb/state/table_access.py)。每批直接使用自己的 `placement_ready` 事件，`wait_on` 负责执行顺序，`record_stream` 负责张量寿命。
 - [ExchangeExecutor](../corelib/dynamicemb/dynamicemb/state/exchange.py) 在覆盖 cache slot 前保存 victim，按已有策略提交 backing 读写、初始化和 sequence gather。复用流、CPU reader 和写回 Future 归缓冲区持有。显式预取不提前读取训练输出。物理映射增长保留目标设备同步，HBM-direct 在同一表锁下重查迁移后的 slot 并释放 pin。
-- [排空接口](../corelib/dynamicemb/DynamicEmb_APIs.md#dynamicembdrain) 只等待已经发出的工作。未消费的批次需要上层继续推进。模型 API 默认本地执行，显式传入进程组时共同检查。每个表 forward 最多更新一次，通信层单独验证重复反向。非原地更新布局要求前一批完成 backward，仍可先排队下一批 prefetch。
+- [独占访问接口](../corelib/dynamicemb/DynamicEmb_APIs.md#dynamicembexclusiveaccess) 在进入时等待已经发出的工作。未消费的批次需要上层继续推进。模型 API 默认本地执行，显式传入进程组时共同检查。每个表 forward 最多更新一次，通信层单独验证重复反向。非原地更新布局要求前一批完成 backward，仍可先排队下一批 prefetch。
 - [HSTU](../examples/hstu/training/trainer/training.py) 取保存、评估和终点中的最近边界，按有限输入运行到 StopIteration。保存前的跨 rank 预检先于清理旧目录。预检成功后的文件写入仍沿用原 checkpoint 流程，写盘中途出错没有原子替换保证。
 
 ## 连续训练
@@ -45,7 +45,7 @@ TestCaching，FP32，10 张 D128 表，cache footprint ratio 0.8，幂律指数 
 
 ## 频繁排空的代价
 
-SGD，THP，深度 5，101 步。只限制进入队列的批次并在段尾调用 `model.drain()`，不含文件 I/O、评估计算和分布式通信。填充取每段开始到首批 forward 提交前的主机时间，收尾取最后一次 backward 返回到 drain 返回的墙钟时间，两者都含原本能和相邻段重叠的工作。前两列时间取所有段的中位数，整轮 ms/步取三轮中位数。
+SGD，THP，深度 5，101 步。只限制进入队列的批次并在段尾调用当时的 `model.drain()`，不含文件 I/O、评估计算和分布式通信。填充取每段开始到首批 forward 提交前的主机时间，收尾取最后一次 backward 返回到 drain 返回的墙钟时间，两者都含原本能和相邻段重叠的工作。前两列时间取所有段的中位数，整轮 ms/步取三轮中位数。
 
 | 周期（步） | 段数 | 填充 ms/段 | 收尾 ms/段 | 整轮 ms/步 |
 |---|---:|---:|---:|---:|
@@ -62,3 +62,46 @@ SGD，THP，深度 5，101 步。只限制进入队列的批次并在段尾调�
 - 两卡故障注入覆盖一侧没有本地表、另一侧仍有 prefetch，以及最后一次 writer 失败。各 rank 一致失败，预检冲突时原快照未删除。按分片写入并加载后，固定下一批的 SGD 输出逐位一致。
 - 双卡运行 HSTU 源码中的训练循环、分段及保存入口，使用三批预取的简化 pipeline 和真实 DynamicEmb GPU 表。覆盖周期 4 与 6 重合、4 与 5 相邻、单批尾段、禁用保存和评估，以及最后一步同时保存和评估。核对顺序、批次数与保存次数。小表分片 dump 含同步在各 rank 为 10.8 至 28.6 ms，不含完整 dense checkpoint，也不能代表大表写盘时间。
 - 未覆盖整套生产 HSTU 模型、多节点和进程重启后的数据游标恢复。扩容正确性由回归测试覆盖，未单独计量物理扩容期间的吞吐。
+
+## 2026-12-27 独占访问接口回归
+
+EOS 的 H100 节点复用已有 CUDA 扩展，测试使用更新后的 Python 源码。下表每项分布式用例只计一次。前面的性能数据来自 12 月 21 日的实现，本轮只验证正确性。
+
+| 测试 | 结果 |
+|---|---|
+| 批次生命周期、独占作用域与失败恢复 | 119 通过 |
+| 拒绝插入、prefetch 和有序训练 | 117 通过 |
+| 异步 erase、模型入口与端到端 erase | 77 通过 |
+| 单进程增量导出与回放 | 18 + 50 通过 |
+| 混合存储导出和 checkpoint 文件发现 | 25 通过 |
+| 双卡增量导出、回放和分布式故障注入 | 24 通过 |
+| 双卡 pooled RowWise Adagrad | dump 和 load 通过 |
+| 四卡 2D 分片，每组两卡 | checkpoint 和跨步分组的 Adam pipeline 通过 |
+
+另用真实 V2 表和简化的单卡 pipeline 执行 HSTU 的训练循环及保存函数。5 组保存和评估周期覆盖同时触发、交错、仅保存、仅评估与均关闭。每组另验证有未消费的 prefetch 时保留原目录。该检查替换了 dense 模型、指标和部分通信，未运行完整 HSTU 作业。
+
+## 2026-12-27 TableRuntime 队列迁移
+
+V2 通过 `module.runtime` 提供运行时。单表和模型共用 `exclusive_table_access`。新用例覆盖 FIFO 出队、无梯度 forward 与未完成 backward 交错，以及 HybridStorage 扩容后两层写回的收尾。
+
+EOS H100 单节点回归共 1,038 项通过、4 项跳过。按测试配置计数，分布式用例不按 rank 重复计数。
+
+- V2 全量 464 项通过。4 项跳过来自 HybridStorage 不支持 `NO_EVICTION` 的既有条件。
+- 批次生命周期、准入、缓存、写回、erase、增量导出和回放等 514 项通过，含确定性配置重跑。混合存储导出与 checkpoint 文件发现另有 25 项通过。
+- 双卡分布式检查 24 项、TorchRec 预取 11 项通过。另通过四卡 2D checkpoint 和跨步分组的 Adam pipeline 两个场景。
+- 暂存版和新版均复现了 TorchRec EC、EBC 淘汰计数为零的断言失败。原测试只拦截 `insert_and_evict`，当前 placement 直接报告 `CacheMetrics.num_evicted`。测试改为累计该指标，保留对两条路径均实际发生淘汰的检查。
+
+### 缓存训练小规模对照
+
+对照为迁移前的独占访问版本。两版共用 CUDA 扩展，按 A、B、B、A 在同一块 H100 上依次运行。每个进程为每种配置预热 2 轮、测量 5 轮，每轮重放 80 个固定批次。下表为每版 10 轮单步均值的中位数。计时覆盖 embedding forward、backward 和轮末设备同步，不含数据生成、模型初始化、dense 计算及分布式通信。
+
+4 张表，每表容量 524,288，每表每批 32,768 个输入，维度 128，FP32，unpooled，幂律分布，缓存预算为全表行数据的 15%。深度 5 使用独立预取流并开启独立回填流。
+
+| 优化器 | 预取 | 迁移前 ms/步 | 迁移后 ms/步 | 耗时变化 |
+|---|---|---:|---:|---:|
+| SGD | 按需 | 1.43251 | 1.43034 | −0.15% |
+| SGD | 深度 5 | 1.46950 | 1.47264 | +0.21% |
+| Adam | 按需 | 1.48466 | 1.48252 | −0.14% |
+| Adam | 深度 5 | 1.17573 | 1.17675 | +0.09% |
+
+四组差异都小于同一版本不同进程之间的波动。这组测试只检查运行时重构的开销，不能推断大表或完整训练的吞吐。

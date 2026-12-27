@@ -212,14 +212,14 @@ def test_explicit_prefetch_and_forward_validate_their_own_scores(device):
     scores = torch.ones_like(indices)
     with pytest.raises(ValueError, match="scores must be non-negative"):
         module.prefetch(indices, offsets, scores=-scores)
-    assert not module._prefetch_states
+    assert module.runtime.num_queued_batches == 0
 
     module.prefetch(indices, offsets, scores=scores)
     with pytest.raises(ValueError, match="scores must be non-negative"):
         module(indices, offsets, scores=-scores)
-    assert len(module._prefetch_states) == 1
+    assert module.runtime.num_queued_batches == 1
     module(indices, offsets, scores=scores)
-    assert not module._prefetch_states
+    assert module.runtime.num_queued_batches == 0
 
 
 def test_grouped_pooled_lookup_prefetch_dispatch(caplog):

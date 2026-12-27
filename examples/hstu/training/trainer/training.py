@@ -31,7 +31,7 @@ from commons.utils.logger import print_rank_0
 from commons.utils.perf import cal_hstu_flops, cal_mfu
 from commons.utils.stringify import stringify_dict
 from commons.utils.watchdog import watched_iter
-from dynamicemb import DynamicEmbDrain
+from dynamicemb import DynamicEmbExclusiveAccess
 from megatron.core import parallel_state
 from model import RankingGR, RetrievalGR
 from modules.metrics import RetrievalTaskMetricWithSampling
@@ -112,19 +112,19 @@ def save_ckpts(
 ):
     print_rank_0(f"Saving checkpoints to {ckpt_save_dir}")
     # No rank may touch an existing snapshot until every table is quiescent.
-    DynamicEmbDrain(model, pg=dist.group.WORLD)
-    failure = [None]
-    if dist.get_rank() == 0:
-        try:
-            if os.path.exists(ckpt_save_dir):
-                shutil.rmtree(ckpt_save_dir)
-            os.makedirs(ckpt_save_dir, exist_ok=True)
-        except OSError as error:
-            failure[0] = str(error)
-    dist.broadcast_object_list(failure, src=0)
-    if failure[0] is not None:
-        raise OSError(f"Cannot prepare {ckpt_save_dir}: {failure[0]}")
-    checkpoint.save(ckpt_save_dir, model, dense_optimizer=dense_optimizer)
+    with DynamicEmbExclusiveAccess(get_unwrapped_module(model), pg=dist.group.WORLD):
+        failure = [None]
+        if dist.get_rank() == 0:
+            try:
+                if os.path.exists(ckpt_save_dir):
+                    shutil.rmtree(ckpt_save_dir)
+                os.makedirs(ckpt_save_dir, exist_ok=True)
+            except OSError as error:
+                failure[0] = str(error)
+        dist.broadcast_object_list(failure, src=0)
+        if failure[0] is not None:
+            raise OSError(f"Cannot prepare {ckpt_save_dir}: {failure[0]}")
+        checkpoint.save(ckpt_save_dir, model, dense_optimizer=dense_optimizer)
     print_rank_0(f"Checkpoints saved!!")
 
 
@@ -288,20 +288,26 @@ def train_with_pipeline(
         should_evaluate = (
             eval_interval and eval_interval > 0 and end_step % eval_interval == 0
         )
-        if should_save:
-            save_path = os.path.join(trainer_args.ckpt_save_dir, f"iter{end_step}")
-            save_ckpts(save_path, pipeline._model, dense_optimizer)
-        elif should_evaluate or end_step == max_train_iters:
-            DynamicEmbDrain(pipeline._model, pg=dist.group.WORLD)
+        # Every input slice ends at a save, evaluation or training boundary.
+        model = get_unwrapped_module(pipeline._model)
+        with DynamicEmbExclusiveAccess(model, pg=dist.group.WORLD):
+            if should_save:
+                save_path = os.path.join(trainer_args.ckpt_save_dir, f"iter{end_step}")
+                save_ckpts(save_path, pipeline._model, dense_optimizer)
+            if should_evaluate:
+                pipeline._model.eval()
+
         if should_evaluate:
-            pipeline._model.eval()
+            # Evaluation may use its own streams. Run it outside the scope.
             evaluate(
                 pipeline,
                 stateful_metric_module,
                 trainer_args=trainer_args,
                 eval_loader=eval_loader,
             )
-            pipeline._model.train()
-            # Finish the final evaluation before communication teardown.
             if end_step == max_train_iters:
-                DynamicEmbDrain(pipeline._model, pg=dist.group.WORLD)
+                # Finish the final evaluation before communication teardown.
+                with DynamicEmbExclusiveAccess(model, pg=dist.group.WORLD):
+                    pipeline._model.train()
+            else:
+                pipeline._model.train()

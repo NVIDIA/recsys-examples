@@ -173,7 +173,7 @@ def test_no_eviction_cannot_replace_a_resident(retain, factor):
     mixed = torch.stack((keys[0], keys.new_tensor(other), keys[-1]))
     with pytest.raises(RuntimeError, match="NO_EVICTION"):
         model.prefetch(*batch(mixed))
-    assert not model._prefetch_states
+    assert model.runtime.num_queued_batches == 0
     assert model.cache._state.key_index_map._ref_counter.count_nonzero() == 0
     current = lookup(model, keys[:-1])
     assert current[5].all()
@@ -200,7 +200,7 @@ def test_default_no_eviction_cannot_replace_a_resident_for_backfill():
     after = lookup(model, keys)
     torch.testing.assert_close(after[5], before[5])
     torch.testing.assert_close(after[7][:-1], before[7][:-1])
-    assert not model._prefetch_states
+    assert model.runtime.num_queued_batches == 0
     assert model.cache._state.key_index_map._ref_counter.count_nonzero() == 0
 
 
@@ -249,13 +249,13 @@ def test_size_refresh_is_ordered_across_streams(
         assert state.estimated_table_sizes.tolist() == [2]
         if erase_during_unique:
             # Simulate the erase worker taking the gate between sampling and growth.
-            with torch.cuda.stream(writer), model._table_gate():
+            with torch.cuda.stream(writer), model.runtime.table_gate():
                 assert storage.erase_keys(0, keys[:1]) == 1
         return result
 
     monkeypatch.setattr(storage, "collect_table_sizes", track_copy)
     monkeypatch.setattr(prefetch, "deduplicate_batch", deduplicate)
-    with torch.cuda.stream(writer), model._table_gate():
+    with torch.cuda.stream(writer), model.runtime.table_gate():
         torch.cuda._sleep(10_000_000)
         storage.insert(keys[:2], tids[:2], values[:2])
     state.collect_table_sizes_flag = True
@@ -265,7 +265,8 @@ def test_size_refresh_is_ordered_across_streams(
     assert state.estimated_table_sizes.tolist() == [2 if erase_during_unique else 3]
     assert (state.buffers._refill_stream is not None) == separate_refill
     model(*inputs)
-    model.drain()
+    with model.exclusive_access():
+        assert model.runtime.num_queued_batches == 0
 
 
 @torch.no_grad()
@@ -294,19 +295,19 @@ def test_inclusive_prefetch_requires_exclusive_access_before_growth(monkeypatch,
     table = model.cache._state.key_index_map
     keys = torch.arange(1, table.capacity_ + 9, device="cuda")
     with monkeypatch.context() as patch:
-        gate = model._table_gate
-        patch.setattr(model, "_table_gate", lambda: gate())
+        gate = model.runtime.table_gate
+        patch.setattr(model.runtime, "table_gate", lambda: gate())
         patch.setattr(model.tables, "expand_if_need", lambda *_: pytest.fail("growth"))
         with pytest.raises(ValueError, match="exclusive access"):
             model.prefetch(*batch(keys))
-    assert not model._prefetch_states
+    assert model.runtime.num_queued_batches == 0
     assert not lookup(model, keys)[5].any()
     assert not table._ref_counter.any()
 
     # Reusing the same instance with its original gate places the eight
     # keys beyond the main bucket in overflow.
     model.prefetch(*batch(keys))
-    slots = model._prefetch_states[0].placement.slots
+    slots = model.runtime.peek_prefetch().placement.slots
     assert (slots >= 0).all() and slots.unique().numel() == keys.numel()
     assert table.overflow_bucket_sizes.sum().item() == 8
     assert table._ref_counter.sum().item() == keys.numel()
@@ -601,7 +602,7 @@ def test_no_eviction_conflict_survives_actual_growth():
         model.prefetch(*batch(keys[-1:]))
     assert model.tables.key_index_map.capacity(0) == capacity * 2
     assert lookup(model, torch.cat((keys[:-1], others)))[5].all()
-    assert not model._prefetch_states
+    assert model.runtime.num_queued_batches == 0
 
 
 @pytest.mark.parametrize("optimizer", [EmbOptimType.SGD, EmbOptimType.ADAM])
@@ -704,7 +705,7 @@ def test_effective_frequencies_preserve_batch_increments(resident):
         model(*batch(keys[: len(resident)]))
     backing = model.tables._state
     unique_batch = EmbeddingBatch(keys, torch.zeros_like(keys), keys.new_tensor([3, 2]))
-    with model._table_gate():
+    with model.runtime.table_gate():
         original = prepare_admission(backing, unique_batch, None)
         admission_plan = prepare_admission(backing, unique_batch, CountingAdmitter())
         score_arg = prepare_placement_score(
@@ -729,7 +730,7 @@ def test_backward_keeps_locations_without_retaining_forward_inputs(score):
     keys = torch.tensor([7, 9, 7], device="cuda")
     scores = keys if score == Score.PRECISE_CUSTOMIZED else None
     model.prefetch(*batch(keys), scores=scores)
-    state = model._prefetch_states[0]
+    state = model.runtime.peek_prefetch()
     assert state.placement.slot_owner is model.cache
     assert state.prefetched_embs is None
     if score == Score.LFU:

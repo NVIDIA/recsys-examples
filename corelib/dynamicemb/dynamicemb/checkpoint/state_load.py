@@ -181,7 +181,7 @@ def _validate_load_meta(
     include_optim: bool,
     routing_options: Optional[DynamicEmbTableOptions] = None,
 ) -> _LoadParams:
-    """Shared validation for checkpoint loading.
+    """Validate a checkpoint shard without changing the table or optimizer.
 
     Reads meta JSON, validates opt_type / evict_strategy / dist_type, resolves
     the value files' precision and row width, resolves include_optim, and checks
@@ -261,9 +261,6 @@ def _validate_load_meta(
 
     if runtime_optstate_dim == 0:
         include_optim = False
-
-    if include_optim:
-        state.optimizer.set_opt_args(meta_data)
 
     num_keys = os.path.getsize(emb_key_path) // KEY_TYPE.itemsize
     emb_dtype, opt_state_dtype, ckpt_emb_dim = resolve_checkpoint_value_layout(

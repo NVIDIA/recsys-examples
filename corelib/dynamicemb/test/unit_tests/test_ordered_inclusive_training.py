@@ -128,14 +128,14 @@ def train(optimizer, mapping, placement_case, pipeline):
             with torch.cuda.stream(producer):
                 for args in pair:
                     model.prefetch(*args, forward_stream=forward)
-            assert model._table_gate._refill_stream is not None
+            assert model.runtime.table_gate._refill_stream is not None
         outputs = []
         for args in pair:
             result = model(*args)
             outputs.append(result.detach().clone())
             result.sum().backward()
-        model.drain()
-        states.append(dict(snapshot(model), outputs=torch.cat(outputs)))
+        with model.exclusive_access():
+            states.append(dict(snapshot(model), outputs=torch.cat(outputs)))
     assert any(s["victims"].numel() for s in states)
     assert any((s["overflow"] >= 0).any() for s in states)
     if mapping == RowMapping.INDIRECT:
@@ -155,8 +155,8 @@ def train(optimizer, mapping, placement_case, pipeline):
     assert hits.any()
     expected = cache.buffers.load(0, cached[hits])
     model.flush()
-    model.drain()
-    assert torch.equal(before, table.table_storage_)
+    with model.exclusive_access():
+        assert torch.equal(before, table.table_storage_)
     rows = table.rows_[slots] if table.use_rows_ else slots
     values = backing.buffers.load(0, rows)
     assert torch.equal(values[hits], expected)
@@ -218,7 +218,7 @@ def test_queued_rejections_share_rng_order_with_later_fresh_rows(monkeypatch):
             consumer.wait_stream(producer)
         with torch.no_grad():
             result = torch.cat([model(batch, offsets) for batch in keys.chunk(2)])
-        model.drain()
-        return result
+        with model.exclusive_access():
+            return result
 
     torch.testing.assert_close(run(False), run(True), rtol=0, atol=0)

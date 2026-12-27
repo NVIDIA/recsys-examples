@@ -209,7 +209,8 @@ class MixedDimBuffers:
 
     # -- views --------------------------------------------------------------
 
-    def _await_writeback(self):
+    def wait_for_writeback(self) -> None:
+        """Join the latest background writer and propagate its failure."""
         pending = self._pending_writeback
         if pending is not None:
             pending.result()
@@ -235,7 +236,7 @@ class MixedDimBuffers:
         # Callers can retain a tensor/view and use it after a later exchange.
         # Once exported, its accesses no longer all pass through this object.
         self._background_writeback = False
-        self._await_writeback()
+        self.wait_for_writeback()
 
     @property
     def ptrs(self):
@@ -244,7 +245,7 @@ class MixedDimBuffers:
 
     def _row_io_view(self):
         if self._pending_writeback is not None:
-            self._await_writeback()
+            self.wait_for_writeback()
         return self._flat_view
 
     def flat_tables_view(self) -> FlatTablesView:
@@ -373,7 +374,7 @@ class MixedDimBuffers:
         have = self.num_rows(table)
         if num_rows <= have:
             return False
-        self._await_writeback()
+        self.wait_for_writeback()
         self._host_reader = None
         self._reader_cache_key = None
         self._buffers[table].extend((num_rows - have, self.value_dims_list[table]))

@@ -13,7 +13,7 @@ This document consists of two parts, one is the introduction to the API, which c
 - [DynamicEmbInitializerArgs](#dynamicembinitializerargs)
 - [DynamicEmbPoolingMode](#dynamicembpoolingmode)
 - [DynamicEmbTableOptions](#dynamicembtableoptions)
-- [DynamicEmbDrain](#dynamicembdrain)
+- [DynamicEmbExclusiveAccess](#dynamicembexclusiveaccess)
 - [DynamicEmbDump](#dynamicembdump)
 - [DynamicEmbLoad](#dynamicembload)
 - [DynamicEmbReplicaSync](#dynamicembreplicasync)
@@ -1142,42 +1142,64 @@ Fields declared first (through `device_id`) are **planner/runtime-heavy**: `Dyna
 
     ```
 
-## DynamicEmbDrain
+## DynamicEmbExclusiveAccess
 
-`DynamicEmbDrain(model, pg=None)` waits for work already submitted to all
-DynamicEmb tables in a model. A single `BatchedDynamicEmbeddingTablesV2` also
-offers `tables.drain()`. Both calls return `None`. They join outstanding erase
-and writeback jobs, synchronize each affected CUDA device and surface failures.
-Resident cache values stay in the cache. Use `flush()` to write them to backing.
+Finish the training pipeline before saving, loading, exporting, resetting a
+cache, dumping an increment or replaying one. Each operation automatically
+takes exclusive access. For example, after the last backward you can call
+`DynamicEmbDump(path, model)` directly, even if a background erase is running.
 
-Stop submitting inputs and run the pipeline through its final backward before
-calling drain. A pending prefetch needs a forward, and a training forward with
-a live graph needs a backward. Drain reports both counts immediately so the
-submitter can finish the missing steps and retry. Use `torch.no_grad()` for a
-lookup that will never have a backward. Dropping the graph does not cancel a batch.
+Use `with DynamicEmbExclusiveAccess(model, pg=None):` when the first action
+outside DynamicEmb also needs completed tables, or when several operations
+share a boundary. For one `BatchedDynamicEmbeddingTablesV2` module use
+`with tables.exclusive_access():`. Entry waits for erase and writeback jobs,
+synchronizes each affected CUDA device once and reports failures. Resident
+cache rows stay in place. Call `tables.flush()` if you need them in backing.
+
+For example, limit the pipeline's input to the checkpoint interval and
+consume every prefetched batch. In this distributed example, the outer scope
+also protects the dense checkpoint from starting before the table checks pass.
 
 ```python
-from dynamicemb import DynamicEmbDrain
+import torch
 import torch.distributed as dist
+from dynamicemb import DynamicEmbDump, DynamicEmbExclusiveAccess
 
-# Only expose the batches that belong to this checkpoint interval.
 segment = iter(segment_batches)
 while True:
     try:
         pipeline.progress(segment)  # includes backward and optimizer step
     except StopIteration:
         break
-DynamicEmbDrain(model, pg=dist.group.WORLD)
-# All participating ranks may now enter checkpoint maintenance.
+
+with DynamicEmbExclusiveAccess(model, pg=dist.group.WORLD):
+    DynamicEmbDump(embedding_path, model, pg=dist.group.WORLD)
+    torch.save(dense_module.state_dict(), dense_path_for_this_rank)
 ```
 
-By default drain is local. With an explicit process group every rank calls,
-including ranks with no tables. A failure on any rank rejects the boundary on
-all ranks. Call it before deleting an old checkpoint or changing directories.
-Keep the training submitter paused until maintenance returns. Dump, load,
-incremental dump, replay, export and cache reset check the boundary themselves.
-An error after placement or a consumed batch can leave rows incomplete. Stop
-using that instance and restore from a known good checkpoint.
+Entry is local by default. With an explicit group, every rank enters in the
+same order, including ranks without tables. A failed entry on one rank rejects
+entry on all peers. Use the same model and group for nested calls to reuse
+the check. Checkpoint operations still perform their own collectives.
+Coordinate any additional rank-local failures before the next collective.
+The scope does not roll back file writes or table updates.
+
+Pause the training submitter through exit. Use the same thread and CUDA
+stream inside the scope and keep the model structure fixed. Evaluation reads
+are allowed. New training forwards, prefetches and asynchronous erases are
+rejected. The entry wait covers work submitted before the scope.
+
+For a V2 module, `tables.runtime.num_queued_batches` counts prefetches still
+waiting for forward. `tables.runtime.num_active_batches` counts batches taken
+by forward whose final read or backward update has yet to be submitted.
+Both counters describe host submissions. GPU work can still be in flight
+when both are zero.
+
+Entry reports both counts immediately if the pipeline is incomplete. Finish the missing
+steps and retry. Use `torch.no_grad()` for a lookup that will never have a
+backward. Dropping the graph does not cancel a batch. A failure after
+placement or a consumed batch can leave rows incomplete. Stop using a failed
+instance and restore from a known good checkpoint.
 
 Each training forward supports **one table backward**, even with
 `retain_graph=True`. Combine losses before backpropagation. Cache and HBM-direct

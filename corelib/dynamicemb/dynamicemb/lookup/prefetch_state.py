@@ -3,7 +3,7 @@
 """Batch-owned tensors and completion event transferred to forward."""
 
 from dataclasses import dataclass
-from typing import Callable, ContextManager, Optional
+from typing import Optional
 
 import torch
 from dynamicemb.lookup.embedding_batch import (
@@ -12,7 +12,6 @@ from dynamicemb.lookup.embedding_batch import (
     PrefetchedEmbeddings,
 )
 from dynamicemb.state.storage_layout import StorageLayout
-from dynamicemb.state.table_execution import TableExecution
 
 
 @dataclass
@@ -21,7 +20,6 @@ class PrefetchState:
     offsets: torch.Tensor
     reverse_indices: torch.Tensor
     storage_layout: StorageLayout
-    execution: TableExecution
     # Captured before STEP advances. Generic lookup consumes it in forward.
     table_score: int
 
@@ -29,7 +27,6 @@ class PrefetchState:
     placement: Optional[BatchPlacement] = None
     prefetched_embs: Optional[PrefetchedEmbeddings] = None
 
-    table_gate: Optional[Callable[[], ContextManager]] = None
     batch_ready: Optional[torch.cuda.Event] = None
 
     def wait_on(self, stream: torch.cuda.Stream) -> None:

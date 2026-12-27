@@ -31,7 +31,7 @@ from dynamicemb.dump_load import get_dynamic_emb_module
 from dynamicemb.key_value_table import DynamicEmbStorage
 from dynamicemb.score.strategy import score_strategy_has_timestamp_column
 from dynamicemb.state.mixed_dim_buffers import PaddedBuffer
-from dynamicemb.state.table_execution import collective_phase, drain_tables
+from dynamicemb.state.table_runtime import propagate_rank_errors, wait_for_table_work
 from dynamicemb.types import DynamicEmbInitializerMode
 from dynamicemb.utils import encode_table_values
 from dynamicemb_extensions import device_timestamp, table_scatter_score_blocks
@@ -251,7 +251,7 @@ class DynamicEmbReplicaSync:
         Call it locally once every replica has finished its pipeline and holds
         the same rows, e.g. after loading the same checkpoint.
         """
-        drain_tables(self.kernels)
+        wait_for_table_work(kernel.runtime for kernel in self.kernels)
         self.threshold = device_timestamp()
 
     def sync(self) -> List[TableSyncStats]:
@@ -261,11 +261,10 @@ class DynamicEmbReplicaSync:
         shard_pg = self._shard_group
         if dist.get_world_size(shard_pg) == 1:
             shard_pg = None
-        with collective_phase(self.replica_group, "replica sync preflight"), collective_phase(
-            shard_pg, "shard sync preflight"
-        ):
-            drain_tables(self.kernels)
-            self._refresh_views()
+        with propagate_rank_errors(self.replica_group, "replica sync preflight"):
+            with propagate_rank_errors(shard_pg, "shard sync preflight"):
+                wait_for_table_work(kernel.runtime for kernel in self.kernels)
+                self._refresh_views()
         if not self._names:
             self.threshold = device_timestamp()
             return []

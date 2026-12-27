@@ -413,7 +413,7 @@ def test_lfu_insert_inherits_admission_total_without_explicit_frequencies(
     keys = torch.tensor([7], device="cuda")
     tids = torch.zeros_like(keys)
     assert not module._admitter.admit(keys, tids, torch.full_like(keys, 2)).item()
-    with module._table_gate():
+    with module.runtime.table_gate():
         for expected_score in (3, 4):
             result = prefetch_inclusive_cache_path(
                 EmbeddingBatch(keys, tids), cache, storage, module._admitter,
@@ -483,7 +483,7 @@ def test_placement_probability_and_pins(monkeypatch, lookup_impl, probability):
         torch.manual_seed(17)
         decisions = admitter.admit(keys, tids, increments)
         torch.manual_seed(17)
-        with module._table_gate():
+        with module.runtime.table_gate():
             result = prefetch_inclusive_cache_path(
                 EmbeddingBatch(keys, tids, increments), cache, storage, admitter,
                 PrefetchExecutor(
@@ -604,7 +604,7 @@ def test_placement_obeys_probability_decisions_for_mixed_hits(monkeypatch):
             n = query.numel()
             offsets = torch.arange(n + 1, device=query.device)
             model.prefetch(query, offsets, frequency_counters=frequency[:n])
-            state = model._prefetch_states[-1]
+            state = model.runtime.peek_prefetch()
             rejected = state.placement.non_admitted_positions
             assert rejected is not None and 0 < rejected.numel() < n
             expected = resident[:n] | decisions[:n]

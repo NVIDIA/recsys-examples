@@ -641,9 +641,9 @@ def test_erase_untracked_is_the_groups_not_one_ranks(request, backend_session):
         replay_increment(serve_model, deltas)
 
 
-def test_drain_votes_before_touching_checkpoint(backend_session, tmp_path):
+def test_exclusive_access_votes_before_touching_checkpoint(backend_session, tmp_path):
     """Ranks without a local table still participate in the boundary."""
-    from dynamicemb import DynamicEmbDrain, DynamicEmbDump, DynamicEmbPoolingMode
+    from dynamicemb import DynamicEmbExclusiveAccess, DynamicEmbDump, DynamicEmbPoolingMode
     from test_no_grad_slot_lifetime import batch, make_model
 
     rank = dist.get_rank()
@@ -658,7 +658,10 @@ def test_drain_votes_before_touching_checkpoint(backend_session, tmp_path):
     assert not snapshot.exists()
     if rank == owner:
         model(*batch(0)).sum().backward()
-    DynamicEmbDrain(model, pg=dist.group.WORLD)
+    with DynamicEmbExclusiveAccess(model, pg=dist.group.WORLD):
+        with DynamicEmbExclusiveAccess(model, pg=dist.group.WORLD):
+            if rank == owner:
+                model.reset_cache_states()
 
     def fail():
         raise RuntimeError("last writer failed")
@@ -666,7 +669,8 @@ def test_drain_votes_before_touching_checkpoint(backend_session, tmp_path):
     if rank == owner:
         model._storage._state.buffers._submit_writeback(fail)
     with pytest.raises(RuntimeError, match="last writer" if rank == owner else "another rank"):
-        DynamicEmbDrain(model, pg=dist.group.WORLD)
+        with DynamicEmbExclusiveAccess(model, pg=dist.group.WORLD):
+            pytest.fail("entry must propagate the writer failure")
 
 
 @pytest.mark.parametrize("failure", ["empty", "topology", "discovery", "root", "second_table", "no_local"])
@@ -693,7 +697,8 @@ def test_dump_phase_votes(backend_session, tmp_path, monkeypatch, failure):
         assert not snapshot.exists()
         return
     if failure == "no_local":
-        dl.DynamicEmbDump(str(snapshot), model)
+        with dl.DynamicEmbExclusiveAccess(model, pg=dist.group.WORLD):
+            dl.DynamicEmbDump(str(snapshot), model)
         assert (snapshot / "model").is_dir()
         return
     if failure == "topology":
@@ -719,6 +724,5 @@ def test_dump_phase_votes(backend_session, tmp_path, monkeypatch, failure):
             monkeypatch.setattr(tables, "encode_meta_json_file_path", encode_checked)
     with pytest.raises(RuntimeError, match="injected dump failure" if owner else "another rank"):
         dl.DynamicEmbDump(str(snapshot), model)
-    assert all(
-        not m._execution.precheck_depth for m in dl.get_dynamic_emb_module(model)
-    )
+    for module in dl.get_dynamic_emb_module(model):
+        assert not module.runtime.has_exclusive_access

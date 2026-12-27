@@ -422,7 +422,7 @@ def check_pipeline(args) -> None:
         try:
             action()
         except RuntimeError as error:
-            assert "drain needs" in str(error) or "failed on another rank" in str(error)
+            assert "exclusive access needs" in str(error) or "failed on another rank" in str(error)
         else:
             raise AssertionError("advanced the threshold with a batch in flight")
         assert sync.threshold == threshold

@@ -475,7 +475,7 @@ def test_a_prefetch_waits_for_the_chunk_the_scan_is_in_not_for_the_scan(
     module = module_with_old_keys
     state = module._storage._state
     new_keys = list(range(100_001, 120_001))
-    parked = WatchedGate(module._table_gate, at=3)
+    parked = WatchedGate(module.runtime.table_gate, at=3)
     generation_before = state.key_map_generation
     handle = scan(module, parked)
     assert parked.inside.wait(WAIT)
@@ -521,7 +521,7 @@ def test_training_goes_on_while_the_scan_runs_and_nothing_it_uses_is_lost(
     and nothing is evicted.
     """
     module = module_with_old_keys
-    watched = WatchedGate(module._table_gate)
+    watched = WatchedGate(module.runtime.table_gate)
     handles = [scan(module, watched, chunk_slots=8 * BUCKET) for _ in range(3)]
     kept = OLD[:500]
     new_keys, steps = [], 0

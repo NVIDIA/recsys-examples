@@ -3749,15 +3749,15 @@ def test_multi_table_caching_flush(opt_type, opt_params):
             forward_stream=forward_stream,
             batch_size_per_feature_per_rank=[[2], [2]],
         )
-        assert len(bdeb._prefetch_states) == 1
-        assert bdeb._prefetch_states[0].unique_batch.keys.dtype == key_type
+        assert bdeb.runtime.num_queued_batches == 1
+        assert bdeb.runtime.peek_prefetch().unique_batch.keys.dtype == key_type
 
     with torch.cuda.stream(forward_stream):
         torch.cuda.current_stream().wait_stream(prefetch_stream)
         embs = bdeb(indices, offsets)
         loss = embs.mean()
         loss.backward()
-        assert not bdeb._prefetch_states
+        assert bdeb.runtime.num_queued_batches == 0
 
     torch.cuda.synchronize()
 

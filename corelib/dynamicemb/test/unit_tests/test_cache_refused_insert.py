@@ -82,7 +82,7 @@ def prefetch(model, keys):
     """The module's prefetch of one feature holding ``keys``; the state it queued."""
     offsets = torch.tensor([0, keys.numel()], dtype=torch.int64, device=keys.device)
     model.prefetch(keys, offsets)
-    return model._prefetch_states[-1]
+    return model.runtime.peek_prefetch()
 
 
 def test_refused_keys_stop_the_prefetch():
@@ -97,7 +97,7 @@ def test_refused_keys_stop_the_prefetch():
     counter = model._cache._state.key_index_map._ref_counter
     assert torch.count_nonzero(counter).item() == 0
 
-    assert not model._prefetch_states
+    assert model.runtime.num_queued_batches == 0
 
 
 def test_a_batch_that_fits_is_not_refused():
@@ -307,7 +307,7 @@ def test_early_storage_eviction_propagates_placement_failure(monkeypatch, cache_
     assert observed == [count]
     # Verify the published index without reading unfinished values or retrying training.
     assert torch.isin(keys, table.keys_.view(torch.long).flatten()).all()
-    assert not model._prefetch_states
+    assert model.runtime.num_queued_batches == 0
     pins = model._cache._state.key_index_map._ref_counter
     assert pins.sum().item() == (0 if cache_refuses else count)
 
@@ -354,7 +354,7 @@ def test_queued_pooling_reuses_normalized_offsets_across_streams():
     producer.wait_stream(consumer)
     with torch.cuda.stream(producer):
         model.prefetch(keys, offsets, forward_stream=consumer)
-    queued_offsets = model._prefetch_states[0].offsets
+    queued_offsets = model.runtime.peek_prefetch().offsets
     assert queued_offsets.dtype == torch.int64
 
     # A mismatched forward must leave the queued batch available.
@@ -385,7 +385,7 @@ def test_queued_pooled_gather_observes_previous_backward(monkeypatch, pdl):
     offsets = keys.new_tensor([0, 3])
     previous = model(keys[:1], keys.new_tensor([0, 1]))
     model.prefetch(keys, offsets)
-    assert model._prefetch_states[0].prefetched_embs is None
+    assert model.runtime.peek_prefetch().prefetched_embs is None
     previous.sum().backward()
     with torch.no_grad():
         result = model(keys, offsets)
@@ -457,8 +457,10 @@ def test_explicit_refill_waits_at_forward_and_flush(monkeypatch):
     with torch.cuda.stream(producer):
         model.prefetch(keys, offsets, forward_stream=forward)
         model.prefetch(keys, offsets, forward_stream=forward)
-        assert all(s.batch_ready is not None for s in model._prefetch_states)
+        assert model.runtime.num_queued_batches == 2
+        assert model.runtime.peek_prefetch().batch_ready is not None
     first = model(keys, offsets)
+    assert model.runtime.peek_prefetch().batch_ready is not None
     torch.testing.assert_close(first, expected, atol=0, rtol=0)
     first.sum().backward()
     with torch.no_grad():
@@ -523,11 +525,11 @@ def test_placement_failure_blocks_old_work_and_maintenance(monkeypatch, tmp_path
     for action in (
         lambda: first.sum().backward(),
         lambda: model(keys, offsets),
-        model.drain,
+        model.reset_cache_states,
         lambda: model.dump(str(tmp_path)),
         lambda: model.eval()(keys, offsets),
     ):
         with pytest.raises(RuntimeError, match="failed after publication"):
             action()
-    assert len(model._prefetch_states) == 1
+    assert model.runtime.num_queued_batches == 1
     assert not list(tmp_path.iterdir())

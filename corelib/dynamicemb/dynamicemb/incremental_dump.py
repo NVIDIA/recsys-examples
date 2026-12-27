@@ -20,7 +20,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 import torch
 import torch.distributed as dist
 from dynamicemb.dump_load import (
-    _model_maintenance,
+    DynamicEmbExclusiveAccess,
     find_sharded_modules,
     get_dynamic_emb_module,
 )
@@ -350,7 +350,6 @@ def get_score(model: torch.nn.Module) -> Union[Dict[str, Dict[str, int]], None]:
     return ret_score_dict
 
 
-@_model_maintenance()
 def incremental_dump(
     model: torch.nn.Module,
     score_threshold: Union[int, Dict[str, Dict[str, int]]],
@@ -382,6 +381,11 @@ def incremental_dump(
         collection's module path. See that class for the per-table columns and
         the ``meta`` keys.
     """
+    with DynamicEmbExclusiveAccess(model, pg):
+        return _incremental_dump(model, score_threshold, pg)
+
+
+def _incremental_dump(model, score_threshold, pg):
 
     if isinstance(score_threshold, int):
         set_all_table = True
@@ -487,7 +491,6 @@ def incremental_dump(
     return ret
 
 
-@_model_maintenance()
 def replay_increment(
     model: torch.nn.Module,
     deltas: Dict[str, DeltaDumpResult],
@@ -613,6 +616,11 @@ def replay_increment(
             the metadata matched. Unlike the checks above this fires mid-write,
             so that table may hold a partial replay.
     """
+    with DynamicEmbExclusiveAccess(model):
+        return _replay_increment(model, deltas, content)
+
+
+def _replay_increment(model, deltas, content):
     collections_list: List[Tuple[str, str, nn.Module]] = find_sharded_modules(model, "")
     if len(collections_list) == 0:
         warnings.warn(

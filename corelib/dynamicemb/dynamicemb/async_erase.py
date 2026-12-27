@@ -359,7 +359,7 @@ def erase_by_score_async(
     the storage behind the cache is erased; the cache is not read or changed).
     ``HybridStorage`` and external storage (PS) are refused when a table qualifies.
 
-    An erase can overlap training. Maintenance joins it through drain. Wait for
+    An erase can overlap training. Exclusive access waits for it. Wait for
     the handle before evaluation or standalone ``pop_*`` calls. The erase is
     best effort and can span several training steps.
     """
@@ -379,6 +379,8 @@ def erase_by_score_async(
                 continue
             found.update(names)
         if module.get_erase_table_ids(score_strategy, names):
+            # Check every target before starting the first background scan.
+            module.runtime.check_submission_allowed()
             if stream is not None and stream.device != torch.device(
                 "cuda", module.device_id
             ):

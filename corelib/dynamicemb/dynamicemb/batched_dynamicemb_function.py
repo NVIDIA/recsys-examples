@@ -53,6 +53,7 @@ from dynamicemb.lookup.unique import segmented_unique
 from dynamicemb.optimizer import BaseDynamicEmbeddingOptimizer
 from dynamicemb.state.mixed_dim_buffers import PaddedBuffer, padded_values
 from dynamicemb.state.table_access import table_section
+from dynamicemb.state.table_runtime import TableRuntime
 from dynamicemb.types import CopyMode, MultiTableAdmitter
 from dynamicemb.utils import decode_table_values, gradient_dtype
 from dynamicemb_extensions import (
@@ -955,6 +956,7 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
     def forward(
         ctx,
         prefetch_state: PrefetchState,
+        runtime: TableRuntime,
         pooling_weights: Optional[torch.Tensor],
         output_spec: OutputSpec,
         cache: Optional[Cache],
@@ -985,7 +987,7 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
                 evict_strat = (
                     EvictStrategy(evict_strategy.value) if evict_strategy else None
                 )
-                with table_section(prefetch_state.table_gate):
+                with runtime.table_access():
                     unique_values, persisted_unique_indices = _generic_forward_path(
                         storage,
                         optimizer,
@@ -1004,7 +1006,7 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
                     unique_values.emb(), prefetch_state, pooling_weights, output_spec
                 )
 
-            ctx.execution = prefetch_state.execution
+            ctx.runtime = runtime
             ctx.backward_started = False
             ctx.unique_batch = unique_batch.prepare_for_backward()
             ctx.placement = (
@@ -1014,10 +1016,6 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
             # The backward reads key i's gradient from the row its output took.
             ctx.output_row_indices = output_row_indices
             ctx.storage = storage
-            ctx.table_gate = prefetch_state.table_gate
-            ctx.cache_value_gate = (
-                cache.value_gate if isinstance(cache, DynamicEmbCache) else None
-            )
             ctx.optimizer = optimizer
             ctx.layout = output_spec.layout
             ctx.offsets = prefetch_state.offsets if ctx.layout.is_pooling else None
@@ -1031,16 +1029,17 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grads):
-        execution = ctx.execution
+        runtime = ctx.runtime
         if ctx.backward_started:
             raise RuntimeError(
                 "DynamicEmb supports only one backward per table forward. "
                 "Combine losses before calling backward."
             )
-        with execution.submission():
+        runtime.check_submission_allowed()
+        with runtime.guard_submission():
             ctx.backward_started = True
             DynamicEmbeddingFunction._update(ctx, grads)
-            execution.finish_batch()
+            runtime.finish_batch()
         return (None,) * len(ctx.needs_input_grad)
 
     @staticmethod
@@ -1092,7 +1091,7 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
                     # forwards before their backwards).
                     with torch.cuda.nvtx.range(
                         "op:optimizer_update_fused"
-                    ), table_section(ctx.cache_value_gate):
+                    ), ctx.runtime.cache_backward_gate():
                         optimizer.fused_update_for_flat_table(
                             state.buffers.flat_tables_view(),
                             unique_grads.to(
@@ -1103,7 +1102,9 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
                             unique_table_ids,
                         )
 
-                    release_batch_pins(ctx.unique_batch, ctx.placement, ctx.table_gate)
+                    release_batch_pins(
+                        ctx.unique_batch, ctx.placement, ctx.runtime.table_gate
+                    )
 
                 elif ctx.unique_values is not None:
                     unique_values = ctx.unique_values
@@ -1122,7 +1123,7 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
                         keys_c = ctx.unique_batch.keys[pui]
                         tids_c = unique_table_ids[pui]
                         vals_c = ctx.unique_values.values[pui]
-                        with torch.cuda.nvtx.range("op:storage_insert"), table_section(
-                            ctx.table_gate
-                        ):
+                        with torch.cuda.nvtx.range(
+                            "op:storage_insert"
+                        ), ctx.runtime.table_access():
                             write_back_generic(storage, keys_c, tids_c, vals_c)
