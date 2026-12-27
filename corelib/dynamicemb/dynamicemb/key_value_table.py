@@ -107,6 +107,7 @@ from dynamicemb.state.key_index_ops import (  # noqa: F401 (re-exported)
     _find_keys,
     _insert_and_evict_keys,
     _insert_key_values,
+    resolve_writeback_rows,
 )
 from dynamicemb.state.mixed_dim_buffers import (
     PaddedBuffer,
@@ -1997,7 +1998,7 @@ def _write_back_evicted(
     st = storage._state
     # The table gate keeps the resolved rows valid through the write.
     # Writing values directly preserves each resident's storage score.
-    in_storage, rows = _resolve_writeback_rows(st, keys, table_ids)
+    in_storage, rows = resolve_writeback_rows(st, keys, table_ids)
     with torch.cuda.nvtx.range("op:storage_writeback"):
         # Both scalar and vectorized stores skip negative row indices.
         st.buffers.store_from_padded(rows, table_ids, values)
@@ -2005,20 +2006,6 @@ def _write_back_evicted(
         num_present = int(in_storage.sum())
         if num_present < keys.numel():
             _spill_gone(next_tier, keys, table_ids, values, in_storage, num_present)
-
-
-def _resolve_writeback_rows(storage_state, keys, table_ids):
-    """Resolve victim keys under the table gate before deferring row I/O."""
-    if keys.numel():
-        lookup_result = _find_keys(
-            storage_state, keys, table_ids, update_scores=False, compact_missing=False
-        )
-        in_storage, rows = lookup_result[5], lookup_result[7]
-        write_rows = torch.where(in_storage, rows, -1)
-    else:
-        in_storage = torch.empty(0, dtype=torch.bool, device=keys.device)
-        write_rows = torch.empty(0, dtype=torch.int64, device=keys.device)
-    return in_storage, write_rows
 
 
 def _spill_gone(

@@ -40,7 +40,8 @@ from dynamicemb.batched_dynamicemb_function import (
     dynamicemb_eval_forward,
     release_batch_pins,
 )
-from dynamicemb.lookup.embedding_batch import EmbeddingBatch, OutputAlloc, OutputSpec
+from dynamicemb.lookup.embedding_batch import EmbeddingBatch
+from dynamicemb.lookup.output import OutputAlloc, OutputSpec
 from dynamicemb.lookup.prefetch import dynamicemb_prefetch
 from dynamicemb.lookup.prefetch_executor import PrefetchStreams
 from dynamicemb.checkpoint.files import (  # noqa: F401 - preserve checkpoint helper exports

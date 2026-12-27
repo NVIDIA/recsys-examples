@@ -40,7 +40,7 @@ from dynamicemb.state.extendable_buffer import (
     FixedDeviceBuffer,
     HostExtendableBuffer,
 )
-from dynamicemb.state.host_io import HostReader, HostWriteback
+from dynamicemb.state.host_row_io import HostReader, HostWriteback
 from dynamicemb.types import CopyMode, Storage
 from dynamicemb.utils import encode_table_values
 from dynamicemb_extensions import FlatTablesView, PaddedBufferView

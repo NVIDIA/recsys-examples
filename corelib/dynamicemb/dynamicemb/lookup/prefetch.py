@@ -26,12 +26,8 @@ from dynamicemb.key_value_table import (
     DynamicEmbStorage,
     Storage,
 )
-from dynamicemb.lookup.embedding_batch import (
-    BatchPlacement,
-    EmbeddingBatch,
-    OutputSpec,
-    PrefetchedEmbeddings,
-)
+from dynamicemb.lookup.embedding_batch import BatchPlacement, EmbeddingBatch
+from dynamicemb.lookup.output import OutputSpec, PrefetchedEmbeddings
 from dynamicemb.lookup.inclusive_cache_path import prefetch_inclusive_cache_path
 from dynamicemb.lookup.nine_cache_path import prefetch_nine_cache_path
 from dynamicemb.lookup.prefetch_executor import PrefetchExecutor

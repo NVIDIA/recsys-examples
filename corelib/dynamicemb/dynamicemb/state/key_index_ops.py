@@ -131,6 +131,22 @@ def _find_keys(
     )
 
 
+def resolve_writeback_rows(
+    storage_state: DynamicEmbTableState, keys: torch.Tensor, table_ids: torch.Tensor
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Resolve victim keys under the table gate before deferring row I/O."""
+    if keys.numel():
+        lookup_result = _find_keys(
+            storage_state, keys, table_ids, update_scores=False, compact_missing=False
+        )
+        in_storage, rows = lookup_result[5], lookup_result[7]
+        write_rows = torch.where(in_storage, rows, -1)
+    else:
+        in_storage = torch.empty(0, dtype=torch.bool, device=keys.device)
+        write_rows = torch.empty(0, dtype=torch.int64, device=keys.device)
+    return in_storage, write_rows
+
+
 def _insert_key_values(
     state: DynamicEmbTableState,
     unique_keys: torch.Tensor,

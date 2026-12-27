@@ -19,7 +19,7 @@ from dynamicemb import (
     RowMapping,
 )
 from dynamicemb.batched_dynamicemb_tables import BatchedDynamicEmbeddingTablesV2
-from dynamicemb.state import key_placement
+from dynamicemb.lookup import key_placement
 from dynamicemb.scored_hashtable import table_partition
 from dynamicemb.state.key_index_ops import _find_keys
 

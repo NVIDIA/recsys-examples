@@ -188,7 +188,7 @@ def test_cache_publishes_before_exchange_and_orders_next_prefetch(monkeypatch):
     incoming = keys + CACHE_ROWS
     expected = -incoming.float()[:, None].expand(-1, DIM).contiguous()
     model._storage.insert(incoming, tids, expected)
-    resolve = placement._resolve_writeback_rows
+    resolve = placement.resolve_writeback_rows
     submit = placement.PrefetchExecutor.submit
     victims_seen = []
 
@@ -207,7 +207,7 @@ def test_cache_publishes_before_exchange_and_orders_next_prefetch(monkeypatch):
         torch.testing.assert_close(exchange.writeback.values, dirty[victims - 1])
         return submit(self, exchange=exchange, **kwargs)
 
-    monkeypatch.setattr(placement, "_resolve_writeback_rows", record_victims)
+    monkeypatch.setattr(placement, "resolve_writeback_rows", record_victims)
     monkeypatch.setattr(placement.PrefetchExecutor, "submit", check_then_exchange)
     first, second = torch.cuda.Stream(), torch.cuda.Stream()
     first.wait_stream(torch.cuda.current_stream())
@@ -229,7 +229,7 @@ def test_cache_publishes_before_exchange_and_orders_next_prefetch(monkeypatch):
 
 
 def test_storage_insertion_is_visible_before_cache_lookup(monkeypatch):
-    from dynamicemb.state import key_placement
+    from dynamicemb.lookup import key_placement
     from dynamicemb.scored_hashtable import ScoreArg
     from dynamicemb_extensions import ScorePolicy
 
@@ -253,7 +253,7 @@ def test_storage_insertion_is_visible_before_cache_lookup(monkeypatch):
 
 @pytest.mark.parametrize("cache_refuses", [False, True])
 def test_early_storage_eviction_propagates_placement_failure(monkeypatch, cache_refuses):
-    from dynamicemb.state import key_placement
+    from dynamicemb.lookup import key_placement
 
     model = make_model()
     backing = model._storage._state
@@ -429,7 +429,7 @@ def test_inline_sequence_reads_fresh_rows_after_initialization(monkeypatch, pdl)
 
 
 def test_explicit_refill_waits_at_forward_and_flush(monkeypatch):
-    from dynamicemb.state import exchange as row_io
+    from dynamicemb.state.exchange import RowExchange
 
     monkeypatch.setenv("DYNAMICEMB_PREFETCH_REFILL_STREAM", "1")
     model = make_model()
@@ -441,14 +441,14 @@ def test_explicit_refill_waits_at_forward_and_flush(monkeypatch):
     producer = torch.cuda.Stream()
     forward = torch.cuda.current_stream()
     producer.wait_stream(forward)
-    exchange = row_io.exchange_rows
+    exchange = RowExchange.submit
 
     def delayed(*args, **kwargs):
         assert torch.cuda.current_stream() not in (forward, producer)
         torch.cuda._sleep(5_000_000)
         return exchange(*args, **kwargs)
 
-    monkeypatch.setattr(row_io, "exchange_rows", delayed)
+    monkeypatch.setattr(RowExchange, "submit", delayed)
     with torch.cuda.stream(producer):
         model.prefetch(keys, offsets, forward_stream=forward)
         model.prefetch(keys, offsets, forward_stream=forward)
@@ -468,32 +468,32 @@ def test_explicit_refill_waits_at_forward_and_flush(monkeypatch):
 def test_cpu_refill_compacts_only_storage_hits(monkeypatch):
     import os
 
-    from dynamicemb.state import exchange as row_io, host_io
+    from dynamicemb.state import host_row_io
+    from dynamicemb.state.exchange import RowExchange
 
     monkeypatch.setenv("DYNAMICEMB_HOST_READ", "cpu")
     monkeypatch.setenv("DYNAMICEMB_SEQUENCE_PDL", "0")
-    monkeypatch.setattr(host_io, "gather_cores", lambda device: [min(os.sched_getaffinity(0))])
+    monkeypatch.setattr(host_row_io, "gather_cores", lambda device: [min(os.sched_getaffinity(0))])
     model = make_model()
-    backing = model._storage._state.buffers
     known = torch.tensor([11], device="cuda")
     model._storage.insert(
         known, torch.zeros_like(known), torch.full((1, DIM), -11., device="cuda")
     )
-    choose_reader = backing.host_reader.select
-    exchange = row_io.exchange_rows
+    choose_reader = RowExchange._select_host_reader
+    exchange = RowExchange.submit
     transferred = []
 
-    def small_batch(storage, cache, count, read_ahead):
+    def small_batch(self, count):
         assert count == 1
-        return choose_reader(storage, cache, 1 << 20, read_ahead)
+        return choose_reader(self, 1 << 20)
 
-    def check_transfer(storage, cache, rows, *args, **kwargs):
+    def check_transfer(self, plan, **kwargs):
         assert kwargs["host_reader"] is not None
-        transferred.append(rows.numel())
-        return exchange(storage, cache, rows, *args, **kwargs)
+        transferred.append(plan.refill.storage_rows.numel())
+        return exchange(self, plan, **kwargs)
 
-    monkeypatch.setattr(backing.host_reader, "select", small_batch)
-    monkeypatch.setattr(row_io, "exchange_rows", check_transfer)
+    monkeypatch.setattr(RowExchange, "_select_host_reader", small_batch)
+    monkeypatch.setattr(RowExchange, "submit", check_transfer)
     keys = torch.tensor([11, 29, 11], device="cuda")
     with torch.no_grad():
         actual = model(keys, torch.arange(4, device="cuda"))

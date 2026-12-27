@@ -17,11 +17,13 @@ BatchedDynamicEmbeddingTablesV2._prefetch
       └─ TableRuntime.guard_submission + 表访问保护
           ├─ 按需扩容
           ├─ prefetch_inclusive_cache_path
-          │   ├─ prepare_admission → storage_key_placement
-          │   ├─ cache_key_placement → 异步回读计数
-          │   ├─ 等待计数 → compact_placement_results
+          │   ├─ prepare_admission → get_placement_score_arg
+          │   ├─ place_inclusive_keys
+          │   │   ├─ storage_key_placement → cache_key_placement
+          │   │   └─ 等待计数 → compact_placement_results → 检查拒绝数
           │   ├─ 按需保存 victim、解析写回行
-          │   └─ PrefetchExecutor.submit(exchange, initialization, gather)
+          │   ├─ 有插入时调用 PrefetchExecutor.submit(exchange, initialization, gather)
+          │   └─ PlacementResult.record_changes
           └─ 发布 batch_ready
   └─ PrefetchState 入队 → forward 等待本批 → backward 更新并释放 pin
 ```
@@ -51,16 +53,18 @@ BatchedDynamicEmbeddingTablesV2._prefetch
 
 | 模块 | 职责 |
 |---|---|
-| [lookup](../corelib/dynamicemb/dynamicemb/lookup) | 组织去重、准入、安置和搬运。[embedding_batch.py](../corelib/dynamicemb/dynamicemb/lookup/embedding_batch.py) 用 `EmbeddingBatch` 描述输入，用 `BatchPlacement` 关联 slot、物理行及未准入位置，并统一输出分配与 gather |
+| [lookup](../corelib/dynamicemb/dynamicemb/lookup) | 组织去重、准入、安置和搬运。[embedding_batch.py](../corelib/dynamicemb/dynamicemb/lookup/embedding_batch.py) 用 `EmbeddingBatch` 描述输入，用 `BatchPlacement` 关联 slot、物理行及未准入位置，反向只保留定位信息 |
+| [lookup/output.py](../corelib/dynamicemb/dynamicemb/lookup/output.py) | 管理输出规格、提前分配、按 slot 读取、sequence gather 和 pooling |
+| [lookup/initialization.py](../corelib/dynamicemb/dynamicemb/lookup/initialization.py) | 为新行初始化 embedding 并重置优化器状态。未准入的 key 只初始化输出中的 embedding |
 | [lookup/admission.py](../corelib/dynamicemb/dynamicemb/lookup/admission.py) | 选择融合 counter、概率准入或自定义回调。内置频次准入器通过 `placement_counter()` 提供可融合的表和阈值。自定义 counter 的累计频次只替换 LFU 未命中位置的输入，保留命中位置的批内增量 |
 | [score/args.py](../corelib/dynamicemb/dynamicemb/score/args.py) | `get_placement_score_arg` 根据表策略选择有效频次、自定义分数或表分数。安置使用同一份参数更新命中和初始化新 key 的分数，FLAG 策略只标记新 key |
 | [KeyTable](../corelib/dynamicemb/src/table_operation/key_table.cuh) | 每个 `LinearBucketTable` 创建一个持久化的 C++ 对象，持有表布局、桶计数和淘汰策略，按需包含行分配器、溢出区和 pin 计数。Storage、Cache 和内置 Counter 都通过 `key_table` 暴露当前对象 |
-| [key_placement.py](../corelib/dynamicemb/dynamicemb/state/key_placement.py) | 扩容后取得当前 `key_table`，将表和本批输入传给安置操作。两次安置共享 GPU 计数，调用方在压缩结果前显式等待计数 |
+| [lookup/key_placement.py](../corelib/dynamicemb/dynamicemb/lookup/key_placement.py) | 使用扩容后的 `key_table` 安置两层 key，共享 GPU 计数。Python 显式等待计数后压缩结果，检查拒绝数，返回 `PlacementResult`。值任务提交成功后再记录淘汰和指标 |
 | [placement](../corelib/dynamicemb/src/table_operation/placement) | 组织 storage、counter 和 cache 的探测、写入及结果压缩。普通和确定性调度共享安置契约 |
-| [state](../corelib/dynamicemb/dynamicemb/state) | 管理扩容、表访问、异步传输、行寻址和淘汰记录 |
+| [state](../corelib/dynamicemb/dynamicemb/state) | 管理扩容、表访问、异步传输、行寻址和淘汰记录。[key_index_ops.py](../corelib/dynamicemb/dynamicemb/state/key_index_ops.py) 的 `resolve_writeback_rows` 只读查找 victim 的写回行，缺失时返回 −1 |
 | [ExchangePlan](../corelib/dynamicemb/dynamicemb/state/exchange.py) | 只描述缓存与 backing 之间的行传输。`CacheRefill` 指定来源行和目标槽，`CacheWriteback` 指定目标行和 victim 快照 |
-| [RowExchange](../corelib/dynamicemb/dynamicemb/state/exchange.py) | 提交双向搬运。[host_io.py](../corelib/dynamicemb/dynamicemb/state/host_io.py) 管理 CPU 读取和后台写回 |
-| [PrefetchExecutor](../corelib/dynamicemb/dynamicemb/lookup/prefetch_executor.py) | 用 `PrefetchStreams` 跨批复用辅助流和回填流，安排交换、初始化和提前 gather 的执行顺序与 PDL 依赖 |
+| [RowExchange](../corelib/dynamicemb/dynamicemb/state/exchange.py) | 选择 CPU 或 GPU 读取，按需压紧有效行，在当前流提交双向搬运。[host_row_io.py](../corelib/dynamicemb/dynamicemb/state/host_row_io.py) 管理可复用的 CPU 读取资源与后台写回任务 |
+| [PrefetchExecutor](../corelib/dynamicemb/dynamicemb/lookup/prefetch_executor.py) | 用 `PrefetchStreams` 跨批复用辅助流和回填流，安排跨流等待、传输张量的生命周期、初始化、提前 gather 和 PDL 依赖 |
 | [PrefetchState](../corelib/dynamicemb/dynamicemb/lookup/prefetch.py) | 每批保存 `unique_batch`、`offsets` 和 `reverse_indices`，按需附带 `placement` 和 `prefetched_embs`。通用存储路径在 forward 时才做安置，入队时 `placement` 为空 |
 
 ### 本批的值操作如何调度
@@ -75,7 +79,7 @@ Cache 自动选择查找 kernel 时，若占用量未知或估计值首次达到
 
 EOS H100 上与同步核实版本配对测试，每组 20 批。增长期额外的 `cudaStreamSynchronize` 从 2 次降至 0 次，每批按 key 删除时从 20 次降至 0 次。两种场景的 D2H 次数分别保持 22 和 40，每批仍有一次 placement 计数的 event 等待。满表容量 16,384、每批放置 1,024 个新 key 时，若每批只删 1 个 key 就丢弃估计，反复走未排序路径会使 placement 耗时从 2.72 ms 增至 4.76 ms。保留临时估计后复测，同步版和异步版分别为 2.702 和 2.696 ms。常规 SGD 和 Adam 稳态未观察到稳定的端到端加速。
 
-进入表访问保护前选定 refill 流，让同一条流上的回填有序执行。扩容完成后，入口将两级 buffers、initializer、optimizer 和当批调度选项交给执行器。placement 先保存 victim，再提交独立的任务。回填与初始化写不同的槽，允许并行。提前 gather 只读命中和初始化完成的行。PDL 通过现有 native launcher 提交 exchange 和 gather，保留两者的发射顺序。
+进入表访问保护前选定 refill 流，让同一条流上的回填有序执行。扩容完成后，入口将两级 buffers、initializer、optimizer 和当批调度选项交给执行器。先保存 victim，再提交独立的任务。使用 CPU 读回时，`RowExchange.prepare` 在 producer 上压紧有效行。启用独立 refill 流时，`PrefetchExecutor` 让它等待 producer，并在该流上为实际传输的张量调用 `record_stream`，随后才调用 `RowExchange.submit`。回填与初始化写不同的槽，允许并行。提前 gather 只读命中和初始化完成的行。PDL 通过现有 native launcher 提交 exchange 和 gather，保留两者的发射顺序。
 
 按需 forward 传入 `OutputSpec`，使用当次调用的实际 layout、输出 dtype 和分配器。`prefetch_inclusive_cache_path` 在压缩后根据实际未准入位置选目标。全命中、全量回填和没有 cache 插入的批次把读取留给 forward。显式 prefetch 将输出分配和 gather 留给 forward。
 
@@ -174,6 +178,19 @@ EOS H100 上的边界检查确认，显式传入保留值时，placement 会跳�
 记录实际后端、吞吐、单步 P50/P95、CPU 等待、GPU 时间线、kernel 数、D2H 次数、峰值 HBM、pinned memory 与 CPU 核占用。计时覆盖最后一次 backward、写回和 drain。重复测量同一版本建立波动范围，持续超出波动的退化要定位到具体阶段。
 
 **回退边界**　纯重构可逐提交撤回。跨版本对照使用新实例。发生部分写入并封锁的实例从有效 checkpoint 重建，不在原表上重放失败批次。每阶段将实际通过的用例、未覆盖组合和测量配置另记入验证报告。
+
+### Python 模块重构的回归对照
+
+对照版本为 `3cb1a762`。EOS H100 使用同一份 CUDA 扩展，4 张表各 524,288 行，维度 128，batch size 32,768，cache 比例 15%。LRU 训练固定 CPU 核心，在同一进程、同一张表上交替使用两版 prefetch 与 forward 实现。每组 16 对，每次 80 批，表中报告逐对耗时差的中位数，正数表示重构后耗时增加。
+
+| 优化器 | 按需 forward | prefetch 深度 5 |
+|---|---:|---:|
+| SGD | +1.02 µs / 批 | +2.45 µs / 批 |
+| Adam | +3.90 µs / 批 | +6.70 µs / 批 |
+
+独立进程对照波动更大，LRU 首轮最大差异为 +3.0%，固定 CPU 核心并反转顺序后最大为 +1.29%。LFU 加频次准入的独立进程对照差异在 ±0.7% 内。
+
+稳态各采样 10 批，双流与 PDL 模式的提前 gather 每批都与 exchange 有重叠。双流使用不同 CUDA stream，PDL 使用同一条 stream。PDL 的 kernel 时间包括依赖等待，重叠时长不能直接当成节省的时间。显式 prefetch 深度 5 的路径没有提前 gather。三种调度下，前后两版各自的 kernel、拷贝和同步调用次数一致。
 
 ### 按需 forward 的提前 gather 对照
 

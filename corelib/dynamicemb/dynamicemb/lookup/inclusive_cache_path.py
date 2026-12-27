@@ -19,32 +19,22 @@ from functools import partial
 from typing import TYPE_CHECKING, NamedTuple, Optional, Tuple
 
 import torch
-from dynamicemb.key_value_table import (
-    CacheMetrics,
-    DynamicEmbCache,
-    DynamicEmbStorage,
-    _resolve_writeback_rows,
-)
+from dynamicemb.key_value_table import DynamicEmbCache, DynamicEmbStorage
 from dynamicemb.lookup.admission import prepare_admission
-from dynamicemb.lookup.embedding_batch import (
-    EmbeddingBatch,
+from dynamicemb.lookup.embedding_batch import EmbeddingBatch
+from dynamicemb.lookup.initialization import initialize_non_admitted
+from dynamicemb.lookup.key_placement import PlacementResult, place_inclusive_keys
+from dynamicemb.lookup.output import (
     OutputSpec,
     PrefetchedEmbeddings,
     forward_placed_batch,
-    initialize_non_admitted,
     output_from_unique,
 )
-from dynamicemb.lookup.prefetch_executor import (
-    GatherPlan,
-    InitializationPlan,
-    PrefetchExecutor,
-    PrefetchStreams,
-)
+from dynamicemb.lookup.prefetch_executor import GatherPlan, PrefetchExecutor, PrefetchStreams
 from dynamicemb.score.args import get_placement_score_arg
-from dynamicemb.state.exchange import CacheRefill, CacheWriteback, ExchangePlan
-from dynamicemb.state.key_placement import place_cache_keys, place_storage_keys
+from dynamicemb.state.exchange import CacheWriteback, ExchangePlan
+from dynamicemb.state.key_index_ops import resolve_writeback_rows
 from dynamicemb.types import CopyMode, MultiTableAdmitter
-from dynamicemb_extensions import compact_placement_results
 
 if TYPE_CHECKING:
     from dynamicemb.lookup.prefetch import PrefetchState
@@ -92,75 +82,19 @@ def prefetch_inclusive_cache_path(
         customized_scores=unique_batch.customized_scores,
         table_score=table_score,
     )
-    storage_placement = place_storage_keys(
-        storage,
-        keys,
-        tids,
-        score_arg,
-        frequency_admission=admission_plan.frequency_admission,
-        frequencies=admission_plan.effective_frequencies,
-        admission_mask=admission_plan.mask,
+    placement = place_inclusive_keys(
+        unique_batch, cache, storage, admission_plan, score_arg,
+        has_admitter=admitter is not None,
+        prepare_gather=output_spec is not None,
     )
-    cache_placement = place_cache_keys(cache, keys, tids, storage_placement)
-
-    with torch.cuda.nvtx.range("op:wait_placement_counts"):
-        cache_placement.synchronize()
-    with torch.cuda.nvtx.range("op:compact_placement_results"):
-        (
-            cache_slots,
-            (miss_read_rows, miss_slots, miss_tids),
-            (victim_keys, victim_slots, victim_tids),
-            (init_slots, init_keys, init_tids),
-            non_admitted_positions,
-            (ready_slots, refill_slots),
-            has_readmitted_hits,
-            num_cache_refusals,
-            num_eviction_requests,
-            num_failed_evictions,
-        ) = compact_placement_results(
-            cache_placement,
-            admitter is not None or cache._record_cache_metrics,
-            output_spec is not None,
-        )
-    del cache_placement
-    if num_cache_refusals:
-        raise RuntimeError(
-            f"The cache could not place {num_cache_refusals} keys of this batch. "
-            "All candidate slots are pinned or reserved. Training must stop "
-            "because storage placement has already run."
-        )
-    num_cache_victims = victim_slots.numel()
-    num_cache_inserts = miss_read_rows.numel()
-    num_fresh = init_slots.numel()
-    num_non_admitted = non_admitted_positions.numel()
-    if not num_non_admitted:
-        non_admitted_positions = None
+    non_admitted_positions = placement.non_admitted_positions
     prefetched_embs = None
-    if num_cache_inserts:
-        # Snapshot old values before either refill or initialization reuses the slots.
-        victim_values = cache._state.buffers.load_to_padded(
-            victim_slots, victim_tids, copy_mode=CopyMode.VALUE
-        )
-        _, write_rows = _resolve_writeback_rows(
-            storage_state, victim_keys, victim_tids
-        )
-        exchange = ExchangePlan(
-            refill=CacheRefill(
-                storage_rows=miss_read_rows,
-                cache_slots=miss_slots,
-                table_ids=miss_tids,
-                # Fresh inserts have a -1 source row and need no backing read.
-                num_reads=num_cache_inserts - num_fresh,
-            ),
-            writeback=CacheWriteback(write_rows, victim_tids, victim_values),
-        )
-        initialization = (
-            InitializationPlan(init_keys, init_tids, init_slots) if num_fresh else None
-        )
+    if placement.refill.storage_rows.numel():
+        exchange = _prepare_exchange(placement, cache, storage)
         if output_spec is not None:
             prefetched_embs = PrefetchedEmbeddings.allocate(
                 output_spec, cache._state.buffers, non_admitted_positions,
-                refill_slots, exchange.refill.num_reads,
+                placement.refill_slots, exchange.refill.num_reads,
             )
         gather = initialize_rejected = None
         if prefetched_embs is not None:
@@ -168,7 +102,7 @@ def prefetch_inclusive_cache_path(
                 prefetched_embs.output_embs is None or reverse_indices is not None
             )
             gather = GatherPlan(
-                ready_slots,
+                placement.ready_slots,
                 tids,
                 reverse_indices if prefetched_embs.output_embs is not None else None,
                 prefetched_embs.destination,
@@ -184,29 +118,25 @@ def prefetch_inclusive_cache_path(
                 )
         executor.submit(
             exchange=exchange,
-            initialization=initialization,
+            initialization=placement.initialization,
             gather=gather,
             initialize_rejected=initialize_rejected,
         )
 
-    # Readmitted hits already have trained values in cache. They still add storage keys.
-    storage_placement.record_changes(
-        storage_state,
-        keys.dtype,
-        has_new_keys=num_fresh > 0 or has_readmitted_hits,
-        num_eviction_requests=num_eviction_requests,
-        num_failed_evictions=num_failed_evictions,
+    placement.record_changes(storage, cache, keys.dtype)
+    return CachePrefetchResult(placement.cache_slots, non_admitted_positions, prefetched_embs)
+
+
+def _prepare_exchange(
+    placement: PlacementResult, cache: DynamicEmbCache, storage: DynamicEmbStorage
+) -> ExchangePlan:
+    """Snapshot victims before either refill or initialization reuses their slots."""
+    victims = placement.victims
+    values = cache._state.buffers.load_to_padded(
+        victims.slots, victims.table_ids, copy_mode=CopyMode.VALUE
     )
-    if cache._record_cache_metrics:
-        cache.record_metrics(
-            CacheMetrics(
-                num_unique=keys.numel(),
-                num_hits=keys.numel() - num_cache_inserts - num_non_admitted,
-                num_inserted=num_cache_inserts,
-                num_evicted=num_cache_victims,
-            )
-        )
-    return CachePrefetchResult(cache_slots, non_admitted_positions, prefetched_embs)
+    _, write_rows = resolve_writeback_rows(storage._state, victims.keys, victims.table_ids)
+    return ExchangePlan(placement.refill, CacheWriteback(write_rows, victims.table_ids, values))
 
 
 def forward_inclusive_cache_path(

@@ -167,7 +167,7 @@ def test_colliding_storage_misses_wrap_to_first_segment(four_lanes):
     eviction_positions = (status == 4).nonzero().flatten()
     assert eviction_positions.numel() == incoming.numel() - 120
     # Eight unprotected residents can be replaced. Filter only the failed jobs.
-    from dynamicemb.state.key_placement import _retained_victims
+    from dynamicemb.lookup.key_placement import _retained_victims
     from dynamicemb_extensions import compact_placement
 
     _, _, num_eviction_requests, num_failed_evictions = compact_placement(

@@ -5,9 +5,8 @@
 import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Sequence
+from typing import TYPE_CHECKING, Callable, Optional, Sequence
 
-import torch
 from dynamicemb.state.extendable_buffer import ExtendableBuffer
 from dynamicemb_extensions import HostRowReader, host_read_pci_bus_id
 
@@ -46,8 +45,8 @@ class HostReader:
 
     def __init__(self, sources: Sequence[ExtendableBuffer]):
         self._sources = sources
-        self._mode = os.getenv("DYNAMICEMB_HOST_READ", "auto")
-        if self._mode not in ("auto", "gpu", "cpu"):
+        self.mode = os.getenv("DYNAMICEMB_HOST_READ", "auto")
+        if self.mode not in ("auto", "gpu", "cpu"):
             raise ValueError("DYNAMICEMB_HOST_READ must be auto, gpu or cpu")
         self.invalidate()
 
@@ -55,38 +54,14 @@ class HostReader:
         self._reader = None
         self._cache_key = None
 
-    def select(
-        self,
-        storage: "MixedDimBuffers",
-        cache: "MixedDimBuffers",
-        num_reads: int,
-        read_ahead: bool,
-    ):
-        if self._mode == "gpu" or not cache.on_device:
-            return None
-        if self._mode == "auto" and not (
-            read_ahead
-            and storage.host_writeback.background
-            and storage.host_writeback.tables
-            and storage.dtype == torch.float32
-            and storage.max_emb_dim == storage.max_value_dim == 128
-        ):
-            return None
-        row_bytes = storage.max_value_dim * storage.dtype.itemsize
-        if (
-            num_reads * row_bytes < (8 << 20)
-            or row_bytes % 16
-            or not storage.uniform_dims
-            or not storage.same_layout_as(cache)
-            or torch.cuda.is_current_stream_capturing()
-        ):
-            return None
+    def get_or_create(self, cache: "MixedDimBuffers") -> Optional[HostRowReader]:
+        """Reuse the worker pool while the source and destination views are valid."""
         # A cache growth rebuilds its view even if its base address is unchanged.
         cache_key = (cache, cache.flat_tables_view())
         if self._cache_key != cache_key:
-            cpus = gather_cores(storage.emb_dims.device)
+            cpus = gather_cores(cache.emb_dims.device)
             reader = None
-            if cpus and (self._mode != "auto" or len(cpus) >= 28):
+            if cpus and (self.mode != "auto" or len(cpus) >= 28):
                 reader = HostRowReader(
                     [source.tensor() for source in self._sources],
                     [cache.tensor(t) for t in range(cache.num_tables)],

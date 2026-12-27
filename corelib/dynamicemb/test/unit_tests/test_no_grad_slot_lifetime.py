@@ -546,7 +546,7 @@ def test_exclusive_access_reports_first_failure_after_takeover(monkeypatch, wher
         model.output_alloc = fail
     else:
         if where == "gather":
-            monkeypatch.setattr("dynamicemb.lookup.embedding_batch.gather_embedding", fail)
+            monkeypatch.setattr("dynamicemb.lookup.output.gather_embedding", fail)
         else:
             monkeypatch.setattr(ops, "reduce_grads", fail)
     with pytest.raises(RuntimeError, match="injected failure"):

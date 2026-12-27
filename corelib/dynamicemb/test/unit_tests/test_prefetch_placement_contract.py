@@ -113,7 +113,7 @@ def test_standalone_insert_score_is_independent_of_training_batches():
 @pytest.mark.parametrize("mapping", [RowMapping.AUTO, RowMapping.INDIRECT])
 @torch.no_grad()
 def test_placement_protects_batch_hits(monkeypatch, mapping, tmp_path):
-    from dynamicemb.state import key_placement
+    from dynamicemb.lookup import key_placement
 
     calls = []
     native = key_placement.storage_key_placement
@@ -320,7 +320,7 @@ def test_inclusive_prefetch_requires_exclusive_access_before_growth(monkeypatch,
 @torch.no_grad()
 def test_custom_admission_sees_only_storage_misses(monkeypatch):
     from dynamicemb.embedding_admission import MultiTableProbabilisticAdmitter
-    from dynamicemb.state import key_placement
+    from dynamicemb.lookup import key_placement
 
     calls = []
     placements = []
@@ -422,7 +422,7 @@ def test_initialized_rows_can_be_gathered_without_exchange(monkeypatch, pdl):
         pytest.fail("no transfer was requested")
 
     monkeypatch.setenv("DYNAMICEMB_SEQUENCE_PDL", pdl)
-    monkeypatch.setattr(exchange, "exchange_rows", unexpected_exchange)
+    monkeypatch.setattr(exchange.RowExchange, "submit", unexpected_exchange)
     model = make_model(cache=True)
     executor = PrefetchExecutor(
         model.cache._state.buffers, model.tables._state.buffers, model._initializer, model.optimizer
@@ -562,7 +562,8 @@ def test_all_cache_hits_leave_the_full_gather_to_forward(monkeypatch):
 
 @pytest.mark.parametrize("cpu", [False, True])
 @pytest.mark.parametrize("valid", [0, 2])
-def test_exchange_plan_filters_both_source_and_destination(monkeypatch, cpu, valid):
+@pytest.mark.parametrize("separate_stream", [False, True])
+def test_exchange_plan_filters_both_source_and_destination(monkeypatch, cpu, valid, separate_stream):
     from types import SimpleNamespace
 
     from dynamicemb.state import exchange
@@ -577,11 +578,18 @@ def test_exchange_plan_filters_both_source_and_destination(monkeypatch, cpu, val
     empty = tids[:0]
     calls = []
 
-    def reader(storage, cache, count, ahead):
-        assert count == valid and ahead
+    producer = torch.cuda.current_stream()
+    refill = torch.cuda.Stream() if separate_stream else None
+
+    def reader(self, count):
+        assert torch.cuda.current_stream() == producer
+        assert count == valid and self.read_ahead
         return object() if cpu and count else None
 
-    def transfer(backing, cache, r, t, s, *args, **kwargs):
+    def transfer(self, plan, **kwargs):
+        assert torch.cuda.current_stream() == (refill if separate_stream else producer)
+        r, s, t, count = plan.refill
+        assert count == valid
         calls.append(True)
         mask = (rows >= 0) & (slots >= 0)
         assert mask.sum().item() == valid
@@ -592,14 +600,15 @@ def test_exchange_plan_filters_both_source_and_destination(monkeypatch, cpu, val
             assert kwargs["host_reader"] is None
             torch.testing.assert_close((r, t, s), (rows, tids, slots))
 
-    monkeypatch.setattr(exchange, "exchange_rows", transfer)
-    backing = SimpleNamespace(host_reader=SimpleNamespace(select=reader))
+    monkeypatch.setattr(exchange.RowExchange, "_select_host_reader", reader)
+    monkeypatch.setattr(exchange.RowExchange, "submit", transfer)
     plan = ExchangePlan(
         CacheRefill(rows, slots, tids, valid), CacheWriteback(empty, empty, empty)
     )
-    PrefetchExecutor(SimpleNamespace(), backing, None, None, read_ahead=True).submit(
-        exchange=plan
-    )
+    PrefetchExecutor(
+        SimpleNamespace(device=rows.device), SimpleNamespace(), None, None,
+        read_ahead=True, refill_stream=refill,
+    ).submit(exchange=plan)
     assert calls == [True]
 
 
@@ -632,7 +641,7 @@ def test_no_eviction_conflict_survives_actual_growth():
 @pytest.mark.parametrize("optimizer", [EmbOptimType.SGD, EmbOptimType.ADAM])
 @torch.no_grad()
 def test_mixed_capacity_group_uses_rows_for_every_table(monkeypatch, optimizer):
-    from dynamicemb.state import key_placement
+    from dynamicemb.lookup import key_placement
 
     options = [
         DynamicEmbTableOptions(
@@ -812,7 +821,7 @@ def test_frequency_counter_width_resolved_per_model(explicit):
 @torch.no_grad()
 def test_dual_score_placement_with_counter(monkeypatch):
     from dynamicemb import FrequencyAdmissionStrategy, KVCounter
-    from dynamicemb.state import key_placement
+    from dynamicemb.lookup import key_placement
 
     native = key_placement.storage_key_placement
     calls = []
@@ -851,7 +860,7 @@ def _evict_highest_frequency(scores, cur_timestamp):
 @torch.no_grad()
 @pytest.mark.parametrize("ordered", [False, True])
 def test_dual_score_custom_ranking_protects_batch_hit(monkeypatch, ordered):
-    from dynamicemb.state import key_placement
+    from dynamicemb.lookup import key_placement
 
     if ordered:
         monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")

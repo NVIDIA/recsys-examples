@@ -18,7 +18,7 @@ from dynamicemb.lookup.prefetch_executor import (
     PrefetchExecutor,
     GatherPlan,
 )
-from dynamicemb.state.exchange import CacheRefill, CacheWriteback, ExchangePlan, exchange_rows
+from dynamicemb.state.exchange import CacheRefill, CacheWriteback, ExchangePlan, RowExchange
 from dynamicemb.state.mixed_dim_buffers import MixedDimBuffers, PaddedBuffer
 from dynamicemb.types import CopyMode
 from dynamicemb_extensions import PaddedBufferView
@@ -44,6 +44,18 @@ def make(
 
 def idx(x) -> torch.Tensor:
     return torch.tensor(x, dtype=torch.int64, device="cuda")
+
+
+def exchange_rows(
+    storage, cache, rows, tids, slots, write_rows, write_tids, values,
+    *, num_reads=None, **kwargs,
+):
+    # These tests exercise the transfer directly, including skipped rows.
+    plan = ExchangePlan(
+        CacheRefill(rows, slots, tids, rows.numel() if num_reads is None else num_reads),
+        CacheWriteback(write_rows, write_tids, values),
+    )
+    RowExchange(storage, cache).submit(plan, **kwargs)
 
 
 def test_dimensions_and_view():
@@ -430,6 +442,7 @@ def test_exchange_rows_reads_into_the_cache_and_writes_back_in_one_kernel(
         write_rows,
         write_tids,
         padded,
+        num_reads=17,
     )
     torch.cuda.synchronize()
 
@@ -498,7 +511,7 @@ def test_host_writeback_across_chunks_after_growth(value_dim, schedule, monkeypa
             if schedule == "serial":
                 exchange_rows(
                     storage, cache, read_rows, read_tids, slots, writes, tids, values,
-                    sequence=sequence,
+                    num_reads=2, gather=sequence,
                 )
             else:
                 PrefetchExecutor(cache, storage, None, None).submit(
@@ -555,7 +568,6 @@ def test_background_writeback_is_visible_to_next_backing_access(monkeypatch, nex
     try:
         exchange_rows(
             storage, cache, rows[:0], tids[:0], rows[:0], rows, tids, values,
-            background_writeback=True,
         )
         assert started.wait(5)
         assert not storage.host_writeback._pending.done()
@@ -572,7 +584,7 @@ def test_background_writeback_is_visible_to_next_backing_access(monkeypatch, nex
         # The just-evicted last row is immediately requested on another stream.
         exchange_rows(
             storage, cache, rows[-1:], tids[:1], rows[:1], rows[:0], tids[:0],
-            values[:0], background_writeback=True,
+            values[:0],
         )
         torch.testing.assert_close(cache.load(0, rows[:1]), values[-1:], rtol=0, atol=0)
     torch.cuda.current_stream().wait_stream(consumer)
@@ -592,7 +604,6 @@ def test_background_writeback_failure_surfaces_before_backing_read(monkeypatch):
     rows[-1] = n
     exchange_rows(
         storage, cache, rows[:0], tids[:0], rows[:0], rows, tids, values,
-        background_writeback=True,
     )
     for _ in range(2):
         with pytest.raises(RuntimeError, match="outside its table"):
@@ -721,13 +732,39 @@ def test_pdl_gather_waits_for_fresh_rows(dim, exchange_active, wait, monkeypatch
         assert (cache.tensor(0)[-1] == (13 if exchange_active else -9)).all()
 
 
+@pytest.mark.parametrize(
+    "mode,read_ahead,background,num_reads,use_cpu",
+    [
+        ("auto", True, True, 16384, True),
+        ("auto", False, True, 16384, False),
+        ("auto", True, False, 16384, False),
+        ("auto", True, True, 16383, False),
+        ("cpu", False, False, 16384, True),
+        ("gpu", True, True, 16384, False),
+    ],
+)
+def test_exchange_selects_host_reader_per_batch(
+    monkeypatch, mode, read_ahead, background, num_reads, use_cpu
+):
+    # A 128-float row reaches the 8 MiB threshold at 16,384 backing reads.
+    monkeypatch.setenv("DYNAMICEMB_HOST_READ", mode)
+    monkeypatch.setenv("DYNAMICEMB_HOST_WRITEBACK", "1")
+    monkeypatch.setenv("DYNAMICEMB_BACKGROUND_WRITEBACK", str(int(background)))
+    storage = make("host", (8,), (128,), (128,))
+    cache = make("fixed", (8,), (128,), (128,))
+    reader = object()
+    monkeypatch.setattr(storage.host_reader, "get_or_create", lambda dest: reader)
+    exchange = RowExchange(storage, cache, read_ahead=read_ahead)
+    assert exchange._select_host_reader(num_reads) is (reader if use_cpu else None)
+
+
 @pytest.mark.parametrize("cache_kind", ["fixed", "device"])
 def test_chunked_host_read_preserves_skipped_slots_and_grown_rows(monkeypatch, cache_kind):
-    from dynamicemb.state import host_io
+    from dynamicemb.state import host_row_io
 
     # This tests row movement and stream ordering even on small CPU allocations.
     import os
-    monkeypatch.setattr(host_io, "gather_cores", lambda device: [min(os.sched_getaffinity(0))])
+    monkeypatch.setattr(host_row_io, "gather_cores", lambda device: [min(os.sched_getaffinity(0))])
     monkeypatch.setenv("DYNAMICEMB_HOST_READ", "cpu")
     n = 65539  # two complete chunks and a partial one that reuses the first buffer
     st = make("host", rows=(n - 7,), emb_dims=(128,), value_dims=(128,))
@@ -738,21 +775,23 @@ def test_chunked_host_read_preserves_skipped_slots_and_grown_rows(monkeypatch, c
     rr = torch.where(skipped, -1, ids)
     cache.tensor(0).fill_(-1)
     st.tensor(0).copy_(ids[:n-7, None].float())
+    exchange = RowExchange(st, cache, read_ahead=True)
     for length in (n - 7, n):
         if length == n:
             assert st.grow_to(0, n)
             st.tensor(0)[-7:].copy_(ids[-7:, None].float())
-        reader = st.host_reader.select(st, cache, length, True)
+        reader = exchange._select_host_reader(length)
         assert reader is not None
         empty = tids[:0]
         values = torch.empty((0, 128), device="cuda")
         exchange_rows(st, cache, rr[:length], tids[:length], ids[:length],
-                      empty, empty, values, host_reader=reader)
+                      empty, empty, values, num_reads=length - (length + 10) // 11,
+                      host_reader=reader)
         expected = rr[:length, None].expand(-1, 128)
         assert torch.equal(cache.tensor(0)[:length], expected)
     if cache_kind == "device":
         assert cache.grow_to(0, n + 1)
-        assert st.host_reader.select(st, cache, n, True) is not reader
+        assert exchange._select_host_reader(n) is not reader
 
 
 @pytest.mark.parametrize("background", [False, True])

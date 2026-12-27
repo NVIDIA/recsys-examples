@@ -35,9 +35,8 @@ from dynamicemb.key_value_table import (
     get_insert_score_arg,
     score_source,
 )
-from dynamicemb.lookup.embedding_batch import (
-    BatchPlacement,
-    EmbeddingBatch,
+from dynamicemb.lookup.embedding_batch import BatchPlacement, EmbeddingBatch
+from dynamicemb.lookup.output import (
     OutputAlloc,
     OutputSpec,
     forward_placed_batch,
