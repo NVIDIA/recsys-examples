@@ -1739,10 +1739,10 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         chunks and fewer in flight disturb the training less and make the scan take
         longer (see ``ERASE_CHUNK_SLOTS``).
 
-        Best effort: a key a prefetched batch is still using is spared, not erased.
-        With a cache only the storage behind it is erased, and the cache is neither
-        read nor changed. Host-only storage pins no key: one a batch is using is erased
-        if its score is below ``threshold``, and that batch's update to it is dropped.
+        Direct HBM spares pinned keys. With a cache, only backing storage
+        is scanned. Pinning a cache row leaves its backing entry eligible
+        for erase. Host-only storage pins no key and drops a pending update
+        if its key has been erased.
 
         The scan can overlap training. Exclusive access waits for it.
         Wait for the handle before evaluation or standalone ``pop_*`` calls.
@@ -2540,10 +2540,9 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
 
         ``delta.erased_keys`` is applied whenever it holds anything: those keys
         were explicitly removed at the source and nothing else will remove them
-        here. ``delta.evicted_keys`` is never applied -- writing the delta's
-        slots already reproduces an eviction, because the key that took the
-        evicted one's slot is in the delta. A table retaining evictions for some
-        other consumer therefore costs a replay nothing.
+        here. Upserting the source slots reproduces evictions in storage.
+        Replay also invalidates cached copies of upserted, erased and
+        reported evicted keys.
 
         The target must be sharded across the same number of ranks as the
         source; a differing ``world_size`` is rejected, because a slot names a

@@ -1,0 +1,226 @@
+# Profiling local inclusive cache training
+
+Start with the [batch dependencies](inclusive_cache.md). Measure a complete
+training step before optimizing any single transfer. A shorter Python call
+can move the wait to forward or to the next backing read. A longer gather
+kernel can include time spent waiting for another kernel.
+
+## TestCaching comparison
+
+Three revisions ran the same [TestCaching workload](../benchmark/README.md#cache-footprint-sizing-testcaching)
+on H100 SXM 80 GB with PyTorch 2.11.0a0 (CUDA 13.1). Each optimizer used
+the same GPU and CPU affinity across revisions, with eight PyTorch threads.
+SGD and Adam ran on separate GPUs local to different NUMA nodes. Each
+revision used its defaults for data transfer. A separate control changes
+only the PR's row mapping.
+
+- Ten unpooled FP32 D128 tables, each with a capacity of 26,843,545 rows.
+  LRU cache sized to 80% of each table's distinct keys over 100 batches.
+- Seed 42, power-law exponent 1.05, 1,048,570 positions per batch and
+  433,723 unique keys on average. Forward invokes prefetch on demand.
+- Each run starts in a fresh process. The first pass populates the cache
+  with hit-rate recording enabled. First-pass times omit the cold first
+  step and average the remaining 99 steps. The timed pass replays all 100
+  batches with recording off. CUDA events measure forward and backward
+  with a device synchronization after each step.
+- Results are means of three runs in milliseconds per step. The order
+  rotates from main, baseline, PR to baseline, PR, main and then PR, main,
+  baseline. The range spans the three timed training means. Training
+  excludes table construction, evaluation, dense layers and communication.
+
+| Optimizer | Revision | Mapping | First pass | Forward | Backward | Train | Train range | Eval |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| SGD | Main `b0345f96` | SLOT | 13.568 | 19.004 | 0.676 | 19.680 | 19.637–19.719 | 3.114 |
+| SGD | Baseline `8ad5ef82` | INDIRECT | 6.886 | 5.201 | 0.644 | 5.845 | 5.834–5.853 | 0.872 |
+| SGD | PR `c125075e` (default) | SLOT | 4.721 | 6.300 | 0.677 | 6.978 | 6.939–7.025 | 2.957 |
+| SGD | PR `c125075e` (explicit) | INDIRECT | 4.711 | 4.006 | 0.696 | 4.703 | 4.677–4.749 | 1.989 |
+| Adam | Main `b0345f96` | SLOT | 16.215 | 22.032 | 0.989 | 23.021 | 23.000–23.037 | 3.248 |
+| Adam | Baseline `8ad5ef82` | INDIRECT | 10.914 | 8.349 | 0.959 | 9.307 | 9.294–9.331 | 0.961 |
+| Adam | PR `c125075e` (default) | SLOT | 5.821 | 12.230 | 0.991 | 13.221 | 13.198–13.237 | 3.074 |
+| Adam | PR `c125075e` (explicit) | INDIRECT | 5.439 | 8.190 | 0.993 | 9.183 | 9.174–9.193 | 2.044 |
+
+The fixed-size tables use slot addressing on main and with the PR default
+(`AUTO`). The `perf/lookup-bandwidth-h100` baseline always uses indirect
+rows. Three additional PR runs per optimizer set
+`--value-row-mapping indirect` on the same hardware after the rotating runs. Compare the two
+PR rows to isolate the mapping change. Equal mapping across revisions
+still leaves differences in placement, exchange and output handling.
+
+With the default configuration, training throughput is 2.82× main for SGD
+and 1.74× main for Adam. Compared with the baseline, the default PR takes
+19.4% longer for SGD and 42.1% longer for Adam. With independent rows,
+the PR reduces training time by 19.5% for SGD and 1.3% for Adam relative
+to the baseline. The Adam difference is small across these three runs.
+
+Within the PR, switching to `INDIRECT` saves 2.29 ms in SGD forward and
+4.04 ms in Adam forward. Backward changes by at most 0.020 ms.
+[Indirect rows](../DynamicEmb_APIs.md#dynamicembtableoptions) cost an
+extra 8 bytes of HBM per slot plus 16 bytes per table. Evaluation remains
+slower than the baseline with either mapping.
+
+To repeat a case, build and install the corresponding revision, select
+one GPU and bind the process to its local CPUs. From `corelib/dynamicemb`,
+run the following once per trial. For the explicit PR control, add
+`--value-row-mapping indirect`. Use a fresh results file for each case.
+
+```bash
+for optimizer in sgd adam; do
+    OMP_NUM_THREADS=8 OMP_DYNAMIC=false OMP_PROC_BIND=false OMP_WAIT_POLICY=passive \
+        BENCHMARK_RESULTS_FILE="caching-${optimizer}-$(date +%s%N).json" \
+        torchrun --standalone --nproc-per-node=1 -m pytest -qs \
+        benchmark/benchmark_batched_dynamicemb_tables.py --no-torchrec \
+        --num-iterations 100 -k "TestCaching and ${optimizer} and 0.8"
+done
+```
+
+## Choosing a transfer path
+
+Set these options before constructing tables. Row sizes include optimizer
+state. For FP32 D128, SGD transfers 512 bytes per row and Adam transfers
+1,536 bytes including both moments.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `DYNAMICEMB_PREFETCH_REFILL_STREAM` | Off | Set to `1` and pass the consumer's `forward_stream` to explicit prefetch to order refills on a separate stream. |
+| `DYNAMICEMB_SEQUENCE_PDL` | Off | Set to `1` to request programmatic dependent launch for an eligible inline exchange and early gather. Explicit prefetch leaves gather to forward. |
+| `DYNAMICEMB_PDL_COMBINED_WAIT` | `host` | For an inline PDL gather with fresh rows, `host` waits on the initialization event on the CPU. `event` orders the producer with a stream wait. `before` queues that dependency before exchange. Capture uses stream ordering. |
+| `DYNAMICEMB_HOST_WRITEBACK` | `auto` | Use CPU scatter for eligible rows up to 512 bytes. Set `1` to try wider rows or `0` for GPU writes. |
+| `DYNAMICEMB_BACKGROUND_WRITEBACK` | Off | Set to `1` to let an ordered background worker finish eligible CPU writes. |
+| `DYNAMICEMB_HOST_READ` | `auto` | Set `gpu` for direct GPU reads or `cpu` to try CPU gathering followed by dense H2D and GPU scatter. |
+| `DYNAMICEMB_HOST_PAGE_POLICY` | `system` | `base` requests base pages and `thp` requests transparent huge pages before host memory is touched and registered. Actual coverage depends on Linux. |
+
+**Writeback.** For uniform contiguous rows, CPU scatter needs at least
+8 MiB of payload and four PyTorch intra-op threads. The copy stream can
+queue up to sixteen 8 MiB chunks ahead of scatter, which uses up to eight
+threads. Without background writeback the caller finishes scatter before
+returning. With it, the next dependent backing access must join the writer.
+Growth and exclusive access also wait for outstanding writes.
+
+**Refill.** The CPU reader requires at least 8 MiB of valid reads, matching
+uniform layouts and a row width divisible by 16 bytes. It alternates two
+pinned buffers in chunks of 32,768 rows. Its workers use up to 28 physical
+cores local to the GPU and allowed by process affinity, independently of
+PyTorch's intra-op pool. Automatic selection requires all 28 cores, uniform
+FP32 D128 rows without optimizer state, enabled background host writeback
+and a separate refill stream with at least four earlier prefetches queued.
+On-demand forward and Adam therefore use GPU reads in automatic mode.
+
+CUDA graph capture bypasses both CPU transfers. The PDL gather path uses GPU
+reads. The [exchange](../dynamicemb/state/exchange.py) selects the reader
+and joins prior writes. [Host row I/O](../dynamicemb/state/host_row_io.py)
+owns the workers. The [native exchange](../src/dynamic_emb_op.cu) groups
+addresses into 4 KiB regions by default. That sort granularity is independent
+of the host page policy.
+
+## Measuring latency hidden by prefetch
+
+Record the batch's forward arrival on the consumer stream and the completion
+of its metadata and values. The exposed wait is `max(ready - arrival, 0)`.
+Separately measure forward arrival to output, and the intersection of
+exchange with the union of other batches' compute intervals. Summing kernel
+times double-counts overlap. PDL gather can remain in flight during a
+dependency wait.
+
+![Adam batches 50 to 53. With depth five, all four green readiness marks precede their forward arrival triangles.](images/adam_prefetch_readiness.png)
+
+This historical H100 trace used GPU backing reads, 4 KiB pages and background
+8 MiB victim copies for Adam. Each panel aligns its own batch 50 forward
+arrival to zero. Orange shows work still pending at arrival. The plotted
+intervals include stalls. Across the middle 80 of 100 batches the average
+exposed wait was 7.397 ms on demand, 2.340 ms at depth one and zero at
+depth five. At depth five the average exchange still took 6.080 ms, of which
+3.301 ms overlapped other batches' compute. The wall-clock runs below
+include pipeline fill and drain.
+
+## Earlier H100 experiments
+
+These are historical experiments on H100 SXM 80 GB. Use the comparisons
+within each experiment to choose what to measure on a new workload. They
+are sensitive to CPU affinity, cache pressure, optimizer state and overlap
+with the rest of the model.
+
+### Continuous training with dense compute
+
+The workload had ten FP32 D128 tables, cache footprint ratio 0.8 and
+1,048,570 sequence positions per batch. Training included two BF16 dense
+layers, their backward and optimizer step, and embedding forward and backward.
+Each result averages four timed runs of 500 batches after warmup, replaying
+the same 100 batches five times. Depth five submits five prefetches, then
+submits another after each embedding backward. The timer includes final GPU
+synchronization and background writeback.
+
+**Changing only victim writes.** With Adam and GPU reads on 4 KiB pages,
+on-demand training took 12.443 ms/batch with GPU writes, 13.696 ms with
+synchronous CPU scatter and 11.648 ms with background scatter. Depth five
+took 9.561 ms with GPU writes and 8.465 ms with background scatter.
+A synchronous CPU measurement alone would miss the gain from overlap.
+
+**Changing only backing reads.** To compare readers, enable both
+`DYNAMICEMB_HOST_WRITEBACK=1` and `DYNAMICEMB_BACKGROUND_WRITEBACK=1`,
+then change only `DYNAMICEMB_HOST_READ` between `gpu` and `cpu`.
+This separate paired experiment kept
+background scatter enabled for both optimizers and alternated readers on
+the same GPU and NUMA node for each optimizer. Depth five used the separate
+refill stream. Negative changes favor CPU reads. THP denotes a request.
+
+| Optimizer | Pages | Schedule | GPU read ms/batch | CPU read ms/batch | Change |
+|---|---|---|---:|---:|---:|
+| SGD | 4 KiB | On demand | 7.394 | 7.725 | +4.5% |
+| SGD | 4 KiB | Depth 5 | 5.540 | 4.994 | −9.9% |
+| SGD | THP | On demand | 7.528 | 7.859 | +4.4% |
+| SGD | THP | Depth 5 | 5.593 | 5.248 | −6.2% |
+| Adam | 4 KiB | On demand | 11.663 | 13.319 | +14.2% |
+| Adam | 4 KiB | Depth 5 | 8.681 | 9.741 | +12.2% |
+| Adam | THP | On demand | 11.808 | 13.496 | +14.3% |
+| Adam | THP | Depth 5 | 8.741 | 10.324 | +18.1% |
+
+Only SGD at depth five benefited from CPU reads in these pairs. Increasing
+the page size alone gave no consistent benefit. To isolate the refill
+stream, Adam with GPU reads at depth five on 4 KiB pages took 9.071 ms on
+the prefetch stream and 8.681 ms on the separate refill stream.
+
+### Placement without dense compute
+
+The [TestCaching benchmark](../benchmark/README.md#value-row-mapping)
+measures embedding work separately. An earlier LRU experiment used the
+same table dimensions, sequence length and footprint ratio as above, eight
+PyTorch threads and about 433,723 unique keys per batch. Each configuration
+ran once, replaying 100 warmed batches with no explicit prefetch. The
+reference column records the former local deterministic implementation.
+It is no longer a selectable backend.
+
+| Optimizer | Row mapping | Former reference ms/step | Ordered placement ms/step | Ordinary placement ms/step |
+|---|---|---:|---:|---:|
+| SGD | SLOT | 24.775 | 7.273 | 7.115 |
+| SGD | INDIRECT | 22.141 | 4.976 | 4.733 |
+| Adam | SLOT | 30.477 | 13.355 | 13.248 |
+| Adam | INDIRECT | 26.593 | 9.336 | 9.232 |
+
+Most of the difference was in forward. Repeat small differences across
+multiple runs before drawing conclusions about ordering or row locality.
+
+A separate embedding-only test with the same table dimensions, footprint
+ratio and eight CPU threads compared GPU writes with synchronous host
+scatter. SGD fell from 6.28 to about 4.58 ms/step. Adam rose from 9.40 to
+11.20 ms/step. These results motivated the 512-byte automatic write limit.
+
+### What to check when changing the implementation
+
+- **Growth and churn.** Include a cold or growing table and a run with 1%
+  new inputs per batch. Steady replay can skip initialization entirely.
+  An FP32 in-place prototype reduced kernel count but slowed SGD growth by
+  about 5% and Adam with INDIRECT and THP under churn by 7.6–8.3% in two
+  trials. The current path creates padded rows.
+- **Synchronization.** In 20-batch traces, asynchronous occupancy sampling
+  removed two extra stream synchronizations during growth and twenty with
+  keyed erase every batch. The placement count event still required one
+  wait per batch. Check the count wait separately from transfer volume.
+- **Copy concurrency.** Three 64 MiB D2H copies on separate streams
+  serialized on the tested H100. H2D, D2H and peer copies did overlap.
+  Check direction and device activity in the trace before adding streams.
+- **Scheduling regressions.** Pair versions on the same GPU with fixed CPU
+  affinity and alternate run order. A Python refactor measured on four
+  524,288-row D128 tables with 15% cache and 16 pairs of 80 batches added
+  median step times of 1.02 µs (SGD) and 3.90 µs (Adam) on demand, and
+  2.45 µs and 6.70 µs at depth five. Kernel, copy and synchronization
+  counts were unchanged. Check those counts as well as end-to-end time.

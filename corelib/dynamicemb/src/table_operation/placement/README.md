@@ -1,6 +1,8 @@
 # Key placement
 
-Start at [prefetch_inclusive_cache_path](../../../dynamicemb/lookup/inclusive_cache_path.py).
+See the [batch dependencies](../../../docs/inclusive_cache.md) for how
+placement hands off to value exchange. Python calls these operations from
+[place_inclusive_keys](../../../dynamicemb/lookup/key_placement.py).
 The three CUDA translation units register their Python bindings in
 [table.cu](../table.cu). Each entry launches several kernels.
 

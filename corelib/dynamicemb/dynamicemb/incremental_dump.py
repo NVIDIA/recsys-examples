@@ -45,9 +45,7 @@ class DeltaDumpResult:
         Per-table matched keys on host (created/modified keys to upsert).
     values : List[torch.Tensor]
         Per-table ``[N, dim]`` embeddings on host, aligned with ``keys``.
-        **Embeddings only**: the rest of each stored row is in
-        ``optimizer_states``, and concatenating the two along dim 1 reproduces
-        the row as the table holds it.
+        Optimizer state travels separately at checkpoint width.
     optimizer_states : List[Optional[torch.Tensor]]
         Per-table optimizer state on host, aligned with ``keys`` -- the trailing
         part of the same value row as ``values``, at the **same width the file
@@ -71,10 +69,8 @@ class DeltaDumpResult:
         retaining evictions has to be decided up front, since it swaps in a
         collecting insert kernel.
 
-        ``replay_increment`` never applies this list: the key that took an
-        evicted key's slot is in the same delta and overwrites it, so the
-        eviction is reproduced by the write. It is here for other consumers of
-        the dump.
+        Replay overwrites the corresponding storage slots and uses reported
+        evictions to invalidate stale entries in a target cache.
     erased_keys : List[Optional[torch.Tensor]]
         Per-table keys on host that an **explicit erase** removed since the last
         ``incremental_dump`` *and asked to have recorded* -- that is each
@@ -83,9 +79,8 @@ class DeltaDumpResult:
         was recorded. ``replay_increment`` reads ``None`` as empty too, for
         deltas assembled by hand.
 
-        These are the removals a replica has to perform for itself -- nothing
-        takes over the slot, so no write reproduces them. Whether
-        ``replay_increment`` applies them is ``meta[i]["replay_mode"]``'s call.
+        Replay applies these removals before the upserts, so a key erased
+        and reinserted within the same window survives.
 
     Both lists drain and release their buffer, so each key is reported exactly
     once across successive ``incremental_dump`` calls, and both hold only keys
@@ -582,11 +577,9 @@ def replay_increment(
     whenever the fan-out is more than one rank (``incremental_dump`` already
     refuses to dump such a table at all).
 
-    **Optimizer state** is not part of a delta. A key that already occupies its
-    target row keeps its optimizer state; a row taken over from another key (or a
-    brand-new one) is reset to the table's initial optimizer state. This is what
-    happens when *content* omits ``OPTIMIZER_STATE``; including it writes the
-    state the source dumped, for every key.
+    With ``OPTIMIZER_STATE``, replay restores the source state. When
+    omitted, a key already on its target row keeps its optimizer state.
+    A new occupant receives the initial state.
 
     Args:
         model (nn.Module): the model containing dynamic embedding tables.

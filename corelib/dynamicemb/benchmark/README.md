@@ -64,7 +64,7 @@ as `nt` changes.
 | Suite           | gpu_ratio | caching | Notes                              |
 | --------------- | --------- | ------- | ---------------------------------- |
 | `TestGpu`       | 1.0       | False   | Full table in HBM                  |
-| `TestCaching`   | 0.1       | True    | 10% HBM as LRU cache               |
+| `TestCaching`   | Recomputed | True    | LRU cache sized from the [measured footprint](#cache-footprint-sizing-testcaching) |
 | `TestNoCaching` | 0.1       | False   | 10% HBM in HybridStorage           |
 | `TestNoHbm`     | 0.0       | False   | Pure UVM                           |
 
@@ -104,6 +104,10 @@ Config labels look like
 (`T<num_tables>_totalB<total_batch>_..._cap=<per-table>M`; uniform
 per-table caps collapse to a single `cap=<N>M` token); you can match
 any substring of that with `-k`.
+
+See the [H100 TestCaching comparison](../docs/inclusive_cache_performance.md#testcaching-comparison)
+for embedding-only timings. The [continuous training experiments](../docs/inclusive_cache_performance.md#continuous-training-with-dense-compute)
+also include dense layers and pipeline drain.
 
 ### Value row mapping
 
