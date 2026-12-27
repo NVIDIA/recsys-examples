@@ -388,7 +388,7 @@ def test_inline_unique_gather_with_partial_admission(monkeypatch, pdl, mode):
 
     def inspect(state, *args):
         assert not allocations
-        early = state.prefetched
+        early = state.prefetched_embs
         assert early.output_embs is None and early.unique_embs.shape == (4, DIM)
         assert early.unique_embs.dtype == torch.float32
         unique_keys = state.unique_batch.keys
@@ -424,7 +424,7 @@ def test_inline_all_admitted_skips_pending_gather(monkeypatch, dtype):
     finish = ops.forward_inclusive_cache_path
 
     def inspect(state, *args):
-        early = state.prefetched
+        early = state.prefetched_embs
         assert early.pending_slots is None
         assert (early.output_embs is not None) == (dtype == torch.float32)
         assert (early.unique_embs is not None) == (dtype == torch.float16)
@@ -638,20 +638,28 @@ def test_effective_frequencies_preserve_batch_increments(resident):
         assert admission_plan.mask.tolist() == [True, False]
 
 
-def test_backward_keeps_locations_without_retaining_forward_inputs():
-    model = make_model(cache=True, score=Score.LFU)
+@pytest.mark.parametrize("score", [Score.LFU, Score.PRECISE_CUSTOMIZED])
+def test_backward_keeps_locations_without_retaining_forward_inputs(score):
+    model = make_model(cache=True, score=score)
     keys = torch.tensor([7, 9, 7], device="cuda")
-    model.prefetch(*batch(keys))
-    placement = model._prefetch_states[0].placement
-    assert placement.slot_owner is model.cache
-    assert placement.unique_batch.frequencies is not None
-    assert model._prefetch_states[0].prefetched is None
-    output = model(*batch(keys))
-    saved = output.grad_fn.placement
-    assert saved.unique_batch.keys is placement.unique_batch.keys
-    assert saved.unique_batch.tids is placement.unique_batch.tids
-    assert saved.unique_batch.frequencies is None
-    assert saved.slots is saved.value_rows is placement.slots
+    scores = keys if score == Score.PRECISE_CUSTOMIZED else None
+    model.prefetch(*batch(keys), scores=scores)
+    state = model._prefetch_states[0]
+    assert state.placement.slot_owner is model.cache
+    assert state.prefetched_embs is None
+    if score == Score.LFU:
+        assert state.unique_batch.frequencies is not None
+    else:
+        assert state.unique_batch.customized_scores is not None
+
+    output = model(*batch(keys), scores=scores)
+    saved_batch = output.grad_fn.unique_batch
+    assert saved_batch.keys is state.unique_batch.keys
+    assert saved_batch.tids is state.unique_batch.tids
+    assert saved_batch.frequencies is None
+    assert saved_batch.customized_scores is None
+    saved_placement = output.grad_fn.placement
+    assert saved_placement.slots is saved_placement.value_rows is state.placement.slots
     output.sum().backward()
     assert not model.cache._state.key_index_map._ref_counter.any()
 

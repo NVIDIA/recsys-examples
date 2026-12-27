@@ -56,7 +56,7 @@ BatchedDynamicEmbeddingTablesV2._prefetch
 | [state](../corelib/dynamicemb/dynamicemb/state) | 管理扩容、表访问、异步传输、行寻址和淘汰记录 |
 | [ExchangePlan](../corelib/dynamicemb/dynamicemb/state/exchange.py) | 只描述缓存与 backing 之间的行传输。`CacheRefill` 指定来源行和目标槽，`CacheWriteback` 指定目标行和 victim 快照 |
 | [PrefetchExecutor](../corelib/dynamicemb/dynamicemb/lookup/prefetch_executor.py) | 分别接收交换、初始化和提前 gather 任务。调度 CPU 或 GPU 读、后台写回、辅助流及 PDL，确保新行写入完成后才读取 |
-| [PrefetchState](../corelib/dynamicemb/dynamicemb/lookup/prefetch_state.py) | 将输入、安置结果、输出和完成事件交给消费者，索引临时工作区不入队 |
+| [PrefetchState](../corelib/dynamicemb/dynamicemb/lookup/prefetch_state.py) | 每批保存 `unique_batch`、`offsets` 和 `reverse_indices`，按需附带 `placement` 和 `prefetched_embs`。通用存储路径在 forward 时才做安置，入队时 `placement` 为空 |
 
 ### 本批的值操作如何调度
 
@@ -70,7 +70,7 @@ BatchedDynamicEmbeddingTablesV2._prefetch
 | pooled、转换 dtype 或有拒绝行 | 按 unique 顺序写 `unique_embs`，拒绝行只初始化一次 | 补齐回填行，再做 pooling 或展开 |
 | 同 dtype 的 sequence，全部准入，分层通信分配器接管输出 | 不提前分配 | 在有效窗口调用一次分配器，按 `output_row_indices` 写出并为反向保存行映射 |
 
-`PrefetchState.prefetched` 为空表示 forward 需要完整读取。有值时，`PrefetchedEmbeddings` 的两个目标恰好一个有值。此时 `pending_slots` 为空表示无需补读，非空时只有非负槽位需要补读。被拒绝的 unique 行在两次 gather 中都跳过，不写入缓存或优化器状态。
+`PrefetchState.prefetched_embs` 为空表示 forward 需要完整读取。有值时，`PrefetchedEmbeddings` 的两个目标恰好一个有值。此时 `pending_slots` 为空表示无需补读，非空时只有非负槽位需要补读。被拒绝的 unique 行在两次 gather 中都跳过，不写入缓存或优化器状态。
 
 显式预取时，F1 开始消费第一批结果，P2 可能仍在初始化新行。如果两者共享初始化器，两个 CUDA 流独立更新 cuRAND 状态会导致重放结果随调度变化。因此 F1 在 fresh 所用的辅助流上初始化拒绝行，通过流事件保证目标缓冲区可用、完成后再消费。无拒绝行时省去这次交接。见[延迟第二批初始化的回归测试](../corelib/dynamicemb/test/unit_tests/test_ordered_inclusive_training.py)。
 

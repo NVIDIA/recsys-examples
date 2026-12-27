@@ -16,7 +16,7 @@
 """Prepare one training batch and publish its placement under the table gate."""
 
 from contextlib import nullcontext
-from typing import Callable, ContextManager, Optional, Union, cast
+from typing import Callable, ContextManager, Optional, cast
 
 import torch
 from dynamicemb.initializer import MultiTableInitializer
@@ -45,25 +45,23 @@ from dynamicemb_extensions import EvictStrategy, get_table_range
 
 
 def dynamicemb_prefetch(
-    indices: torch.Tensor,
+    input_batch: EmbeddingBatch,
     offsets: torch.Tensor,
+    feature_offsets: torch.Tensor,
+    *,
+    output_spec: Optional[OutputSpec] = None,
+    storage_layout: StorageLayout,
     cache: Optional[Cache],
     storage: Storage,
-    storage_layout: StorageLayout,
-    feature_offsets: torch.Tensor,
-    initializer: MultiTableInitializer,
-    *,
-    optimizer: BaseDynamicEmbeddingOptimizer,
-    evict_strategy=None,
-    admitter: Optional[MultiTableAdmitter] = None,
     external_storage: Optional[Storage] = None,
-    frequencies: Optional[torch.Tensor] = None,
-    customized_scores: Optional[torch.Tensor] = None,
-    output_spec: Optional[OutputSpec] = None,
-    forward_stream: Optional[torch.cuda.Stream] = None,
+    initializer: MultiTableInitializer,
+    optimizer: BaseDynamicEmbeddingOptimizer,
+    admitter: Optional[MultiTableAdmitter] = None,
+    evict_strategy=None,
     pending_prefetches: int = 0,
     table_gate: Optional[Callable[[], ContextManager]] = None,
     execution: Optional[TableExecution] = None,
+    forward_stream: Optional[torch.cuda.Stream] = None,
 ) -> PrefetchState:
     """Unified prefetch for all storage types (cache, HBM-direct, generic).
 
@@ -75,9 +73,9 @@ def dynamicemb_prefetch(
     needed by forward and backward. Only an inline forward passes output_spec
     to allow gathering ready embeddings while backing reads are in flight.
 
-    ``frequencies`` and ``customized_scores`` are separate per-key inputs.
-    Deduplication sums frequencies and keeps the largest customized score
-    for each repeated key.
+    ``input_batch`` carries the keys and optional per-key frequencies and
+    customized scores. Deduplication sums frequencies and keeps the largest
+    customized score for each repeated key.
 
     ``table_gate`` is what an erase running beside the training takes too (see
     ``async_erase.TableAccessGate``). Prefetch holds it while it reads or changes the
@@ -92,10 +90,6 @@ def dynamicemb_prefetch(
         native_evict_strategy = (
             EvictStrategy(evict_strategy.value) if evict_strategy else None
         )
-        input_batch = EmbeddingBatch(
-            keys=indices, frequencies=frequencies, customized_scores=customized_scores
-        )
-
         refill_stream = None
         if storage_layout.local_inclusive:
             validate_inclusive_prefetch(cache, storage, table_gate)
@@ -112,8 +106,8 @@ def dynamicemb_prefetch(
         unique_batch, reverse_indices, unique_size_per_table = deduplicate_batch(
             input_batch, indices_table_range, native_evict_strategy
         )
-        data: Union[EmbeddingBatch, BatchPlacement] = unique_batch
-        prefetched = None
+        placement = None
+        prefetched_embs = None
         section = (
             table_gate(refill_stream=refill_stream)
             if refill_stream is not None
@@ -165,7 +159,7 @@ def dynamicemb_prefetch(
                         )
                     slot_indices = result.cache_slots
                     non_admitted_positions = result.non_admitted_positions
-                    prefetched = result.prefetched
+                    prefetched_embs = result.prefetched_embs
                 else:
                     from dynamicemb.batched_dynamicemb_function import (
                         _prefetch_inclusive_cache_path,
@@ -187,8 +181,7 @@ def dynamicemb_prefetch(
                         external_storage,
                         key_scores=unique_batch.customized_scores,
                     )
-                data = BatchPlacement(
-                    unique_batch,
+                placement = BatchPlacement(
                     cache_owner,
                     slots=slot_indices,
                     value_rows=slot_indices,
@@ -214,8 +207,7 @@ def dynamicemb_prefetch(
                     admitter,
                     key_scores=unique_batch.customized_scores,
                 )
-                data = BatchPlacement(
-                    unique_batch,
+                placement = BatchPlacement(
                     hbm,
                     slots=slot_indices,
                     value_rows=value_row_indices,
@@ -226,15 +218,16 @@ def dynamicemb_prefetch(
         # A custom guard may provide exclusion without publishing a CUDA
         # event. Record this batch after its guard has released the stream.
         if not isinstance(batch_ready, torch.cuda.Event):
-            batch_ready = torch.cuda.current_stream(indices.device).record_event()
+            batch_ready = torch.cuda.current_stream(input_batch.keys.device).record_event()
 
         return PrefetchState(
-            data=data,
+            unique_batch=unique_batch,
             offsets=offsets,
             reverse_indices=reverse_indices,
             storage_layout=storage_layout,
+            placement=placement,
+            prefetched_embs=prefetched_embs,
             table_gate=table_gate,
             batch_ready=batch_ready,
             execution=execution,
-            prefetched=prefetched,
         )

@@ -101,9 +101,9 @@ def _spy_prefetch(monkeypatch):
     seen = []
     real = tables_module.dynamicemb_prefetch
 
-    def spy(*args, **kwargs):
-        seen.append(kwargs.get("frequencies"))
-        return real(*args, **kwargs)
+    def spy(input_batch, *args, **kwargs):
+        seen.append(input_batch.frequencies)
+        return real(input_batch, *args, **kwargs)
 
     monkeypatch.setattr(tables_module, "dynamicemb_prefetch", spy)
     return seen

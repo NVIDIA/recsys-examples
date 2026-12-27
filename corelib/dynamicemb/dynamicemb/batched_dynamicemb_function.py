@@ -68,7 +68,7 @@ from dynamicemb_extensions import (
 
 
 def refresh_slots_after_rehash(
-    state: DynamicEmbTableState, placement: BatchPlacement
+    state: DynamicEmbTableState, unique_batch: EmbeddingBatch, placement: BatchPlacement
 ) -> None:
     """Refresh pinned slots after growth. Value rows and rejected keys stay put."""
     if placement.key_map_generation == state.key_map_generation:
@@ -82,8 +82,8 @@ def refresh_slots_after_rehash(
     )
     slots = _find_keys(
         state,
-        placement.unique_batch.keys,
-        placement.unique_batch.tids,
+        unique_batch.keys,
+        unique_batch.tids,
         const_lookup=True,
         return_slots=True,
     )[-1]
@@ -885,13 +885,15 @@ def _generic_forward_path(
         return unique_values, persisted_unique_indices
 
 
-def release_batch_pins(placement: BatchPlacement, table_gate) -> None:
+def release_batch_pins(
+    unique_batch: EmbeddingBatch, placement: BatchPlacement, table_gate
+) -> None:
     owner = placement.slot_owner
     # Only HBM-direct storage can migrate pinned slots. Its physical value
     # rows stay put. Protect the relookup and decrement as one map operation.
     with table_section(table_gate if isinstance(owner, DynamicEmbStorage) else None):
-        refresh_slots_after_rehash(owner._state, placement)
-        owner.decrement_counter(placement.slots, placement.unique_batch.tids)
+        refresh_slots_after_rehash(owner._state, unique_batch, placement)
+        owner.decrement_counter(placement.slots, unique_batch.tids)
 
 
 def write_back_generic(
@@ -981,11 +983,9 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
 
             ctx.execution = prefetch_state.execution
             ctx.backward_started = False
-            ctx.placement = placement.prepare_for_backward() if placement is not None else None
-            ctx.unique_batch = (
-                ctx.placement.unique_batch
-                if ctx.placement is not None
-                else EmbeddingBatch(unique_batch.keys, unique_batch.tids)
+            ctx.unique_batch = unique_batch.prepare_for_backward()
+            ctx.placement = (
+                placement.prepare_for_backward() if placement is not None else None
             )
             ctx.reverse_indices = prefetch_state.reverse_indices
             # The backward reads key i's gradient from the row its output took.
@@ -1083,7 +1083,7 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
                             unique_table_ids,
                         )
 
-                    release_batch_pins(ctx.placement, ctx.table_gate)
+                    release_batch_pins(ctx.unique_batch, ctx.placement, ctx.table_gate)
 
                 elif ctx.unique_values is not None:
                     unique_values = ctx.unique_values

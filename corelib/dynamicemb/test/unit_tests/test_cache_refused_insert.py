@@ -106,7 +106,7 @@ def test_a_batch_that_fits_is_not_refused():
     state = prefetch(model, keys)
     torch.cuda.synchronize()
     assert state.placement.slots is state.placement.value_rows
-    assert state.prefetched is None
+    assert state.prefetched_embs is None
     assert bool((state.placement.slots >= 0).all())
     counter = model._cache._state.key_index_map._ref_counter
     assert counter.sum().item() == keys.numel()
@@ -385,7 +385,7 @@ def test_queued_pooled_gather_observes_previous_backward(monkeypatch, pdl):
     offsets = keys.new_tensor([0, 3])
     previous = model(keys[:1], keys.new_tensor([0, 1]))
     model.prefetch(keys, offsets)
-    assert model._prefetch_states[0].prefetched is None
+    assert model._prefetch_states[0].prefetched_embs is None
     previous.sum().backward()
     with torch.no_grad():
         result = model(keys, offsets)

@@ -39,7 +39,7 @@ from dynamicemb.batched_dynamicemb_function import (
     dynamicemb_eval_forward,
     release_batch_pins,
 )
-from dynamicemb.lookup.embedding_batch import OutputAlloc, OutputSpec
+from dynamicemb.lookup.embedding_batch import EmbeddingBatch, OutputAlloc, OutputSpec
 from dynamicemb.lookup.prefetch import dynamicemb_prefetch
 from dynamicemb.lookup.prefetch_state import PrefetchState
 from dynamicemb.checkpoint.files import (  # noqa: F401 - preserve checkpoint helper exports
@@ -1438,7 +1438,11 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             # autograd graph, release on this stream after the gather consumed them.
             if not output_embs.requires_grad:
                 if prefetch_state.placement is not None:
-                    release_batch_pins(prefetch_state.placement, prefetch_state.table_gate)
+                    release_batch_pins(
+                        prefetch_state.unique_batch,
+                        prefetch_state.placement,
+                        prefetch_state.table_gate,
+                    )
                 self._execution.num_active_batches -= 1
         if isinstance(self._cache, DynamicEmbCache):
             self._cache.training = False
@@ -1565,25 +1569,26 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             self._storage.training = True
             self._storage.set_score(fused_score)
 
+        input_batch = EmbeddingBatch(
+            keys=indices, frequencies=frequencies, customized_scores=customized_scores
+        )
         state = dynamicemb_prefetch(
-            indices,
+            input_batch,
             offsets,
-            self._cache,
-            self._storage,
-            self._storage_layout,
             self.feature_offsets,
-            self._initializer,
-            optimizer=self._optimizer,
-            evict_strategy=self._evict_strategy,
-            admitter=self._admitter,
-            external_storage=self._external_storage,
-            frequencies=frequencies,
-            customized_scores=customized_scores,
             output_spec=output_spec,
-            forward_stream=forward_stream,
+            storage_layout=self._storage_layout,
+            cache=self._cache,
+            storage=self._storage,
+            external_storage=self._external_storage,
+            initializer=self._initializer,
+            optimizer=self._optimizer,
+            admitter=self._admitter,
+            evict_strategy=self._evict_strategy,
             pending_prefetches=len(self._prefetch_states),
             table_gate=self._table_gate,
             execution=self._execution,
+            forward_stream=forward_stream,
         )
         with self._execution.submission():
             self._prefetch_states.append(state)

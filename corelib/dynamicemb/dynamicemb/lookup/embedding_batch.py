@@ -30,6 +30,12 @@ class EmbeddingBatch:
     customized_scores: Optional[torch.Tensor] = None
     num_valid: Optional[torch.Tensor] = None
 
+    def prepare_for_backward(self) -> "EmbeddingBatch":
+        """Keep the keys and table IDs without retaining forward-only scores."""
+        if self.frequencies is None and self.customized_scores is None:
+            return self
+        return EmbeddingBatch(self.keys, self.tids, num_valid=self.num_valid)
+
     def record_stream(self, stream: torch.cuda.Stream) -> None:
         for tensor in (
             self.keys,
@@ -50,7 +56,6 @@ class BatchPlacement:
     a rehash. A cache uses the same tensor for both.
     """
 
-    unique_batch: EmbeddingBatch
     slot_owner: Union["DynamicEmbCache", "DynamicEmbStorage"]
     slots: torch.Tensor
     value_rows: torch.Tensor
@@ -58,18 +63,10 @@ class BatchPlacement:
     key_map_generation: int = 0
 
     def prepare_for_backward(self) -> "BatchPlacement":
-        """Drop forward-only inputs without copying keys, slots or value rows."""
-        unique_batch = self.unique_batch
-        if (
-            unique_batch.frequencies is None
-            and unique_batch.customized_scores is None
-            and self.non_admitted_positions is None
-        ):
+        """Keep slot and row mappings without retaining rejected positions."""
+        if self.non_admitted_positions is None:
             return self
         return BatchPlacement(
-            EmbeddingBatch(
-                unique_batch.keys, unique_batch.tids, num_valid=unique_batch.num_valid
-            ),
             self.slot_owner,
             self.slots,
             self.value_rows,
@@ -77,7 +74,6 @@ class BatchPlacement:
         )
 
     def record_stream(self, stream: torch.cuda.Stream) -> None:
-        self.unique_batch.record_stream(stream)
         self.slots.record_stream(stream)
         if self.value_rows is not self.slots:
             self.value_rows.record_stream(stream)
@@ -252,7 +248,7 @@ def forward_placed_batch(
     placement = prefetch_state.placement
     assert placement is not None
     buffers = placement.slot_owner._state.buffers
-    unique_batch = placement.unique_batch
+    unique_batch = prefetch_state.unique_batch
     rejected = placement.non_admitted_positions
     if output_spec.can_gather_directly(buffers.dtype, rejected):
         output, output_row_indices = output_spec.allocate_sequence(unique_batch.keys.device)

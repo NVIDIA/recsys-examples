@@ -161,7 +161,12 @@ def test_admission_grad_forward_pins_only_admitted_keys(pooling, layout):
     keys, offsets = batch(0)
     # First sight: every key is rejected (slot -1). Nothing is pinned, and backward
     # has nothing to release.
+    model.prefetch(keys, offsets)
+    placement = model._prefetch_states[0].placement
+    assert placement.non_admitted_positions is not None
     output = model(keys, offsets)
+    assert output.grad_fn.placement.non_admitted_positions is None
+    assert output.grad_fn.placement.slots is placement.slots
     check_values(output, keys, pooling)
     assert pins(counter) == 0
     output.backward(torch.zeros_like(output))
@@ -307,6 +312,9 @@ def test_single_backward_and_drain(layout, optim):
     model, counter = make_model(DynamicEmbPoolingMode.NONE, layout, optim=optim)
     inputs = batch(0)
     model.prefetch(*inputs)
+    state = model._prefetch_states[0]
+    assert state.unique_batch.tids is not None
+    assert (state.placement is not None) == (layout in PINNING_LAYOUTS)
     with pytest.raises(RuntimeError, match="forward"):
         model.drain()
     out = model(*inputs)

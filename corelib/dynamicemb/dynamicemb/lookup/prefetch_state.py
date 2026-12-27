@@ -3,7 +3,7 @@
 """Batch-owned tensors and completion event transferred to forward."""
 
 from dataclasses import dataclass
-from typing import Callable, ContextManager, Optional, Union
+from typing import Callable, ContextManager, Optional
 
 import torch
 from dynamicemb.lookup.embedding_batch import (
@@ -17,30 +17,18 @@ from dynamicemb.state.table_execution import TableExecution
 
 @dataclass
 class PrefetchState:
-    # Generic storage defers placement until forward.
-    data: Union[EmbeddingBatch, BatchPlacement]
+    unique_batch: EmbeddingBatch
     offsets: torch.Tensor
     reverse_indices: torch.Tensor
     storage_layout: StorageLayout
+
+    # Generic storage defers placement until forward.
+    placement: Optional[BatchPlacement] = None
+    prefetched_embs: Optional[PrefetchedEmbeddings] = None
+
     table_gate: Optional[Callable[[], ContextManager]] = None
-    prefetched: Optional[PrefetchedEmbeddings] = None
-
-    # Explicit placement can finish its value transfer on a different stream.
     batch_ready: Optional[torch.cuda.Event] = None
-
     execution: Optional[TableExecution] = None
-
-    @property
-    def placement(self) -> Optional[BatchPlacement]:
-        return self.data if isinstance(self.data, BatchPlacement) else None
-
-    @property
-    def unique_batch(self) -> EmbeddingBatch:
-        return (
-            self.data.unique_batch
-            if isinstance(self.data, BatchPlacement)
-            else self.data
-        )
 
     def wait_on(self, stream: torch.cuda.Stream) -> None:
         if self.batch_ready is not None:
@@ -51,10 +39,12 @@ class PrefetchState:
         makes them on its own stream, and the forward that takes them and its
         backward read them on another, past the point where the caching
         allocator would otherwise hand their blocks to the next prefetch."""
-        self.data.record_stream(stream)
+        self.unique_batch.record_stream(stream)
         self.offsets.record_stream(stream)
         self.reverse_indices.record_stream(stream)
-        if self.prefetched is not None:
-            for tensor in self.prefetched:
+        if self.placement is not None:
+            self.placement.record_stream(stream)
+        if self.prefetched_embs is not None:
+            for tensor in self.prefetched_embs:
                 if tensor is not None:
                     tensor.record_stream(stream)
