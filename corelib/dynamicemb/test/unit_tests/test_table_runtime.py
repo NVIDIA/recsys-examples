@@ -459,6 +459,32 @@ def test_runtime_waits_for_every_tier_after_growth(monkeypatch):
         assert host.buffers.host_writeback._pending is None
 
 
+@pytest.mark.parametrize("layout", PINNING_LAYOUTS)
+@pytest.mark.parametrize("with_backward", [False, True])
+def test_pin_release_failure_keeps_batch_active(monkeypatch, layout, with_backward):
+    model, counter = make_model(DynamicEmbPoolingMode.NONE, layout)
+    inputs = batch(0)
+    model.prefetch(*inputs)
+    owner = model.runtime.peek_prefetch().placement.slot_owner
+    pinned = counter.clone()
+    error = RuntimeError("pin release failed")
+
+    def fail_release(slots, tids):
+        raise error
+
+    monkeypatch.setattr(owner, "decrement_counter", fail_release)
+    with torch.set_grad_enabled(with_backward), pytest.raises(RuntimeError) as caught:
+        output = model(*inputs)
+        if with_backward:
+            output.sum().backward()
+    assert caught.value is error
+    assert model.runtime.num_active_batches == 1
+    torch.testing.assert_close(counter, pinned)
+    with pytest.raises(RuntimeError, match="table failed") as failed:
+        model.prefetch(*batch(1))
+    assert failed.value.__cause__ is error
+
+
 def test_runtime_tracks_fifo_until_each_batch_finishes():
     model, _ = make_model(DynamicEmbPoolingMode.NONE, "cache")
     runtime = model.runtime

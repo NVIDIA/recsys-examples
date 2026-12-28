@@ -38,7 +38,6 @@ from dynamicemb.async_erase import (
 from dynamicemb.batched_dynamicemb_function import (
     DynamicEmbeddingFunction,
     dynamicemb_eval_forward,
-    release_batch_pins,
 )
 from dynamicemb.lookup.embedding_batch import EmbeddingBatch
 from dynamicemb.lookup.output import OutputAlloc, OutputSpec
@@ -1440,13 +1439,9 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             # Grad-mode forwards keep their slot pins until backward. Without an
             # autograd graph, release on this stream after the gather consumed them.
             if not output_embs.requires_grad:
-                if prefetch_state.placement is not None:
-                    release_batch_pins(
-                        prefetch_state.unique_batch,
-                        prefetch_state.placement,
-                        runtime.table_gate,
-                    )
-                runtime.finish_batch()
+                runtime.finish_batch(
+                    prefetch_state.unique_batch, prefetch_state.placement
+                )
 
         return output_embs
 

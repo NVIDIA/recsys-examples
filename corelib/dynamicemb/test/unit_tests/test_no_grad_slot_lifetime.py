@@ -138,7 +138,9 @@ def test_no_grad_release_leaves_other_batch_pinned(pooling, layout, admit, grad_
 
 @pytest.mark.parametrize("grad_first", [False, True])
 @pytest.mark.parametrize("pooling", POOLINGS)
-def test_no_grad_release_after_rehash_by_a_later_prefetch(grad_first, pooling):
+def test_no_grad_release_after_rehash_by_a_later_prefetch(
+    grad_first, pooling, monkeypatch
+):
     """The second batch's prefetch expands the tables (a rehash), which moves the
     first batch's keys to other slots. Whichever batch runs under no_grad gives
     its pins back at the slots its keys hold now: no counter goes below 0, the
@@ -207,6 +209,13 @@ def test_no_grad_release_after_rehash_by_a_later_prefetch(grad_first, pooling):
     )
     assert (old_slots != slots).any()
     torch.testing.assert_close(rows, old_rows)
+
+    def unexpected_compaction(*args, **kwargs):
+        pytest.fail("Refreshing pinned slots must not read a missing-key count")
+
+    monkeypatch.setattr(
+        "dynamicemb.state.key_index_ops.flagged_compact", unexpected_compaction
+    )
     outputs = []
     for no_grad in [not grad_first, grad_first]:
         with torch.set_grad_enabled(not no_grad):

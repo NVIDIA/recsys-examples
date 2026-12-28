@@ -15,6 +15,7 @@ from .storage_layout import StorageLayout
 from .table_access import TableAccessGate, table_section
 
 if TYPE_CHECKING:
+    from dynamicemb.lookup.embedding_batch import BatchPlacement, EmbeddingBatch
     from dynamicemb.lookup.prefetch_executor import PrefetchStreams
     from dynamicemb.lookup.prefetch import PrefetchState
 
@@ -38,9 +39,8 @@ class TableRuntime:
         self._writeback_waits = tuple(writeback_waits)
         self.prefetch_streams = prefetch_streams
         self._prefetch_queue: Deque["PrefetchState"] = deque()
-        self._allows_multiple_forwards = (
-            storage_layout.caching or storage_layout.hbm_direct
-        )
+        self._hbm_direct = storage_layout.hbm_direct
+        self._allows_multiple_forwards = storage_layout.caching or self._hbm_direct
         # Placement and erase share the table gate. Pinned cache rows can
         # receive optimizer updates independently of a later prefetch.
         self.table_gate = TableAccessGate()
@@ -103,10 +103,17 @@ class TableRuntime:
             self._num_active_batches += 1
             yield state
 
-    def finish_batch(self) -> None:
-        """The last update or no-grad read and any pin releases are submitted."""
+    def finish_batch(
+        self, unique_batch: "EmbeddingBatch", placement: Optional["BatchPlacement"]
+    ) -> None:
+        """Submit pin releases after the last read or update, then retire the batch."""
         if not self._num_active_batches:
             raise RuntimeError("DynamicEmb has no active batch to finish.")
+        if placement is not None:
+            # Only direct HBM can rehash pinned slots. Keep the lookup and
+            # decrement together, but let cache unpins overlap later prefetches.
+            with self.table_access() if self._hbm_direct else nullcontext():
+                placement.release_pins(unique_batch)
         self._num_active_batches -= 1
 
     def check_submission_allowed(self) -> None:

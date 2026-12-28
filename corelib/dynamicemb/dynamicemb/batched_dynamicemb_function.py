@@ -22,7 +22,6 @@ from dynamicemb.key_value_table import (
     Cache,
     DynamicEmbCache,
     DynamicEmbStorage,
-    DynamicEmbTableState,
     HybridStorage,
     Storage,
     _append_evicted,
@@ -35,7 +34,6 @@ from dynamicemb.key_value_table import (
     get_insert_score_arg,
     score_source,
 )
-from dynamicemb.lookup.embedding_batch import BatchPlacement, EmbeddingBatch
 from dynamicemb.lookup.output import (
     OutputAlloc,
     OutputSpec,
@@ -56,7 +54,6 @@ from dynamicemb.state.mixed_dim_buffers import (
     padded_values,
     padded_view_for_storage,
 )
-from dynamicemb.state.table_access import table_section
 from dynamicemb.state.table_runtime import TableRuntime
 from dynamicemb.types import CopyMode, MultiTableAdmitter
 from dynamicemb.utils import decode_table_values, gradient_dtype
@@ -70,30 +67,6 @@ from dynamicemb_extensions import (
     reduce_grads,
     select_insert_failed_values,
 )
-
-
-def refresh_slots_after_rehash(
-    state: DynamicEmbTableState, unique_batch: EmbeddingBatch, placement: BatchPlacement
-) -> None:
-    """Refresh pinned slots after growth. Value rows and rejected keys stay put."""
-    if placement.key_map_generation == state.key_map_generation:
-        return
-    # Only a table that stores a row per key keeps its value rows through a
-    # rehash (``use_rows_``). Without it the row is the slot and the value moves
-    # with the key, so ``value_rows`` would go stale too: not handled here.
-    assert state.key_index_map.use_rows_, (
-        "a rehash since the prefetch is only handled for a table that stores a "
-        "value row per key (DynamicEmbStorage); a cache does not rehash"
-    )
-    slots = _find_keys(
-        state,
-        unique_batch.keys,
-        unique_batch.tids,
-        update_scores=False,
-        return_slots=True,
-    )[-1]
-    placement.slots = torch.where(placement.slots >= 0, slots, placement.slots)
-    placement.key_map_generation = state.key_map_generation
 
 
 def _apply_admission(
@@ -927,17 +900,6 @@ def _generic_forward_path(
         return unique_values, persisted_unique_indices
 
 
-def release_batch_pins(
-    unique_batch: EmbeddingBatch, placement: BatchPlacement, table_gate
-) -> None:
-    owner = placement.slot_owner
-    # Only HBM-direct storage can migrate pinned slots. Its physical value
-    # rows stay put. Protect the relookup and decrement as one map operation.
-    with table_section(table_gate if isinstance(owner, DynamicEmbStorage) else None):
-        refresh_slots_after_rehash(owner._state, unique_batch, placement)
-        owner.decrement_counter(placement.slots, unique_batch.tids)
-
-
 def write_back_generic(
     storage: Storage,
     keys: torch.Tensor,
@@ -1059,7 +1021,6 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
         with runtime.guard_submission():
             ctx.backward_started = True
             DynamicEmbeddingFunction._update(ctx, grads)
-            runtime.finish_batch()
         return (None,) * len(ctx.needs_input_grad)
 
     @staticmethod
@@ -1106,9 +1067,6 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
             with torch.cuda.nvtx.range("DynamicEmbeddingFunction.update"):
                 if ctx.placement is not None:
                     state = ctx.placement.slot_owner._state
-                    # A later batch's prefetch may have rehashed the table
-                    # since this one's prefetch (prefetch pipelines, several
-                    # forwards before their backwards).
                     with torch.cuda.nvtx.range(
                         "op:optimizer_update_fused"
                     ), ctx.runtime.cache_backward_gate():
@@ -1121,10 +1079,6 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
                             ctx.placement.value_rows,
                             unique_table_ids,
                         )
-
-                    release_batch_pins(
-                        ctx.unique_batch, ctx.placement, ctx.runtime.table_gate
-                    )
 
                 elif ctx.unique_values is not None:
                     unique_values = ctx.unique_values
@@ -1147,3 +1101,5 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
                             "op:storage_insert"
                         ), ctx.runtime.table_access():
                             write_back_generic(storage, keys_c, tids_c, vals_c)
+
+                ctx.runtime.finish_batch(ctx.unique_batch, ctx.placement)

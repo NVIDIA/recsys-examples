@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional, Union
 
 import torch
+from dynamicemb.state.key_index_ops import _find_keys
 
 if TYPE_CHECKING:
     from dynamicemb.key_value_table import DynamicEmbCache, DynamicEmbStorage
@@ -56,6 +57,25 @@ class BatchPlacement:
     value_rows: torch.Tensor
     non_admitted_positions: Optional[torch.Tensor] = None
     key_map_generation: int = 0
+
+    def release_pins(self, unique_batch: EmbeddingBatch) -> None:
+        """Release slots on the current stream, under the table gate for direct HBM."""
+        state = self.slot_owner._state
+        if self.key_map_generation != state.key_map_generation:
+            # Rehash moves slots but indirect value rows stay put. A rejected
+            # key stays unpinned even if a later batch has since admitted it.
+            assert state.key_index_map.use_rows_, "Pinned rehash needs indirect rows"
+            slots = _find_keys(
+                state,
+                unique_batch.keys,
+                unique_batch.tids,
+                update_scores=False,
+                return_slots=True,
+                compact_missing=False,
+            )[-1]
+            self.slots = torch.where(self.slots >= 0, slots, self.slots)
+            self.key_map_generation = state.key_map_generation
+        self.slot_owner.decrement_counter(self.slots, unique_batch.tids)
 
     def prepare_for_backward(self) -> "BatchPlacement":
         """Keep slot and row mappings without retaining rejected positions."""
