@@ -1209,26 +1209,25 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             yield
 
     def flush(self) -> None:
+        """Write back submitted updates without invalidating pinned cache slots."""
         runtime = self._runtime
-        runtime.raise_if_failed()
-        if self._caching and self._cache is not None:
-            with runtime.guard_submission(deferred=True) as submission:
-                with runtime.table_access(include_cache_backward=True):
-                    submission.begin()
-                    self._flush_cache()
+        with runtime.guard_submission(deferred=True) as submission:
+            if not self._caching or self._cache is None:
+                return
+            with runtime.table_access(include_cache_backward=True):
+                submission.begin()
+                self._flush_cache()
 
     def reset_cache_states(self) -> None:
         """Clear cache slots after outstanding batches have released their pins."""
         with self.exclusive_access():
             if not self._caching or self._cache is None:
                 return
-            if (
-                self._storage_layout.cache_policy == CachePolicy.INCLUSIVE
-                and self._external_storage is None
-            ):
-                # Placement can leave the only valid value in the cache.
-                self._flush_cache()
-            self._cache.reset()
+            with self._runtime.guard_submission():
+                if self._storage_layout.local_inclusive:
+                    # Placement can leave the only valid value in the cache.
+                    self._flush_cache()
+                self._cache.reset()
 
     @property
     def table_names(self) -> List[str]:
