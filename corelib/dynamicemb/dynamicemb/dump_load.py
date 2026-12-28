@@ -24,7 +24,11 @@ from typing import Dict, List, Optional, Set, Tuple
 import torch
 import torch.distributed as dist
 from dynamicemb.batched_dynamicemb_tables import BatchedDynamicEmbeddingTablesV2
-from dynamicemb.state.table_runtime import exclusive_table_access, propagate_rank_errors
+from dynamicemb.state.table_runtime import (
+    exclusive_table_access,
+    guard_checkpoint_load,
+    propagate_rank_errors,
+)
 from dynamicemb_extensions import device_timestamp
 from torch import nn
 from torchrec.distributed.embedding import ShardedEmbeddingCollection
@@ -337,42 +341,23 @@ def DynamicEmbLoad(
 
 
 def _load_model(path, model, table_names, optim, counter, pg):
-    if not os.path.exists(path):
-        raise Exception("can't find path to load, path:", path)
+    # Complete discovery on every rank before any table can be modified.
+    with propagate_rank_errors(pg, "load preparation"):
+        if not os.path.exists(path):
+            raise Exception("can't find path to load, path:", path)
+        collections = find_sharded_modules(model, "")
+        if not collections:
+            warnings.warn("No sharded embedding collections to load.", UserWarning)
+        local_loads = [
+            (module, os.path.join(path, name), table_names.get(name) if table_names else None)
+            for name, _, collection in collections
+            for module in get_dynamic_emb_module(collection)
+        ]
 
-    collections_list: List[Tuple[str, str, nn.Module]] = find_sharded_modules(model, "")
-    if len(collections_list) == 0:
-        warnings.warn(
-            "Input model don't have any TorchREC ShardedEmbeddingCollection or ShardedEmbeddingBagCollection module, can't load any embedding tables from filesystem!",
-            UserWarning,
-        )
-        return
-
-    for _, current_collection in enumerate(collections_list):
-        (
-            collection_path,
-            _,
-            current_collection_module,
-        ) = current_collection
-        full_collection_path = os.path.join(path, collection_path)
-        current_dynamic_emb_module_list = get_dynamic_emb_module(
-            current_collection_module
-        )
-
-        for dynamic_emb_module in current_dynamic_emb_module_list:
-            table_names_to_load = (
-                table_names.get(collection_path, None) if table_names else None
-            )
-
-            dynamic_emb_module.load(
-                full_collection_path,
-                optim=optim,
-                counter=counter,
-                table_names=table_names_to_load,
-                pg=pg,
-            )
-
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
-
-    return
+    # Local table counts and shard groups can differ. Only the model group
+    # votes, after all local file reads, counter loads and device work.
+    with guard_checkpoint_load((module.runtime for module, _, _ in local_loads), pg):
+        for module, collection_dir, selected_tables in local_loads:
+            module._load_local(collection_dir, optim, counter, selected_tables)
+        if local_loads and torch.cuda.is_available():
+            torch.cuda.synchronize()

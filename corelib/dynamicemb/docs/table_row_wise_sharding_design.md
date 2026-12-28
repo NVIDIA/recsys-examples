@@ -718,10 +718,9 @@ sharding hands it. Everything that names a shard derives from those.
   the counts match it takes this shard's file, and otherwise it reads every file
   and keeps the keys the rule assigns to this shard. So a checkpoint moves
   row-wise → table-row-wise and back, or to a different shard count.
-- The per-table barrier runs over the **shard group**, not the world. A barrier
-  over the world deadlocks the moment two nodes hold different numbers of
-  tables — which is the normal case once tables are packed onto nodes, and which
-  this section did not anticipate.
+- Model checkpoint operations vote for errors at phase boundaries. Local
+  table loops contain no collectives, so nodes can own different numbers
+  of tables and still reach the same votes after a local file error.
 
 The shard group reaches the kernel through `set_shard_pg`, called by the TRW
 sharding once the lookup is built (`twrw_sharding.py:222`). It cannot be a
@@ -737,16 +736,14 @@ sharded table-row-wise on a non-DynamicEmb kernel lands in this same sharding an
 falls back to TorchRec's kernel (`shard/rw_sharding.py`), which owns its
 collectives and never reads the field.
 
-`dump` and `load` still take a `pg`, and it is the barrier's fallback: the group
-`set_shard_pg` named wins, `pg` is used when none was named, and `None` means the
-world. That restores upstream's behaviour for row-wise, where a table is on every
-rank and the caller's group is the right one. It cannot be more than a fallback,
-because a caller holds **one** group for a whole model while each kernel's tables
-may sit on a different node — `dump_load.py` passes the same `pg` to every
-module.
+Standalone module `dump` and `load` use the group named by `set_shard_pg`
+for error votes. If unset, they use the caller's `pg` or the world group.
+`DynamicEmbLoad` coordinates the whole model through the caller's group.
+All ranks, including those without local tables, vote after preparation
+and after the local reads.
 
 **Shard identity deliberately does not consult `pg`.** `rank` and `world_size`
-for file naming stay `_shard_index` / `_num_shards`. Unlike the barrier group,
+for file naming stay `_shard_index` / `_num_shards`. Unlike the shard group,
 these are never unknown — `__init__` always computes them — and they are the
 single authority for five things that must agree: the file names
 (`batched_dynamicemb_tables.py`, `:1562`), the `num_shards`/`shard_ranks`
@@ -916,7 +913,7 @@ key -> rank rule now lives in `key_ownership.py`.
 | `shard/embedding.py` | refuse TRW. Done (M3) -- §4.8 | S |
 | `shard/input_dist.py` | none required -- the staggered shuffle is inherited, see §3.4 | -- |
 | `key_ownership.py` | none required. Done (M4) by passing `(shard_index, num_shards)` at the call sites instead -- the same statement made from inside the shard group | -- |
-| `batched_dynamicemb_tables.py` | shard geometry from the planned placements; shard-index file naming; barrier over the shard group. Done (M4) -- M3's four refusals are gone | M |
+| `batched_dynamicemb_tables.py` | Shard geometry from planned placements, shard-index file naming and standalone checkpoint votes over the shard group. Done (M4) | M |
 | `incremental_dump.py` | delta meta carries `shard_index` and `shard_ranks`. Done (M4) | S |
 | `src/sparse_block_bucketize_features.cu` | none required | -- |
 

@@ -1297,9 +1297,13 @@ The current signature annotates a list, but the implementation reads a
 mapping for this argument.
 
 Finish the [training interval](docs/table_runtime.md#ending-a-training-interval)
-first. Once a table starts loading, even a validation error on the first
-shard marks the table failed. Restore a good checkpoint into a new instance
-before resuming training.
+first. Every rank in the load group must participate, including ranks
+without local tables. Ranks check for errors after collection discovery
+and again after loading their local shards and counters. The failing rank
+raises its original exception. Peers raise `RuntimeError` at the same phase.
+Other ranks may have updated rows before learning of the failure.
+Once the read phase starts, a failure marks all participating table modules
+failed. Restore a good checkpoint into a new instance before resuming training.
 
     ```python
     #How to import

@@ -27,6 +27,7 @@ import torch.distributed as dist
 from dynamicemb.state.table_runtime import (
     TableRuntime,
     exclusive_table_access,
+    guard_checkpoint_load,
     propagate_rank_errors,
 )
 from dynamicemb.async_erase import (
@@ -500,8 +501,8 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         self._sharding_type = (
             "row_wise" if self._num_shards == world_size else "table_row_wise"
         )
-        # Set through set_shard_pg by the table-row-wise sharding; a barrier
-        # over the world would deadlock when nodes hold different table counts.
+        # Standalone checkpoint votes use the table's own shard group.
+        # Nodes can own different numbers of table-row-wise tables.
         self._shard_pg: Optional[dist.ProcessGroup] = None
         self._shard_world_size = self._num_shards
         self.initializer_args = table_option.initializer_args
@@ -1868,7 +1869,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
     def set_shard_pg(self, pg: dist.ProcessGroup) -> None:
         """Name the group of ranks that hold this kernel's tables.
 
-        Collectives over the kernel -- the checkpoint barrier, the incremental
+        Collectives over the kernel -- standalone checkpoint votes, the incremental
         dump's gather -- run over the shards of a table, not over the world. By
         default that is the world, which is right for row-wise; table-row-wise
         calls this with the intra-node group, because the other node is busy
@@ -1895,20 +1896,6 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         if self._shard_pg is not None:
             return self._shard_pg
         return pg if pg is not None else dist.group.WORLD
-
-    def _shard_barrier(self, pg: Optional[dist.ProcessGroup] = None) -> None:
-        """Wait for the ranks that hold this kernel's tables.
-
-        The group the sharding named through ``set_shard_pg`` wins over the
-        one the caller offered, because a caller holds a single group for a
-        whole model while each kernel's tables may sit on a different node --
-        under table-row-wise no one group is right for all of them. ``pg`` is
-        what is left to go on when the sharding named nothing: row-wise, where
-        a table is on every rank and the caller's group is the right one.
-        """
-        if not dist.is_initialized():
-            return
-        dist.barrier(group=self._shard_pg if self._shard_pg is not None else pg)
 
     def _write_shard_meta(self, meta_file_path: str, table_id: int) -> None:
         with open(meta_file_path) as meta_file:
@@ -2060,15 +2047,15 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         table_names: Optional[List[str]] = None,
         pg: Optional[dist.ProcessGroup] = None,
     ):
+        group = self._checkpoint_group(pg)
+        with self.exclusive_access(group), guard_checkpoint_load([self._runtime], group):
+            self._load_local(save_dir, optim, counter, table_names)
+
+    def _load_local(self, save_dir, optim, counter, table_names):
+        """Load this module's shards without collectives under the caller's guards."""
         if table_names is None:
             table_names = self._table_names
 
-        # One guard covers checkpoint validation, all shards and counters.
-        with self.exclusive_access(self._checkpoint_group(pg)):
-            with self._runtime.guard_submission():
-                self._load_tables(save_dir, table_names, optim, counter, pg)
-
-    def _load_tables(self, save_dir, table_names, optim, counter, pg):
         # File names use the table's shard geometry, independent of the caller's pg.
         rank = self._shard_index
         world_size = self._num_shards
@@ -2112,7 +2099,6 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                 continue
 
             num_key_files = len(emb_key_files)
-            self._shard_barrier(pg)
             ts = device_timestamp()
             # _checkpoint_layout_matches has already said once, on shard 0, when
             # the layout differs; the storage would otherwise repeat it per file.

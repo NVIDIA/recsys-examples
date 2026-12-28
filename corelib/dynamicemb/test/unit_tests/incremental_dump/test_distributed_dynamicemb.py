@@ -769,3 +769,88 @@ def test_dump_phase_votes(backend_session, tmp_path, monkeypatch, failure):
         dl.DynamicEmbDump(str(snapshot), model)
     for module in dl.get_dynamic_emb_module(model):
         assert not module.runtime.has_exclusive_access
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["single", "multiple", "standalone", "metadata", "counter", "no_local", "discovery", "success"],
+)
+@torch.no_grad()
+def test_load_phase_votes(backend_session, tmp_path, monkeypatch, case):
+    """A local failure must reach peers before any of them can resume training."""
+    from pathlib import Path
+
+    import dynamicemb.dump_load as dl
+    from dynamicemb import DynamicEmbPoolingMode
+    from dynamicemb.checkpoint.files import encode_checkpoint_file_path, encode_meta_json_file_path
+    from runtime_helpers import make_model
+
+    rank, world_size = dist.get_rank(), dist.get_world_size()
+    if world_size < 2:
+        pytest.skip("needs a peer")
+    counter = case == "counter"
+    tables, _ = make_model(DynamicEmbPoolingMode.NONE, "hbm", admit=counter)
+    keys = torch.tensor([rank, rank + world_size], device="cuda")
+    offsets = torch.arange(3, device="cuda")
+    tables(keys, offsets)
+    if counter:
+        tables(keys, offsets)
+
+    # pytest gives each rank a private directory. Reconstruct the tiny
+    # checkpoint locally so the reader sees all shards and rank 0's metadata.
+    snapshot = tmp_path / f"snapshot-{rank}"
+    directory = snapshot / "model"
+    tables.dump(str(directory), counter=counter)
+    files = {f.name: f.read_bytes() for f in directory.iterdir()}
+    shards = [None] * world_size
+    dist.all_gather_object(shards, files)
+    for shard in shards:
+        for name, content in shard.items():
+            (directory / name).write_bytes(content)
+
+    empty = rank != 0 and case in ("no_local", "success")
+    model = torch.nn.Module() if empty else tables
+
+    def discover(*args):
+        if case == "discovery" and rank == 0:
+            raise ValueError("discovery failed")
+        return [("model", "model", model)]
+
+    monkeypatch.setattr(dl, "find_sharded_modules", discover)
+    if case == "success":
+        dl.DynamicEmbLoad(str(snapshot), model)
+        assert not tables.runtime.has_failed
+        return
+
+    error_type, message = ValueError, "number of scores"
+    if case == "discovery":
+        message = "discovery failed"
+    elif case == "metadata":
+        error_type, message = RuntimeError, "Error loading data from JSON"
+        if rank == 0:
+            Path(encode_meta_json_file_path(str(directory), "t0")).write_text("{")
+    elif counter:
+        message = "counter load failed"
+
+        def fail(*args, **kwargs):
+            raise ValueError("counter load failed")
+
+        if rank == 0:
+            monkeypatch.setattr(tables._admission_counter, "load", fail)
+    elif rank == 0:
+        scores = encode_checkpoint_file_path(str(directory), "t0", rank, world_size, "scores")
+        Path(scores).write_bytes(b"")
+
+    with pytest.raises(
+        error_type if rank == 0 else RuntimeError,
+        match=message if rank == 0 else "another rank",
+    ):
+        if case == "standalone":
+            tables.load(str(directory))
+        else:
+            selected = {"model": ["t0"]} if case == "single" else None
+            with dl.DynamicEmbExclusiveAccess(model, pg=dist.group.WORLD):
+                dl.DynamicEmbLoad(str(snapshot), model, table_names=selected, counter=counter)
+    assert not tables.runtime.has_exclusive_access
+    assert tables.runtime.has_failed == (not empty and case != "discovery")
+    dist.barrier()  # A subsequent collective must still work on every rank.

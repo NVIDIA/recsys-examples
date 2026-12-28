@@ -229,6 +229,17 @@ def propagate_rank_errors(pg, operation):
         raise RuntimeError(f"DynamicEmb {operation} failed on another rank")
 
 
+@contextmanager
+def guard_checkpoint_load(runtimes: Iterable[TableRuntime], pg):
+    """Keep all local submission guards active through the group result."""
+    # A peer may have failed after other shards were already overwritten.
+    # Even ranks with no local shards must vote once, outside the table loop.
+    with ExitStack() as guards, propagate_rank_errors(pg, "checkpoint load"):
+        for runtime in dict.fromkeys(runtimes):
+            guards.enter_context(runtime.guard_submission())
+        yield
+
+
 def wait_for_table_work(runtimes: Iterable[TableRuntime]) -> List[TableRuntime]:
     """Wait once per device and return only runtimes not already reserved."""
     pending = []
