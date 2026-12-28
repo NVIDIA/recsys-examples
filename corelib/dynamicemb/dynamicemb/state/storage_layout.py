@@ -23,10 +23,12 @@ from typing import Optional
 class CachePolicy(Enum):
     """How a caching table's cache relates to what is below it.
 
-    INCLUSIVE: the cache is a subset of a ``DynamicEmbStorage``, which owns every
-    key's score (the cache ranks by timestamp only) and may have an external
-    store below it that receives what it evicts. Chosen whenever our storage is
-    used: no ``external_storage``, or one with a ``global_ddr_for_values`` budget.
+    INCLUSIVE: the cache ranks by timestamp and sits above DynamicEmbStorage,
+    which owns the table scores. Without an external store, storage eviction
+    can leave a key only in cache. Flush updates existing storage rows and
+    cannot make a cache-only key durable. With an external store and a
+    global_ddr_for_values budget, the store sits below DynamicEmbStorage
+    and receives evicted rows.
 
     NINE (non-inclusive, non-exclusive): the cache sits directly on the external
     store, which is opaque -- a key may be in both, the store cannot be asked

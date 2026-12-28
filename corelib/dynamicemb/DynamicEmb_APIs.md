@@ -380,58 +380,27 @@ Parameters for each random initialization method in DynamicEmbInitializerMode.
 
 ## DynamicEmbScoreStrategy
 
-The storage space is limited, but the value range of sparse features is relatively large, 
-so dynamicemb introduces the concept of score to perform customized eviction of sparse features within the limited storage space.
-dynamicemb provides the following strategies to set the score.
+Choose a `score_strategy` for each table in `DynamicEmbTableOptions`.
+The strategy determines how DynamicEmb scores keys and which keys are
+eligible for eviction when a bucket fills.
 
-    ```python
-    #How to import
-    from dynamicemb import DynamicEmbScoreStrategy
+**Training batches capture STEP and CUSTOMIZED scores at prefetch.**
+If the queue is empty, forward prefetches its own batch. Otherwise it uses
+the score already captured for the oldest queued batch. See
+[`set_score`](#set_score) for an example with two batches in flight.
 
-    #API arguments
-    class DynamicEmbScoreStrategy(enum.IntEnum):
-        """
-        Enumeration for different modes to set index-embedding's score.
-        The index-embedding pair with smaller scores will be more likely to be evicted from the embedding table when the table is full.
+```python
+from dynamicemb import DynamicEmbScoreStrategy
+```
 
-        dynamicemb allows configuring scores by table.
-        For a table, the scores in the subsequent forward passes are larger than those in the previous ones for modes TIMESTAMP and STEP.
-        Users can also provide customized score(mode CUSTOMIZED) for each table's forward pass,
-        or a score for every key (mode PRECISE_CUSTOMIZED).
-        Attributes
-        ----------
-        TIMESTAMP:
-            In a forward pass, embedding table's scores will be set to global nanosecond timer of device, and due to the timing of GPU scheduling,
-            different scores may have slight differences.
-            Users must not set scores under TIMESTAMP mode.
-        STEP:
-            Each embedding table has a member `step` which will increment for every forward pass.
-            All scores in each forward pass are the same which is step's value.
-            Users must not set scores under STEP mode.
-        CUSTOMIZED:
-            Each embedding table's score are managed by users.
-            Users have to set the score before every forward pass using `set_score` interface.
-        LFU:
-            If there are not enough slots inside the bucket to store new keys, the least used key in the bucket will be evicted.
-        PRECISE_CUSTOMIZED:
-            Like CUSTOMIZED, but every key has a score of its own: the module is called with a `ScoredKeyedJaggedTensor`
-            whose `scores` hold an int64 for each key. See "Per-key score" below.
-        NO_EVICTION:
-            The table’s capacity doubles whenever there are not enough slots for new keys, and this continues until available memory is exhausted.
-            When the memory resources are insufficient, there will be a warning message, and training can continue but the accuracy of eviction cannot be guaranteed.
-            Used alone, it keeps no score. It can be combined with `CUSTOMIZED` or `PRECISE_CUSTOMIZED` as `(NO_EVICTION, CUSTOMIZED)` (either order), which keeps the user's score. With such a combination **do not use a score of 0**: an erased key's slot is cleared to 0, and a full bucket gives up the slot with the smallest score, so a key scored 0 ties with an erased slot and can be the one that is given up.
-            `incremental_dump` skips such tables (with a warning) and `replay_increment` refuses them.
-        """
-
-        TIMESTAMP = 0
-        STEP = 1
-        CUSTOMIZED = 2
-        LFU = 3
-        NO_EVICTION = 4
-        PRECISE_CUSTOMIZED = 5
-    ```
-
-    Users can specify the `DynamicEmbScoreStrategy` using `score_strategy` in `DynamicEmbTableOptions` per table.
+| Strategy | Enum value | Behavior |
+|---|---:|---|
+| `TIMESTAMP` | 0 | The device timer supplies the score when the key is accessed. Keys in one batch can have different timestamps. |
+| `STEP` | 1 | The first batch of a new table uses 1. Each successful enqueue advances the step once. Consuming a queued batch leaves the step unchanged. |
+| `CUSTOMIZED` | 2 | Set a table score before prefetch. It stays in effect for subsequent submissions until changed. |
+| `LFU` | 3 | Storage prefers to evict the least frequently used keys in a bucket. |
+| `NO_EVICTION` | 4 | Storage grows to keep existing keys. If an admitted key still cannot fit on the [local inclusive path](#caching-and-prefetch), the batch fails. Load a good checkpoint into a new instance. |
+| `PRECISE_CUSTOMIZED` | 5 | Supply a score for each key in the input. See [per-key scores](#per-key-score-precise_customized). |
 
 ### Compound (multi-score) strategies and score order
 
@@ -460,19 +429,16 @@ consistent with each other:
 Choose the order that matches how you want checkpoint columns laid out and how you
 index `scores` in your `score_function` — the two always agree.
 
-`(NO_EVICTION, CUSTOMIZED)` (either order) is the other supported combination. It is
-not a second score: `NO_EVICTION` is a mode (the table never evicts, it grows), and
-the table keeps **one** score, `CUSTOMIZED`'s. Set it with `set_score` before a forward
-pass exactly as for a plain `CUSTOMIZED` table. `NO_EVICTION` used alone keeps **no**
-score. Neither form supports `incremental_dump` / `replay_increment`: such a table has
-no timestamp to take a delta by, and its erased keys are the user's to manage.
+`NO_EVICTION` alone keeps no score. Pairing it with `CUSTOMIZED` or
+`PRECISE_CUSTOMIZED` in either order keeps one user score. For `CUSTOMIZED`,
+call [`set_score`](#set_score) before prefetch. For `PRECISE_CUSTOMIZED`,
+supply the scores with the keys. [`incremental_dump`](#incremental_dump)
+skips tables that use `NO_EVICTION` with a warning, and `replay_increment`
+refuses them.
 
-With `(NO_EVICTION, CUSTOMIZED)` or `(NO_EVICTION, PRECISE_CUSTOMIZED)`, **scores must be at
-least 1**. An erased key leaves its slot with score 0, and when a bucket has no free slot
-left the key with the smallest score is the one given up, so an erased slot is always
-taken before a key that is in use -- unless that key is also scored 0, in which case the
-two tie and the key can be lost. (`NO_EVICTION` alone has no score to set; the table
-writes 1 for each key it stores, which gives it the same guarantee.)
+With `(NO_EVICTION, CUSTOMIZED)` or `(NO_EVICTION, PRECISE_CUSTOMIZED)`,
+**use scores of at least 1**. Erased slots have score 0. A live key scored
+0 can tie with an erased slot on paths that use scores to reclaim space.
 
 ### Customized eviction via `score_function`
 
@@ -989,12 +955,10 @@ Fields declared first (through `device_id`) are **planner/runtime-heavy**: `Dyna
             Default to DynamicEmbScoreStrategy.TIMESTAMP.
             For the multi-GPUs scenario of model parallelism, every rank's score_strategy should keep the same for one table,
                 as they are the same table, but stored on different ranks.
-            A *compound* score strategy may be given as a tuple to keep **more than
-            one** score per key. Only
-            `(DynamicEmbScoreStrategy.TIMESTAMP, DynamicEmbScoreStrategy.LFU)` and
-            `(DynamicEmbScoreStrategy.NO_EVICTION, DynamicEmbScoreStrategy.CUSTOMIZED)` (in
-            either order) are supported for now. The first ranks eviction by the LFU access
-            count while ALSO keeping a per-key last-access timestamp (two scores per
+            Pair NO_EVICTION with CUSTOMIZED or PRECISE_CUSTOMIZED in either
+            order to keep one user score while allowing storage to grow.
+            Pair TIMESTAMP with LFU to rank eviction by the LFU access
+            count while also keeping a per-key last-access timestamp (two scores per
             key, +8 bytes/key) so items touched since the last dump can be selected by
             a time-based `incremental_dump`. Both tuple orders evict identically; the
             order only controls how the score columns are laid out when dumped to file
@@ -1037,13 +1001,11 @@ Fields declared first (through `device_id`) are **planner/runtime-heavy**: `Dyna
             cache path (see ``external_storage``); ignored, with a warning, without one. The planner overwrites
             **per-rank** ``local_ddr_for_values`` to ``ceil(global_ddr_for_values / fanout)``.
         external_storage: Storage
-            The external storage/ParamterServer which inherits the interface of Storage, and can be configured per table.
-            If not provided, will using DynamicEmbeddingTable as the Storage.
-            With ``caching=True`` the cache path follows from it: without an ``external_storage``, or with one and a
-            ``global_ddr_for_values``, the **inclusive** path (HBM cache ⊂ ``DynamicEmbStorage``, which owns the scores;
-            the PS, if any, sits below the storage and receives what it evicts); with one and no
-            ``global_ddr_for_values``, the **NINE** path (HBM cache + PS, no ``DynamicEmbStorage``; the cache owns the
-            scores). ``NO_EVICTION`` is not supported with an ``external_storage``.
+            An optional external store implementing Storage. With caching enabled,
+            the HBM cache sits above DynamicEmbStorage unless an external store
+            is configured without a global_ddr_for_values budget. In that case
+            the cache sits directly above the external store and owns the scores
+            (NINE). NO_EVICTION does not support external storage.
         index_type : Optional[torch.dtype], optional
             Index type of sparse features, will be set to DEFAULT_INDEX_TYPE(torch.int64) by default.
         admit_strategy : Optional[AdmissionStrategy], optional
@@ -1157,7 +1119,9 @@ outside DynamicEmb also needs completed tables, or when several operations
 share a boundary. For one `BatchedDynamicEmbeddingTablesV2` module use
 `with tables.exclusive_access():`. Entry waits for erase and writeback jobs,
 synchronizes each affected CUDA device once and reports failures. Resident
-cache rows stay in place. Call `tables.flush()` if you need them in backing.
+cache rows stay in place. For a [local inclusive cache](#caching-and-prefetch),
+`tables.flush()` updates existing backing rows only. [Dump](#dynamicembdump)
+flushes automatically. See [load](#dynamicembload) for restore semantics.
 
 For example, limit the pipeline's input to the checkpoint interval and
 consume every prefetched batch. In this distributed example, the outer scope
@@ -1200,9 +1164,12 @@ when both are zero.
 
 Entry reports both counts immediately if the pipeline is incomplete. Finish the missing
 steps and retry. Use `torch.no_grad()` for a lookup that will never have a
-backward. Dropping the graph does not cancel a batch. A failure after
-placement or a consumed batch can leave rows incomplete. Stop using a failed
-instance and restore from a known good checkpoint.
+backward. Dropping the graph does not cancel a batch.
+
+If the runtime marks a table failed, stop using that instance. A failed
+submission can leave partial updates, and exclusive access does not roll
+them back. [Load a known good checkpoint](#dynamicembload) into a new
+instance before resuming training.
 
 Each training forward supports **one table backward**, even with
 `retain_graph=True`. Combine losses before backpropagation. Cache and HBM-direct
@@ -1220,9 +1187,15 @@ lookup sees updates from earlier batches.
 ## DynamicEmbDump
 
 Save the selected dynamic embedding tables to per-collection checkpoint
-directories. Finish the [training interval](docs/table_runtime.md#ending-a-training-interval)
-first. Entry takes exclusive access. With a process group, all ranks must
-participate, including ranks without local tables.
+directories. Finish the training pipeline first. Dump takes
+[exclusive access](#dynamicembexclusiveaccess). With a process group, all
+ranks must participate, including ranks without local tables.
+
+For a [local inclusive cache](#caching-and-prefetch), dump flushes the
+latest values to existing storage rows and saves the selected tables
+from storage. **Keys held only in cache at dump time are absent from the
+checkpoint.** [Loading](#dynamicembload) that checkpoint into a new model
+cannot recover them.
 
 Dump and load use the same selection rules. Pass the same `table_names`
 on every rank. Use full collection paths rooted at `model`. For example,
@@ -1290,11 +1263,12 @@ table in the `embeddings` child. If the input itself is a collection, use
 
 ## DynamicEmbLoad
 
-Load a full checkpoint by key. On an empty model this restores the saved
-rows. On a populated model loading updates matching keys and inserts new
-ones under the destination's capacity and eviction policy. Keys absent
-from the checkpoint are not explicitly cleared. Use a fresh model when
-the checkpoint must define the entire key set.
+Load a full checkpoint by key. An empty model restores the rows saved by
+[`DynamicEmbDump`](#dynamicembdump), which excludes local cache-only keys.
+On a populated model, loading updates matching keys and inserts new ones
+under the destination's capacity and eviction policy. Keys absent from
+the checkpoint are not explicitly cleared. Use a fresh model when the
+checkpoint must define the entire key set.
 
 For a local inclusive cache, loading refreshes matching resident rows,
 including overflow entries. A subsequent flush or cache reset therefore
@@ -1308,11 +1282,12 @@ Follow the [checkpoint selection rules](#dynamicembdump). For example,
 `DynamicEmbLoad(path, model, table_names={"model.embeddings": ["items"]})`
 leaves other tables and collections untouched.
 
-Finish the [training interval](docs/table_runtime.md#ending-a-training-interval)
-first. Every rank in the load group must participate, including ranks
-without local tables. Ranks check for errors after collection discovery
-and again after loading their local shards and counters. The failing rank
-raises its original exception. Peers raise `RuntimeError` at the same phase.
+Finish the training pipeline before loading. Load takes
+[exclusive access](#dynamicembexclusiveaccess). Every rank in the load group
+must participate, including ranks without local tables. Ranks check for
+errors after collection discovery and again after loading their local
+shards and counters. The failing rank raises its original exception.
+Peers raise `RuntimeError` at the same phase.
 Other ranks may have updated rows before learning of the failure.
 Once the read phase starts, a failure marks all participating table modules
 failed. Restore a good checkpoint into a new instance before resuming training.
@@ -1417,15 +1392,16 @@ Under 2D, `DynamicEmbDump` given the `DMPCollection` has the first replica write
 
 After the [training interval](docs/table_runtime.md#ending-a-training-interval),
 select rows by score and return one [DeltaDumpResult](docs/delta_dump_result_design.md)
-per collection. The local inclusive path flushes surviving cache rows before
-reading storage. With `pg=None` each rank returns its own rows. With a group,
+per collection. A [local inclusive cache](#caching-and-prefetch) flushes
+values for keys still in storage. Cache-only keys contribute no value rows
+to the delta. With `pg=None` each rank returns its own rows. With a group,
 participating ranks gather the columns for the selected tables. Dumping
 consumes their retained eviction and erase records.
 
 The meaning of the threshold depends on the table's `score_strategy`:
 - Strategies that carry a device-timestamp column — the single `TIMESTAMP` strategy, or a compound strategy that includes `TIMESTAMP` such as `(TIMESTAMP, LFU)` — produce a **time-based** incremental dump: only items whose last-access timestamp crosses the threshold (i.e. items that were touched/changed since the reference time) are dumped. Use the value returned by `get_score` as the reference threshold.
 - Strategies without a timestamp column (e.g. `STEP`, single `LFU`) instead threshold on the **absolute score value**: items whose score is not less than the threshold are dumped. This is not a time-based increment.
-- Tables whose strategy contains `NO_EVICTION` (alone or as `(NO_EVICTION, CUSTOMIZED)`) are **skipped** with a `UserWarning` and are absent from the result; nothing is drained from them. They have no timestamp to take a delta by, and their erased keys are the user's to manage.
+- `incremental_dump` skips any strategy containing `NO_EVICTION`, emits a `UserWarning` and leaves the table's retained records intact.
 
 > **Limitation — `dist_type`:** `incremental_dump` supports only `roundrobin`, `hash_roundrobin` and `hash_bucket` sharding. A table sharded with `dist_type="continuous"` raises `NotImplementedError`. The returned `slot_index` is meant for precise `replay_increment`, which reconstructs each key's owning rank from the key (`key % world_size` for `roundrobin`, `murmur3(key) % world_size` for `hash_roundrobin`, the global-bucket rule of `dynamicemb.key_ownership` for `hash_bucket`); `continuous` uses a different, range-based key→rank mapping that this path does not implement. Use `roundrobin` or `hash_roundrobin` if you need incremental dump.
 
@@ -1444,8 +1420,9 @@ The meaning of the threshold depends on the table's `score_strategy`:
         Args:
             model(nn.Module):The model containing dynamic embedding tables.
             score_threshold(Union[int, Dict[str, Dict[str, int]]]):
-                int: All embedding table's score threshold will be this integer. It will dump matched results for all tables in the model.
-                Dict[str, Dict[str, int]]: the first `str` is the name of embedding collection in the model. 'str' in Dict[str, int] is the name of dynamic embedding table, and `int` in Dict[str, int] is the table's score threshold. It will dump for only tables whose names present in this Dict.
+                A single threshold for all tables or a mapping from full
+                collection paths to per-table thresholds, as returned by
+                get_score. A mapping selects only the listed tables.
             pg(Optional[dist.ProcessGroup]): optional. The process group used to control the communication scope in the dump (the all_gather of keys/values/slot_index). Defaults to None.
 
         Returns
@@ -1482,9 +1459,9 @@ The meaning of the threshold depends on the table's `score_strategy`:
               else ``None``. Returning them drains that table's retained-evicted
               buffer (each evicted key reported once across successive calls).
             - ``meta: List[Dict[str, Any]]`` -- per-table metadata, a flat dict:
-                - ``"current_score": int`` -- the table's current score after this
-                  dump; usable as the next forward's score and as the next
-                  ``incremental_dump`` threshold.
+                - ``"current_score": int`` -- the device timestamp at dump time
+                  for timestamp-based tables, or the current table score
+                  otherwise. For STEP this is the next step to submit.
                 - ``"slot_index": torch.Tensor`` -- int64 host tensor aligned with
                   ``keys``; the storage slot each dumped key occupies (for
                   ``replay_increment``). When storage keeps a value row per key,
@@ -1817,61 +1794,59 @@ Tables that need different thresholds take one call each, with `table_names`. He
 
 ## get_score
 
-dynamicemb also provides a `get_score` interface whose returns are the current scores which will be used in the next forward pass. 
-Users can use get_score’s returns at an earlier time and use it as a threshold for the later incremental dump. 
-It's recommended for TIMESTAMP and STEP mode, and can also be used under CUSTOMIZED mode, but please note that get_score will only return the scores used in the next forward.
-Under CUSTOMIZED mode, users need to understand the meaning of get_score's returns,  and dynamicemb is not responsible for managing the score any more.  For example, if users call get_score firstly to get the threshold, then decrease the score later to train the model, and finally call incremental_dump using the previous larger threshold, it will not dump anything.
+```python
+from typing import Dict, Optional
+from dynamicemb.incremental_dump import get_score
 
-    ```python
-    #How to import
-    from dynamicemb.incremental_dump import get_score
+scores: Optional[Dict[str, Dict[str, int]]] = get_score(model)
+```
 
-    #API arguments
-    def get_score(model: torch.nn.Module) -> Union[Dict[str, Dict[str, int]], None]:
-        """Get score for each dynamic embediing table.
+`get_score(model)` returns the current scores by collection path and table
+name, for example `{"model.embeddings": {"items": 3}}`. It returns `None` if
+the model has no DynamicEmb tables. It does not inspect queued batches.
 
-        Args:
-            model(torch.nn.Module): The model containing dynamic embedding tables.
+| Strategy | Value returned for each table |
+|---|---|
+| `STEP` | The step for the next prefetch. After two successful submissions on a new table, the step is 3 even if neither forward has run. |
+| `CUSTOMIZED` | The currently configured table score. A queued batch may have captured an earlier value. |
+| Any strategy with a `TIMESTAMP` column | The device timestamp sampled when you call `get_score`. |
+| Other strategies | The stored table score. For per-key strategies this does not report individual key scores. |
 
-        Returns:
-            Dict[str, Dict[str,int]]:
-                - The first `str` is the name of embedding collection in the model.
-                - The second `str` is the name of dynamic embedding table.
-                - `int` represents:
-                    * TIMESTAMP mode: global timer of device
-                    * STEP mode: table's step after last forward pass
-                    * CUSTOMIZED mode: score set in last forward pass
-                - Returns None if no dynamic embedding tables exist or scores unavailable
-        """
-    ```
+To set a threshold for a later [`incremental_dump`](#incremental_dump), sample
+at the end of a training interval, after consuming the queued batches and
+finishing backward. With `CUSTOMIZED`, lowering the score later can exclude
+updated keys from a dump that uses the earlier, higher threshold.
 
 ## set_score
 
-Under CUSTOMIZED mode, users have to set the scores for each table. This holds for a table configured with `(NO_EVICTION, CUSTOMIZED)` (either order) as well; `set_score` is refused for a table whose score part is anything else.
-Users can set the scores one time and use it repeatedly in the several forward passes later.
-Generally speaking, the score increases as training progresses, and dynamicemb will throw a warning when the new score is less than the old one.
-Setting the environment variable DYNAMICEMB_CSTM_SCORE_CHECK to 0 will not throw the warnings.
+Call `set_score(model, table_score)` for `CUSTOMIZED` tables, including
+`(NO_EVICTION, CUSTOMIZED)` in either order. Use a nonzero integer for all
+tables or a dictionary keyed by **collection name** and table name.
+Use the name `embeddings` where [`get_score`](#get_score) returns the full
+path `model.embeddings`. Only target tables that accept a table score.
+The function returns `None`.
 
-    ```python
-    #How to import
-     from dynamicemb.incremental_dump import set_score
+```python
+from dynamicemb.incremental_dump import set_score
 
-    #API arguments
-    def set_score(
-        model: torch.nn.Module, table_score: Union[int, Dict[str, Dict[str, int]]]
-    ) -> None:
-        """Set the score for each dynamic embedding table. It will not reset the scores of each embedding table, but register a score for the
+set_score(model, {"embeddings": {"items": 100}})
+```
 
-        Args:
-            model(torch.nn.Module): The model containing dynamic embedding tables.
-            table_score(Union[int, Dict[str, Dict[str, int]]):
-                int: all embedding table's scores will be set to this integer.
-                Dict[str, Dict[str, int]]: the first `str` is the name of embedding collection in the model. 'str' in Dict[str, int] is the name of dynamic embedding table, and `int` in Dict[str, int] is the table's score which will broadcast to all scores in the same batch for the table.
+Set the score **before explicit prefetch**, or before forward if it
+prefetches its own batch. One setting can serve many batches. Changing it
+leaves queued batches and previously stored key scores unchanged. For
+`(NO_EVICTION, CUSTOMIZED)`, use a score of at least 1.
 
-        Returns:
-            None.
-        """
-    ```
+| Operation on a model with one `CUSTOMIZED` table | Effect |
+|---|---|
+| `set_score(model, 100)` then prefetch batch A | A captures 100. |
+| `set_score(model, 200)` then prefetch batch B | B captures 200. |
+| Forward A, then forward B | A uses 100 and B uses 200. Neither forward captures a new score. |
+
+If the tables in a fused group have different scores at submission,
+DynamicEmb warns and uses the maximum for that batch. Decreasing a
+configured score also issues a warning. `DYNAMICEMB_CSTM_SCORE_CHECK=0`
+suppresses the decrease warning.
 
 ## Counter
 
@@ -2180,11 +2155,30 @@ dynamicemb supports caching hot embeddings on GPU memory, and you can prefetch k
 [Local inclusive training](docs/inclusive_cache.md) uses placement with or
 without admission. See [transfer options](docs/inclusive_cache_performance.md#choosing-a-transfer-path)
 for prefetch streams, host reads, background writeback and host page policy.
-Placement protects this batch's hits and newly placed keys. With
-`NO_EVICTION`, an admitted key that cannot fit
-after the growth check fails the batch before cache placement. Existing keys
-are preserved. Other inserts in the same batch may already have succeeded,
-so restore a valid checkpoint before continuing.
+
+For `STEP` and `CUSTOMIZED`, [score selection](#dynamicembscorestrategy)
+happens at prefetch, including when forward prefetches its own batch.
+
+**Which keys survive a flush or checkpoint?** In a local inclusive cache,
+storage owns the table scores and the cache can hold the latest embedding
+and optimizer state. Storage can evict a key while its cache row remains
+live. A later training lookup can reuse that row and retry admission to
+storage. Until storage holds the key again, it is a **cache-only key**.
+
+- `flush()` writes back rows for keys still in storage. It never reinserts
+  a cache-only key.
+- `reset_cache_states()` flushes before clearing the local inclusive cache.
+  Clearing or evicting a cache-only row discards its values.
+- [Full checkpoints](#dynamicembdump) and [incremental dumps](#incremental_dump)
+  read from storage. Neither saves the values of cache-only keys.
+
+**What happens if placement fails?** Placement protects the current batch's
+hits and newly placed keys. With `NO_EVICTION`, a bucket can still be full
+after growth. If an admitted key cannot fit, local inclusive training raises
+before cache placement and preserves existing storage keys. Other inserts
+may already have succeeded. The cache can also run out of eligible slots
+when entries are pinned or reserved. In either case, stop using the failed
+instance and [restore a good checkpoint into a new instance](#dynamicembload).
 
 Custom admitters and counters use placement too. An extra read-only storage
 lookup collects the deduplicated misses, including keys still in cache.
@@ -2220,7 +2214,7 @@ With `caching=True` an `external_storage` takes one of two places, chosen by `gl
 | `external_storage` | `global_ddr_for_values` | Cache path | Tiers | Scores owned by |
 |---|---|---|---|---|
 | unset | (ignored) | inclusive | cache over `DynamicEmbStorage`, with possible cache-only keys | the storage |
-| set | > 0 | inclusive | cache ⊂ `DynamicEmbStorage` (`local_ddr_for_values`) ⊂ PS | the storage |
+| set | > 0 | inclusive | cache over `DynamicEmbStorage` (`local_ddr_for_values`) with a PS below it | the storage |
 | set | unset | NINE | cache + PS | the cache (a single `score_strategy`; not a compound one) |
 
 The inclusive path ranks the cache by timestamp only. The NINE path (non-inclusive, non-exclusive: the PS is opaque, so a key can be in both) keeps the table's own `score_strategy` in the cache and writes each evicted key to the PS with its score. `NO_EVICTION` is not supported with an `external_storage`, and neither is a compound `score_strategy` (e.g. `(TIMESTAMP, LFU)`) on the NINE path, which keeps one score word per key; evaluation does not read a PS that sits below the storage (inclusive + PS) and raises, while NINE evaluates through cache and PS. Async erase and `incremental_dump` support the inclusive path without a PS only.
@@ -2259,11 +2253,11 @@ Please see `erase_by_score_async` in [APIs Doc](./DynamicEmb_APIs.md) for more i
 
 ## Dump/Load and Incremental dump
 
-Dump/Load and incremental dump is different from general module in PyTorch, because dynamicemb's underlying implementation is a hash table instead of a dense `torch.Tensor`.
-
-So dynamicemb provides dedicated interface to load/save models' states, and provide conditional dump to support online training.
-
-Please see `DynamicEmbDump`, `DynamicEmbLoad`, `incremental_dump` in [APIs Doc](./DynamicEmb_APIs.md) for more information.
+Finish the training pipeline before taking a checkpoint. See
+[exclusive access](#dynamicembexclusiveaccess) for coordinating a save with
+other model state, [dump](#dynamicembdump) for the keys saved,
+[load](#dynamicembload) for restore and recovery, and
+[incremental dump](#incremental_dump) for score thresholds.
 
 ## Deterministic mode
 

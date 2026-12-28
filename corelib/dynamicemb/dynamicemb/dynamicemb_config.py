@@ -407,19 +407,19 @@ class DynamicEmbTableOptions:
         Total host memory (DDR) allocated to the values of the ``DynamicEmbStorage`` tier
         of a caching table, in bytes. Default is 0 (unset). It is only read when
         ``caching=True`` **and** ``external_storage`` is given, and then it selects the
-        cache path (see ``external_storage``). Without an ``external_storage`` the
-        ``DynamicEmbStorage`` always holds the whole table and this is ignored, with a
-        warning if it is set.
+        cache path (see ``external_storage``). Without an external store,
+        DynamicEmb ignores this budget and warns if it is set.
     external_storage: Storage
-        The external storage/ParamterServer which inherits the interface of Storage, and can be configured per table.
-        If not provided, will using DynamicEmbeddingTable as the Storage.
-        Under ``caching=True`` the cache path follows from it:
-            * no ``external_storage``: the **inclusive** path, HBM cache ⊂ ``DynamicEmbStorage``
-              (which holds the whole table). The cache ranks by timestamp only and the
-              storage owns every key's score.
-            * ``external_storage`` and ``global_ddr_for_values > 0``: the **inclusive** path,
-              HBM cache ⊂ ``DynamicEmbStorage`` (sized by ``local_ddr_for_values``) with the
-              ``external_storage`` below it, which receives what the storage evicts.
+        Optional external store implementing the Storage interface.
+        With ``caching=True`` the configuration selects the cache policy.
+
+            * Without an external store, the inclusive HBM cache sits above
+              ``DynamicEmbStorage``. Storage owns the table scores and cache
+              ranks by timestamp. A key evicted from storage can remain in
+              cache. Flush and checkpoint dump do not reinsert such keys.
+            * With an external store and ``global_ddr_for_values > 0``, the
+              inclusive cache sits above ``DynamicEmbStorage`` (sized by
+              ``local_ddr_for_values``). The external store receives evictions.
             * ``external_storage`` and ``global_ddr_for_values`` unset: the **NINE**
               (non-inclusive, non-exclusive) path, HBM cache + ``external_storage``, with no
               ``DynamicEmbStorage``. The store is opaque, so a key may be in both, and the

@@ -796,9 +796,8 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                     cache_option.init_capacity = min(cache_option.max_capacity, cap)
 
                 if cache_policy == CachePolicy.INCLUSIVE:
-                    # The cache ranks by timestamp only; the storage below it is
-                    # a superset and owns every key's score (and the no-eviction
-                    # mode, which cache overflow rejects, see create_table_state).
+                    # Storage owns table scores and the no-eviction policy.
+                    # Cache ranks by timestamp even if a key outlives its storage row.
                     for cache_option in cache_options:
                         cache_option.score_strategy = DynamicEmbScoreStrategy.TIMESTAMP
                         cache_option.evict_strategy = DynamicEmbEvictStrategy.LRU
@@ -1214,7 +1213,11 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             yield
 
     def flush(self) -> None:
-        """Write back submitted updates without invalidating pinned cache slots."""
+        """Write back submitted updates without invalidating pinned cache slots.
+
+        A local inclusive cache writes only to existing storage rows. Keys
+        held only in cache remain there until readmission, eviction or reset.
+        """
         runtime = self._runtime
         with runtime.guard_submission():
             if not self._caching or self._cache is None:
@@ -1223,7 +1226,11 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                 self._flush_cache()
 
     def reset_cache_states(self) -> None:
-        """Clear cache slots after outstanding batches have released their pins."""
+        """Clear cache slots after outstanding batches release their pins.
+
+        A local inclusive cache flushes first. Clearing a cache-only row
+        discards its embedding and optimizer state.
+        """
         with self.exclusive_access():
             if not self._caching or self._cache is None:
                 return
@@ -1502,6 +1509,8 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
     ) -> None:
         """Queue placements and offsets for the matching forward in FIFO order.
 
+        Prefetch captures the current STEP or CUSTOMIZED score. STEP advances
+        once after enqueue. Later set_score calls cannot change a queued batch.
         Forward must receive the same keys and bag boundaries. Keep the input
         offsets unchanged until the batch has finished using them.
         """

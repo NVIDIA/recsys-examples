@@ -21,19 +21,13 @@ from typing import Callable, List, Optional, Tuple, Union
 
 class DynamicEmbScoreStrategy(enum.IntEnum):
     """
-    Enumeration for different modes to set index-embedding's score.
-    The index-embedding pair with smaller scores will be more likely to be evicted from the embedding table when the table is full.
+    Choose how a table scores its keys for eviction.
 
-    dynamicemb allows configuring scores by table.
-    For a table, the scores in the subsequent forward passes are larger than those in the previous ones for modes TIMESTAMP and STEP.
-    Users can also provide customized score(mode CUSTOMIZED) for each table's forward pass,
-    or a score for every key (mode PRECISE_CUSTOMIZED).
     Attributes
     ----------
     TIMESTAMP:
-        In a forward pass, embedding table's scores will be set to global nanosecond timer of device, and due to the timing of GPU scheduling,
-          different scores may have slight differences.
-        Users must not set scores under TIMESTAMP mode.
+        The device supplies timestamps at key access. Keys in one batch
+        can have different timestamps.
     STEP:
         Each training batch uses the step captured at prefetch. The step advances
         once when the batch is queued, including when forward prefetches its own batch.
@@ -55,12 +49,16 @@ class DynamicEmbScoreStrategy(enum.IntEnum):
         Within one collection either every table uses it or none does, and a collection that does holds
         DynamicEmb tables only.
     NO_EVICTION:
-        The table’s capacity doubles whenever there are not enough slots for new keys, and this continues until available memory is exhausted.
-        Alone it keeps no score; it may be combined with CUSTOMIZED or PRECISE_CUSTOMIZED as `(NO_EVICTION, CUSTOMIZED)`.
-        With such a combination do not use a score of 0: an erased key's slot is cleared to 0, and a full bucket gives up
-        the slot with the smallest score, so a key scored 0 ties with an erased slot and can be the one given up.
-        Incremental dump and replay are not supported for such tables.
-        When the memory resources are insufficient, there will be a warning message, and training can continue but the accuracy of eviction cannot be guaranteed.
+        Storage grows to preserve existing keys. A bucket can still fill
+        after growth. In local inclusive training, failure to place an
+        admitted key raises before cache placement. Other inserts may have
+        succeeded. Stop using the failed instance and restore a known good
+        checkpoint into a new instance.
+
+        Used alone, this strategy keeps no score. Pair it with CUSTOMIZED or
+        PRECISE_CUSTOMIZED in either order to retain a user score. Use scores
+        of at least 1 because erased slots have score 0. Incremental dump
+        and replay do not support these tables.
     """
 
     TIMESTAMP = 0
