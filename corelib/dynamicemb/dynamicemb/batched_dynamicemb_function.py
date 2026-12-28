@@ -37,8 +37,8 @@ from dynamicemb.key_value_table import (
 from dynamicemb.lookup.output import (
     OutputAlloc,
     OutputSpec,
-    forward_placed_batch,
-    output_from_unique,
+    gather_output_from_placement,
+    gather_output_from_unique_embs,
 )
 from dynamicemb.lookup.inclusive_cache_path import forward_inclusive_cache_path
 from dynamicemb.lookup.embedding_layout import EmbeddingLayout
@@ -961,7 +961,7 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
                     streams=runtime.prefetch_streams,
                 )
             elif placement is not None:
-                output_embs, output_row_indices = forward_placed_batch(
+                output_embs, output_row_indices = gather_output_from_placement(
                     prefetch_state, pooling_weights, output_spec, initializer, admitter
                 )
             else:
@@ -984,7 +984,7 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
                         key_scores=unique_batch.customized_scores,
                         table_score=prefetch_state.table_score,
                     )
-                output_embs, output_row_indices = output_from_unique(
+                output_embs, output_row_indices = gather_output_from_unique_embs(
                     unique_values.emb(), prefetch_state, pooling_weights, output_spec
                 )
 

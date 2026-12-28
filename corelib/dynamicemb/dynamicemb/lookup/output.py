@@ -95,7 +95,7 @@ class PrefetchedEmbeddings(NamedTuple):
         return cls(unique_embs=unique_embs, pending_slots=pending_slots)
 
 
-def output_from_unique(
+def gather_output_from_unique_embs(
     unique_embs: torch.Tensor,
     prefetch_state: "PrefetchState",
     pooling_weights: Optional[torch.Tensor],
@@ -126,21 +126,13 @@ def output_from_unique(
             return output, None
 
         output, output_row_indices = output_spec.allocate_sequence(unique_embs.device)
-        # The converting gather needs dense rows. The allocator may return padded rows.
-        target = (
-            output
-            if output.is_contiguous()
-            else torch.empty_like(output, memory_format=torch.contiguous_format)
-        )
         gather_embedding(
-            unique_embs, target, prefetch_state.reverse_indices, output_row_indices
+            unique_embs, output, prefetch_state.reverse_indices, output_row_indices
         )
-        if target is not output:
-            output.copy_(target)
         return output, output_row_indices
 
 
-def forward_placed_batch(
+def gather_output_from_placement(
     prefetch_state: "PrefetchState",
     pooling_weights: Optional[torch.Tensor],
     output_spec: OutputSpec,
@@ -180,4 +172,6 @@ def forward_placed_batch(
             admitter,
             stream=initialization_stream,
         )
-    return output_from_unique(unique_embs, prefetch_state, pooling_weights, output_spec)
+    return gather_output_from_unique_embs(
+        unique_embs, prefetch_state, pooling_weights, output_spec
+    )

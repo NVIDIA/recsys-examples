@@ -518,8 +518,8 @@ def test_exclusive_access_propagates_last_writeback_failure():
             action()
 
 
-@pytest.mark.parametrize("layout", ["cache", "host", "hbm"])
-def test_allocated_output_padded_rows(layout):
+@pytest.mark.parametrize("layout", ["cache", "hbm"])
+def test_direct_gather_accepts_padded_output(layout):
     model, _ = make_model(DynamicEmbPoolingMode.NONE, layout)
     inputs = batch(0)
     buf = torch.full((32, DIM + 4), -1.0, device="cuda")
@@ -530,6 +530,23 @@ def test_allocated_output_padded_rows(layout):
     assert out.data_ptr() == buf.data_ptr()
     assert (buf[:, DIM:] == -1).all()
     check_values(out, inputs[0], DynamicEmbPoolingMode.NONE)
+
+
+@pytest.mark.parametrize(
+    "layout,dtype",
+    [("host", torch.float32), ("cache", torch.float16), ("hbm", torch.float16)],
+)
+def test_gather_from_unique_rejects_padded_output(layout, dtype):
+    model, _ = make_model(DynamicEmbPoolingMode.NONE, layout)
+    model.output_dtype = dtype
+    inputs = batch(0)
+    buf = torch.full((32, DIM + 4), -1.0, device="cuda", dtype=dtype)
+    model.output_alloc = lambda *args: (buf[:, :DIM], None)
+    with torch.no_grad(), pytest.raises(
+        RuntimeError, match="gather_embedding requires a contiguous output"
+    ):
+        model(*inputs)
+    assert (buf == -1).all()
 
 
 @pytest.mark.parametrize("layout", ALL_LAYOUTS)

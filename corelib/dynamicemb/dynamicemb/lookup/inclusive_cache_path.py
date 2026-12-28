@@ -27,8 +27,8 @@ from dynamicemb.lookup.key_placement import PlacementResult, place_inclusive_key
 from dynamicemb.lookup.output import (
     OutputSpec,
     PrefetchedEmbeddings,
-    forward_placed_batch,
-    output_from_unique,
+    gather_output_from_placement,
+    gather_output_from_unique_embs,
 )
 from dynamicemb.lookup.prefetch_executor import GatherPlan, PrefetchExecutor, PrefetchStreams
 from dynamicemb.score.args import get_placement_score_arg
@@ -158,7 +158,7 @@ def forward_inclusive_cache_path(
             if placement.non_admitted_positions is not None
             else None
         )
-        return forward_placed_batch(
+        return gather_output_from_placement(
             prefetch_state,
             pooling_weights,
             output_spec,
@@ -179,4 +179,6 @@ def forward_inclusive_cache_path(
     if output_embs is not None:
         return output_embs, None
     assert unique_embs is not None
-    return output_from_unique(unique_embs, prefetch_state, pooling_weights, output_spec)
+    return gather_output_from_unique_embs(
+        unique_embs, prefetch_state, pooling_weights, output_spec
+    )

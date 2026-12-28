@@ -87,6 +87,8 @@ std::vector<int64_t> offsets_to_table_features_offsets(
 // row index[i] of input.
 void gather_embedding(at::Tensor input, at::Tensor output, at::Tensor index,
                       const std::optional<at::Tensor> &out_row = std::nullopt) {
+  TORCH_CHECK(output.is_contiguous(),
+              "gather_embedding requires a contiguous output tensor");
   auto stream = at::cuda::getCurrentCUDAStream().stream();
   auto &device_prop = DeviceProp::getDeviceProp(index.device().index());
   int num_sms = device_prop.num_sms;
