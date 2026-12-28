@@ -77,27 +77,21 @@ def add_path(root: Node, path: List[str], value: float) -> None:
 # ── CSV loading ─────────────────────────────────────────────────────────────
 
 
-# Stage names we collapse into the 3-bucket ring 2.  Matched as substrings
-# (in order) against each segment of parent_stages.
-_STAGE_BUCKETS = [
-    ("dynamicemb_prefetch", "prefetch"),
-    ("DynamicEmbeddingFunction.forward", "forward"),
-    ("DynamicEmbeddingFunction.backward", "backward"),
-]
+# Prefer the nearest stage so the two inclusive ranges remain visible
+# inside dynamicemb_prefetch. Older traces still use the parent stage.
+_STAGE_BUCKETS = {
+    "inclusive_key_placement": "placement",
+    "inclusive_value_exchange": "exchange",
+    "dynamicemb_prefetch": "prefetch",
+    "DynamicEmbeddingFunction.forward": "forward",
+    "DynamicEmbeddingFunction.backward": "backward",
+}
 
 
 def _simplified_stage(stage_chain: List[str], phase: str) -> str:
-    """Map the (deep) parent_stages chain to one of prefetch/forward/backward.
-
-    Walks the chain outermost->innermost; first matching bucket wins.
-    If nothing matches (e.g., kernels that fired outside the named stage
-    NVTX -- happens for some autograd-driven backward launches), fall
-    back to the phase name so the layout stays uniformly 3-ring.
-    """
-    for seg in stage_chain:
-        for needle, label in _STAGE_BUCKETS:
-            if needle in seg:
-                return label
+    for name in reversed(stage_chain):
+        if name in _STAGE_BUCKETS:
+            return _STAGE_BUCKETS[name]
     return phase
 
 
@@ -147,12 +141,6 @@ def tree_from_csv(
             ms = float(r["avg_ms_per_iter"])
             if ms <= 0:
                 continue
-            # Collapse the deep stage chain into one of three coarse
-            # buckets at ring 2: prefetch / forward / backward.  Skip
-            # everything else (sub-stages, cub::* library ranges, etc.)
-            # so the chart stays a fixed 3 rings.  The prefix-strip
-            # ('dynamicemb_' / 'DynamicEmbeddingFunction.') yields
-            # short readable labels.
             stage_chain = parents.split("/") if parents else []
             stage2 = _simplified_stage(stage_chain, phase)
             path = [phase, stage2, op]
@@ -255,7 +243,7 @@ def tree_demo() -> Node:
 _RING_PALETTES = [
     # ring 1 (phase: forward / backward) -- two clear light hues.
     ["#aed581", "#90caf9", "#ffab91", "#ce93d8"],
-    # ring 2 (stage bucket: prefetch / forward / backward) -- mid-light,
+    # ring 2 (stage bucket) -- mid-light,
     # picked to contrast against the phase ring above (greens-blues
     # behind warmer pastels here).
     ["#ffcc80", "#80deea", "#f48fb1", "#bcaaa4"],
@@ -413,9 +401,7 @@ def _draw_node(
             rotation = -mid_angle
             if 90 < mid_angle < 270:
                 rotation += 180  # flip bottom-half labels
-            # Percentage = this wedge's value / total iter time.  Reads
-            # as "this slice is X% of the whole iteration", consistent
-            # across levels (parent + child pcts sum to parent's pct).
+            # All rings share the same denominator, including concurrent kernels.
             pct = (child.total() / grand_total * 100.0) if grand_total > 0 else 0.0
             # For op leaves use the alphabetic code so even small wedges
             # remain identifiable; the full op name lives in the legend
@@ -456,7 +442,7 @@ def render(
 
     # Assign A, B, C, ... codes to op leaves in call (= CSV insertion) order.
     # The codes are what the chart shows; the legend table next to the chart
-    # maps codes back to full op names + share of iter.  We also give every
+    # maps codes back to full op names + share of kernel time.  We also give every
     # leaf a globally-unique pastel color (spread across the HSV hue circle
     # rather than restarting per parent) so no two ops in the chart share
     # the same color, even when they live in different stage buckets.
@@ -487,12 +473,13 @@ def render(
     n_leaves = len(leaves_in_order)
     table_share = max(0.18, min(0.30, 0.10 + 0.012 * n_leaves))
     chart_share = 1.0 - table_share
-    fig = plt.figure(figsize=(14, 18))
+    fig = plt.figure(figsize=(14, 17))
     gs = fig.add_gridspec(
         2,
         1,
         height_ratios=[chart_share, table_share],
-        hspace=0.05,
+        top=0.94,
+        hspace=0.02,
     )
     ax_chart = fig.add_subplot(gs[0])
     ax_table = fig.add_subplot(gs[1])
@@ -500,7 +487,7 @@ def render(
     # ── chart ─────────────────────────────────────────────────────────
     ax_chart.set_aspect("equal")
     ax_chart.set_xlim(-1.20, 1.20)
-    ax_chart.set_ylim(-1.30, 1.20)
+    ax_chart.set_ylim(-1.23, 1.05)
     ax_chart.axis("off")
 
     _draw_node(ax_chart, root, 0.0, 360.0, 0, rings, total)
@@ -516,12 +503,10 @@ def render(
     )
     ax_chart.text(
         0,
-        -1.18,
+        -1.11,
         subtitle
-        or "rings (inside → out): phase → "
-        "{prefetch / forward / backward} → op  "
-        "(wedge angle ∝ avg ms / iter, dyn side only; "
-        "pct = share of full iter)",
+        or "Phase → stage → operation    ·    Share of summed DynamicEmb kernel time"
+        "    ·    Concurrent kernels count separately",
         ha="center",
         va="top",
         fontsize=9,
@@ -544,7 +529,7 @@ def render(
 
     tbl = ax_table.table(
         cellText=table_rows,
-        colLabels=["#", "stage", "op", f"{units}", "% iter"],
+        colLabels=["#", "stage", "op", f"{units}", "% kernel"],
         loc="upper center",
         cellLoc="left",
         colWidths=[0.06, 0.16, 0.50, 0.13, 0.13],
@@ -564,7 +549,7 @@ def render(
     fig.suptitle(
         title or "GPU time breakdown",
         y=0.98,
-        fontsize=14,
+        fontsize=12,
         fontweight="bold",
     )
     fig.savefig(out_png, dpi=140, bbox_inches="tight")
@@ -657,13 +642,8 @@ def main() -> None:
             # opcalls CSV has been pre-filtered to one cfg.label; derive a
             # short config label for the figure title.
             cfg_label = base.replace("opcalls__", "")
-            title = f"GPU time breakdown per iteration\n{cfg_label}"
-            subtitle = (
-                "rings (inside → out): phase → "
-                "{prefetch / forward / backward} → op  "
-                "(wedge angle ∝ avg ms / iter, dyn side only; "
-                "pct = share of full iter)"
-            )
+            title = f"DynamicEmb kernel time per iteration\n{cfg_label}"
+            subtitle = None
             units = "ms/iter"
         else:
             title_suffix = f" — {args.filter_config}" if args.filter_config else ""

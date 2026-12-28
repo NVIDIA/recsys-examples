@@ -101,9 +101,10 @@ def pytest_addoption(parser):
     )
     parser.addoption(
         "--value-row-mapping",
+        type=str.lower,
         choices=("auto", "slot", "indirect"),
         default=None,
-        help="How DynamicEmbStorage maps a key slot to its value row.",
+        help="DynamicEmbStorage value row mapping (benchmark default: indirect).",
     )
     parser.addoption(
         "--sparse-key-range",

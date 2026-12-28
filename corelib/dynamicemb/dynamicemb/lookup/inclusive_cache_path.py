@@ -72,56 +72,59 @@ def prefetch_inclusive_cache_path(
     if keys.numel() == 0:
         return CachePrefetchResult(torch.empty(0, dtype=torch.int64, device=keys.device), None)
 
-    storage_state = storage._state
-    admission_plan = prepare_admission(storage_state, unique_batch, admitter)
-    score_arg = get_placement_score_arg(
-        storage_state,
-        keys.numel(),
-        keys.device,
-        effective_frequencies=admission_plan.effective_frequencies,
-        customized_scores=unique_batch.customized_scores,
-        table_score=table_score,
-    )
-    placement = place_inclusive_keys(
-        unique_batch, cache, storage, admission_plan, score_arg,
-        has_admitter=admitter is not None,
-        prepare_gather=output_spec is not None,
-    )
+    with torch.cuda.nvtx.range("inclusive_key_placement"):
+        storage_state = storage._state
+        admission_plan = prepare_admission(storage_state, unique_batch, admitter)
+        score_arg = get_placement_score_arg(
+            storage_state,
+            keys.numel(),
+            keys.device,
+            effective_frequencies=admission_plan.effective_frequencies,
+            customized_scores=unique_batch.customized_scores,
+            table_score=table_score,
+        )
+        placement = place_inclusive_keys(
+            unique_batch, cache, storage, admission_plan, score_arg,
+            has_admitter=admitter is not None,
+            prepare_gather=output_spec is not None,
+        )
+
     non_admitted_positions = placement.non_admitted_positions
     prefetched_embs = None
     if placement.refill.storage_rows.numel():
-        exchange = _prepare_exchange(placement, cache, storage)
-        if output_spec is not None:
-            prefetched_embs = PrefetchedEmbeddings.allocate(
-                output_spec, cache._state.buffers, non_admitted_positions,
-                placement.refill_slots, exchange.refill.num_reads,
-            )
-        gather = initialize_rejected = None
-        if prefetched_embs is not None:
-            assert (
-                prefetched_embs.output_embs is None or reverse_indices is not None
-            )
-            gather = GatherPlan(
-                placement.ready_slots,
-                tids,
-                reverse_indices if prefetched_embs.output_embs is not None else None,
-                prefetched_embs.destination,
-            )
-            if non_admitted_positions is not None:
-                initialize_rejected = partial(
-                    initialize_non_admitted,
-                    prefetched_embs.unique_embs,
-                    unique_batch,
-                    non_admitted_positions,
-                    executor.initializer,
-                    admitter,
+        with torch.cuda.nvtx.range("inclusive_value_exchange"):
+            exchange = _prepare_exchange(placement, cache, storage)
+            if output_spec is not None:
+                prefetched_embs = PrefetchedEmbeddings.allocate(
+                    output_spec, cache._state.buffers, non_admitted_positions,
+                    placement.refill_slots, exchange.refill.num_reads,
                 )
-        executor.submit(
-            exchange=exchange,
-            initialization=placement.initialization,
-            gather=gather,
-            initialize_rejected=initialize_rejected,
-        )
+            gather = initialize_rejected = None
+            if prefetched_embs is not None:
+                assert (
+                    prefetched_embs.output_embs is None or reverse_indices is not None
+                )
+                gather = GatherPlan(
+                    placement.ready_slots,
+                    tids,
+                    reverse_indices if prefetched_embs.output_embs is not None else None,
+                    prefetched_embs.destination,
+                )
+                if non_admitted_positions is not None:
+                    initialize_rejected = partial(
+                        initialize_non_admitted,
+                        prefetched_embs.unique_embs,
+                        unique_batch,
+                        non_admitted_positions,
+                        executor.initializer,
+                        admitter,
+                    )
+            executor.submit(
+                exchange=exchange,
+                initialization=placement.initialization,
+                gather=gather,
+                initialize_rejected=initialize_rejected,
+            )
 
     placement.record_changes(storage, cache, keys.dtype)
     return CachePrefetchResult(placement.cache_slots, non_admitted_positions, prefetched_embs)

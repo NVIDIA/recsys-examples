@@ -213,7 +213,7 @@ class BenchmarkConfig:
     # When False the TorchRec/FBGEMM TBE baseline is neither built nor run; only
     # DynamicEmb is exercised and the ``trc_*`` metrics are reported as None.
     run_torchrec: bool = True
-    value_row_mapping: RowMapping = RowMapping.AUTO
+    value_row_mapping: RowMapping = RowMapping.INDIRECT
 
     @property
     def num_tables(self):
@@ -241,7 +241,8 @@ class BenchmarkConfig:
     def total_batch_size(self):
         return self.batch_size * self.num_tables
 
-    def label(self):
+    def case_id(self):
+        """Workload ID for pytest selection, independent of the mapping override."""
         # Uniform caps collapse to a single token (T{nt} already encodes the
         # count); heterogeneous caps fall back to underscore-joined per-table
         # values so the label remains lossless.  Sub-MB caps (e.g. 16K with many
@@ -262,9 +263,10 @@ class BenchmarkConfig:
         )
         if self.cache_footprint_ratio is not None:
             s += f"_cfr={self.cache_footprint_ratio}"
-        if self.value_row_mapping is not RowMapping.AUTO:
-            s += f"_value_row_mapping={self.value_row_mapping.value}"
         return s
+
+    def label(self):
+        return f"{self.case_id()}_value_row_mapping={self.value_row_mapping.value}"
 
 
 # ── GPU-accelerated data generation ─────────────────────────────────────────
@@ -903,8 +905,8 @@ def benchmark_with_nsys(dynamic_emb, torchrec_emb, sparse_features, cfg):
 
     * ``--capture-range=cudaProfilerApi --capture-range-end=stop``
       (single-config) -- only the first window is recorded; use a
-      ``-k <label>`` pytest filter to pick which config that is.
-    * ``--capture-range=cudaProfilerApi --capture-range-end=repeat-shutdown``
+      ``-k`` pytest filter to pick which config that is.
+    * ``--capture-range=cudaProfilerApi --capture-range-end=repeat-shutdown:N``
       (multi-config) -- every window is recorded into the same .nsys-rep,
       the gaps between windows (setup, reporting loop, next-config build)
       are skipped.  The outermost NVTX range ``cfg.label()`` lets nsys-ui
@@ -954,7 +956,8 @@ def benchmark_with_nsys(dynamic_emb, torchrec_emb, sparse_features, cfg):
     torch.cuda.synchronize()
     torch.cuda.cudart().cudaProfilerStop()
 
-    print(f"  Nsys profiled {len(sparse_features)} iters (dyn + trc, fwd+bwd each).")
+    backends = "dyn + trc" if has_trc else "dyn"
+    print(f"  Nsys profiled {len(sparse_features)} iters ({backends}, fwd+bwd each).")
 
 
 # ── NCU (Nsight Compute) profiler integration ────────────────────────────────
@@ -1087,18 +1090,19 @@ def print_ncu_command(cfg: BenchmarkConfig):
         )
         nvtx_part = "--nvtx --nvtx-include 'ncu_iter/iter_0/'"
 
-    # pytest -k is an expression grammar that REJECTS '=', which cfg.label()
+    # pytest -k is an expression grammar that REJECTS '=', which cfg.case_id()
     # embeds (pool=none, cap=1M); passing the whole label fails at runtime with
     # "Wrong expression passed to '-k': ... unexpected character '='".  Split on
     # '=' and AND-join the remaining chunks into a valid -k expression that
     # still uniquely selects this config -- the leading chunk already encodes
     # tables/batch/dim/opt/mode, so the conjunction is unambiguous.  (The '='
     # is only a problem for -k; it is fine inside the -o report filename below.)
-    k_expr = " and ".join(part for part in label.split("=") if part)
-    single_inner = (
-        f"bash benchmark/benchmark_batched_dynamicemb_tables.sh"
-        f" --profile ncu -k '{k_expr}'"
+    k_expr = " and ".join(part for part in cfg.case_id().split("=") if part)
+    multi_inner = (
+        "bash benchmark/benchmark_batched_dynamicemb_tables.sh --profile ncu"
+        f" --value-row-mapping {cfg.value_row_mapping.value}"
     )
+    single_inner = f"{multi_inner} -k '{k_expr}'"
     single_out = os.path.join(os.getcwd(), f"ncu_{label}")
     single_cmd = (
         f"ncu -f --target-processes all"
@@ -1114,7 +1118,6 @@ def print_ncu_command(cfg: BenchmarkConfig):
         f" {single_inner}"
     )
 
-    multi_inner = "bash benchmark/benchmark_batched_dynamicemb_tables.sh --profile ncu"
     multi_out = os.path.join(os.getcwd(), "ncu_all_configs")
     multi_cmd = (
         f"ncu -f --target-processes all"
@@ -1542,6 +1545,13 @@ def run_single_benchmark(
     timer.stop()
     print(f"  DynamicEmb created in {timer.elapsed_time() / 1000:.3f} s")
 
+    # HybridStorage manages its two tiers independently of value_row_mapping.
+    resolved_mapping = None
+    if not is_hybrid_storage(cfg):
+        use_rows = dynamic_emb.tables.key_index_map.use_rows_
+        resolved_mapping = (RowMapping.INDIRECT if use_rows else RowMapping.SLOT).value
+        print(f"  Resolved value row mapping: {resolved_mapping}")
+
     if cfg.run_torchrec:
         timer.start()
         torchrec_emb = create_split_table_batched_embeddings(cfg, device)
@@ -1645,6 +1655,7 @@ def run_single_benchmark(
         "optimizer_type": cfg.optimizer_type,
         "caching": cfg.caching,
         "value_row_mapping": cfg.value_row_mapping.value,
+        "resolved_value_row_mapping": resolved_mapping,
         "cache_footprint_ratio": cfg.cache_footprint_ratio,
         "pooling_mode": cfg.pooling_mode,
         "num_embeddings_per_feature": cfg.num_embeddings_per_feature,
@@ -1874,7 +1885,7 @@ def _apply_overrides(
 
 
 class TestGpu:
-    @pytest.mark.parametrize("cfg", _gpu_configs(), ids=lambda c: c.label())
+    @pytest.mark.parametrize("cfg", _gpu_configs(), ids=BenchmarkConfig.case_id)
     def test_gpu(
         self,
         cfg,
@@ -1907,7 +1918,7 @@ class TestGpu:
 
 
 class TestCaching:
-    @pytest.mark.parametrize("cfg", _caching_configs(), ids=lambda c: c.label())
+    @pytest.mark.parametrize("cfg", _caching_configs(), ids=BenchmarkConfig.case_id)
     def test_caching(
         self,
         cfg,
@@ -1940,7 +1951,7 @@ class TestCaching:
 
 
 class TestNoCaching:
-    @pytest.mark.parametrize("cfg", _no_caching_configs(), ids=lambda c: c.label())
+    @pytest.mark.parametrize("cfg", _no_caching_configs(), ids=BenchmarkConfig.case_id)
     def test_no_caching(
         self,
         cfg,
@@ -1973,7 +1984,7 @@ class TestNoCaching:
 
 
 class TestNoHbm:
-    @pytest.mark.parametrize("cfg", _no_hbm_configs(), ids=lambda c: c.label())
+    @pytest.mark.parametrize("cfg", _no_hbm_configs(), ids=BenchmarkConfig.case_id)
     def test_no_hbm(
         self,
         cfg,

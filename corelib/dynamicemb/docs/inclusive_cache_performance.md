@@ -7,6 +7,10 @@ kernel can include time spent waiting for another kernel.
 
 ## TestCaching comparison
 
+The [current benchmark](../benchmark/README.md#value-row-mapping) requests
+`INDIRECT` by default. Use `--value-row-mapping auto` to reproduce the
+row selection policy of the historical PR default below.
+
 Three revisions ran the same [TestCaching workload](../benchmark/README.md#cache-footprint-sizing-testcaching)
 on H100 SXM 80 GB with PyTorch 2.11.0a0 (CUDA 13.1). Each optimizer used
 the same GPU and CPU affinity across revisions, with eight PyTorch threads.

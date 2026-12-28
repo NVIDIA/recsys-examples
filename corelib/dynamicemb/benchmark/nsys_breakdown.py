@@ -24,7 +24,7 @@
 #                                                  joined with '/')
 #   3. Aggregate per (phase, parent_stages, op):
 #        calls_per_iter  = avg #invocations per iter
-#        avg_ms_per_iter = sum(ms) / iters_where_this_call_was_observed
+#        avg_ms_per_iter = sum(kernel ms) / all observed dyn iters for this config
 #        total_ms        = full sum (sanity)
 #        num_iters       = denominator used above
 #        first_start     = earliest start time (for row ordering)
@@ -55,7 +55,7 @@ import re
 import sqlite3
 import subprocess
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from typing import Any, Dict, List, Optional, Tuple
 
 
@@ -89,6 +89,8 @@ def ensure_sqlite(nsys_rep: str) -> str:
     """Export .nsys-rep -> .sqlite if missing/stale; return sqlite path."""
     if not os.path.exists(nsys_rep):
         raise SystemExit(f"not found: {nsys_rep}")
+    if nsys_rep.endswith(".sqlite"):
+        return nsys_rep
     sqlite_path = re.sub(r"\.(nsys-rep|qdrep)$", ".sqlite", nsys_rep)
     if sqlite_path == nsys_rep:
         sqlite_path = nsys_rep + ".sqlite"
@@ -155,9 +157,9 @@ def _classify_kernel_fallback(name: str) -> str:
 
 def _fetch_nvtx_and_kernels(sqlite_path: str):
     """Return (nvtx_events, kernels).
-    nvtx_events: list of (start, end, name) -- NVTX push-pop ranges with
+    nvtx_events: list of (start, end, name, tid) -- NVTX push-pop ranges with
                   CPU-side timestamps.
-    kernels:     list of (gpu_start, gpu_end, name, launch_cpu_start)
+    kernels:     list of (gpu_start, gpu_end, name, launch_cpu_start, tid)
                   -- gpu_* are when the kernel actually ran (we use the
                   gap for 'duration_ns'); launch_cpu_start is when the
                   CPU called ``cudaLaunchKernel`` -- this is what we
@@ -176,16 +178,14 @@ def _fetch_nvtx_and_kernels(sqlite_path: str):
     entirely.  cudaLaunchKernel happens synchronously inside the NVTX
     bracket, so its CPU timestamp is the correct attribution anchor.
 
-    Single global stack (no per-thread split): the benchmark uses one
-    Python main thread for NVTX.  If a future workload uses worker
-    threads, the sweep-line would need per-globalTid stacks (NVTX_EVENTS
-    has globalTid, RUNTIME does too -- join through correlationId).
+    Nsight packs the thread ID into the low 24 bits of globalTid. Match
+    the process as well since multiple processes can reuse a correlation ID.
     """
     conn = sqlite3.connect(sqlite_path)
     cur = conn.cursor()
     cur.execute(
         """
-        SELECT n.start, n.end, COALESCE(s.value, n.text)
+        SELECT n.start, n.end, COALESCE(s.value, n.text), n.globalTid
         FROM NVTX_EVENTS n
         LEFT JOIN StringIds s ON s.id = n.textId
         WHERE n.end IS NOT NULL AND n.end > n.start
@@ -195,16 +195,38 @@ def _fetch_nvtx_and_kernels(sqlite_path: str):
     nvtx = cur.fetchall()
     cur.execute(
         """
-        SELECT k.start, k.end, s.value, r.start
+        SELECT k.start, k.end, s.value, r.start, r.globalTid
         FROM CUPTI_ACTIVITY_KIND_KERNEL k
         JOIN CUPTI_ACTIVITY_KIND_RUNTIME r
             ON r.correlationId = k.correlationId
+           AND (r.globalTid >> 24) = (k.globalPid >> 24)
         JOIN StringIds s ON s.id = k.shortName
         """
     )
     kernels = cur.fetchall()
     conn.close()
     return nvtx, kernels
+
+
+def _fetch_copies(sqlite_path: str):
+    """Return copy-engine activities with the same launch fields as kernels."""
+    conn = sqlite3.connect(sqlite_path)
+    try:
+        if not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name = 'CUPTI_ACTIVITY_KIND_MEMCPY'"
+        ).fetchone():
+            return []
+        return conn.execute(
+            """
+            SELECT m.start, m.end, 'memcpy', r.start, r.globalTid
+            FROM CUPTI_ACTIVITY_KIND_MEMCPY m
+            JOIN CUPTI_ACTIVITY_KIND_RUNTIME r
+                ON r.correlationId = m.correlationId
+               AND (r.globalTid >> 24) = (m.globalPid >> 24)
+            """
+        ).fetchall()
+    finally:
+        conn.close()
 
 
 # ── sweep-line: attribute each kernel to its NVTX stack ──────────────────────
@@ -223,21 +245,36 @@ def _attribute_kernels(nvtx, kernels):
     Yields ``(gpu_start, gpu_end, k_name, [stack_of_nvtx_names])``
     -- the gpu_* are still used by callers for duration accounting.
     """
-    OPEN, KERNEL, CLOSE = 0, 1, 2
+    CLOSE, OPEN, KERNEL = 0, 1, 2
     events = []
-    for i, (s, e, n) in enumerate(nvtx):
-        events.append((s, OPEN, i, n))
-        events.append((e, CLOSE, i, n))
-    for j, (gpu_s, gpu_e, name, launch_cpu) in enumerate(kernels):
-        events.append((launch_cpu, KERNEL, j, (gpu_s, gpu_e, name)))
-    # Sort key: (timestamp, kind_order) -- OPEN(0) < KERNEL(1) < CLOSE(2)
-    # so a kernel launched exactly when an NVTX opens (or just before a
-    # close) gets the right enclosing context.
+    for i, (start, end, name, tid) in enumerate(nvtx):
+        events.append((start, OPEN, tid, i, name))
+        events.append((end, CLOSE, tid, i, name))
+    for j, (gpu_s, gpu_e, name, launch_cpu, tid) in enumerate(kernels):
+        events.append((launch_cpu, KERNEL, tid, j, (gpu_s, gpu_e, name)))
+    # Ranges are half-open. A launch at a boundary belongs to the new range.
     events.sort(key=lambda x: (x[0], x[1]))
 
-    stack: List[Tuple[int, str]] = []  # (open_idx, name)
+    # The benchmark runs one config at a time per process. PyTorch can
+    # launch backward on an autograd worker while the benchmark thread
+    # waits in backward(). Share only the outer benchmark context. Keep
+    # operation and stage ranges local to the launching thread.
+    benchmark_threads = {tid for _, _, name, tid in nvtx if _CFG_RE.match(name)}
+    contexts = defaultdict(list)
+    stacks = defaultdict(list)
+    for _, kind, tid, idx, payload in events:
+        context = contexts[tid >> 24]
+        if kind == KERNEL:
+            stack_names = [name for _, name in stacks[tid]]
+            if tid in benchmark_threads or "DynamicEmbeddingFunction.backward" in stack_names:
+                stack_names = [name for _, name in context] + stack_names
+            yield payload[0], payload[1], payload[2], stack_names
+            continue
 
-    for t, kind, idx, payload in events:
+        is_context = tid in benchmark_threads and _classify_nvtx(payload)[0] in {
+            "cfg", "iter", "backend", "phase"
+        }
+        stack = context if is_context else stacks[tid]
         if kind == OPEN:
             stack.append((idx, payload))
         elif kind == CLOSE:
@@ -246,9 +283,6 @@ def _attribute_kernels(nvtx, kernels):
                 if stack[i][0] == idx:
                     stack.pop(i)
                     break
-        else:  # KERNEL
-            stack_names = [name for (_, name) in stack]
-            yield payload[0], payload[1], payload[2], stack_names
 
 
 # ── one event = one classified kernel record ────────────────────────────────
@@ -354,11 +388,9 @@ def _finalize(acc) -> Dict[str, List[Dict[str, Any]]]:
     out: Dict[str, List[Dict[str, Any]]] = {}
     for cfg, by_key in acc.items():
         rows = []
+        # A skipped exchange or initialization contributes zero to that iteration.
+        n_iters = len({it for entry in by_key.values() for it in entry["ms"]})
         for (phase, parents, op), e in by_key.items():
-            iters_observed = set(e["ms"].keys())
-            n_iters = len(iters_observed)
-            if n_iters == 0:
-                continue
             total_ms = sum(e["ms"].values())
             total_calls = sum(e["calls"].values())
             rows.append(
@@ -384,6 +416,40 @@ def _finalize(acc) -> Dict[str, List[Dict[str, Any]]]:
             r.pop("_sort", None)
         out[cfg] = rows
     return out
+
+
+def _active_ns(intervals):
+    """Union of GPU intervals. Concurrent work counts once, idle gaps count zero."""
+    active = 0
+    last_end = None
+    for start, end in sorted(intervals):
+        if last_end is not None:
+            start = max(start, last_end)
+        if end > start:
+            active += end - start
+            last_end = end
+    return active
+
+
+def _accumulate_inclusive_stages(nvtx, kernels, copies, totals):
+    """Merge intervals within one trace before combining independent time axes."""
+    stages = ("inclusive_key_placement", "inclusive_value_exchange")
+    intervals = defaultdict(lambda: ([], []))
+    for kind, activities in enumerate((kernels, copies)):
+        for start, end, name, stack in _attribute_kernels(nvtx, activities):
+            stage = next((label for label in stages if label in stack), None)
+            if stage is None:
+                continue
+            record = _parse_record(start, end, name, stack)
+            if record is not None:
+                intervals[record["cfg_label"], stage][kind].append((start, end))
+
+    for (cfg, stage), (compute, transfers) in intervals.items():
+        total = totals[cfg][stage]
+        total["kernel_sum"] += sum(end - start for start, end in compute)
+        total["kernel_active"] += _active_ns(compute)
+        total["copy_active"] += _active_ns(transfers)
+        total["gpu_active"] += _active_ns(compute + transfers)
 
 
 # ── csv output ──────────────────────────────────────────────────────────────
@@ -441,11 +507,16 @@ def main() -> None:
     parser.add_argument(
         "inputs",
         nargs="+",
-        help="one or more .nsys-rep (or .qdrep) files",
+        help="one or more .nsys-rep, .qdrep or exported .sqlite files",
     )
     parser.add_argument(
         "--out-dir",
         help="output directory (default: directory of the first input)",
+    )
+    parser.add_argument(
+        "--inclusive-stages",
+        action="store_true",
+        help="also report inclusive placement and exchange GPU activity, including copies",
     )
     args = parser.parse_args()
 
@@ -456,6 +527,7 @@ def main() -> None:
     os.makedirs(out_dir, exist_ok=True)
 
     acc: Dict[str, Dict[Tuple, Dict[str, Any]]] = defaultdict(dict)
+    stage_totals = defaultdict(lambda: defaultdict(Counter))
 
     for file_idx, rep in enumerate(args.inputs):
         sqlite = ensure_sqlite(rep)
@@ -468,6 +540,8 @@ def main() -> None:
             for s, e, n, stack in _attribute_kernels(nvtx, kernels)
         )
         _accumulate(records, file_idx, acc)
+        if args.inclusive_stages:
+            _accumulate_inclusive_stages(nvtx, kernels, _fetch_copies(sqlite), stage_totals)
 
     finalized = _finalize(acc)
 
@@ -481,9 +555,14 @@ def main() -> None:
     print(f"\n{'cfg.label':<60} {'rows':>5} {'iters':>6}")
     print("-" * 80)
     for cfg, rows in finalized.items():
-        max_iters = max((r["num_iters"] for r in rows), default=0)
+        num_iters = rows[0]["num_iters"]
         path = _write_csv(cfg, rows, out_dir)
-        print(f"{cfg[:60]:<60} {len(rows):>5} {max_iters:>6}  -> {path}")
+        print(f"{cfg[:60]:<60} {len(rows):>5} {num_iters:>6}  -> {path}")
+        for stage, totals in stage_totals.get(cfg, {}).items():
+            metrics = "  ".join(
+                f"{name}={ns / num_iters / 1e6:.4f}" for name, ns in totals.items()
+            )
+            print(f"  {stage} (ms/iter)  {metrics}")
 
 
 if __name__ == "__main__":
