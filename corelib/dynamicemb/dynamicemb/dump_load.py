@@ -19,7 +19,7 @@ import warnings
 from collections import deque
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Dict, List, Optional, Set, Tuple
+from typing import List, Mapping, Optional, Set, Tuple
 
 import torch
 import torch.distributed as dist
@@ -102,6 +102,42 @@ def get_dynamic_emb_module(model: nn.Module) -> List[nn.Module]:
     return dynamic_emb_module_list
 
 
+def _select_checkpoint_tables(
+    path: str, model: nn.Module, table_names: Optional[Mapping[str, List[str]]]
+):
+    """Return selected collection paths and this rank's checkpoint work."""
+    collections = find_sharded_modules(model, "")
+    if table_names is not None:
+        if not isinstance(table_names, Mapping):
+            raise TypeError("table_names must map collection paths to lists of table names")
+        paths = {name for name, _, _ in collections}
+        for name, names in table_names.items():
+            if name not in paths:
+                raise ValueError(
+                    f"Unknown checkpoint collection {name!r}. Available paths: {sorted(paths)}"
+                )
+            if not isinstance(names, list) or not all(isinstance(t, str) for t in names):
+                raise TypeError(f"table_names[{name!r}] must be a list of table names")
+
+    selected_paths = []
+    local_tables = []
+    for name, _, collection in collections:
+        if table_names is not None and (name not in table_names or not table_names[name]):
+            continue
+        # All ranks select the same collection, even when only some own its tables.
+        selected_paths.append(name)
+        directory = os.path.join(path, name)
+        requested = set(table_names[name]) if table_names is not None else None
+        for module in get_dynamic_emb_module(collection):
+            selected = None
+            if requested is not None:
+                selected = [t for t in module.table_names if t in requested]
+                if not selected:
+                    continue
+            local_tables.append((module, directory, selected))
+    return sorted(selected_paths), local_tables
+
+
 # Match model scopes even on ranks that own no local tables. Deciding whether
 # to vote from the local table list would desynchronize the process group.
 _active_model_access = ContextVar("dynamicemb_model_access", default=None)
@@ -142,7 +178,7 @@ def DynamicEmbExclusiveAccess(model: nn.Module, pg: Optional[dist.ProcessGroup] 
 def DynamicEmbDump(
     path: str,
     model: nn.Module,
-    table_names: Optional[Dict[str, List[str]]] = None,
+    table_names: Optional[Mapping[str, List[str]]] = None,
     optim: Optional[bool] = False,
     counter: Optional[bool] = False,
     pg: dist.ProcessGroup = dist.group.WORLD,
@@ -169,9 +205,10 @@ def DynamicEmbDump(
         The main folder for weight files.
     model : nn.Module
         The model containing dynamic embedding tables.
-    table_names : Optional[Dict[str, List[str]]], optional
-        A dictionary specifying which embedding collection and which table to dump. The key is the name of the embedding collection,
-        and the value is a list of dynamic embedding table names within that collection. Defaults to None.
+    table_names : Optional[Mapping[str, List[str]]], optional
+        Map full collection paths to lists of table names, e.g.
+        ``{"model.embeddings": ["items"]}``. None selects all tables. An empty
+        mapping selects none. Unknown collection paths raise ValueError.
     optim : Optional[bool], optional
         Whether to dump the optimizer states. Defaults to False.
     counter : Optional[bool], optional
@@ -215,15 +252,15 @@ def _dump_model(path, model, table_names, optim, counter, pg, allow_overwrite):
 
     # A discovery error must reach the peers before they exchange paths.
     with propagate_rank_errors(pg, "dump collection discovery"):
-        collections_list = find_sharded_modules(model, "")
-        paths = sorted(name for name, _, _ in collections_list)
+        paths, local_dumps = _select_checkpoint_tables(path, model, table_names)
     # Collection paths must agree. The tables owned locally can differ.
     all_paths = [None] * dist.get_world_size(pg)
     dist.all_gather_object(all_paths, paths, group=pg)
     if any(peer != paths for peer in all_paths):
         raise RuntimeError("DynamicEmb dump collection paths differ across ranks")
     if not paths:
-        warnings.warn("No sharded embedding collections to dump.", UserWarning)
+        if table_names is None:
+            warnings.warn("No sharded embedding collections to dump.", UserWarning)
         return
 
     # Finish checking the root on all ranks before anyone creates subdirectories.
@@ -232,15 +269,6 @@ def _dump_model(path, model, table_names, optim, counter, pg, allow_overwrite):
     with propagate_rank_errors(pg, "dump collection preparation"):
         for collection_path in paths:
             os.makedirs(os.path.join(path, collection_path), exist_ok=True)
-        local_dumps = [
-            (
-                module,
-                os.path.join(path, name),
-                table_names.get(name) if table_names else None,
-            )
-            for name, _, collection in collections_list
-            for module in get_dynamic_emb_module(collection)
-        ]
 
     # Sample each rank's own clock once, just after the preparation vote.
     # Sampling between writes would skew later tables' ages by rank-local I/O
@@ -291,7 +319,7 @@ def _prepare_dump_directory(path, allow_overwrite):
 def DynamicEmbLoad(
     path: str,
     model: nn.Module,
-    table_names: Optional[List[str]] = None,
+    table_names: Optional[Mapping[str, List[str]]] = None,
     optim: bool = False,
     counter: bool = False,
     pg: dist.ProcessGroup = dist.group.WORLD,
@@ -315,9 +343,10 @@ def DynamicEmbLoad(
         The main folder for weight files.
     model : nn.Module
         The model containing dynamic embedding tables.
-    table_names : Optional[Dict[str, List[str]]], optional
-        A dictionary specifying which embedding collection and which table to load. The key is the name of the embedding collection,
-        and the value is a list of dynamic embedding table names within that collection. Defaults to None.
+    table_names : Optional[Mapping[str, List[str]]], optional
+        Map full collection paths to lists of table names, e.g.
+        ``{"model.embeddings": ["items"]}``. None selects all tables. An empty
+        mapping selects none. Unknown collection paths raise ValueError.
     optim : bool, optional
         Whether to load the optimizer states. Defaults to False.
     counter : bool, optional
@@ -343,16 +372,11 @@ def DynamicEmbLoad(
 def _load_model(path, model, table_names, optim, counter, pg):
     # Complete discovery on every rank before any table can be modified.
     with propagate_rank_errors(pg, "load preparation"):
-        if not os.path.exists(path):
+        paths, local_loads = _select_checkpoint_tables(path, model, table_names)
+        if (paths or table_names is None) and not os.path.exists(path):
             raise Exception("can't find path to load, path:", path)
-        collections = find_sharded_modules(model, "")
-        if not collections:
+        if not paths and table_names is None:
             warnings.warn("No sharded embedding collections to load.", UserWarning)
-        local_loads = [
-            (module, os.path.join(path, name), table_names.get(name) if table_names else None)
-            for name, _, collection in collections
-            for module in get_dynamic_emb_module(collection)
-        ]
 
     # Local table counts and shard groups can differ. Only the model group
     # votes, after all local file reads, counter loads and device work.

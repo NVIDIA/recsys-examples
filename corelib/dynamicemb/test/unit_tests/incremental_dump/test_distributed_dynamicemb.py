@@ -771,6 +771,86 @@ def test_dump_phase_votes(backend_session, tmp_path, monkeypatch, failure):
         assert not module.runtime.has_exclusive_access
 
 
+def _share_checkpoint_shards(directory):
+    # pytest gives each rank a private directory. Reconstruct the tiny
+    # checkpoint locally so the reader sees all shards and rank 0's metadata.
+    files = {f.name: f.read_bytes() for f in directory.iterdir()}
+    shards = [None] * dist.get_world_size()
+    dist.all_gather_object(shards, files)
+    for shard in shards:
+        for name, content in shard.items():
+            (directory / name).write_bytes(content)
+
+
+@torch.no_grad()
+def test_selective_checkpoint(backend_session, tmp_path, monkeypatch):
+    import dynamicemb.dump_load as dl
+    from dynamicemb import DynamicEmbPoolingMode
+    from runtime_helpers import make_model
+
+    # Use real module traversal with two collections sharing the same table names.
+    def make_collections():
+        model = torch.nn.Module()
+        model.embeddings, _ = make_model(DynamicEmbPoolingMode.NONE, "hbm")
+        model.other, _ = make_model(DynamicEmbPoolingMode.NONE, "hbm")
+        return model
+
+    source = make_collections()
+    monkeypatch.setattr(dl, "ShardedEmbeddingCollection", type(source.embeddings))
+    rank = dist.get_rank()
+    keys = torch.tensor([rank, rank + dist.get_world_size()], device="cuda")
+    for module in source.children():
+        module(keys, torch.arange(3, device="cuda"))
+
+    selected = {"model.embeddings": ["t0"]}
+    partial = tmp_path / f"partial-{rank}"
+    dl.DynamicEmbDump(str(partial), source, table_names=selected)
+    assert {p.name for p in partial.iterdir()} == {"model.embeddings"}
+    files = [p.name for p in (partial / "model.embeddings").iterdir()]
+    assert files and all(name.startswith("t0") for name in files)
+
+    # Load from a full checkpoint so any accidental fallback is observable.
+    full = tmp_path / f"full-{rank}"
+    dl.DynamicEmbDump(str(full), source)
+    for name in ("model.embeddings", "model.other"):
+        _share_checkpoint_shards(full / name)
+    target = make_collections()
+    dl.DynamicEmbLoad(str(full), target, table_names=selected)
+    assert target.embeddings.tables.key_index_map.size(0) == 1
+    assert target.embeddings.tables.key_index_map.size(1) == 0
+    assert target.other.tables.key_index_map.size(0) == 0
+    assert target.other.tables.key_index_map.size(1) == 0
+
+
+@pytest.mark.parametrize(
+    "selection,error",
+    [
+        ({}, None),
+        ({"model": []}, None),
+        ({"model": None}, TypeError),
+        ({"model": "t0"}, TypeError),
+        (["t0"], TypeError),
+        ({"embeddings": ["t0"]}, ValueError),
+    ],
+)
+def test_checkpoint_selection_before_io(backend_session, tmp_path, monkeypatch, selection, error):
+    import dynamicemb.dump_load as dl
+    from dynamicemb import DynamicEmbPoolingMode
+    from runtime_helpers import make_model
+
+    tables, _ = make_model(DynamicEmbPoolingMode.NONE, "hbm")
+    monkeypatch.setattr(dl, "ShardedEmbeddingCollection", type(tables))
+    path = tmp_path / "unused"
+    for operation in (dl.DynamicEmbDump, dl.DynamicEmbLoad):
+        if error is None:
+            operation(str(path), tables, table_names=selection)
+        else:
+            with pytest.raises(error, match="table_names|Unknown checkpoint collection"):
+                operation(str(path), tables, table_names=selection)
+        assert not path.exists()
+        assert not tables.runtime.has_failed
+
+
 @pytest.mark.parametrize(
     "case",
     ["single", "multiple", "standalone", "metadata", "counter", "no_local", "discovery", "success"],
@@ -796,17 +876,10 @@ def test_load_phase_votes(backend_session, tmp_path, monkeypatch, case):
     if counter:
         tables(keys, offsets)
 
-    # pytest gives each rank a private directory. Reconstruct the tiny
-    # checkpoint locally so the reader sees all shards and rank 0's metadata.
     snapshot = tmp_path / f"snapshot-{rank}"
     directory = snapshot / "model"
     tables.dump(str(directory), counter=counter)
-    files = {f.name: f.read_bytes() for f in directory.iterdir()}
-    shards = [None] * world_size
-    dist.all_gather_object(shards, files)
-    for shard in shards:
-        for name, content in shard.items():
-            (directory / name).write_bytes(content)
+    _share_checkpoint_shards(directory)
 
     empty = rank != 0 and case in ("no_local", "success")
     model = torch.nn.Module() if empty else tables
@@ -817,8 +890,9 @@ def test_load_phase_votes(backend_session, tmp_path, monkeypatch, case):
         return [("model", "model", model)]
 
     monkeypatch.setattr(dl, "find_sharded_modules", discover)
+    selected = {"model": ["t0"]} if case in ("single", "no_local", "success") else None
     if case == "success":
-        dl.DynamicEmbLoad(str(snapshot), model)
+        dl.DynamicEmbLoad(str(snapshot), model, table_names=selected)
         assert not tables.runtime.has_failed
         return
 
@@ -848,7 +922,6 @@ def test_load_phase_votes(backend_session, tmp_path, monkeypatch, case):
         if case == "standalone":
             tables.load(str(directory))
         else:
-            selected = {"model": ["t0"]} if case == "single" else None
             with dl.DynamicEmbExclusiveAccess(model, pg=dist.group.WORLD):
                 dl.DynamicEmbLoad(str(snapshot), model, table_names=selected, counter=counter)
     assert not tables.runtime.has_exclusive_access

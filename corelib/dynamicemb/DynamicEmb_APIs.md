@@ -1224,6 +1224,19 @@ directories. Finish the [training interval](docs/table_runtime.md#ending-a-train
 first. Entry takes exclusive access. With a process group, all ranks must
 participate, including ranks without local tables.
 
+Dump and load use the same selection rules. Pass the same `table_names`
+on every rank. Use full collection paths rooted at `model`. For example,
+`table_names={"model.embeddings": ["items"]}` selects just the `items`
+table in the `embeddings` child. If the input itself is a collection, use
+`{"model": ["items"]}`.
+
+- Omit `table_names` or pass `None` to process all tables.
+- A mapping selects only the listed collections and tables. An empty
+  mapping selects nothing. An empty list skips that collection.
+- Unknown collection paths raise `ValueError` before checkpoint I/O. Each
+  value must be a list of strings. Each rank processes only the requested
+  tables it owns.
+
     ```python
     #How to import
     from dynamicemb import DynamicEmbDump
@@ -1231,7 +1244,7 @@ participate, including ranks without local tables.
     #API arguments
     def DynamicEmbDump(
         path: str, model: nn.Module,
-        table_names: Optional[Dict[str, List[str]]] = None,
+        table_names: Optional[Mapping[str, List[str]]] = None,
         optim: Optional[bool] = False, counter: Optional[bool] = False,
         pg: dist.ProcessGroup = dist.group.WORLD, allow_overwrite: bool = False,
     ) -> None:
@@ -1256,9 +1269,9 @@ participate, including ranks without local tables.
             The main folder for weight files.
         model : nn.Module
             The model contains dynamic embedding tables.
-        table_names : Optional[Dict[str, List[str]]], optional
-            A dictionary specifying which embedding collection and which table to dump. The key is the name of the embedding collection,
-            and the value is a list of dynamic embedding table names within that collection. Defaults to None.
+        table_names : Optional[Mapping[str, List[str]]], optional
+            Map full collection paths to lists of table names.
+            None selects all tables. An empty mapping selects none.
         optim : Optional[bool], optional
             Whether to dump the optimizer states. Defaults to False.
         counter : Optional[bool], optional
@@ -1291,10 +1304,9 @@ initializes the optimizer state of loaded rows. Set `optim=True` on both
 dump and load to restore saved state, and `counter=True` on both to
 restore the admission counter.
 
-For selective loading pass a dictionary mapping collection paths to lists
-of table names, for example `table_names={"embeddings": ["items"]}`.
-The current signature annotates a list, but the implementation reads a
-mapping for this argument.
+Follow the [checkpoint selection rules](#dynamicembdump). For example,
+`DynamicEmbLoad(path, model, table_names={"model.embeddings": ["items"]})`
+leaves other tables and collections untouched.
 
 Finish the [training interval](docs/table_runtime.md#ending-a-training-interval)
 first. Every rank in the load group must participate, including ranks
@@ -1312,7 +1324,7 @@ failed. Restore a good checkpoint into a new instance before resuming training.
     #API arguments
     def DynamicEmbLoad(
         path: str, model: nn.Module,
-        table_names: Optional[List[str]] = None,
+        table_names: Optional[Mapping[str, List[str]]] = None,
         optim: bool = False, counter: bool = False,
         pg: dist.ProcessGroup = dist.group.WORLD,
     ):
@@ -1335,9 +1347,9 @@ failed. Restore a good checkpoint into a new instance before resuming training.
             The main folder for weight files.
         model : nn.Module
             The model containing dynamic embedding tables.
-        table_names : Optional[Dict[str, List[str]]], optional
-            A dictionary specifying which embedding collection and which table to load. The key is the name of the embedding collection,
-            and the value is a list of dynamic embedding table names within that collection. Defaults to None.
+        table_names : Optional[Mapping[str, List[str]]], optional
+            Map full collection paths to lists of table names.
+            None selects all tables. An empty mapping selects none.
         optim : bool, optional
             Whether to load the optimizer states. Defaults to False.
         counter : bool, optional
