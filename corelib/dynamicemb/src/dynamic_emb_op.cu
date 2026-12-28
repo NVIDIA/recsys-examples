@@ -1076,12 +1076,22 @@ std::function<void()> exchange_flat_table_rows(
                   read_dst_rows.numel() == num_read_entries &&
                   write_tids.numel() == num_write_entries,
               "exchange row and table index lengths differ");
-  TORCH_CHECK(write_values.dim() == 2 && write_values.device() == read_rows.device(),
-              "write_values must be a 2-D tensor on the exchange device");
+  TORCH_CHECK(write_values.layout() == at::kStrided && write_values.dim() == 2 &&
+                  write_values.device() == read_rows.device(),
+              "write_values must be a strided 2-D tensor on the exchange device");
   TORCH_CHECK(write_values.size(0) == num_write_entries,
               "write_values has a row per written index");
-  const bool vec4 = storage_view.all_dims_vec4() && cache_view.all_dims_vec4() &&
-                    write_values.stride(0) % 4 == 0;
+  // The exchange uses write_values' element type for both directions.
+  TORCH_CHECK(write_values.scalar_type() == storage_view.dtype() &&
+                  write_values.scalar_type() == cache_view.dtype(),
+              "write_values, storage and cache must have the same dtype");
+  if (num_write_entries > 0) {
+    TORCH_CHECK(write_values.stride(1) == 1,
+                "write_values must have contiguous columns");
+    TORCH_CHECK(write_values.size(1) >= storage_view.max_value_dim(),
+                "write_values must have at least ", storage_view.max_value_dim(),
+                " columns for padded embeddings and optimizer state");
+  }
   const c10::cuda::CUDAGuard guard(read_rows.device());
   auto producer = at::cuda::getCurrentCUDAStream();
   auto stream = producer.stream();
@@ -1117,6 +1127,14 @@ std::function<void()> exchange_flat_table_rows(
   const auto destinations = writeback_destinations(host_tables, write_values,
       storage_view.num_tables(), storage_view.max_value_dim(), producer);
   const int64_t num_gpu_writes = destinations.empty() ? num_write_entries : 0;
+  // A slice can have an aligned row stride but start at an unaligned element.
+  const bool aligned_write_values =
+      num_gpu_writes == 0 ||
+      (write_values.stride(0) % 4 == 0 &&
+       reinterpret_cast<uintptr_t>(write_values.data_ptr()) %
+               (4 * write_values.element_size()) == 0);
+  const bool vec4 = storage_view.all_dims_vec4() && cache_view.all_dims_vec4() &&
+                    aligned_write_values;
   TORCH_CHECK(num_read_entries <= (int64_t{1} << kExchangeIndexBits) &&
                   num_gpu_writes <= (int64_t{1} << kExchangeIndexBits),
               "exchange input index exceeds the sort key's 34-bit field");

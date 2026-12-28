@@ -623,6 +623,74 @@ def test_deferred_writeback_runs_once_after_auxiliary_failure(monkeypatch, backg
     assert order == ["exchange", "initialize", "writeback"]
 
 
+def test_exchange_rejects_invalid_write_values():
+    storage, cache = make(), make()
+    empty, row = idx([]), idx([0])
+    args = (
+        storage.flat_tables_view(),
+        cache.flat_tables_view(),
+        empty,
+        empty,
+        empty,
+        row,
+        row,
+    )
+    values = torch.empty(
+        1, 2 * storage.max_value_dim, device="cuda", dtype=storage.dtype
+    )
+    with pytest.raises(RuntimeError, match="contiguous columns"):
+        exchange_flat_table_rows(*args, values[:, ::2])
+    # Table 0 has 12 elements, but its 8 state elements start at column 8.
+    with pytest.raises(RuntimeError, match="at least 16 columns"):
+        exchange_flat_table_rows(*args, values[:, :12])
+    with pytest.raises(RuntimeError, match="same dtype"):
+        exchange_flat_table_rows(*args, values.half())
+
+
+@pytest.mark.parametrize("value_dim", [12, 520])  # register staging and wide-row copy
+@pytest.mark.parametrize("offset, row_padding", [(1, 0), (0, 4), (0, 1)])
+def test_exchange_writes_sliced_victims(value_dim, offset, row_padding):
+    storage = make(value_dims=(value_dim, 8))
+    cache = make(value_dims=(value_dim, 8))
+    empty = idx([])
+    width = storage.max_value_dim
+    # A contiguous slice can still start one element past a vec4 boundary.
+    data = torch.arange(
+        2 * (width + row_padding) + offset, device="cuda", dtype=storage.dtype
+    )
+    values = data[offset:].view(2, -1)[:, :width]
+    exchange_flat_table_rows(
+        storage.flat_tables_view(),
+        cache.flat_tables_view(),
+        empty,
+        empty,
+        empty,
+        idx([0, 1]),
+        idx([0, 0]),
+        values,
+    )
+    expected = torch.cat((values[:, :4], values[:, 8:]), dim=1)
+    torch.testing.assert_close(storage.tensor(0)[:2], expected)
+
+
+def test_exchange_refill_without_write_columns():
+    storage, cache = make(), make()
+    empty, row = idx([]), idx([0])
+    storage.tensor(0)[0].fill_(7)
+    cache.tensor(0)[0].zero_()
+    exchange_flat_table_rows(
+        storage.flat_tables_view(),
+        cache.flat_tables_view(),
+        row,
+        row,
+        row,
+        empty,
+        empty,
+        torch.empty(0, 0, device="cuda", dtype=storage.dtype),
+    )
+    torch.testing.assert_close(cache.tensor(0)[0], storage.tensor(0)[0])
+
+
 def test_exchange_preserves_table_ids_above_uint16():
     read_tid, write_tid = 65536, 65537
     n = write_tid + 1
