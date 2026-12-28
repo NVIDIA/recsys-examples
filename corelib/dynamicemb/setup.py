@@ -511,7 +511,7 @@ setup(
             "inference_emb*.so",
         ],
     },
-    license="BSD-3",
+    license="Apache-2.0",
     keywords=[
         "pytorch",
         "torchrec",
