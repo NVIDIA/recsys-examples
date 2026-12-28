@@ -235,11 +235,12 @@ nsys stats --report cuda_gpu_kern_sum trace_all.nsys-rep | head -30
 nsys stats --report cuda_gpu_kern_gb_sum trace_all.nsys-rep | head -30
 ```
 
-#### Per-op breakdown pipeline (`.nsys-rep` → sunburst PNG)
+#### Per-op breakdown and kernel overlap
 
-End-to-end pipeline that reduces each config's nsys trace into a CSV of
-per-op GPU time and renders it as a sunburst chart.  Tools:
-`nsys_breakdown.py` (trace → CSV) and `nsys_sunburst.py` (CSV → PNG).
+Two tools read the same Nsight Systems trace. `nsys_breakdown.py` exports
+per-operation kernel sums to CSV. `plot_nsys_breakdown.py` uses the original
+GPU timestamps and stream IDs to show overlap in a sunburst and a timeline.
+The aggregated CSV does not preserve those intervals.
 
 **Op attribution.** The extractor matches the CPU launch timestamp to the
 innermost `op:*` range on the launching thread. Autograd workers inherit
@@ -254,7 +255,7 @@ For local inclusive training, look under `dynamicemb_prefetch` for two stages.
 | `inclusive_value_exchange` | exchange | Victim gathering and writeback, refill, initialization and early output gathering when requested |
 
 The exchange range is absent when no refill is needed. Deduplication
-precedes placement. The charts group it under `prefetch`.
+precedes placement. The charts group it under **Input & unique**.
 
 **Step 1.** Capture one trace per config from `corelib/dynamicemb`.
 Use a fresh directory for each experiment.
@@ -296,19 +297,26 @@ a copy running simultaneously is `kernel_active + copy_active - gpu_active`.
 These metrics cover kernels and CUDA memcpy operations matched to runtime
 launches. They exclude host scatter, CPU waits and memory sets.
 
-**Step 3.** Render the phase, stage and operation rings. Percentages
-use summed DynamicEmb kernel time. Concurrent kernels count separately.
-The chart excludes copy-engine transfers and CPU waits. Use the timed
-benchmark for end-to-end latency.
+**Step 3.** Render a chart directly from each report or exported
+`.sqlite` file. This step requires Matplotlib and can run independently of
+step 2. The script writes one PNG per trace and configuration next to the
+input by default. Use `--out-dir` to choose another directory.
 
 ```bash
-python benchmark/nsys_sunburst.py local/nsys_run/opcalls__*.csv
+python benchmark/plot_nsys_breakdown.py local/nsys_run/*.nsys-rep
 ```
 
-By default the PNG is written beside its CSV. Use `--out-dir` to
-choose another directory.  Example outputs live under
-[`plots/breakdown_sgd_gpu.png`](./plots/breakdown_sgd_gpu.png) and
-[`plots/breakdown_adam_caching_cfr1.0.png`](./plots/breakdown_adam_caching_cfr1.0.png).
+The inner ring groups forward, backward and gaps. The outer ring splits
+each iteration at every kernel start and end. Concurrent kernels share
+one segment. The center shows the mean span from the first DynamicEmb
+kernel start to the last kernel finish. Percentages use the combined span
+of all measured steps. The timeline shows the middle iteration by default.
+Use `--iteration 50` to select a specific `nsys_iter_50` range.
+
+Only GPU kernel intervals contribute to the colored operation segments.
+Gaps can include copy-engine transfers or CPU work. Two concurrent kernel
+intervals may include time spent waiting inside either kernel. Use the
+timed benchmark for end-to-end latency.
 
 Working artifacts (`.nsys-rep`, `.sqlite`, intermediate CSV/PNG) are
 expected to land under `local/` (gitignored).  Only the curated
@@ -594,12 +602,18 @@ Early gathering ran on another stream during exchange. SGD also used
 copy-engine writeback. Adam moved victim rows in the GPU kernel, so its
 exchange copy column is zero even though it transferred data.
 
-The charts show each operation's share of summed kernel time. The
-timing plot above measures step latency separately.
+For Adam at cache footprint ratio 1.0, the kernels sum to 8.961 ms per
+iteration. Exchange and ready gather overlap for 2.932 ms. Counting this
+interval once and adding 0.421 ms of gaps gives a 6.450 ms mean span.
+The profiled backward includes gradient creation with `torch.ones_like`.
+The timed benchmark reuses a preallocated gradient.
 
-![SGD, all tables in HBM](./plots/breakdown_sgd_gpu.png)
+![Adam, cache footprint ratio 1.0](./plots/nsys-adam-1.0.sunburst.png)
 
-![Adam, cache footprint ratio 1.0](./plots/breakdown_adam_caching_cfr1.0.png)
+The all-HBM SGD trace uses one CUDA stream. Its kernels sum to 1.256 ms
+and the gaps add 0.300 ms per iteration.
+
+![SGD, all tables in HBM](./plots/nsys-sgd-gpu.sunburst.png)
 
 ## 3.Benchmark distributed EmbeddingCollection (multi-GPU, multi-node)
 
