@@ -111,8 +111,8 @@ physical slot order breaks ties. The counter keeps its own frequency order.
 slot order when the new bucket count is a multiple of the old count. Each
 destination then has one source bucket. Otherwise it stably groups input
 positions by destination in chunks and checks for overflow. Live keys move
-before reclaimed rows. See the [rehash](../test/unit_tests/test_ordered_rehash.py)
-and [training replay](../test/unit_tests/test_ordered_inclusive_training.py)
+before reclaimed rows. See the [rehash](../test/unit_tests/table_operation/test_ordered_rehash.py)
+and [training replay](../test/unit_tests/lookup/test_ordered_inclusive_training.py)
 tests for layout and value checks.
 
 ## When values are safe to read
@@ -152,9 +152,14 @@ for transfer settings and profiling.
 
 ## Regression coverage
 
-Start with the [prefetch contract](../test/unit_tests/test_prefetch_placement_contract.py),
-[storage and admission](../test/unit_tests/table_operation/test_inclusive_placement.py),
-[ordered cache placement](../test/unit_tests/table_operation/test_ordered_cache_placement.py)
-and [refusal tests](../test/unit_tests/test_cache_refused_insert.py).
-For changes to ordering, also exercise [async erase](../test/unit_tests/erase_async/)
-and [V2 training](../test/test_batched_dynamic_embedding_tables_v2.py).
+At the table level, run the [storage](../test/unit_tests/table_operation/test_storage_placement.py),
+[counter](../test/unit_tests/table_operation/test_counter_placement.py),
+[cache](../test/unit_tests/table_operation/test_cache_placement.py) and
+[ordered cache](../test/unit_tests/table_operation/test_ordered_cache_placement.py)
+placement tests. The training entry point has separate tests for
+[placement](../test/unit_tests/lookup/test_prefetch_placement.py),
+[output and refill](../test/unit_tests/lookup/test_prefetch_output.py)
+and [refusal](../test/unit_tests/lookup/test_cache_refused_insert.py).
+For changes to ordering, also exercise [row exchange](../test/unit_tests/test_exchange.py),
+[async erase](../test/unit_tests/erase_async/) and
+[V2 training](../test/test_batched_dynamic_embedding_tables_v2.py).

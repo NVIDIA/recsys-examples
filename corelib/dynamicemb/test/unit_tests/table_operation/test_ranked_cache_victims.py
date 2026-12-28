@@ -23,17 +23,8 @@ buckets that take fewer.
 
 import pytest
 import torch
-from dynamicemb import (
-    DynamicEmbInitializerArgs,
-    DynamicEmbInitializerMode,
-    DynamicEmbPoolingMode,
-    DynamicEmbTableOptions,
-    EmbOptimType,
-)
-from dynamicemb.batched_dynamicemb_tables import BatchedDynamicEmbeddingTablesV2
+from cache_helpers import BUCKET, make_cache
 
-DIM = 8
-BUCKET = 1024  # slots of a cache bucket
 # Keys per insert of the fill: one launch, one age. A bucket's victims are ranked
 # in one of three ways, by how its scores (the ages) lie: from a window of the
 # lowest scores when it holds 32 to 128 slots, from the run of bits in which the
@@ -49,38 +40,6 @@ def evict_impl(request, monkeypatch):
     """Every test runs on each implementation of the ranked eviction."""
     monkeypatch.setenv("DYNAMICEMB_CACHE_EVICT_IMPL", request.param)
     return request.param
-
-
-def make_cache(buckets):
-    options = [
-        DynamicEmbTableOptions(
-            dim=DIM,
-            max_capacity=1 << 19,
-            init_capacity=1 << 19,
-            bucket_capacity=128,
-            device_id=torch.cuda.current_device(),
-            index_type=torch.int64,
-            embedding_dtype=torch.float32,
-            # SGD keeps no optimizer state: a row is DIM floats.
-            local_hbm_for_values=buckets * BUCKET * DIM * 4,
-            caching=True,
-            initializer_args=DynamicEmbInitializerArgs(
-                mode=DynamicEmbInitializerMode.DEBUG
-            ),
-        )
-    ]
-    model = BatchedDynamicEmbeddingTablesV2(
-        table_options=options,
-        table_names=["t0"],
-        feature_table_map=[0],
-        output_dtype=torch.float32,
-        pooling_mode=DynamicEmbPoolingMode.NONE,
-        optimizer=EmbOptimType.SGD,
-        learning_rate=0.25,
-    )
-    cache = model._cache
-    assert cache._state.key_index_map.capacity_ == buckets * BUCKET
-    return cache
 
 
 def residents(cache, keys):

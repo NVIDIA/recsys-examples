@@ -519,7 +519,7 @@ ranks). 127 pytest items and one distributed script, passing on an H100 node.
   keys and their rows. A scan that removes nothing does not mark.
 - A backing erase leaves resident cache rows visible until replacement.
   Readmission can restore storage membership before then. See the
-  [readmission tests](../test/unit_tests/test_storage_eviction_under_cache.py).
+  [readmission tests](../test/unit_tests/lookup/test_storage_eviction_under_cache.py).
 - **Multi-table modules and the evict kernels:** the way the evict kernels indexed the ref counter
   (§10) was wrong for tables after the first; it is fixed upstream in #514, which this branch is
   rebased onto. This work did not depend on it: the erase kernel always used the global slot.

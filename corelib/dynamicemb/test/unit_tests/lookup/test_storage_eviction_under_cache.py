@@ -3,9 +3,6 @@
 
 """Inclusive placement protects batch hits and preserves dirty cache values."""
 
-import os
-import sys
-
 import pytest
 import torch
 from dynamicemb import (
@@ -15,7 +12,6 @@ from dynamicemb import (
     DynamicEmbScoreStrategy,
     DynamicEmbTableOptions,
     EmbOptimType,
-    EvictedItemMode,
     FrequencyAdmissionStrategy,
     KVCounter,
     ProbabilisticAdmissionStrategy,
@@ -31,75 +27,97 @@ from dynamicemb.scored_hashtable import ScoreArg, ScorePolicy
 from dynamicemb.state.key_index_ops import _find_keys
 from dynamicemb.types import CopyMode
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "erase_async"))
-from helpers import BUCKET, DIM, build_de_table, train_step  # noqa: E402
+from prefetch_helpers import CACHE_ROWS, DIM, STORAGE_CAPACITY, WIDTH, batch, make_model
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
 S = DynamicEmbScoreStrategy
-CACHE_ROWS = 1024  # one bucket of the cache; with its overflow area, 4096 slots
-STORAGE_ROWS = 1 << 16
 CHUNK = 2048
 RESIDENT = 1500  # keys of the batch that storage has and the cache lacks
 NEW = 1500  # new keys of the batch
 
 
-def build():
-    return build_de_table(
-        torch.cuda.current_device(),
-        S.PRECISE_CUSTOMIZED,
-        caching=True,
-        local_hbm_for_values=CACHE_ROWS * DIM * 4,
-        max_capacity=STORAGE_ROWS,
-        init_capacity=STORAGE_ROWS,
+def make_retaining_model(capacity=STORAGE_CAPACITY):
+    return make_model(
+        cache=True,
+        capacity=capacity,
+        score=S.PRECISE_CUSTOMIZED,
+        pooling=DynamicEmbPoolingMode.SUM,
+        retain=True,
     )
+
+
+def train_step(module, keys, device, scores):
+    keys = torch.as_tensor(keys, device=device)
+    output = module(*batch(keys), scores=torch.as_tensor(scores, device=device))
+    output.sum().backward()
+    torch.testing.assert_close(output, (keys % 100000).float()[:, None].expand(-1, DIM))
 
 
 @pytest.mark.parametrize("lookup_impl", ["scalar", "sorted"])
 def test_storage_hits_survive_higher_scoring_misses(monkeypatch, lookup_impl):
     monkeypatch.setenv("DYNAMICEMB_CACHE_LOOKUP_IMPL", lookup_impl)
     device = torch.device("cuda", torch.cuda.current_device())
-    module = build()
+    module = make_retaining_model()
     assert module._cache is not None, "the table has to be bigger than the cache"
 
     # Fill: twice as many keys as storage holds, the later with higher scores, so
     # storage ends up with the later half, every bucket full.
-    total = 2 * STORAGE_ROWS
+    total = 2 * STORAGE_CAPACITY
     for first in range(1, total + 1, CHUNK):
         keys = list(range(first, min(first + CHUNK, total + 1)))
         train_step(module, keys, device, scores=[1000 + k for k in keys])
 
-    # Keys from the later half that the cache does not hold (it holds the last
-    # few thousand of them): storage has them.
-    resident = list(
-        range(total - STORAGE_ROWS // 2, total - STORAGE_ROWS // 2 + RESIDENT)
-    )
-    new = list(range(5 * STORAGE_ROWS, 5 * STORAGE_ROWS + NEW))
-    batch = resident + new
-    scores = [1] * RESIDENT + [10**7] * NEW
-    train_step(module, batch, device, scores=scores)
+    # Choose actual backing hits that must be refilled. In particular, a
+    # surviving cache copy cannot hide a missing key in storage.
+    backing = module._storage._state
+    table = backing.key_index_map
+    assert (table.bucket_sizes == WIDTH).all()
+    candidates = table.keys_.view(torch.int64).reshape(-1, WIDTH).T.flatten()
+    cached = module.cache.lookup(candidates, torch.zeros_like(candidates))[1]
+    resident = candidates[~cached][:RESIDENT]
+    assert resident.numel() == RESIDENT
+    tids = torch.zeros_like(resident)
+    found = _find_keys(backing, resident, tids, update_scores=False)
+    assert found[5].all()
+    original_rows = found[7].clone()
+    # A negative marker cannot be produced by the DEBUG initializer.
+    markers = -(resident.float() + 1)[:, None].expand(-1, DIM).contiguous()
+    backing.buffers.store(0, original_rows, markers)
+    module.tables.pop_evicted_keys(0)
 
-    # The first batch protected its storage hits and installed the new keys.
-    train_step(module, batch, device, scores=scores)
+    new_keys = torch.arange(5 * STORAGE_CAPACITY, 5 * STORAGE_CAPACITY + NEW, device=device)
+    keys = torch.cat((resident, new_keys))
+    scores = torch.where(keys < 5 * STORAGE_CAPACITY, 1, 10**7)
+    offsets = torch.arange(keys.numel() + 1, device=device)
+    expected = torch.cat((markers, (new_keys % 100000).float()[:, None].expand(-1, DIM)))
+    for step in range(2):
+        output = module(keys, offsets, scores=scores)
+        torch.testing.assert_close(output, expected)
+        output.sum().backward()
+        # Verify membership before the next access can reinsert anything.
+        found = _find_keys(backing, keys, torch.zeros_like(keys), update_scores=False)
+        assert found[5].all()
+        torch.testing.assert_close(found[7][:RESIDENT], original_rows)
+        torch.testing.assert_close(backing.buffers.load(0, original_rows), markers)
+        victims = module.tables.pop_evicted_keys(0)
+        assert victims.numel() == (NEW if step == 0 else 0)
+        assert not torch.isin(victims, resident).any()
 
 
 def test_same_batch_storage_and_cache_victims_retained_once():
     device = torch.device("cuda", torch.cuda.current_device())
     capacity = 8192
-    module = build_de_table(
-        device.index, S.PRECISE_CUSTOMIZED, caching=True,
-        local_hbm_for_values=CACHE_ROWS * DIM * 4, max_capacity=capacity,
-        init_capacity=capacity, evicted_item_mode=EvictedItemMode.RETAIN_KEY,
-    )
+    module = make_retaining_model(capacity)
     for first in range(1, 2 * capacity + 1, CHUNK):
         keys = list(range(first, first + CHUNK))
         train_step(module, keys, device, scores=keys)
     backing = module._storage._state
     table = backing.key_index_map
-    assert (table.bucket_sizes == BUCKET).all()
+    assert (table.bucket_sizes == WIDTH).all()
     # Put residents of every bucket into the cache and make them the lowest
     # scoring storage entries. The next batch evicts from both tiers.
-    residents = table.keys_.view(torch.int64).reshape(-1, BUCKET)[:, :16].flatten()
+    residents = table.keys_.view(torch.int64).reshape(-1, WIDTH)[:, :16].flatten()
     train_step(module, residents.tolist(), device, scores=[0] * len(residents))
     module._storage.pop_evicted_keys(0)
     tids = torch.zeros_like(residents)
@@ -143,9 +161,9 @@ def _make_backfill_model(
     options = DynamicEmbTableOptions(
         dim=DIM,
         value_row_mapping=value_row_mapping,
-        max_capacity=STORAGE_ROWS,
-        init_capacity=STORAGE_ROWS,
-        bucket_capacity=BUCKET,
+        max_capacity=STORAGE_CAPACITY,
+        init_capacity=STORAGE_CAPACITY,
+        bucket_capacity=WIDTH,
         index_type=torch.int64,
         embedding_dtype=torch.float32,
         device_id=torch.cuda.current_device(),
@@ -190,12 +208,12 @@ def test_prefetch_initializes_adam_rows_without_table_state_optimizer(monkeypatc
 def test_fresh_adam_rows_preserve_dirty_victims(monkeypatch, pdl):
     monkeypatch.setenv("DYNAMICEMB_SEQUENCE_PDL", pdl)
     args = DynamicEmbInitializerArgs(mode=DynamicEmbInitializerMode.NORMAL, mean=3, std_dev=0)
-    model = _make_backfill_model(cache_rows=2 * BUCKET, initializer_args=args)
+    model = _make_backfill_model(cache_rows=2 * WIDTH, initializer_args=args)
     cache = model._cache
-    old = torch.arange(8 * BUCKET, device="cuda")
-    offsets = torch.arange(BUCKET + 1, device="cuda")
-    for batch in old.split(BUCKET):
-        model(batch, offsets).sum().backward()
+    old = torch.arange(8 * WIDTH, device="cuda")
+    offsets = torch.arange(WIDTH + 1, device="cuda")
+    for chunk in old.split(WIDTH):
+        model(chunk, offsets).sum().backward()
 
     tids = torch.zeros_like(old)
     _, resident, slots = cache.lookup(old, tids)
@@ -203,16 +221,16 @@ def test_fresh_adam_rows_preserve_dirty_victims(monkeypatch, pdl):
     before = cache._state.buffers.load_to_padded(slots[resident], tids[resident], CopyMode.VALUE)
     assert (before[:, DIM:] != 0).any()
 
-    fresh = old[-BUCKET:] + BUCKET
+    fresh = old[-WIDTH:] + WIDTH
     cache.set_record_cache_metrics(True)
     metrics = cache.cache_metrics
     with torch.no_grad():
         out = model(fresh, offsets)
     assert metrics is cache.cache_metrics
-    assert metrics[:3].tolist() == [BUCKET, 0, BUCKET]
-    _, found, new_slots = cache.lookup(fresh, tids[:BUCKET])
+    assert metrics[:3].tolist() == [WIDTH, 0, WIDTH]
+    _, found, new_slots = cache.lookup(fresh, tids[:WIDTH])
     assert found.all()
-    new = cache._state.buffers.load_to_padded(new_slots, tids[:BUCKET], CopyMode.VALUE)
+    new = cache._state.buffers.load_to_padded(new_slots, tids[:WIDTH], CopyMode.VALUE)
     torch.testing.assert_close(out, new[:, :DIM], rtol=0, atol=0)
     assert torch.count_nonzero(new[:, DIM:]) == 0
     torch.testing.assert_close(out, torch.full_like(out, 3.0), rtol=0, atol=0)
@@ -222,7 +240,7 @@ def test_fresh_adam_rows_preserve_dirty_victims(monkeypatch, pdl):
     victims = keys[evicted]
     # Standalone lookups update only the first two counts.
     assert metrics[:4].tolist() == [
-        keys.numel(), keys.numel() - victims.numel(), BUCKET, victims.numel()
+        keys.numel(), keys.numel() - victims.numel(), WIDTH, victims.numel()
     ]
     victim_tids = torch.zeros_like(victims)
     backing = model._storage._state
@@ -238,21 +256,21 @@ def test_adam_preserves_storage_hit_and_its_optimizer_state(mapping):
     storage = module._storage
     backing = storage._state
     table = backing.key_index_map
-    candidates = torch.arange(3 * STORAGE_ROWS)
-    bucket_zero = (murmur3_fmix64(candidates.numpy()) % table.capacity_) < BUCKET
-    colliding = candidates[torch.from_numpy(bucket_zero)][: BUCKET + 1].cuda()
-    assert len(colliding) == BUCKET + 1
-    keys = colliding[:BUCKET]
+    candidates = torch.arange(3 * STORAGE_CAPACITY)
+    bucket_zero = (murmur3_fmix64(candidates.numpy()) % table.capacity_) < WIDTH
+    colliding = candidates[torch.from_numpy(bucket_zero)][: WIDTH + 1].cuda()
+    assert len(colliding) == WIDTH + 1
+    keys = colliding[:WIDTH]
     tids = torch.zeros_like(keys)
     scores = torch.full_like(keys, 100)
     scores[0] = 1
     width = backing.buffers.value_dim(0)
-    values = torch.arange(BUCKET * width, device=keys.device).float().reshape(BUCKET, width)
+    values = torch.arange(WIDTH * width, device=keys.device).float().reshape(WIDTH, width)
     storage.insert(keys, tids, values, scores=scores)
     before = backing.buffers.tensor(0).clone()
     original_row = _find_keys(backing, keys[:1], tids[:1], update_scores=False)[7]
 
-    batch = colliding[[0, BUCKET]]
+    batch = colliding[[0, WIDTH]]
     module.prefetch(batch, torch.arange(3, device=keys.device),
                     frequency_counters=torch.tensor([1, 1000], device=keys.device))
     _, _, _, _, _, found, _, rows = _find_keys(backing, batch, tids[:2], update_scores=False)

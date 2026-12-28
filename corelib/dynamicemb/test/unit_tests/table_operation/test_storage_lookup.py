@@ -205,10 +205,11 @@ def test_storage_probe_collisions_wrap_and_segment_priority(impl, monkeypatch):
     q = torch.full((len(cases),), key, device="cuda", dtype=torch.int64)
     tids = torch.arange(len(cases), device="cuda")
     ordered_slots = torch.tensor(expected, device="cuda")
-    for four_lane in (False, True):
+    for four_lane in ((False, True) if impl is None else (True,)):
         _, found, slots = table_lookup(
             table.table_storage_, table.table_bucket_offsets_, 128, q, tids,
             None, ScorePolicy.CONST, four_lane_lookup=four_lane,
+            exclusive_unique=bool(impl and impl.endswith("_readonly_keys")),
         )
         torch.testing.assert_close(slots, ordered_slots.to(slots.dtype))
         torch.testing.assert_close(found, ordered_slots >= 0)
@@ -245,8 +246,11 @@ def test_pipeline_releases_locks_and_counts_successful_updates(impl, monkeypatch
         torch.testing.assert_close(updated, torch.arange(2, 2 + len(updated), device="cuda"))
 
 
-@pytest.mark.parametrize("impl", PIPELINE_IMPLS)
-@pytest.mark.parametrize("exclusive", [False, True])
+@pytest.mark.parametrize(
+    "impl,exclusive",
+    [(impl, impl.endswith("_readonly_keys")) for impl in PIPELINE_IMPLS]
+    + [pytest.param("pipeline4_readonly_keys", False, id="nonexclusive-fallback")],
+)
 def test_pipeline_candidate_buffer_boundaries(impl, monkeypatch, exclusive):
     from dynamicemb.key_ownership import murmur3_hash_64bits
 

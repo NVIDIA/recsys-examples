@@ -10,70 +10,17 @@ import torch
 from dynamicemb import (
     DynamicEmbInitializerArgs,
     DynamicEmbInitializerMode,
-    DynamicEmbPoolingMode,
-    DynamicEmbScoreStrategy,
     DynamicEmbTableOptions,
     EmbOptimType,
-    EvictedItemMode,
     ProbabilisticAdmissionStrategy,
     RowMapping,
 )
 from dynamicemb.batched_dynamicemb_tables import BatchedDynamicEmbeddingTablesV2
 from dynamicemb.key_ownership import murmur3_fmix64
-from dynamicemb.state.key_index_ops import _find_keys
+
+from prefetch_helpers import WIDTH, CAPACITY, DIM, Pooling, Score, make_model, batch, lookup
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-WIDTH = 128
-CAPACITY = 4096
-DIM = 8
-Pooling = DynamicEmbPoolingMode
-Score = DynamicEmbScoreStrategy
-
-
-def make_model(
-    *,
-    cache=False,
-    pooling=Pooling.NONE,
-    output_dtype=torch.float32,
-    score=Score.TIMESTAMP,
-    score_function=None,
-    retain=False,
-    admission=None,
-    storage_width=WIDTH,
-    value_row_mapping=RowMapping.AUTO,
-):
-    option = DynamicEmbTableOptions(
-        dim=DIM,
-        max_capacity=CAPACITY,
-        init_capacity=CAPACITY,
-        bucket_capacity=storage_width,
-        index_type=torch.int64,
-        embedding_dtype=torch.float32,
-        device_id=torch.cuda.current_device(),
-        local_hbm_for_values=1024 * DIM * 4 if cache else 1024**3,
-        caching=cache,
-        admit_strategy=admission,
-        value_row_mapping=value_row_mapping,
-        score_strategy=score,
-        score_function=score_function,
-        evicted_item_mode=EvictedItemMode.RETAIN_KEY
-        if retain
-        else EvictedItemMode.DISCARD,
-        initializer_args=DynamicEmbInitializerArgs(
-            mode=DynamicEmbInitializerMode.DEBUG
-        ),
-    )
-    model = BatchedDynamicEmbeddingTablesV2(
-        table_options=[option],
-        table_names=["t"],
-        feature_table_map=[0],
-        pooling_mode=pooling,
-        output_dtype=output_dtype,
-        optimizer=EmbOptimType.SGD,
-        learning_rate=0.0,
-    )
-    assert (model.cache is not None) == cache
-    return model
 
 
 def colliders(model, factor=1):
@@ -84,16 +31,6 @@ def colliders(model, factor=1):
     group = keys[hashes % cap < WIDTH][: WIDTH + 1]
     assert len(group) == WIDTH + 1
     return torch.as_tensor(group, device="cuda")
-
-
-def batch(keys):
-    return keys, torch.arange(keys.numel() + 1, device=keys.device)
-
-
-def lookup(model, keys):
-    return _find_keys(
-        model.tables._state, keys, torch.zeros_like(keys), update_scores=False
-    )
 
 
 @torch.no_grad()
@@ -204,22 +141,10 @@ def test_default_no_eviction_cannot_replace_a_resident_for_backfill():
     assert model.cache._state.key_index_map._ref_counter.count_nonzero() == 0
 
 
-@torch.no_grad()
-def test_hbm_direct_rejected_duplicates_are_initialized():
-    model = make_model(admission=ProbabilisticAdmissionStrategy(probability=0.0))
-    keys = torch.tensor([13, 13], device="cuda")
-    model.prefetch(*batch(keys))
-    actual = model(*batch(keys))
-    torch.testing.assert_close(actual, keys.float()[:, None].expand(-1, DIM))
-    assert not lookup(model, keys[:1])[5].any()
-
-
 @pytest.mark.parametrize("separate_refill", [False, True])
 @pytest.mark.parametrize("erase_during_unique", [False, True])
 @torch.no_grad()
-def test_size_refresh_is_ordered_across_streams(
-    monkeypatch, separate_refill, erase_during_unique
-):
+def test_size_refresh_is_ordered_across_streams(monkeypatch, separate_refill, erase_during_unique):
     from dynamicemb.lookup import prefetch
 
     monkeypatch.setenv("DYNAMICEMB_PREFETCH_REFILL_STREAM", str(int(separate_refill)))
@@ -336,15 +261,11 @@ def test_custom_admission_sees_only_storage_misses(monkeypatch):
             return keys != 7
 
     monkeypatch.setattr(key_placement, "storage_key_placement", observe)
-    model = make_model(
-        cache=True, admission=ProbabilisticAdmissionStrategy(probability=1.0)
-    )
+    model = make_model(cache=True, admission=ProbabilisticAdmissionStrategy(probability=1.0))
     model._admitter = CustomAdmitter(1.0)
     for values in ([5], [5, 7, 6, 6, 7], [5, 6]):
         keys = torch.tensor(values, device="cuda")
-        torch.testing.assert_close(
-            model(*batch(keys)), keys.float()[:, None].expand(-1, DIM)
-        )
+        torch.testing.assert_close(model(*batch(keys)), keys.float()[:, None].expand(-1, DIM))
     assert calls == [[5], [6, 7]]
     assert placements == [1, 3, 2]
     keys = torch.tensor([5, 6, 7], device="cuda")
@@ -375,244 +296,6 @@ def test_custom_frequency_admitter_keeps_its_callback_with_builtin_counter():
 
 
 @torch.no_grad()
-def test_custom_initializer_keeps_placement_and_uses_padded_rows(monkeypatch):
-    from dynamicemb.initializer import NormalInitializer
-    from dynamicemb.lookup import inclusive_cache_path as placement
-
-    calls = []
-
-    class CustomInitializer(NormalInitializer):
-        def __call__(self, buffer, keys, table_ids, indices):
-            calls.append(keys.numel())
-            return debug(buffer, keys, table_ids, indices)
-
-    model = make_model(cache=True)
-    debug = model._initializer
-    model._initializer = CustomInitializer(
-        DynamicEmbInitializerArgs(mode=DynamicEmbInitializerMode.NORMAL)
-    )
-    submit = placement.PrefetchExecutor.submit
-
-    def observe(self, *, exchange, initialization, gather, initialize_rejected):
-        assert initialize_rejected is None
-        assert initialization is not None and exchange.refill.num_reads == 0
-        assert gather is not None
-        calls.append("padded")
-        return submit(self, exchange=exchange, initialization=initialization, gather=gather)
-
-    monkeypatch.setattr(placement.PrefetchExecutor, "submit", observe)
-    keys = torch.tensor([8, 9, 8], device="cuda")
-    torch.testing.assert_close(
-        model(*batch(keys)), keys.float()[:, None].expand(-1, DIM)
-    )
-    assert calls == ["padded", 2]
-
-
-@pytest.mark.parametrize("pdl", ["0", "1"])
-@torch.no_grad()
-def test_initialized_rows_can_be_gathered_without_exchange(monkeypatch, pdl):
-    from dynamicemb.lookup.prefetch_executor import (
-        InitializationPlan,
-        PrefetchExecutor,
-        GatherPlan,
-    )
-    from dynamicemb.state import exchange
-
-    def unexpected_exchange(*args, **kwargs):
-        pytest.fail("no transfer was requested")
-
-    monkeypatch.setenv("DYNAMICEMB_SEQUENCE_PDL", pdl)
-    monkeypatch.setattr(exchange.RowExchange, "submit", unexpected_exchange)
-    model = make_model(cache=True)
-    executor = PrefetchExecutor(
-        model.cache._state.buffers, model.tables._state.buffers, model._initializer, model.optimizer
-    )
-    keys = torch.tensor([17, 41], device="cuda")
-    tids = torch.zeros_like(keys)
-    slots = torch.tensor([3, 1], device="cuda")
-    reverse = torch.tensor([1, 0, 1], device="cuda")
-    output = torch.empty((3, DIM), device="cuda")
-    executor.submit(
-        initialization=InitializationPlan(keys, tids, slots),
-        gather=GatherPlan(slots, tids, reverse, output),
-    )
-    torch.testing.assert_close(output, keys[reverse, None].float().expand_as(output))
-
-
-@pytest.mark.parametrize("pdl", ["0", "1"])
-@pytest.mark.parametrize("mode", ["sequence", "convert", "mean", "weighted", "unpooled"])
-def test_inline_unique_gather_with_partial_admission(monkeypatch, pdl, mode):
-    from dynamicemb import FrequencyAdmissionStrategy, KVCounter
-    from dynamicemb import batched_dynamicemb_function as ops
-
-    monkeypatch.setenv("DYNAMICEMB_SEQUENCE_PDL", pdl)
-    pooling = {"mean": Pooling.MEAN, "weighted": Pooling.SUM, "unpooled": Pooling.SUM}
-    dtype = torch.float16 if mode == "convert" else torch.float32
-    model = make_model(
-        cache=True,
-        pooling=pooling.get(mode, Pooling.NONE),
-        score=Score.LFU,
-        output_dtype=dtype,
-        admission=FrequencyAdmissionStrategy(
-            threshold=3,
-            counter=KVCounter(capacity=CAPACITY),
-            initializer_args=DynamicEmbInitializerArgs(
-                mode=DynamicEmbInitializerMode.CONSTANT, value=-7.0
-            ),
-        ),
-    )
-    with torch.no_grad():
-        model(*batch(torch.tensor([11, 11, 11], device="cuda")))
-    backing = torch.tensor([31], device="cuda")
-    model.tables.insert(
-        backing, torch.zeros_like(backing), torch.full((1, DIM), -31.0, device="cuda")
-    )
-    # Hit, backing refill, fresh and two occurrences of one rejected unique key.
-    keys = torch.tensor([11, 31, 5, 5, 5, 9, 9], device="cuda")
-    offsets = keys.new_tensor([0, 3, 7])
-    expected = torch.tensor([11, -31, 5, 5, 5, -7, -7], device="cuda", dtype=dtype)
-    weights = None
-    allocations = []
-    if mode == "mean":
-        expected = torch.stack([expected[:3].mean(), expected[3:].mean()])
-    elif mode == "weighted":
-        weights = torch.arange(1, 8, device="cuda", dtype=torch.float32)
-        weighted = expected * weights
-        expected = torch.stack([weighted[:3].sum(), weighted[3:].sum()])
-    elif mode == "unpooled":
-        weights = torch.zeros_like(expected)
-        output_rows = torch.arange(6, -1, -1, device="cuda", dtype=torch.int32)
-
-        def allocate(n, d, dtype):
-            allocations.append(torch.empty((n, d), device="cuda", dtype=dtype))
-            return allocations[-1], output_rows
-
-        model.output_alloc = allocate
-        expected = expected.flip(0)
-
-    finish = ops.forward_inclusive_cache_path
-    observed = []
-
-    def inspect(state, *args, streams):
-        assert streams is model.runtime.prefetch_streams
-        assert not allocations
-        early = state.prefetched_embs
-        assert early.output_embs is None and early.unique_embs.shape == (4, DIM)
-        assert early.unique_embs.dtype == torch.float32
-        unique_keys = state.unique_batch.keys
-        torch.testing.assert_close(early.pending_slots >= 0, unique_keys == 31)
-        ready = unique_keys != 31
-        values = torch.where(unique_keys == 9, -7, unique_keys).float()
-        torch.testing.assert_close(early.unique_embs[ready], values[ready, None].expand(-1, DIM))
-        observed.append(True)
-        return finish(state, *args, streams=streams)
-
-    monkeypatch.setattr(ops, "forward_inclusive_cache_path", inspect)
-    output = model(keys, offsets, pooling_weights=weights, unpooled=mode == "unpooled")
-    assert observed == [True]
-    if mode == "unpooled":
-        assert len(allocations) == 1 and output.data_ptr() == allocations[0].data_ptr()
-        assert output.grad_fn.output_row_indices is output_rows
-    torch.testing.assert_close(output, expected[:, None].expand(-1, DIM))
-    output.sum().backward()
-    assert not lookup(model, keys[-1:])[5].any()
-    assert not model.cache._state.key_index_map._ref_counter.any()
-
-
-@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
-def test_inline_all_admitted_skips_pending_gather(monkeypatch, dtype):
-    from dynamicemb import batched_dynamicemb_function as ops
-
-    model = make_model(
-        cache=True,
-        admission=ProbabilisticAdmissionStrategy(probability=1.0),
-        output_dtype=dtype,
-    )
-    keys = torch.tensor([8, 12, 8], device="cuda")
-    finish = ops.forward_inclusive_cache_path
-
-    def inspect(state, *args, streams):
-        assert streams is model.runtime.prefetch_streams
-        early = state.prefetched_embs
-        assert early.pending_slots is None
-        assert (early.output_embs is not None) == (dtype == torch.float32)
-        assert (early.unique_embs is not None) == (dtype == torch.float16)
-        return finish(state, *args, streams=streams)
-
-    monkeypatch.setattr(ops, "forward_inclusive_cache_path", inspect)
-    output = model(*batch(keys))
-    torch.testing.assert_close(output, keys.to(dtype)[:, None].expand(-1, DIM))
-    output.sum().backward()
-
-
-@torch.no_grad()
-def test_all_cache_hits_leave_the_full_gather_to_forward(monkeypatch):
-    from dynamicemb.lookup.prefetch_executor import PrefetchExecutor
-
-    model = make_model(cache=True)
-    keys = torch.tensor([17, 41, 17], device="cuda")
-    expected = model(*batch(keys))
-
-    def unexpected_submit(*args, **kwargs):
-        pytest.fail("all cache hits should skip value tasks")
-
-    monkeypatch.setattr(PrefetchExecutor, "submit", unexpected_submit)
-    torch.testing.assert_close(model(*batch(keys)), expected)
-
-
-@pytest.mark.parametrize("cpu", [False, True])
-@pytest.mark.parametrize("valid", [0, 2])
-@pytest.mark.parametrize("separate_stream", [False, True])
-def test_exchange_plan_filters_both_source_and_destination(monkeypatch, cpu, valid, separate_stream):
-    from types import SimpleNamespace
-
-    from dynamicemb.state import exchange
-    from dynamicemb.lookup.prefetch_executor import PrefetchExecutor
-    from dynamicemb.state.exchange import CacheRefill, CacheWriteback, ExchangePlan
-
-    rows = torch.tensor([-1, 7, 9, 10], device="cuda")
-    slots = torch.tensor([2, -1, 3, 4], device="cuda")
-    if valid == 0:
-        slots[2:] = -1
-    tids = torch.arange(4, device="cuda")
-    empty = tids[:0]
-    calls = []
-
-    producer = torch.cuda.current_stream()
-    refill = torch.cuda.Stream() if separate_stream else None
-
-    def reader(self, count):
-        assert torch.cuda.current_stream() == producer
-        assert count == valid and self.read_ahead
-        return object() if cpu and count else None
-
-    def transfer(self, plan, **kwargs):
-        assert torch.cuda.current_stream() == (refill if separate_stream else producer)
-        r, s, t, count = plan.refill
-        assert count == valid
-        calls.append(True)
-        mask = (rows >= 0) & (slots >= 0)
-        assert mask.sum().item() == valid
-        if cpu and valid:
-            assert kwargs["host_reader"] is not None
-            torch.testing.assert_close((r, t, s), (rows[mask], tids[mask], slots[mask]))
-        else:
-            assert kwargs["host_reader"] is None
-            torch.testing.assert_close((r, t, s), (rows, tids, slots))
-
-    monkeypatch.setattr(exchange.RowExchange, "_select_host_reader", reader)
-    monkeypatch.setattr(exchange.RowExchange, "submit", transfer)
-    plan = ExchangePlan(
-        CacheRefill(rows, slots, tids, valid), CacheWriteback(empty, empty, empty)
-    )
-    PrefetchExecutor(
-        SimpleNamespace(device=rows.device), SimpleNamespace(), None, None,
-        read_ahead=True, refill_stream=refill,
-    ).submit(exchange=plan)
-    assert calls == [True]
-
-
-@torch.no_grad()
 def test_no_eviction_conflict_survives_actual_growth():
     from dynamicemb.state.table_state import NO_EVICTION_LOAD_FACTOR
 
@@ -625,9 +308,7 @@ def test_no_eviction_conflict_survives_actual_growth():
     candidates = np.arange(1, 2 * capacity, dtype=np.int64)
     hashes = murmur3_fmix64(candidates) & np.uint64(0x7FFFFFFFFFFFFFFF)
     count = int(capacity * NO_EVICTION_LOAD_FACTOR) - WIDTH
-    others = torch.as_tensor(
-        candidates[hashes % capacity >= WIDTH][:count], device="cuda"
-    )
+    others = torch.as_tensor(candidates[hashes % capacity >= WIDTH][:count], device="cuda")
     for chunk in others.split(256):
         model(*batch(chunk))
     assert model.tables.key_index_map.capacity(0) == capacity
@@ -654,9 +335,7 @@ def test_mixed_capacity_group_uses_rows_for_every_table(monkeypatch, optimizer):
             embedding_dtype=torch.float32,
             local_hbm_for_values=512 * DIM * 4,
             caching=True,
-            initializer_args=DynamicEmbInitializerArgs(
-                mode=DynamicEmbInitializerMode.DEBUG
-            ),
+            initializer_args=DynamicEmbInitializerArgs(mode=DynamicEmbInitializerMode.DEBUG),
         )
         for capacity in (CAPACITY, 1024)
     ]
@@ -680,43 +359,13 @@ def test_mixed_capacity_group_uses_rows_for_every_table(monkeypatch, optimizer):
     monkeypatch.setattr(key_placement, "storage_key_placement", observe)
     for start in [0, 128, 256, 384, 512, 640, 768, 896, 1024, 0]:
         keys = torch.arange(start, start + 128, device="cuda").repeat(2)
-        torch.testing.assert_close(
-            model(*batch(keys)), keys.float()[:, None].expand(-1, DIM)
-        )
+        torch.testing.assert_close(model(*batch(keys)), keys.float()[:, None].expand(-1, DIM))
     assert len(calls) == 10 and calls[-1][1] > calls[0][1]
     assert calls[0][0] is not calls[-1][0]
     assert calls[0][0] is calls[1][0]
     assert model.tables.key_index_map.capacity(0) == CAPACITY
     model.reset_cache_states()
-    torch.testing.assert_close(
-        model(*batch(keys)), keys.float()[:, None].expand(-1, DIM)
-    )
-
-
-@pytest.mark.parametrize("keep_num_valid", [False, True])
-def test_unique_batch_keeps_table_local_counts_and_max_scores(keep_num_valid):
-    from dynamicemb.lookup.embedding_batch import EmbeddingBatch
-    from dynamicemb.lookup.unique import deduplicate_batch
-
-    raw = EmbeddingBatch(
-        keys=torch.tensor([3, 5, 3, 3, 3], device="cuda"),
-        frequencies=torch.tensor([1, 2, 3, 4, 5], device="cuda", dtype=torch.int32),
-        customized_scores=torch.tensor([-5, 6, -7, 9, 10], device="cuda"),
-    )
-    unique_batch, reverse, sizes = deduplicate_batch(
-        raw, raw.keys.new_tensor([0, 3, 5]), keep_num_valid=keep_num_valid
-    )
-    assert sizes.is_cuda == keep_num_valid
-    if keep_num_valid:
-        assert unique_batch.num_valid.is_cuda and unique_batch.num_valid.item() == 3
-        assert unique_batch.keys.numel() == raw.keys.numel()
-    else:
-        assert unique_batch.num_valid is None and unique_batch.keys.numel() == 3
-    assert sizes.tolist() == [2, 1]
-    torch.testing.assert_close(unique_batch.keys[reverse], raw.keys)
-    assert unique_batch.tids[reverse].tolist() == [0, 0, 0, 1, 1]
-    assert unique_batch.frequencies[reverse].tolist() == [4, 2, 4, 9, 9]
-    assert unique_batch.customized_scores[reverse].tolist() == [-5, 6, -5, 10, 10]
+    torch.testing.assert_close(model(*batch(keys)), keys.float()[:, None].expand(-1, DIM))
 
 
 @pytest.mark.parametrize("resident", [[], [3], [3, 5]])
@@ -755,50 +404,9 @@ def test_effective_frequencies_preserve_batch_increments(resident):
     expected = [3 if 3 in resident else 10, 2 if 5 in resident else 9]
     assert score_arg.value.tolist() == expected
     if len(resident) == 2:
-        assert (
-            admission_plan.mask is None and score_arg.value is unique_batch.frequencies
-        )
+        assert admission_plan.mask is None and score_arg.value is unique_batch.frequencies
     else:
         assert admission_plan.mask.tolist() == [True, False]
-
-
-@pytest.mark.parametrize("score", [Score.LFU, Score.PRECISE_CUSTOMIZED])
-def test_backward_keeps_locations_without_retaining_forward_inputs(score):
-    model = make_model(cache=True, score=score)
-    keys = torch.tensor([7, 9, 7], device="cuda")
-    scores = keys if score == Score.PRECISE_CUSTOMIZED else None
-    model.prefetch(*batch(keys), scores=scores)
-    state = model.runtime.peek_prefetch()
-    assert state.placement.slot_owner is model.cache
-    assert state.prefetched_embs is None
-    if score == Score.LFU:
-        assert state.unique_batch.frequencies is not None
-    else:
-        assert state.unique_batch.customized_scores is not None
-
-    output = model(*batch(keys), scores=scores)
-    saved_batch = output.grad_fn.unique_batch
-    assert saved_batch.keys is state.unique_batch.keys
-    assert saved_batch.tids is state.unique_batch.tids
-    assert saved_batch.frequencies is None
-    assert saved_batch.customized_scores is None
-    saved_placement = output.grad_fn.placement
-    assert saved_placement.slots is saved_placement.value_rows is state.placement.slots
-    output.sum().backward()
-    assert not model.cache._state.key_index_map._ref_counter.any()
-
-
-def test_device_count_empty_batch():
-    from dynamicemb.lookup.embedding_batch import EmbeddingBatch
-    from dynamicemb.lookup.unique import deduplicate_batch
-
-    raw = EmbeddingBatch(torch.empty(0, device="cuda", dtype=torch.long))
-    unique_batch, reverse, sizes = deduplicate_batch(
-        raw, raw.keys.new_tensor([0, 0, 0]), keep_num_valid=True
-    )
-    assert unique_batch.num_valid.is_cuda and unique_batch.num_valid.item() == 0
-    assert sizes.is_cuda and sizes.tolist() == [0, 0]
-    assert unique_batch.keys.numel() == reverse.numel() == unique_batch.tids.numel() == 0
 
 
 @pytest.mark.parametrize("explicit", [None, 1024, 48])
@@ -897,9 +505,7 @@ def test_dual_score_custom_ranking_protects_batch_hit(monkeypatch, ordered):
 @pytest.mark.parametrize("resident", [False, True])
 @pytest.mark.parametrize("dual_score", [False, True])
 @torch.no_grad()
-def test_load_retains_storage_victim_once(
-    monkeypatch, tmp_path, ordered, resident, dual_score
-):
+def test_load_retains_storage_victim_once(monkeypatch, tmp_path, ordered, resident, dual_score):
     if ordered:
         monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
     else:

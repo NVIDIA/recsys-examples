@@ -550,31 +550,6 @@ def _two_table_model(current_device, capacities, init_capacities=(None, None)):
     )
 
 
-def test_row_mapping_options():
-    default = DynamicEmbTableOptions()
-    assert default.value_row_mapping is RowMapping.AUTO
-    assert len({DynamicEmbTableOptions(value_row_mapping=m) for m in RowMapping}) == 3
-    with pytest.raises(TypeError, match="value_row_mapping"):
-        DynamicEmbTableOptions(value_row_mapping="indirect")
-
-
-@pytest.mark.parametrize(
-    "options",
-    [
-        dict(init_capacity=1024),
-        dict(score_strategy=DynamicEmbScoreStrategy.NO_EVICTION),
-    ],
-)
-def test_slot_mapping_rejects_rehash(current_device, options):
-    with pytest.raises(ValueError, match="value_row_mapping=SLOT"):
-        make_model(
-            current_device,
-            max_capacity=4096,
-            value_row_mapping=RowMapping.SLOT,
-            **options,
-        )
-
-
 @pytest.mark.parametrize(
     "source, target",
     [

@@ -124,6 +124,7 @@ access waits for outstanding producers even on failure and offers no
 rollback of table mutations or files.
 
 The [lifetime tests](../test/unit_tests/test_no_grad_slot_lifetime.py)
-exercise handoff failures, pin release, repeated backward, nested access
-and background errors. See also [async erase](async_erase_design.md) and
+cover pin release without backward. The [runtime tests](../test/unit_tests/test_table_runtime.py)
+exercise handoff failures, repeated backward, nested access and background
+errors. See also [async erase](async_erase_design.md) and
 [checkpoint loading](../DynamicEmb_APIs.md#dynamicembload).
