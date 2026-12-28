@@ -157,6 +157,10 @@ If you use RecSys Examples in your research, please cite:
 For more citation information and referenced papers, see [CITATION.md](./CITATION.md).
 
 # License
-This project is licensed under the Apache License - see the [LICENSE](./LICENSE) file for details.
+
+Unless otherwise noted, recsys-examples is licensed under the
+[Apache License, Version 2.0](./LICENSE). See [BSD_NOTICES](./BSD_NOTICES)
+for the BSD terms retained for the HSTU Triton examples and training pipeline.
+Third-party dependencies retain their own licenses.
 
 [releases]: https://github.com/NVIDIA/recsys-examples/releases
