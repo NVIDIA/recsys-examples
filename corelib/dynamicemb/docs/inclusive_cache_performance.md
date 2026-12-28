@@ -99,11 +99,53 @@ on that stream. A PDL gather skips rejected positions, so it only needs the
 event recorded after the fresh stores. The producer joins the auxiliary
 stream before publishing the batch.
 
-The internal [PrefetchConfig](../dynamicemb/lookup/prefetch_executor.py)
-sets the auxiliary gather limit to 264 blocks for fresh rows, as measured
-on H100. Without fresh rows, the limit is four blocks per SM when the
-caller must finish a deferred writeback and one block per two SMs otherwise.
-The [native PDL gather](../src/dynamic_emb_op.cu) has its own 264-block cap.
+The [auxiliary gather grid](../dynamicemb/lookup/prefetch_executor.py)
+depends on how much transfer time can hide the gather. Fresh rows keep
+their 264-block limit. The [native PDL gather](../src/dynamic_emb_op.cu)
+has a separate 264-block limit. Explicit prefetch leaves the gather to
+forward.
+
+For a uniform FP32 sequence with vectorized rows and no fresh rows, estimate
+the bytes transferred per output position as
+`max(num_reads, num_victims) * value_row_bytes / num_output_rows`.
+The two directions can overlap. The estimate includes optimizer state
+and counts every victim, even if its write will be skipped. The denominator
+counts all input occurrences because each visits the index array. Tensor
+shapes and the existing read count suffice without reading a device mask.
+
+| Estimated bytes per output position | GPU writeback | Deferred CPU writeback |
+|---|---|---|
+| Below 20 | Native grid | Native grid |
+| 20 to below 32 | Native grid | 4 blocks per SM |
+| 32 to below 160 | 8 blocks per SM | 4 blocks per SM |
+| 160 or more | 1 block per 2 SMs | 4 blocks per SM |
+
+The block counts are upper bounds. The native grid follows the regular
+gather launch policy. Other layouts keep the limits in the last row.
+The deferred path already has a larger grid. In a 12-round FP32 D96
+SGD check at 524,280 positions and cache footprint 0.95, keeping four
+blocks per SM took 2.425 ms per step. Both eight blocks per SM and
+native sizing took 2.455 ms.
+
+The thresholds are empirical H100 settings. In a paired test on the warm
+`INDIRECT` tables described above, the two policies alternated order over
+four rounds of 100 steps each. Both used preallocated gradients and CUDA
+events. The following times are means in ms per training step.
+
+| Optimizer | Cache footprint | Previous cap | New cap | Previous time | New time |
+|---|---:|---:|---:|---:|---:|
+| Adam | 1.0 | 66 | 1,056 | 6.098 | 5.392 |
+| Adam | 0.8 | 66 | 66 | 9.204 | 9.214 |
+| SGD | 1.0 | 528 | 528 | 3.184 | 3.189 |
+| SGD | 0.8 | 528 | 528 | 4.627 | 4.637 |
+
+In a separate grid sweep, forcing 1,056 blocks for Adam at 0.8 took
+9.406 ms versus 9.208 ms at 66 blocks. Repeating input keys increased
+the gather work while keeping the number of transfers nearly constant.
+At 1.5 times the original positions, the paired Adam 0.8 time fell from
+10.025 to 9.733 ms. At four times the original positions, the paired
+SGD 1.0 time fell from 6.230 to 4.480 ms with native grid sizing. These
+expanded workloads used two rounds of 100 steps per policy.
 
 **Writeback.** For uniform contiguous rows, CPU scatter needs at least
 8 MiB of payload and four PyTorch intra-op threads. The copy stream can

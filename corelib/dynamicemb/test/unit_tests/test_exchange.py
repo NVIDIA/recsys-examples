@@ -57,20 +57,37 @@ def test_prefetch_scheduling_limits():
     config = PrefetchConfig()
     assert not config.has_read_ahead_depth(3)
     assert config.has_read_ahead_depth(4)
-    assert config.auxiliary_gather_blocks(
-        132, has_fresh_rows=True, has_deferred_writeback=False
-    ) == 264
-    config = PrefetchConfig(min_host_read_depth=2, fresh_gather_max_blocks=17)
+    assert config.fresh_gather_max_blocks == 264
+    config = PrefetchConfig(min_host_read_depth=2)
     assert config.has_read_ahead_depth(1)
+
+
+@pytest.mark.parametrize(
+    "exchange_bytes, fresh, deferred, expected",
+    [
+        (None, False, False, 40),
+        (None, False, True, 320),
+        (0, True, False, 17),
+        (0, False, False, 0),
+        (1999, False, True, 0),
+        (2000, False, True, 320),
+        (3199, False, False, 0),
+        (3200, False, False, 640),
+        (15999, False, False, 640),
+        (16000, False, False, 40),
+        (16000, False, True, 320),
+        (16000, True, True, 17),
+    ],
+)
+def test_auxiliary_gather_blocks(exchange_bytes, fresh, deferred, expected):
+    config = PrefetchConfig(fresh_gather_max_blocks=17)
     assert config.auxiliary_gather_blocks(
-        80, has_fresh_rows=True, has_deferred_writeback=True
-    ) == 17
-    assert config.auxiliary_gather_blocks(
-        80, has_fresh_rows=False, has_deferred_writeback=True
-    ) == 320
-    assert config.auxiliary_gather_blocks(
-        80, has_fresh_rows=False, has_deferred_writeback=False
-    ) == 40
+        80,
+        has_fresh_rows=fresh,
+        has_deferred_writeback=deferred,
+        num_output_rows=100,
+        exchange_bytes=exchange_bytes,
+    ) == expected
 
 
 def make_executor(cache, storage, *, read_ahead=False, refill_stream=None):
@@ -80,6 +97,30 @@ def make_executor(cache, storage, *, read_ahead=False, refill_stream=None):
         streams=PrefetchStreams(cache.device),
         refill_stream=refill_stream,
     )
+
+
+@pytest.mark.parametrize("num_reads,num_victims", [(3, 1), (1, 3)])
+def test_sequence_exchange_bytes(num_reads, num_victims):
+    cache = make("fixed", (8,), (128,), (384,))
+    executor = make_executor(cache, cache)
+    slots = idx([0, 1, 2, -1])
+    tids = torch.zeros_like(slots)
+    reverse = idx([1, 1, 0, 2, 3])
+    output = torch.empty((reverse.numel(), 128), device=cache.device)
+    gather = GatherPlan(slots, tids, reverse, output)
+    read_rows = idx([*range(num_reads), -1])
+    plan = ExchangePlan(
+        CacheRefill(read_rows, read_rows, tids[:num_reads + 1], num_reads),
+        CacheWriteback(slots[:num_victims], tids[:num_victims], cache.tensor(0)[:num_victims]),
+    )
+    # The larger direction includes both Adam moments. Missing rows are
+    # counted by num_reads without inspecting the device-side mask.
+    assert executor._sequence_exchange_bytes(gather, plan) == 3 * 384 * 4
+    assert executor._sequence_exchange_bytes(gather, None) == 0
+    unique = GatherPlan(slots, tids, None, output[:slots.numel()])
+    assert executor._sequence_exchange_bytes(unique, plan) is None
+    mixed = make("fixed", (8, 8), (64, 128), (192, 384))
+    assert make_executor(mixed, mixed)._sequence_exchange_bytes(gather, plan) is None
 
 
 def exchange_rows(

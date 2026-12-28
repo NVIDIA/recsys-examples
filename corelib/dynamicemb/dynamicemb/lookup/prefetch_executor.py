@@ -50,12 +50,34 @@ class PrefetchConfig:
         return num_queued_batches + 1 >= self.min_host_read_depth
 
     def auxiliary_gather_blocks(
-        self, num_sms: int, *, has_fresh_rows: bool, has_deferred_writeback: bool
+        self,
+        num_sms: int,
+        *,
+        has_fresh_rows: bool,
+        has_deferred_writeback: bool,
+        num_output_rows: int,
+        exchange_bytes: Optional[int],
     ) -> int:
-        """Limit gather's grid while it shares the device with exchange."""
+        """Limit gather's grid while sharing the device with exchange.
+
+        Zero selects the native gather grid. None for exchange_bytes keeps
+        the original limits for layouts without a uniform transfer cost.
+        """
         if has_fresh_rows:
             return self.fresh_gather_max_blocks
-        return 4 * num_sms if has_deferred_writeback else max(1, num_sms // 2)
+        # H100 sweep, in transfer bytes per output position. With CPU
+        # writeback, four blocks per SM already hide most gathers.
+        if has_deferred_writeback:
+            if exchange_bytes is not None and exchange_bytes < 20 * num_output_rows:
+                return 0
+            return 4 * num_sms
+        # Each position needs an index lookup even for narrow embeddings.
+        # Leave more resources for a long bidirectional GPU exchange.
+        if exchange_bytes is None or exchange_bytes >= 160 * num_output_rows:
+            return max(1, num_sms // 2)
+        if exchange_bytes >= 32 * num_output_rows:
+            return 8 * num_sms
+        return 0
 
     @classmethod
     def from_env(cls) -> "PrefetchConfig":
@@ -244,6 +266,24 @@ class PrefetchExecutor:
             initialize_rejected()
         return fresh_ready
 
+    def _sequence_exchange_bytes(
+        self, gather: GatherPlan, exchange: Optional[ExchangePlan]
+    ) -> Optional[int]:
+        """Estimate the larger transfer direction from CPU-visible sizes."""
+        if (
+            gather.reverse_indices is None
+            or not self.cache.uniform_dims
+            or not self.cache.all_dims_vec4
+            or self.cache.dtype != torch.float32
+        ):
+            return None
+        if exchange is None:
+            return 0
+        # Refill and writeback can overlap. Count all victim rows as an
+        # upper bound since checking for skipped rows would synchronize.
+        rows = max(exchange.refill.num_reads, exchange.writeback.storage_rows.numel())
+        return rows * self.cache.max_value_dim * self.cache.dtype.itemsize
+
     def _submit_streams(
         self,
         exchange: Optional[ExchangePlan],
@@ -263,6 +303,8 @@ class PrefetchExecutor:
                         self.streams.num_sms,
                         has_fresh_rows=initialization is not None,
                         has_deferred_writeback=finish_writeback is not None,
+                        num_output_rows=gather.output.size(0),
+                        exchange_bytes=self._sequence_exchange_bytes(gather, exchange),
                     )
                     self.cache.gather_emb_by_entry(*gather, max_blocks=max_blocks)
         finally:
