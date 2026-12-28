@@ -673,6 +673,49 @@ def test_exclusive_access_votes_before_touching_checkpoint(backend_session, tmp_
             pytest.fail("entry must propagate the writer failure")
 
 
+@pytest.mark.parametrize("standalone", [False, True])
+@torch.no_grad()
+def test_dump_uses_one_timestamp_per_rank(
+    backend_session, tmp_path, monkeypatch, standalone
+):
+    """Recover the rank's dump time from each saved age and its original score."""
+    import dynamicemb.dump_load as dl
+    from dynamicemb import DynamicEmbPoolingMode
+    from dynamicemb.checkpoint.files import encode_checkpoint_file_path
+    from runtime_helpers import make_model
+
+    rank, world_size = dist.get_rank(), dist.get_world_size()
+    snapshot = tmp_path / f"snapshot-{rank}"
+    keys = torch.tensor([rank, rank + world_size], device="cuda")
+    offsets = torch.arange(3, device="cuda")
+    model = torch.nn.ModuleList()
+    for _ in range(1 if standalone else 2):
+        tables, _ = make_model(DynamicEmbPoolingMode.NONE, "hbm")
+        tables(keys, offsets)
+        model.append(tables)
+
+    if standalone:
+        model[0].dump(str(snapshot), optim=False)
+    else:
+        collections = [(str(i), str(i), tables) for i, tables in enumerate(model)]
+        monkeypatch.setattr(dl, "find_sharded_modules", lambda *args: collections)
+        dl.DynamicEmbDump(str(snapshot), model)
+
+    dump_times = set()
+    for i, tables in enumerate(model):
+        directory = snapshot if standalone else snapshot / str(i)
+        for table_id, name in enumerate(tables.table_names):
+            path = encode_checkpoint_file_path(
+                str(directory), name, rank, world_size, "scores"
+            )
+            age = torch.from_file(path, size=1, dtype=torch.int64).item()
+            *_, score = next(
+                tables.tables.export_keys_values(torch.device("cpu"), table_id=table_id)
+            )
+            dump_times.add(score.item() + age)
+    assert len(dump_times) == 1
+
+
 @pytest.mark.parametrize("failure", ["empty", "topology", "discovery", "root", "second_table", "no_local"])
 def test_dump_phase_votes(backend_session, tmp_path, monkeypatch, failure):
     import dynamicemb.batched_dynamicemb_tables as tables

@@ -25,6 +25,7 @@ import torch
 import torch.distributed as dist
 from dynamicemb.batched_dynamicemb_tables import BatchedDynamicEmbeddingTablesV2
 from dynamicemb.state.table_runtime import exclusive_table_access, propagate_rank_errors
+from dynamicemb_extensions import device_timestamp
 from torch import nn
 from torchrec.distributed.embedding import ShardedEmbeddingCollection
 from torchrec.distributed.embeddingbag import ShardedEmbeddingBagCollection
@@ -227,25 +228,31 @@ def _dump_model(path, model, table_names, optim, counter, pg, allow_overwrite):
     with propagate_rank_errors(pg, "dump collection preparation"):
         for collection_path in paths:
             os.makedirs(os.path.join(path, collection_path), exist_ok=True)
+        local_dumps = [
+            (
+                module,
+                os.path.join(path, name),
+                table_names.get(name) if table_names else None,
+            )
+            for name, _, collection in collections_list
+            for module in get_dynamic_emb_module(collection)
+        ]
 
-    # No collectives in the loop. An error creating a later table's directory
-    # or writing a shard still reaches the same vote on every rank.
+    # Sample each rank's own clock once, just after the preparation vote.
+    # Sampling between writes would skew later tables' ages by rank-local I/O
+    # time. Keep collectives outside the loop so a failed writer can still vote.
     with propagate_rank_errors(pg, "checkpoint write"):
-        for collection_path, _, current_collection_module in collections_list:
-            full_collection_path = os.path.join(path, collection_path)
-            current_dynamic_emb_module_list = get_dynamic_emb_module(
-                current_collection_module
+        if not local_dumps:
+            return
+        dump_timestamp = device_timestamp()
+        for module, collection_dir, selected_tables in local_dumps:
+            module._dump_local(
+                collection_dir,
+                optim=optim,
+                counter=counter,
+                table_names=selected_tables,
+                dump_timestamp=dump_timestamp,
             )
-            table_names_to_dump = (
-                table_names.get(collection_path, None) if table_names else None
-            )
-            for dynamic_emb_module in current_dynamic_emb_module_list:
-                dynamic_emb_module._dump_local(
-                    full_collection_path,
-                    optim=optim,
-                    counter=counter,
-                    table_names=table_names_to_dump,
-                )
         if torch.cuda.is_available():
             torch.cuda.synchronize()
 

@@ -1981,9 +1981,13 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
     ) -> None:
         group = self._checkpoint_group(pg)
         with self.exclusive_access(group), propagate_rank_errors(group, "table dump"):
-            self._dump_local(save_dir, optim, counter, table_names)
+            self._dump_local(
+                save_dir, optim, counter, table_names, dump_timestamp=device_timestamp()
+            )
 
-    def _dump_local(self, save_dir, optim, counter, table_names):
+    def _dump_local(
+        self, save_dir, optim, counter, table_names, *, dump_timestamp: int
+    ):
         if table_names is None:
             table_names = self._table_names
 
@@ -2020,7 +2024,6 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             )
 
             storage = self._storage
-            ts = device_timestamp()
             storage.dump(
                 table_id,
                 meta_file_path,
@@ -2031,7 +2034,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                 include_optim=optim,
                 include_meta=(rank == 0),
                 current_score=current_score,
-                timestamp=ts,
+                timestamp=dump_timestamp,
             )
             if rank == 0:
                 self._write_shard_meta(meta_file_path, table_id)

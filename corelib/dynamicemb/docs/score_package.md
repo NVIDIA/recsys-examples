@@ -80,6 +80,9 @@ A dump or a delta carries the scores in the logical column order. A device
 timestamp is meaningless off the device that wrote it, so timestamp columns are
 dumped as an **age** (`now - score`) and turned back into a timestamp against
 the target's clock on load or replay (`_scores_to_age`, `_age_to_scores`).
+For a full checkpoint each rank samples its own device clock once after the
+ranks finish preparation. All local tables use that sample, so differences
+in file write times cannot change the ages of later tables when shards merge.
 `_dump_score_block` and `_replay_score_block` do both steps and check that a
 block is as wide as the table's score layout; `_fresh_score_block` makes the
 scores of keys replayed without `ReplayContent.SCORE`.
