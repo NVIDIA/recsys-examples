@@ -57,6 +57,9 @@ template <typename Evictor>
 __device__ int64_t claim_cache_slot(Bucket b, int64_t bucket_id, int64_t hash,
                                     bool full, int32_t *pins, ScoreType *scratch,
                                     const Evictor &evictor, Key &previous_key) {
+  // KeyTable requires pin counters for caches with overflow. Keep the
+  // optional-counter check out of the shared eviction scan's inner loop.
+  __builtin_assume(pins != nullptr);
   const auto offset = bucket_id * b.capacity();
   if (!full) {
     auto r = claim_remaining(b, offset, hash);

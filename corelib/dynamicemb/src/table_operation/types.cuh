@@ -442,18 +442,13 @@ struct LinearBucket {
         for (int j = 0; j < Stride; j += 1) {
           ScoreType temp_score = temp_scores[j];
           if (temp_score < dst_score) {
-            auto temp_key_slot =
-                reinterpret_cast<AtomicKey *>(keys(iter + k + j));
-
-            auto temp_key =
-                temp_key_slot->load(cuda::std::memory_order_relaxed);
-
-            if (temp_key != LockedKey && temp_key != EmptyKey) {
-              int64_t flat_idx = counter_offset + iter + k + j;
-              if (load_pin_count(counter, flat_idx) > 0)
-                continue;
-
-              dst_iter = iter + k + j;
+            // Issue both independent loads before filtering the candidate.
+            const auto slot = iter + k + j;
+            auto temp_key = reinterpret_cast<AtomicKey *>(keys(slot))
+                                ->load(cuda::std::memory_order_relaxed);
+            const auto pin_count = load_pin_count(counter, counter_offset + slot);
+            if (temp_key != LockedKey && temp_key != EmptyKey && pin_count <= 0) {
+              dst_iter = slot;
               dst_key = temp_key;
               dst_score = temp_score;
               succeed = true;
@@ -517,10 +512,8 @@ struct LinearBucket {
         if (Comparator::less(r, dst_rank)) {
           auto temp_key = reinterpret_cast<AtomicKey *>(keys(key_it))
                               ->load(cuda::std::memory_order_relaxed);
-          if (temp_key != LockedKey && temp_key != EmptyKey) {
-            int64_t flat_idx = counter_offset + key_it;
-            if (load_pin_count(counter, flat_idx) > 0)
-              continue;
+          const auto pin_count = load_pin_count(counter, counter_offset + key_it);
+          if (temp_key != LockedKey && temp_key != EmptyKey && pin_count <= 0) {
             dst_iter = key_it;
             dst_key = temp_key;
             dst_rank = r;
