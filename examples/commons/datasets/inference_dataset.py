@@ -258,6 +258,8 @@ class InferenceDataset(IterableDataset[HSTUBatch]):
                     )[end_pos : end_pos + self._max_num_candidates]
 
                 all_item_seq = item_seq + candidate_seq
+                # The CUDA preprocessor removes candidate slots from both sequences.
+                action_seq.extend([0] * num_candidate)
 
             item_features.extend(all_item_seq)
             item_features_seqlen.append(len(all_item_seq))
