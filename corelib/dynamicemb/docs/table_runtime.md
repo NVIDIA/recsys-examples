@@ -114,14 +114,12 @@ If entry reports missing forwards or backwards, finish them and retry.
 Waiting for CUDA alone cannot execute missing Python calls. A rejected
 second forward on generic storage leaves its queued batch intact.
 
-The runtime starts recording failures when a submission can mutate state.
-Read-only validation before that point can be retried. A failed stream
-handoff can leave an explicitly prefetched batch queued. Inline output that
-was gathered early cannot safely be reused after intervening updates.
-After mutation or ownership transfer, the runtime retains the first
-failure. Restore a known good checkpoint into a new instance. Exclusive
-access waits for outstanding producers even on failure and offers no
-rollback of table mutations or files.
+The runtime records the first exception inside a submission. This includes
+prefetch setup and queue insertion, forward stream handoff, backward,
+flush, cache reset and checkpoint loading. Even a failure during the
+first shard's validation stops further use of that table. Restore a known
+good checkpoint into a new instance. Exclusive access waits for outstanding
+producers even on failure and offers no rollback of table mutations or files.
 
 The [lifetime tests](../test/unit_tests/test_no_grad_slot_lifetime.py)
 cover pin release without backward. The [runtime tests](../test/unit_tests/test_table_runtime.py)

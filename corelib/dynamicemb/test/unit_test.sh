@@ -90,9 +90,17 @@ LOAD_DUMP_HIER_FILES=(
     "test/unit_tests/incremental_dump/test_incremental_dump.sh"
 )
 
+# Validate the primary lists once, before starting GPU work. Hierarchical
+# reruns reuse these entries and do not count as independent registrations.
+python3 test/check_registration.py "${FWD_BWD_TEST_FILES[@]}" \
+    "${LOAD_DUMP_TEST_FILES[@]}" "${HIER_TEST_FILES[@]}"
+
 # TEST_FILES run as they are. ON_HIER_DIST then names the groups whose files
 # above run on the hierarchical output dist.
 case "$1" in
+    check_registration)
+        exit 0
+        ;;
     fwd_bwd)
         TEST_FILES=("${FWD_BWD_TEST_FILES[@]}")
         ON_HIER_DIST=()

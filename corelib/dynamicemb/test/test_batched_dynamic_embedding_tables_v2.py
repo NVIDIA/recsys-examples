@@ -1383,6 +1383,14 @@ def init_embedding_tables(stbe, bdet):
         storage.insert(indices, table_ids, values)
 
 
+def _set_determinism(monkeypatch, enabled):
+    # Presence enables deterministic kernels, even when the value is "0".
+    if enabled:
+        monkeypatch.setenv("DEMB_DETERMINISM_MODE", "ON")
+    else:
+        monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
+
+
 @pytest.mark.parametrize(
     "opt_type,opt_params",
     [
@@ -1436,6 +1444,7 @@ def test_forward_train_eval(
     local_hbm_for_values,
     pooling_mode,
     dims,
+    monkeypatch,
 ):
     print(
         f"step in test_forward_train_eval , opt_type = {opt_type} opt_params = {opt_params}"
@@ -1443,8 +1452,7 @@ def test_forward_train_eval(
         f" pooling_mode = {pooling_mode} dims = {dims}"
     )
 
-    if deterministic:
-        os.environ["DEMB_DETERMINISM_MODE"] = "ON"
+    _set_determinism(monkeypatch, deterministic)
 
     assert torch.cuda.is_available()
     device_id = 0
@@ -1535,8 +1543,6 @@ def test_forward_train_eval(
         bdebt.eval()
         with torch.no_grad():
             assert bdebt(indices, offsets).shape == embs_train.shape
-        if deterministic:
-            del os.environ["DEMB_DETERMINISM_MODE"]
         return
 
     with torch.no_grad():
@@ -1584,9 +1590,6 @@ def test_forward_train_eval(
         # key 0 in f0's bag.  In eval the missing key contributes zero, so
         # the pooled result for sample 0 changes compared to embs_train.
         assert not torch.allclose(embs_non_exist[0, :], embs_train[0, :])
-
-    if deterministic:
-        del os.environ["DEMB_DETERMINISM_MODE"]
 
     print("all check passed")
 
@@ -1656,11 +1659,11 @@ def test_backward(
     deterministic,
     PS,
     local_ddr_for_values,
+    monkeypatch,
 ):
     print(f"step in test_backward , opt_type = {opt_type} opt_params = {opt_params}")
 
-    if deterministic:
-        os.environ["DEMB_DETERMINISM_MODE"] = "ON"
+    _set_determinism(monkeypatch, deterministic)
 
     assert torch.cuda.is_available()
     device_id = 0
@@ -1766,9 +1769,6 @@ def test_backward(
 
             print(f"Passed iteration {i}")
 
-    if deterministic:
-        del os.environ["DEMB_DETERMINISM_MODE"]
-
 
 def _unique_table_keys(indices, offsets, feature_table_map):
     """The unique (table, key) pairs a batch looks up, over all its features."""
@@ -1821,13 +1821,12 @@ def _unique_table_keys(indices, offsets, feature_table_map):
     ],
 )
 def test_prefetch_flush_in_cache(
-    opt_type, opt_params, deterministic, PS, local_ddr_for_values
+    opt_type, opt_params, deterministic, PS, local_ddr_for_values, monkeypatch
 ):
     print(
         f"step in test_prefetch_flush , opt_type = {opt_type} opt_params = {opt_params}"
     )
-    if deterministic:
-        os.environ["DEMB_DETERMINISM_MODE"] = "ON"
+    _set_determinism(monkeypatch, deterministic)
 
     assert torch.cuda.is_available()
     device_id = 0
@@ -2000,9 +1999,6 @@ def test_prefetch_flush_in_cache(
             assert metrics[0].item() == len(keys_B)
             assert metrics[1].item() == len(keys_A & keys_B)
 
-    if deterministic:
-        del os.environ["DEMB_DETERMINISM_MODE"]
-
 
 def test_prefetch_pipeline_keeps_ref_counts_through_expansion():
     """A prefetch pipeline: the second batch is prefetched before the first
@@ -2095,11 +2091,14 @@ def random_indices(batch, min_index, max_index):
 @pytest.mark.parametrize("PS", [None])
 @pytest.mark.parametrize("iteration", [16])
 @pytest.mark.parametrize("batch_size", [2048, 65536])  # ,[])
-def test_deterministic_insert(opt_type, opt_params, caching, PS, iteration, batch_size):
+def test_deterministic_insert(
+    opt_type, opt_params, caching, PS, iteration, batch_size, monkeypatch
+):
     print(
         f"step in test_deterministic_insert , opt_type = {opt_type} opt_params = {opt_params}"
     )
 
+    _set_determinism(monkeypatch, True)
     assert torch.cuda.is_available()
     device_id = 0
     device = torch.device(f"cuda:{device_id}")
@@ -2151,7 +2150,6 @@ def test_deterministic_insert(opt_type, opt_params, caching, PS, iteration, batc
     print(
         f"Test deterministic insert with batch={batch_size}, iteration={iteration}, capacity={init_capacity}"
     )
-    os.environ["DEMB_DETERMINISM_MODE"] = "ON"
 
     for i in range(iteration):
         indices = torch.tensor(
@@ -2188,7 +2186,6 @@ def test_deterministic_insert(opt_type, opt_params, caching, PS, iteration, batc
                 f"Iteration {i} passed for deterministic insertion with cache_x's size({map_x.size()}), cache_y's size({map_y.size()}), totoal({map_x.capacity()})"
             )
 
-    del os.environ["DEMB_DETERMINISM_MODE"]
     print("all check passed")
 
 
@@ -2209,13 +2206,14 @@ def test_deterministic_insert(opt_type, opt_params, caching, PS, iteration, batc
 @pytest.mark.parametrize("caching", [True, False])
 @pytest.mark.parametrize("deterministic", [True, False])
 @pytest.mark.parametrize("PS", [None])
-def test_empty_batch(opt_type, opt_params, dim, caching, deterministic, PS):
+def test_empty_batch(
+    opt_type, opt_params, dim, caching, deterministic, PS, monkeypatch
+):
     print(
         f"step in test_forward_train_eval_empty_batch , opt_type = {opt_type} opt_params = {opt_params}"
     )
 
-    if deterministic:
-        os.environ["DEMB_DETERMINISM_MODE"] = "ON"
+    _set_determinism(monkeypatch, deterministic)
 
     assert torch.cuda.is_available()
     device_id = 0
@@ -2286,9 +2284,6 @@ def test_empty_batch(opt_type, opt_params, dim, caching, deterministic, PS):
             bdebt.eval()
             bdebt(indices, offsets)
         torch.cuda.synchronize()
-
-    if deterministic:
-        del os.environ["DEMB_DETERMINISM_MODE"]
 
     print("all check passed")
 

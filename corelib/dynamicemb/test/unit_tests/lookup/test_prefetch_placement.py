@@ -229,8 +229,12 @@ def test_inclusive_prefetch_requires_exclusive_access_before_growth(monkeypatch,
     assert not lookup(model, keys)[5].any()
     assert not table._ref_counter.any()
 
-    # Reusing the same instance with its original gate places the eight
-    # keys beyond the main bucket in overflow.
+    with pytest.raises(RuntimeError, match="table failed: .*exclusive access"):
+        model.prefetch(*batch(keys))
+
+    # A fresh instance places the eight keys beyond the main bucket in overflow.
+    model = make_model(cache=True)
+    table = model.cache._state.key_index_map
     model.prefetch(*batch(keys))
     slots = model.runtime.peek_prefetch().placement.slots
     assert (slots >= 0).all() and slots.unique().numel() == keys.numel()

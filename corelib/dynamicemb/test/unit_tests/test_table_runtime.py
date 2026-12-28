@@ -201,7 +201,7 @@ def test_eval_on_another_stream_reads_the_cache_update():
 
 
 @pytest.mark.parametrize("operation", ["prefetch", "flush"])
-def test_access_failure_before_submission_allows_retry(monkeypatch, operation):
+def test_gate_failure_stops_training(monkeypatch, operation):
     from contextlib import contextmanager
 
     model, _ = make_model(DynamicEmbPoolingMode.NONE, "cache")
@@ -220,12 +220,37 @@ def test_access_failure_before_submission_allows_retry(monkeypatch, operation):
             else:
                 model.flush()
     assert model.runtime.num_queued_batches == 0
+    for action in (model.flush, lambda: model.prefetch(*batch(0))):
+        with pytest.raises(RuntimeError, match="table failed: gate unavailable"):
+            action()
+
+
+@pytest.mark.parametrize("stage", ["writeback", "reset"])
+def test_cache_reset_failure_after_mutation_stops_training(monkeypatch, stage):
+    model, _ = make_model(DynamicEmbPoolingMode.NONE, "cache")
     model(*batch(0)).sum().backward()
-    with model.exclusive_access():
-        assert model.runtime.num_queued_batches == 0
+    owner, method = (
+        (model, "_flush_cache") if stage == "writeback" else (model.cache, "reset")
+    )
+    mutate = getattr(owner, method)
+    error = RuntimeError(f"{stage} failed")
+
+    def fail_after_mutation():
+        mutate()
+        raise error
+
+    with monkeypatch.context() as patch:
+        patch.setattr(owner, method, fail_after_mutation)
+        with pytest.raises(RuntimeError, match=str(error)):
+            model.reset_cache_states()
+
+    for action in (model.flush, model.reset_cache_states, lambda: model(*batch(1))):
+        with pytest.raises(RuntimeError, match=str(error)) as caught:
+            action()
+        assert caught.value.__cause__ is error
 
 
-def test_forward_handoff_failure_preserves_queued_batch(monkeypatch):
+def test_queued_forward_handoff_failure_stops_training(monkeypatch):
     model, counter = make_model(DynamicEmbPoolingMode.NONE, "cache")
     inputs = batch(0)
     model.prefetch(*inputs)
@@ -242,9 +267,11 @@ def test_forward_handoff_failure_preserves_queued_batch(monkeypatch):
     assert model.runtime.peek_prefetch() is queued
     assert model.runtime.num_active_batches == 0
     assert torch.equal(before, counter)
-    model(*inputs).sum().backward()
-    with model.exclusive_access():
-        assert not counter.any()
+    with pytest.raises(RuntimeError, match="table failed: handoff failed"):
+        model(*inputs)
+    with pytest.raises(RuntimeError, match="handoff failed"):
+        with model.exclusive_access():
+            pytest.fail("exclusive entry should have failed")
 
 
 def test_handoff_failure_after_early_gather_stops_training(monkeypatch):
@@ -264,17 +291,28 @@ def test_handoff_failure_after_early_gather_stops_training(monkeypatch):
             pytest.fail("exclusive entry should have failed")
 
 
-def test_prefetch_publication_failure_after_pinning_stops_training(monkeypatch):
-    model, counter = make_model(DynamicEmbPoolingMode.NONE, "cache")
+@pytest.mark.parametrize("stage", ["state", "enqueue", "score"])
+def test_prefetch_publication_failure_after_pinning_stops_training(monkeypatch, stage):
+    model, counter = make_model(
+        DynamicEmbPoolingMode.NONE, "cache", score_strategy=DynamicEmbScoreStrategy.STEP
+    )
 
-    def fail(**kwargs):
+    def fail(*args, **kwargs):
         raise RuntimeError("publication failed")
 
-    monkeypatch.setattr("dynamicemb.lookup.prefetch.PrefetchState", fail)
+    with monkeypatch.context() as patch:
+        if stage == "state":
+            patch.setattr("dynamicemb.lookup.prefetch.PrefetchState", fail)
+        elif stage == "enqueue":
+            patch.setattr(model.runtime, "enqueue_prefetch", fail)
+        else:
+            patch.setattr(model, "_update_score", fail)
+        with pytest.raises(RuntimeError, match="publication failed"):
+            model.prefetch(*batch(0))
+    assert counter.any()
+    assert model.runtime.num_queued_batches == (1 if stage == "score" else 0)
     with pytest.raises(RuntimeError, match="publication failed"):
         model.prefetch(*batch(0))
-    assert counter.any()
-    assert model.runtime.num_queued_batches == 0
     with pytest.raises(RuntimeError, match="publication failed"):
         with model.exclusive_access():
             pytest.fail("exclusive entry should have failed")
@@ -329,7 +367,7 @@ def test_model_access_checks_hidden_tables_before_maintenance(tmp_path):
 
 
 @pytest.mark.parametrize("layout", ["cache", "hybrid"])
-def test_invalid_first_shard_keeps_optimizer_and_allows_retry(tmp_path, layout):
+def test_invalid_first_shard_preserves_optimizer_and_stops_training(tmp_path, layout):
     from dynamicemb.checkpoint.files import encode_checkpoint_file_path
 
     source, _ = make_model(DynamicEmbPoolingMode.NONE, layout, optim=EmbOptimType.ADAM)
@@ -345,10 +383,13 @@ def test_invalid_first_shard_keeps_optimizer_and_allows_retry(tmp_path, layout):
         model.load(str(tmp_path), optim=True)
     assert model._optimizer.get_opt_args() == original
     scores.write_bytes(saved)
-    model.load(str(tmp_path), optim=True)
-    assert model._optimizer.get_opt_args() == source._optimizer.get_opt_args()
-    with model.exclusive_access():
-        assert model.runtime.num_queued_batches == 0
+    with pytest.raises(RuntimeError, match="table failed: .*number of scores"):
+        model.load(str(tmp_path), optim=True)
+    restored, _ = make_model(
+        DynamicEmbPoolingMode.NONE, layout, optim=EmbOptimType.ADAM
+    )
+    restored.load(str(tmp_path), optim=True)
+    assert restored._optimizer.get_opt_args() == source._optimizer.get_opt_args()
 
 
 @pytest.mark.parametrize("failure", ["second_table", "counter"])

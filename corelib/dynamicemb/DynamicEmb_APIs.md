@@ -1297,8 +1297,9 @@ The current signature annotates a list, but the implementation reads a
 mapping for this argument.
 
 Finish the [training interval](docs/table_runtime.md#ending-a-training-interval)
-first. A failure after writes begin can leave a partially loaded model.
-Restore a good checkpoint into a new instance before resuming training.
+first. Once a table starts loading, even a validation error on the first
+shard marks the table failed. Restore a good checkpoint into a new instance
+before resuming training.
 
     ```python
     #How to import
