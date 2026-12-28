@@ -41,7 +41,8 @@ writebacks take it because their rows have no pins.
 
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
-from typing import Callable, List, Optional, Sequence, Tuple
+from contextlib import nullcontext
+from typing import Callable, ContextManager, List, Optional, Sequence, Tuple
 
 import torch
 from dynamicemb.dynamicemb_config import DynamicEmbScoreStrategy
@@ -184,6 +185,8 @@ class AsyncEraser:
         self,
         work: Callable[[torch.Tensor], None],
         stream: torch.cuda.Stream,
+        *,
+        guard: Callable[[], ContextManager] = nullcontext,
     ) -> EraseHandle:
         """Run ``work(counts)`` on the worker thread, with ``stream`` current.
 
@@ -195,7 +198,9 @@ class AsyncEraser:
         device = stream.device
 
         def run() -> torch.Tensor:
-            with torch.cuda.device(device), torch.cuda.stream(stream):
+            # Enter on the worker, including for jobs queued before a failure.
+            # Record any failure before the executor completes the Future.
+            with guard(), torch.cuda.device(device), torch.cuda.stream(stream):
                 counts = torch.zeros(2, dtype=torch.int64, device=device)
                 work(counts)
                 event.record(stream)
@@ -354,7 +359,9 @@ def erase_by_score_async(
 
     Notes
     -----
-    Everything is checked before anything starts: an error leaves nothing erased.
+    The arguments are checked for all selected modules before any scan starts.
+    A worker failure can leave a partial erase. The affected module rejects
+    subsequent training and erases even if the caller discards the handle.
     Supported are HBM-only storage, host-only storage and a cache over host storage (only
     the storage behind the cache is erased; the cache is not read or changed).
     ``HybridStorage`` and external storage (PS) are refused when a table qualifies.

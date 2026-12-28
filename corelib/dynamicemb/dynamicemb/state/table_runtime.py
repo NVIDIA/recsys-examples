@@ -5,7 +5,7 @@
 
 from collections import deque
 from contextlib import ExitStack, contextmanager, nullcontext
-from threading import get_ident
+from threading import Lock, get_ident
 from typing import TYPE_CHECKING, Callable, Deque, Iterable, Iterator, List, Optional
 
 import torch
@@ -15,6 +15,7 @@ from .storage_layout import StorageLayout
 from .table_access import TableAccessGate
 
 if TYPE_CHECKING:
+    from dynamicemb.async_erase import AsyncEraser, EraseHandle
     from dynamicemb.lookup.embedding_batch import BatchPlacement, EmbeddingBatch
     from dynamicemb.lookup.prefetch import PrefetchState
     from dynamicemb.lookup.prefetch_executor import PrefetchConfig, PrefetchStreams
@@ -26,6 +27,9 @@ class TableRuntime:
     A queued batch still needs a forward. An active batch has been taken
     over by forward and must finish its no-grad read or backward update.
     """
+
+    # Only the failure path needs to arbitrate between the worker and submitter.
+    _failure_lock = Lock()
 
     def __init__(
         self,
@@ -51,7 +55,7 @@ class TableRuntime:
         )
         self._num_active_batches = 0
         self._error = None
-        self._erase_handles = []
+        self._erase_handles: List["EraseHandle"] = []
         self._exclusive_owner = None
         self._exclusive_stream = None
 
@@ -66,8 +70,9 @@ class TableRuntime:
             ) from self._error
 
     def record_failure(self, error: BaseException) -> None:
-        if self._error is None:
-            self._error = error
+        with self._failure_lock:
+            if self._error is None:
+                self._error = error
 
     @contextmanager
     def guard_submission(self) -> Iterator[None]:
@@ -156,16 +161,23 @@ class TableRuntime:
         with self.table_gate() as ready, self.cache_backward_gate():
             yield ready
 
-    def track_erase(self, handle):
-        # Drop completed jobs, remembering errors even if the caller lost its handle.
-        previous, self._erase_handles = self._erase_handles, [handle]
-        for job in previous:
-            try:
-                if not job.done():
-                    self._erase_handles.append(job)
-            except Exception as error:
-                self.record_failure(error)
-        self.raise_if_failed()
+    def submit_erase(
+        self,
+        eraser: "AsyncEraser",
+        work: Callable[[torch.Tensor], None],
+        stream: torch.cuda.Stream,
+    ) -> "EraseHandle":
+        """Check prior erases before enqueueing, then retain every submitted job."""
+        if self._erase_handles:
+            # done() also queries the CUDA event. Keep the full list for the
+            # exclusive wait if a worker or device error interrupts the scan.
+            with self.guard_submission():
+                self._erase_handles = [
+                    handle for handle in self._erase_handles if not handle.done()
+                ]
+        self.check_submission_allowed()
+        handle = eraser.submit(work, stream, guard=self.guard_submission)
+        self._erase_handles.append(handle)
         return handle
 
     def _wait_for_background_work(self) -> None:

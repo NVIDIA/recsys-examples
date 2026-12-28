@@ -447,19 +447,96 @@ def test_partial_checkpoint_load_stops_training(tmp_path, monkeypatch, failure):
             pytest.fail("exclusive entry should have failed")
 
 
+@pytest.mark.parametrize("read_result", [True, False])
+def test_erase_worker_failure_stops_submissions(monkeypatch, read_result):
+    from unittest.mock import Mock
+
+    model, _ = make_model(DynamicEmbPoolingMode.NONE, "cache")
+    error = ValueError("erase failed")
+    monkeypatch.setattr(model._storage, "erase_by_score", Mock(side_effect=error))
+    handle = model.erase_by_score_async(DynamicEmbScoreStrategy.TIMESTAMP, 1)
+    if read_result:
+        with pytest.raises(ValueError) as caught:
+            handle.result()
+        assert caught.value is error
+    else:
+        del handle
+        # Join the worker without inspecting its Future.
+        model._eraser.shutdown()
+
+    assert model.runtime.has_failed
+    submit = Mock()
+    monkeypatch.setattr(model._eraser, "submit", submit)
+    with pytest.raises(RuntimeError, match="table failed") as failed:
+        model.erase_by_score_async(DynamicEmbScoreStrategy.TIMESTAMP, 2)
+    assert failed.value.__cause__ is error
+    submit.assert_not_called()
+    with pytest.raises(RuntimeError, match="erase failed"):
+        model.prefetch(*batch(0))
+    with pytest.raises(RuntimeError, match="erase failed"):
+        model(*batch(0))
+
+
+def test_queued_erase_skips_storage_after_worker_failure(monkeypatch):
+    from threading import Event
+
+    model, _ = make_model(DynamicEmbPoolingMode.NONE, "cache")
+    release = Event()
+    calls = []
+    error = ValueError("first erase failed")
+
+    def erase(threshold, *args, **kwargs):
+        calls.append(threshold)
+        assert release.wait(timeout=30)
+        raise error
+
+    monkeypatch.setattr(model._storage, "erase_by_score", erase)
+    first = model.erase_by_score_async(DynamicEmbScoreStrategy.TIMESTAMP, 1)
+    try:
+        second = model.erase_by_score_async(DynamicEmbScoreStrategy.TIMESTAMP, 2)
+    finally:
+        release.set()
+    with pytest.raises(ValueError, match="first erase failed"):
+        first.wait()
+    with pytest.raises(RuntimeError, match="table failed") as failed:
+        second.wait()
+    assert failed.value.__cause__ is error
+    assert calls == [1]
+
+
+def test_erase_checks_prior_completion_before_submit(monkeypatch):
+    from unittest.mock import Mock
+
+    model, _ = make_model(DynamicEmbPoolingMode.NONE, "cache")
+    prior = Mock()
+    prior.done.side_effect = RuntimeError("event query failed")
+    submit = Mock(return_value=prior)
+    monkeypatch.setattr(model._eraser, "submit", submit)
+    model.erase_by_score_async(DynamicEmbScoreStrategy.TIMESTAMP, 1)
+    with pytest.raises(RuntimeError, match="event query failed"):
+        model.erase_by_score_async(DynamicEmbScoreStrategy.TIMESTAMP, 2)
+    submit.assert_called_once()
+    assert model.runtime.has_failed
+    with pytest.raises(RuntimeError, match="event query failed"):
+        with model.exclusive_access():
+            pytest.fail("exclusive entry should have failed")
+    prior.wait.assert_called_once_with()
+
+
 def test_exclusive_access_finishes_all_waits_after_an_erase_fails(monkeypatch):
     from unittest.mock import Mock
 
     model, _ = make_model(DynamicEmbPoolingMode.NONE, "cache")
     pending = Mock()
-    pending.done.return_value = False
     failed = Mock()
+    failed.done.return_value = False
     failed.wait.side_effect = RuntimeError("erase failed")
     writeback = Mock()
     writeback.result.side_effect = RuntimeError("writeback failed")
     monkeypatch.setattr(model.tables.tables[0].buffers.host_writeback, "_pending", writeback)
-    model.runtime.track_erase(pending)
-    model.runtime.track_erase(failed)
+    monkeypatch.setattr(model._eraser, "submit", Mock(side_effect=[failed, pending]))
+    for threshold in (1, 2):
+        model.erase_by_score_async(DynamicEmbScoreStrategy.TIMESTAMP, threshold)
 
     with pytest.raises(RuntimeError, match="erase failed"):
         with model.exclusive_access():

@@ -1717,7 +1717,9 @@ The handle (`EraseHandle`, also importable from `dynamicemb`):
 | `wait_stream(stream=None)` | Makes `stream` (default: the current one) wait for it, blocking the calling thread only until everything has been launched. |
 | `result()` | `(erased, spared)`: keys removed, and keys left because a batch held them. Blocks until it has finished. |
 
-Anything the background thread raised is raised by whichever of these you call. Given a model, the call finds every dynamic embedding table in it the way `DynamicEmbDump` does and returns one handle for all of them (its `result()` adds theirs up). Everything is checked before anything starts, so an error leaves nothing erased.
+Given a model, the call finds the dynamic embedding tables the same way as `DynamicEmbDump` and checks the arguments for all selected modules before starting any scans. The returned handle covers all selected modules and its `result()` adds up their counts.
+
+If a worker fails, the scan may already have erased keys. The affected module records the failure even if you discard the handle. Each handle method reports the worker exception. Later training and erase submissions on that module fail, and queued erases skip the scan. Exclusive access waits for outstanding work before reporting the failure.
 
     ```python
     #How to import

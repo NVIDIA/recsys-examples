@@ -1779,7 +1779,8 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                 )
         score_word = self.erase_score_word(score_strategy, table_ids)
         storage, table_gate = self._storage, self._runtime.table_gate
-        handle = self._eraser.submit(
+        return self._runtime.submit_erase(
+            self._eraser,
             lambda counts: storage.erase_by_score(
                 threshold,
                 table_ids,
@@ -1791,8 +1792,6 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             ),
             stream,
         )
-
-        return self._runtime.track_erase(handle)
 
     def fill_tables(
         self,
