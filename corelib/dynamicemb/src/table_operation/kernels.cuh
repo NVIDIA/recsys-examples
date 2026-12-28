@@ -971,16 +971,6 @@ __global__ void table_erase_kernel(
   }
 }
 
-// Whether a prefetched batch is using the slot: its ref counter is above zero.
-// ``counter`` is indexed by the global slot, and is null for a storage that keeps
-// none, where nothing is ever pinned. A plain (volatile) read is enough: nothing
-// writes the counters while an erase runs, a prefetch being kept out by the lock.
-__device__ __forceinline__ bool slot_is_pinned(int32_t const *counter,
-                                               int64_t slot) {
-  return counter != nullptr &&
-         *static_cast<volatile int32_t const *>(counter + slot) > 0;
-}
-
 // Erase every key of the slots [begin, end) whose score is below ``threshold``.
 //
 // The slots are global (the tables of a storage share one array, table t's
@@ -1033,7 +1023,7 @@ __global__ void table_erase_by_score_kernel(
         if (*bucket.scores(iter, score_index) >= threshold) {
           // Used since it was read: keep it.
           bucket.unlock(iter, key);
-        } else if (slot_is_pinned(counter, i)) {
+        } else if (load_pin_count(counter, i) > 0) {
           bucket.unlock(iter, key);
           spared = true;
         } else {
@@ -1191,7 +1181,7 @@ __forceinline__ __device__ void overflow_insert_and_evict(
     if (k == Bucket::LockedKey || k == Bucket::reclaimed_key())
       continue;
 
-    if (counter[pos] == 0) {
+    if (load_pin_count(counter, pos) == 0) {
       if (bucket.try_lock(pos, k)) {
         if (::atomicAdd(&counter[pos], 0) > 0) {
           bucket.unlock(pos, k);

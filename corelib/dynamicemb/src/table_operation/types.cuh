@@ -52,6 +52,18 @@ __device__ __forceinline__ CounterType atomicAdd(CounterType *address,
                                   (unsigned long long)val);
 }
 
+// Cache backward may release pins on another stream during victim selection.
+// Storage tables without a pin counter have no pinned slots.
+__device__ __forceinline__ int32_t load_pin_count(const int32_t *pins,
+                                                   int64_t slot) {
+  if (!pins)
+    return 0;
+  // The counter is mutable, but eviction receives a read-only view.
+  cuda::atomic_ref<int32_t, cuda::thread_scope_device> count(
+      const_cast<int32_t &>(pins[slot]));
+  return count.load(cuda::memory_order_relaxed);
+}
+
 enum class InsertResult : uint8_t {
   Insert,     // Insert into an empty slot.
   Reclaim,    // Insert into a reclaimed slot.
@@ -438,7 +450,7 @@ struct LinearBucket {
 
             if (temp_key != LockedKey && temp_key != EmptyKey) {
               int64_t flat_idx = counter_offset + iter + k + j;
-              if (counter != nullptr && counter[flat_idx] > 0)
+              if (load_pin_count(counter, flat_idx) > 0)
                 continue;
 
               dst_iter = iter + k + j;
@@ -507,7 +519,7 @@ struct LinearBucket {
                               ->load(cuda::std::memory_order_relaxed);
           if (temp_key != LockedKey && temp_key != EmptyKey) {
             int64_t flat_idx = counter_offset + key_it;
-            if (counter != nullptr && counter[flat_idx] > 0)
+            if (load_pin_count(counter, flat_idx) > 0)
               continue;
             dst_iter = key_it;
             dst_key = temp_key;

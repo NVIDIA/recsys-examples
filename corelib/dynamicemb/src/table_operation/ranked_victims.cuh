@@ -338,7 +338,7 @@ __device__ void rank_bucket(const Table &table, int64_t bucket_id,
         reinterpret_cast<typename Bucket::AtomicKey *>(bucket.keys(slot))
             ->load(cuda::std::memory_order_relaxed);
     const bool evictable =
-        pins[first_slot + slot] <= 0 &&
+        load_pin_count(pins, first_slot + slot) <= 0 &&
         (Bucket::is_valid(key) || key == Bucket::reclaimed_key());
     slots[j] = slot;
     scores[j] = evictable ? *bucket.reduction_score(slot) : kNoVictim;

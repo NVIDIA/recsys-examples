@@ -25,11 +25,9 @@ struct FullBuckets {
   }
 };
 
-// Cache backward can release an earlier batch's pin on another stream.
 // Storage has no pins and excludes its protected keys with LockedKey.
 __device__ inline bool pinned(int32_t *pins, int64_t slot) {
-  return pins && cuda::atomic_ref<int32_t, cuda::thread_scope_device>(pins[slot])
-                     .load(cuda::memory_order_relaxed) != 0;
+  return load_pin_count(pins, slot) != 0;
 }
 
 // The warp at the first position of each group owns the whole bucket.

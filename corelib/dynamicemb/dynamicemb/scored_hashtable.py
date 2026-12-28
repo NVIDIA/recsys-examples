@@ -1172,10 +1172,8 @@ class LinearBucketTable(ScoredHashTable):
         table slot_indices[i] belongs to, so the kernel can map (table_id, slot)
         to the flat _ref_counter index.
 
-        The kernel uses non-atomic addition: the caller must ensure no two
-        (slot_indices[i], table_ids[i]) pairs in this call map to the same flat
-        index (e.g. slot_indices from unique_keys lookup), so no two threads
-        write the same counter element.
+        Counter updates are atomic so prefetch can pin slots while an earlier
+        batch releases its pins on another stream.
         """
         self._check_has_ref_counter()
         table_update_counter_with_layout(
@@ -1207,10 +1205,8 @@ class LinearBucketTable(ScoredHashTable):
         table slot_indices[i] belongs to, so the kernel can map (table_id, slot)
         to the flat _ref_counter index.
 
-        The kernel uses non-atomic addition: the caller must ensure no two
-        (slot_indices[i], table_ids[i]) pairs in this call map to the same flat
-        index (e.g. slot_indices from unique_keys lookup), so no two threads
-        write the same counter element.
+        Counter updates are atomic so prefetch can pin slots while an earlier
+        batch releases its pins on another stream.
         """
         self._check_has_ref_counter()
         table_update_counter_with_layout(
