@@ -13,9 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import os
-import shutil
 from itertools import count, cycle, islice
-from typing import Iterator, Optional, Union
+from typing import Optional, Union
 
 import commons.checkpoint as checkpoint
 import torch  # pylint: disable-unused-import
@@ -111,33 +110,21 @@ def save_ckpts(
     dense_optimizer: Optional[torch.optim.Optimizer] = None,
 ):
     print_rank_0(f"Saving checkpoints to {ckpt_save_dir}")
-    # No rank may touch an existing snapshot until every table is quiescent.
-    with DynamicEmbExclusiveAccess(get_unwrapped_module(model), pg=dist.group.WORLD):
-        failure = [None]
-        if dist.get_rank() == 0:
-            try:
-                if os.path.exists(ckpt_save_dir):
-                    shutil.rmtree(ckpt_save_dir)
-                os.makedirs(ckpt_save_dir, exist_ok=True)
-            except OSError as error:
-                failure[0] = str(error)
-        dist.broadcast_object_list(failure, src=0)
-        if failure[0] is not None:
-            raise OSError(f"Cannot prepare {ckpt_save_dir}: {failure[0]}")
-        checkpoint.save(ckpt_save_dir, model, dense_optimizer=dense_optimizer)
+    import shutil
+
+    failure = [None]
+    if dist.get_rank() == 0:
+        try:
+            if os.path.exists(ckpt_save_dir):
+                shutil.rmtree(ckpt_save_dir)
+            os.makedirs(ckpt_save_dir, exist_ok=True)
+        except OSError as error:
+            failure[0] = str(error)
+    dist.broadcast_object_list(failure, src=0)
+    if failure[0] is not None:
+        raise OSError(f"Cannot prepare {ckpt_save_dir}: {failure[0]}")
+    checkpoint.save(ckpt_save_dir, model, dense_optimizer=dense_optimizer)
     print_rank_0(f"Checkpoints saved!!")
-
-
-def _training_slices(it: Iterator, steps: int, *intervals: int):
-    """Limit lookahead to the next maintenance boundary, including short tails."""
-    start = 0
-    while start < steps:
-        end = steps
-        for interval in intervals:
-            if interval and interval > 0:
-                end = min(end, (start // interval + 1) * interval)
-        yield end, islice(it, end - start)
-        start = end
 
 
 def _warm_up_data_parallel_collective() -> None:
@@ -181,10 +168,13 @@ def train_with_pipeline(
     start_iter = 0
     pipeline._model.train()
     _warm_up_data_parallel_collective()
-    for end_step, batched_iterator in _training_slices(
-        train_loader_iter, max_train_iters, save_interval, eval_interval
-    ):
-        # Run through StopIteration so the pipeline consumes every prefetched batch.
+    while start_iter < max_train_iters:
+        # Drain lookahead at each save or eval, even when the intervals differ.
+        end_step = max_train_iters
+        for interval in (save_interval, eval_interval):
+            if interval and interval > 0:
+                end_step = min(end_step, (start_iter // interval + 1) * interval)
+        batched_iterator = islice(train_loader_iter, end_step - start_iter)
         for train_iter in watched_iter(count(start_iter), timeout=60, check_interval=1):
             profiling = train_iter < end_step and trainer_args.profile
             if profiling and train_iter == trainer_args.profile_step_start:
@@ -282,32 +272,19 @@ def train_with_pipeline(
             raise RuntimeError(
                 f"Pipeline stopped at step {start_iter}, expected {end_step}"
             )
-        should_save = (
-            save_interval and save_interval > 0 and end_step % save_interval == 0
-        )
-        should_evaluate = (
-            eval_interval and eval_interval > 0 and end_step % eval_interval == 0
-        )
-        # Every input slice ends at a save, evaluation or training boundary.
-        model = get_unwrapped_module(pipeline._model)
-        with DynamicEmbExclusiveAccess(model, pg=dist.group.WORLD):
-            if should_save:
+        # Join background work before replacing a checkpoint, evaluating or exiting.
+        with DynamicEmbExclusiveAccess(
+            get_unwrapped_module(pipeline._model), pg=dist.group.WORLD
+        ):
+            if save_interval and save_interval > 0 and end_step % save_interval == 0:
                 save_path = os.path.join(trainer_args.ckpt_save_dir, f"iter{end_step}")
                 save_ckpts(save_path, pipeline._model, dense_optimizer)
-            if should_evaluate:
-                pipeline._model.eval()
-
-        if should_evaluate:
-            # Evaluation may use its own streams. Run it outside the scope.
+        if eval_interval and eval_interval > 0 and end_step % eval_interval == 0:
+            pipeline._model.eval()
             evaluate(
                 pipeline,
                 stateful_metric_module,
                 trainer_args=trainer_args,
                 eval_loader=eval_loader,
             )
-            if end_step == max_train_iters:
-                # Finish the final evaluation before communication teardown.
-                with DynamicEmbExclusiveAccess(model, pg=dist.group.WORLD):
-                    pipeline._model.train()
-            else:
-                pipeline._model.train()
+            pipeline._model.train()
