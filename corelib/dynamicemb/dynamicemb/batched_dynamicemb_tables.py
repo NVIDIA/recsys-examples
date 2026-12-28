@@ -1211,11 +1211,10 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
     def flush(self) -> None:
         """Write back submitted updates without invalidating pinned cache slots."""
         runtime = self._runtime
-        with runtime.guard_submission(deferred=True) as submission:
+        with runtime.guard_submission():
             if not self._caching or self._cache is None:
                 return
             with runtime.table_access(include_cache_backward=True):
-                submission.begin()
                 self._flush_cache()
 
     def reset_cache_states(self) -> None:
@@ -1565,25 +1564,27 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         input_batch = EmbeddingBatch(
             keys=indices, frequencies=frequencies, customized_scores=customized_scores
         )
-        state = dynamicemb_prefetch(
-            input_batch,
-            offsets,
-            self.feature_offsets,
-            output_spec=output_spec,
-            storage_layout=self._storage_layout,
-            cache=self._cache,
-            storage=self._storage,
-            external_storage=self._external_storage,
-            initializer=self._initializer,
-            optimizer=self._optimizer,
-            admitter=self._admitter,
-            evict_strategy=self._evict_strategy,
-            table_score=table_score,
-            runtime=self._runtime,
-            forward_stream=forward_stream,
-        )
-        with self._runtime.guard_submission():
-            self._runtime.enqueue_prefetch(state)
+        runtime = self._runtime
+        # Treat prefetch, queue publication and STEP advancement as one submission.
+        with runtime.guard_submission():
+            state = dynamicemb_prefetch(
+                input_batch,
+                offsets,
+                self.feature_offsets,
+                output_spec=output_spec,
+                storage_layout=self._storage_layout,
+                cache=self._cache,
+                storage=self._storage,
+                external_storage=self._external_storage,
+                initializer=self._initializer,
+                optimizer=self._optimizer,
+                admitter=self._admitter,
+                evict_strategy=self._evict_strategy,
+                table_score=table_score,
+                runtime=runtime,
+                forward_stream=forward_stream,
+            )
+            runtime.enqueue_prefetch(state)
             self._update_score()
 
     def set_score(
@@ -2059,13 +2060,12 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         if table_names is None:
             table_names = self._table_names
 
-        # One guard covers all shards and counters. A later validation error
-        # must still stop training if an earlier shard has already been applied.
+        # One guard covers checkpoint validation, all shards and counters.
         with self.exclusive_access(self._checkpoint_group(pg)):
-            with self._runtime.guard_submission(deferred=True) as submission:
-                self._load_tables(save_dir, table_names, optim, counter, pg, submission)
+            with self._runtime.guard_submission():
+                self._load_tables(save_dir, table_names, optim, counter, pg)
 
-    def _load_tables(self, save_dir, table_names, optim, counter, pg, submission):
+    def _load_tables(self, save_dir, table_names, optim, counter, pg):
         # File names use the table's shard geometry, independent of the caller's pg.
         rank = self._shard_index
         world_size = self._num_shards
@@ -2115,11 +2115,6 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             # the layout differs; the storage would otherwise repeat it per file.
             with suppress_layout_warnings():
                 load_options = {}
-                if type(storage) in (DynamicEmbStorage, HybridStorage):
-                    load_options["_before_write"] = submission.begin
-                else:
-                    # External storage exposes no separate validation phase.
-                    submission.begin()
                 if (
                     isinstance(storage, DynamicEmbStorage)
                     and cache is not None

@@ -19,28 +19,6 @@ if TYPE_CHECKING:
     from dynamicemb.lookup.prefetch import PrefetchState
 
 
-class _SubmissionGuard:
-    """Remember failures once the operation can leave the table partially updated."""
-
-    __slots__ = ("_runtime", "_started")
-
-    def __init__(self, runtime, deferred: bool):
-        self._runtime = runtime
-        self._started = not deferred
-
-    def __enter__(self):
-        self._runtime.raise_if_failed()
-        return self
-
-    def begin(self) -> None:
-        """Cross the first possible write. Later steps cannot undo this transition."""
-        self._started = True
-
-    def __exit__(self, exc_type, error, traceback):
-        if self._started and error is not None:
-            self._runtime.record_failure(error)
-
-
 class TableRuntime:
     """Shared state of one table module with a single training submitter.
 
@@ -89,9 +67,15 @@ class TableRuntime:
         if self._error is None:
             self._error = error
 
-    def guard_submission(self, *, deferred: bool = False) -> _SubmissionGuard:
-        """Defer failure recording during read-only setup until submission.begin()."""
-        return _SubmissionGuard(self, deferred)
+    @contextmanager
+    def guard_submission(self) -> Iterator[None]:
+        """Reject a failed table and retain the first error during submission."""
+        self.raise_if_failed()
+        try:
+            yield
+        except BaseException as error:
+            self.record_failure(error)
+            raise
 
     @property
     def num_queued_batches(self) -> int:
@@ -111,13 +95,10 @@ class TableRuntime:
     def consume_prefetch(self, device: torch.device) -> Iterator["PrefetchState"]:
         """Transfer the oldest batch only after a successful stream handoff."""
         state = self._prefetch_queue[0]
-        # A queued placement can retry the handoff. An early gather belongs
-        # to this forward and could be stale after another backward.
-        with self.guard_submission(deferred=state.prefetched_embs is None) as submission:
+        with self.guard_submission():
             stream = torch.cuda.current_stream(device)
             state.wait_on(stream)
             state.record_stream(stream)
-            submission.begin()
             self._prefetch_queue.popleft()
             self._num_active_batches += 1
             yield state

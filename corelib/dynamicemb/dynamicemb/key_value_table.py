@@ -721,7 +721,6 @@ class DynamicEmbStorage:
         num_shards: Optional[int] = None,
         *,
         resident_cache: Optional[DynamicEmbCache] = None,
-        _before_write: Optional[Callable[[], None]] = None,
     ) -> Optional[int]:
         params = _validate_load_meta(
             self._state,
@@ -734,8 +733,6 @@ class DynamicEmbStorage:
             include_optim,
         )
 
-        if _before_write is not None:
-            _before_write()
         if params.include_optim:
             self._state.optimizer.set_opt_args(params.meta_data)
 
@@ -1790,8 +1787,6 @@ class HybridStorage:
         timestamp: int = 0,
         shard_index: Optional[int] = None,
         num_shards: Optional[int] = None,
-        *,
-        _before_write: Optional[Callable[[], None]] = None,
     ) -> Optional[int]:
         if (
             self._host.key_index_map.num_scores_ > 1
@@ -1816,8 +1811,6 @@ class HybridStorage:
             # host tier kept the shard's, which the routing rule is stated in.
             routing_options=self._host.options_list[table_id],
         )
-        if _before_write is not None:
-            _before_write()
         if params.include_optim:
             self._hbm.optimizer.set_opt_args(params.meta_data)
 
