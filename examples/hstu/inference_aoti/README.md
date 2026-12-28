@@ -62,6 +62,7 @@ Triton Server AOTI deployment:
 - `nve_init_hook/`
 - `triton_aoti/hstu_gr_ranking_kvcache/`
 - `test_tritonserver_aoti_hstu_model.py`
+- [`hstu_online_serving_benchmark.py`](benchmark/README.md#online-serving-with-the-triton-kv-cache-model)
 
 FlexKV server launcher:
 
@@ -314,6 +315,10 @@ DOCKER_BUILDKIT=1 docker build --progress=plain \
 ```
 
 ### 5. Replay the exported model through Triton Server
+
+To measure queueing and tail latency under controlled arrivals, see the
+[online benchmark](benchmark/README.md#online-serving-with-the-triton-kv-cache-model).
+Validate the serial replay first and keep the exported volume for the benchmark.
 
 ```bash
 docker run \
