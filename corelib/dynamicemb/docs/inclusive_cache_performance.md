@@ -7,9 +7,13 @@ kernel can include time spent waiting for another kernel.
 
 ## TestCaching comparison
 
-The [current benchmark](../benchmark/README.md#value-row-mapping) requests
-`INDIRECT` by default. Use `--value-row-mapping auto` to reproduce the
-row selection policy of the historical PR default below.
+The [latest measurements](../benchmark/README.md#test-results) at
+`d6276da5` compare DynamicEmb with TorchRec at cache footprint ratios
+0.8 and 1.0. They include a separate row mapping control and Nsight
+Systems traces. The benchmark requests `INDIRECT` by default. Use
+`--value-row-mapping auto` to reproduce the historical PR default below.
+
+### Historical three-revision comparison
 
 Three revisions ran the same [TestCaching workload](../benchmark/README.md#cache-footprint-sizing-testcaching)
 on H100 SXM 80 GB with PyTorch 2.11.0a0 (CUDA 13.1). Each optimizer used
@@ -138,6 +142,15 @@ events. The following times are means in ms per training step.
 | Adam | 0.8 | 66 | 66 | 9.204 | 9.214 |
 | SGD | 1.0 | 528 | 528 | 3.184 | 3.189 |
 | SGD | 0.8 | 528 | 528 | 4.627 | 4.637 |
+
+The [Adam 1.0 timeline](../benchmark/README.md#per-op-breakdown-dynamicemb-side)
+shows why the larger grid helps. In the previous 100-step trace, ready
+gather ran for 3.813 ms per step, including 0.881 ms outside exchange.
+At `d6276da5` all 1.294 ms of ready gather fit within exchange. The row
+exchange kernel itself took 2.947 ms before and 2.946 ms after. Although
+the overlap interval shrank, the mean span from the first kernel to the
+last fell from 6.450 to 5.563 ms. These profiled spans use separate runs
+from the paired CUDA event timings above.
 
 In a separate grid sweep, forcing 1,056 blocks for Adam at 0.8 took
 9.406 ms versus 9.208 ms at 66 blocks. Repeating input keys increased

@@ -557,6 +557,24 @@ Run configuration:
 The [timing results](benchmark_results.json) include both DynamicEmb and
 TorchRec TBE. Each bar shows milliseconds per step. Lower is better.
 
+The following rows show `TestCaching` at revision `d6276da5`. Forward,
+backward and evaluation times are in ms per step. Training speedup divides
+TorchRec training time by DynamicEmb training time. Each row reports one
+100-step run. Small differences can vary across runs.
+
+| Optimizer | Cache ratio | Forward | Backward | Train | TorchRec train | Eval | TorchRec eval | Train speedup |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| SGD | 0.8 | 4.077 | 0.686 | 4.763 | 4.781 | 2.041 | 4.027 | 1.00× |
+| SGD | 1.0 | 2.582 | 0.695 | 3.277 | 4.146 | 1.562 | 3.381 | 1.27× |
+| Adam | 0.8 | 9.746 | 0.991 | 10.737 | 14.981 | 2.126 | 4.027 | 1.40× |
+| Adam | 1.0 | 4.604 | 0.993 | 5.597 | 14.359 | 1.596 | 3.394 | 2.57× |
+
+Adam at 0.8 showed substantial run-to-run variation. With no other
+benchmark on the node, consecutive runs of the same TorchRec comparison
+measured 9.381 ms for `90ba4453` and 9.357 ms for `d6276da5`. Both used
+a 66-block gather limit. The table, JSON and plot retain the initial
+10.737 ms measurement. The isolated runs did not reproduce the slowdown.
+
 ![benchmark of BatchedDynamicEmbeddingTables vs TorchRec TBE](./plots/benchmark_bdet_plot.png)
 
 #### Row mapping comparison
@@ -568,15 +586,15 @@ table, since the suite above also builds and runs TorchRec.
 
 | Optimizer | Requested | Resolved | Forward | Backward | Train | Eval |
 |---|---|---|---:|---:|---:|---:|
-| SGD | INDIRECT | INDIRECT | 4.065 | 0.689 | 4.754 | 1.973 |
-| SGD | SLOT | SLOT | 6.425 | 0.688 | 7.113 | 2.942 |
-| SGD | AUTO | SLOT | 6.356 | 0.681 | 7.037 | 2.951 |
-| Adam | INDIRECT | INDIRECT | 8.179 | 0.993 | 9.172 | 2.071 |
-| Adam | SLOT | SLOT | 12.260 | 0.991 | 13.252 | 3.091 |
-| Adam | AUTO | SLOT | 12.245 | 0.991 | 13.236 | 3.070 |
+| SGD | INDIRECT | INDIRECT | 4.030 | 0.712 | 4.741 | 1.968 |
+| SGD | SLOT | SLOT | 6.395 | 0.680 | 7.074 | 2.946 |
+| SGD | AUTO | SLOT | 6.403 | 0.683 | 7.087 | 2.960 |
+| Adam | INDIRECT | INDIRECT | 8.211 | 0.994 | 9.204 | 2.051 |
+| Adam | SLOT | SLOT | 12.242 | 0.990 | 13.232 | 3.081 |
+| Adam | AUTO | SLOT | 12.234 | 0.991 | 13.225 | 3.084 |
 
-Compared with `SLOT`, `INDIRECT` reduced training time by 33.2% for SGD
-and 30.8% for Adam in these runs. The savings came from forward.
+Compared with `SLOT`, `INDIRECT` reduced training time by 33.0% for SGD
+and 30.4% for Adam in these runs. Most of the savings came from forward.
 `AUTO` selected `SLOT` in both cases. The two rows for slot addressing
 show run-to-run variation.
 
@@ -592,26 +610,29 @@ time.
 
 | Optimizer | Cache ratio | Placement kernel sum | Placement GPU active | Exchange kernel sum | Exchange copy active | Exchange GPU active |
 |---|---:|---:|---:|---:|---:|---:|
-| SGD | 0.8 | 0.916 | 0.918 | 3.325 | 1.994 | 2.527 |
-| SGD | 1.0 | 0.774 | 0.776 | 2.222 | 0.854 | 1.254 |
-| Adam | 0.8 | 0.918 | 0.920 | 12.520 | 0.000 | 6.934 |
-| Adam | 1.0 | 0.777 | 0.779 | 6.915 | 0.000 | 3.983 |
+| SGD | 0.8 | 0.917 | 0.919 | 3.343 | 2.000 | 2.535 |
+| SGD | 1.0 | 0.774 | 0.777 | 2.211 | 0.855 | 1.254 |
+| Adam | 0.8 | 0.917 | 0.920 | 12.565 | 0.000 | 6.976 |
+| Adam | 1.0 | 0.777 | 0.779 | 4.396 | 0.000 | 3.102 |
 
 Exchange took more GPU active time than placement at both cache ratios.
 Early gathering ran on another stream during exchange. SGD also used
 copy-engine writeback. Adam moved victim rows in the GPU kernel, so its
 exchange copy column is zero even though it transferred data.
 
-For Adam at cache footprint ratio 1.0, the kernels sum to 8.961 ms per
-iteration. Exchange and ready gather overlap for 2.932 ms. Counting this
-interval once and adding 0.421 ms of gaps gives a 6.450 ms mean span.
+For Adam at cache footprint ratio 1.0, the kernels sum to 6.450 ms per
+iteration. Exchange and ready gather overlap for 1.294 ms. Counting
+that overlap once gives 5.156 ms of kernel activity. The mean span
+from the first kernel start to the last kernel end is 5.563 ms, including
+0.408 ms of gaps. Values are rounded independently.
+
 The profiled backward includes gradient creation with `torch.ones_like`.
 The timed benchmark reuses a preallocated gradient.
 
 ![Adam, cache footprint ratio 1.0](./plots/nsys-adam-1.0.sunburst.png)
 
 The all-HBM SGD trace uses one CUDA stream. Its kernels sum to 1.256 ms
-and the gaps add 0.300 ms per iteration.
+and the gaps add 0.300 ms for a mean span of 1.556 ms per iteration.
 
 ![SGD, all tables in HBM](./plots/nsys-sgd-gpu.sunburst.png)
 
