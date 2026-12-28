@@ -21,6 +21,29 @@ from configs import KernelBackend
 from hstu import hstu_attn_varlen_func
 
 
+def prepare_fp8_attention_metadata_cc90(
+    quant_mode: int,  # follows quant_mode defined in fbgemm_gpu/experimental/hstu
+    offsets: torch.Tensor,
+    num_contexts: torch.Tensor | None,
+    num_targets: torch.Tensor | None,
+) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+    """Check sequence alignment and drop empty spans for FP8 attention."""
+    # Mode 1 uses packed sequence offsets as byte coordinates for TMA.
+    if quant_mode == 1 and torch.any(offsets % 16):
+        raise ValueError(
+            "[FBGEMM]: Hopper FP8 attention mode 1 requires sequence lengths that are multiples of 16"
+        )
+    # checks if any sequences are zero-length
+    if quant_mode in (1, 3, 4):
+        nonempty = offsets[1:] != offsets[:-1]
+        offsets = torch.cat((offsets[:1], offsets[1:][nonempty]))
+        if num_contexts is not None:
+            num_contexts = num_contexts[nonempty]
+        if num_targets is not None:
+            num_targets = num_targets[nonempty]
+    return offsets, num_contexts, num_targets
+
+
 class HSTUAttention(torch.nn.Module):
     """
     Base module interface for different HSTUAttention backends.

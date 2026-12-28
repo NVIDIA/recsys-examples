@@ -160,5 +160,8 @@ class FusedHSTULayer(MegatronModule):
             wgrad_event=self._wgrad_event,
             recompute_input_layernorm=self._recompute_input_layernorm,
             recompute_input_silu=self._recompute_input_silu,
+            attention_quant_mode=self.config.attention_quant_mode,
+            up_projection_precision=self.config.up_projection_precision,
+            down_projection_precision=self.config.down_projection_precision,
         )
         return jd.copy_others_but_set_values(values=output)
