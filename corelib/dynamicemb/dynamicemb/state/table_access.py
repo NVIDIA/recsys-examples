@@ -113,34 +113,28 @@ class TableAccessGate:
 
     def __init__(self) -> None:
         self._lock = FairLock()
-        self._last_access: Optional[torch.cuda.Event] = None
-        self._last_metadata: Optional[torch.cuda.Event] = None
-        self._metadata_read: Optional[torch.cuda.Event] = None
-        self._refill_stream: Optional[torch.cuda.Stream] = None
+        self._access_done: Optional[torch.cuda.Event] = None
+        self._producer_done: Optional[torch.cuda.Event] = None
+        self._producer_is_size_read = False
+        self._last_refill_stream: Optional[torch.cuda.Stream] = None
 
-    exclusive_unique = True
-    ordered_refill = True
-
-    def read_metadata(self, submit: Callable[[], None]) -> torch.cuda.Event:
-        """Order a metadata snapshot without joining or extending a value refill."""
+    def submit_table_size_read(self, collect_sizes: Callable[[], None]) -> torch.cuda.Event:
+        """Queue key and row counts after the last producer, independently of refill."""
         with self._lock:
             stream = torch.cuda.current_stream()
-            # A failed unique can leave a prior read writing the same CPU buffer.
-            previous = self._metadata_read
-            if previous is None:
-                previous = self._last_metadata
-            if previous is not None:
-                stream.wait_event(previous)
+            if self._producer_done is not None:
+                stream.wait_event(self._producer_done)
             try:
-                submit()
+                collect_sizes()
             finally:
-                snapshot = stream.record_event()
-                self._metadata_read = snapshot
-            return snapshot
+                # Even a failed submission may have queued a copy to the shared CPU buffer.
+                self._producer_done = stream.record_event()
+                self._producer_is_size_read = True
+            return self._producer_done
 
-    def snapshot_is_current(self, snapshot: torch.cuda.Event) -> bool:
-        """Check under the gate, before another section can change the metadata."""
-        return self._metadata_read is snapshot
+    def is_table_size_read_current(self, sizes_ready: torch.cuda.Event) -> bool:
+        """Under the gate, check for intervening access or resampling, not GPU completion."""
+        return self._producer_is_size_read and self._producer_done is sizes_ready
 
     @contextlib.contextmanager
     def __call__(self, *, refill_stream: Optional[torch.cuda.Stream] = None):
@@ -148,38 +142,33 @@ class TableAccessGate:
             stream = torch.cuda.current_stream(
                 refill_stream.device if refill_stream is not None else None
             )
-            # Consecutive placements may pipeline metadata. The refill stream
-            # orders backing reads and writes. Each batch pins its cache rows
-            # until forward has consumed them and backward releases them.
-            previous = (
-                self._last_metadata
-                if refill_stream is not None and refill_stream == self._refill_stream
-                else self._last_access
+            # Reusing the refill stream orders its transfers without stalling placement.
+            # Some PyTorch versions return False for both None == stream and None != stream.
+            same_refill_stream = (
+                refill_stream is not None and refill_stream == self._last_refill_stream
             )
-            # A snapshot covers the preceding metadata but not outstanding values.
-            if self._metadata_read is not None:
-                stream.wait_event(self._metadata_read)
-                if previous is self._last_metadata:
-                    previous = None
-            if previous is not None:
-                stream.wait_event(previous)
-            ready = torch.cuda.Event()
+            if self._last_refill_stream is not None and not same_refill_stream:
+                # The last access joined both streams, but a later size read ran independently.
+                if self._producer_is_size_read:
+                    stream.wait_event(self._producer_done)
+                stream.wait_event(self._access_done)
+            elif self._producer_done is not None:
+                stream.wait_event(self._producer_done)
+            access_done = torch.cuda.Event()
             try:
-                yield ready
+                yield access_done
             finally:
-                self._metadata_read = None
-                self._last_metadata = stream.record_event(
-                    ready if refill_stream is None else None
+                self._producer_is_size_read = False
+                self._producer_done = stream.record_event(
+                    access_done if refill_stream is None else None
                 )
-                self._refill_stream = refill_stream
-                if refill_stream is None:
-                    self._last_access = self._last_metadata
-                else:
-                    # Joins fresh initialization and metadata too. Ordinary
+                self._last_refill_stream = refill_stream
+                if refill_stream is not None:
+                    # Joins fresh initialization and placement too. Ordinary
                     # table users (including erase and flush) wait for both.
-                    refill_stream.wait_event(self._last_metadata)
-                    ready.record(refill_stream)
-                    self._last_access = ready
+                    refill_stream.wait_event(self._producer_done)
+                    access_done.record(refill_stream)
+                self._access_done = access_done
 
     def __reduce__(self):
         # A lock and an event belong to one process and one device; a copy of the

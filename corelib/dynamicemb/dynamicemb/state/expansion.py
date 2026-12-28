@@ -15,13 +15,13 @@
 
 """Growing the key map and the value buffers of a state when a table fills up.
 
-A state is expanded before an insert when needed. Used in: the HBM-direct prefetch,
-the cache write-back, the generic forward path and ``HybridStorage.load``.
+A state grows before insertion during cache or direct HBM prefetch, generic
+forward, or checkpoint load.
 """
 
 import math
 import os
-from typing import Callable, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
 import torch
 from dynamicemb.dynamicemb_config import align_to_table_size
@@ -401,48 +401,46 @@ def _expand_if_need_no_eviction(
     rows_est.add_(unique_size_per_table)
 
 
-def _skip_expansion(unique_size_per_table: torch.Tensor) -> None:
-    pass
+# External stores can implement either hook independently. They do not share
+# the local key map's refresh flag or its table-size event.
+def collect_external_table_sizes(storage, *, num_keys: int) -> None:
+    collect = getattr(storage, "collect_table_sizes", None)
+    if collect is not None:
+        collect(non_blocking=bool(num_keys))
 
 
-def prepare_expansion(
-    storage,
-    table_gate,
-    *,
-    num_keys: int,
-) -> Callable[[torch.Tensor], None]:
-    """Schedule a size refresh and return the expansion check to run under the gate.
-
-    A nonempty, exact-sized unique synchronizes the producer stream for its
-    per-table counts. Enqueue the size copy first so both CPU inputs are ready
-    at that point. Keep the gate only while submitting the metadata read.
-    """
-    expand = getattr(storage, "expand_if_need", _skip_expansion)
-    needs_refresh = getattr(storage, "needs_size_refresh", None)
-    if needs_refresh is None:
-        # External storage may implement either of the original hooks.
-        collect = getattr(storage, "collect_table_sizes", None)
-        if collect is not None:
-            collect(non_blocking=bool(num_keys))
-        return expand
-    if not num_keys:
-        # Empty unique has no CPU wait. Leave a pending refresh for the next batch.
-        return _skip_expansion
-    if not needs_refresh:
-        return expand
-
-    snapshot = None
-    if isinstance(table_gate, TableAccessGate):
-        snapshot = table_gate.read_metadata(storage.collect_table_sizes)
-
-    def expand_if_needed(unique_size_per_table: torch.Tensor) -> None:
-        # An erase may have run during unique. A custom gate may provide no
-        # completion event at all. In either case sample under the placement gate.
-        if snapshot is None or not table_gate.snapshot_is_current(snapshot):
-            storage.collect_table_sizes(non_blocking=False)
+def expand_external_tables_if_needed(storage, unique_size_per_table: torch.Tensor) -> None:
+    expand = getattr(storage, "expand_if_need", None)
+    if expand is not None:
         expand(unique_size_per_table)
 
-    return expand_if_needed
+
+def prefetch_table_sizes(
+    storage, table_gate: TableAccessGate, *, num_keys: int
+) -> Optional[torch.cuda.Event]:
+    """Queue the size copy before the nonempty unique's existing CPU wait."""
+    if num_keys and storage.needs_size_refresh:
+        return table_gate.submit_table_size_read(storage.collect_table_sizes)
+    return None
+
+
+def expand_tables_if_needed(
+    storage,
+    unique_size_per_table: torch.Tensor,
+    table_gate: TableAccessGate,
+    *,
+    num_keys: int,
+    sizes_ready: Optional[torch.cuda.Event] = None,
+) -> None:
+    """Check capacity under the same gate as the batch's lookup and insertion."""
+    if not num_keys:
+        # Empty batches leave the pending refresh for the next nonempty batch.
+        return
+    if storage.needs_size_refresh:
+        # Generic forward has no early read. An erase during unique invalidates one.
+        if sizes_ready is None or not table_gate.is_table_size_read_current(sizes_ready):
+            storage.collect_table_sizes(non_blocking=False)
+    storage.expand_if_need(unique_size_per_table)
 
 
 def expand_if_need_impl(
@@ -465,6 +463,8 @@ def expand_if_need_impl(
         )
     if state.no_eviction:
         _expand_if_need_no_eviction(state, unique_size_per_table)
+        # The refreshed counts (including those read by load) have been consumed.
+        state.collect_table_sizes_flag = False
         return
     estimated_results, target_capacities = get_expand_info(
         state, state.estimated_table_sizes, unique_size_per_table

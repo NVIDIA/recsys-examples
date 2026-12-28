@@ -14,6 +14,7 @@ from dynamicemb import (
     RowMapping,
 )
 from dynamicemb.batched_dynamicemb_tables import BatchedDynamicEmbeddingTablesV2
+from dynamicemb.lookup.prefetch_executor import PrefetchExecutor
 from dynamicemb.state.key_index_ops import _find_keys
 
 
@@ -85,6 +86,14 @@ def make_cache_model(pooling_mode=Pooling.NONE):
     assert km.overflow_bucket_capacity_ == 3 * CACHE_ROWS
     assert cache._state.capacity == CACHE_SLOTS
     return model
+
+
+def make_executor(model):
+    return PrefetchExecutor.for_inclusive(
+        model.cache, model.tables, model._initializer, model.optimizer,
+        runtime=model.runtime,
+        forward_stream=None,
+    )
 
 
 def batch(keys):

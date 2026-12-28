@@ -149,6 +149,10 @@ def test_size_refresh_is_ordered_across_streams(monkeypatch, separate_refill, er
 
     monkeypatch.setenv("DYNAMICEMB_PREFETCH_REFILL_STREAM", str(int(separate_refill)))
     model = make_model(cache=True)
+    # This table keeps its construction-time policy across batches.
+    monkeypatch.setenv(
+        "DYNAMICEMB_PREFETCH_REFILL_STREAM", "0" if separate_refill else "1"
+    )
     storage = model.tables
     state = storage._state
     forward = torch.cuda.current_stream()
@@ -188,7 +192,8 @@ def test_size_refresh_is_ordered_across_streams(monkeypatch, separate_refill, er
         model.prefetch(*inputs, forward_stream=forward)
     assert order == ["async", "unique"] + (["blocking"] if erase_during_unique else [])
     assert state.estimated_table_sizes.tolist() == [2 if erase_during_unique else 3]
-    assert (model.runtime.table_gate._refill_stream is not None) == separate_refill
+    expected = model.runtime.prefetch_streams.refill_stream if separate_refill else None
+    assert model.runtime.table_gate._last_refill_stream is expected
     model(*inputs)
     with model.exclusive_access():
         assert model.runtime.num_queued_batches == 0
@@ -211,7 +216,7 @@ def test_empty_batch_preserves_pending_size_refresh(monkeypatch):
 
 
 @pytest.mark.parametrize("ordered", [False, True])
-def test_inclusive_prefetch_requires_exclusive_access_before_growth(monkeypatch, ordered):
+def test_inclusive_prefetch_pins_overflow_slots(monkeypatch, ordered):
     if ordered:
         monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
     else:
@@ -219,22 +224,6 @@ def test_inclusive_prefetch_requires_exclusive_access_before_growth(monkeypatch,
     model = make_model(cache=True)
     table = model.cache._state.key_index_map
     keys = torch.arange(1, table.capacity_ + 9, device="cuda")
-    with monkeypatch.context() as patch:
-        gate = model.runtime.table_gate
-        patch.setattr(model.runtime, "table_gate", lambda: gate())
-        patch.setattr(model.tables, "expand_if_need", lambda *_: pytest.fail("growth"))
-        with pytest.raises(ValueError, match="exclusive access"):
-            model.prefetch(*batch(keys))
-    assert model.runtime.num_queued_batches == 0
-    assert not lookup(model, keys)[5].any()
-    assert not table._ref_counter.any()
-
-    with pytest.raises(RuntimeError, match="table failed: .*exclusive access"):
-        model.prefetch(*batch(keys))
-
-    # A fresh instance places the eight keys beyond the main bucket in overflow.
-    model = make_model(cache=True)
-    table = model.cache._state.key_index_map
     model.prefetch(*batch(keys))
     slots = model.runtime.peek_prefetch().placement.slots
     assert (slots >= 0).all() and slots.unique().numel() == keys.numel()

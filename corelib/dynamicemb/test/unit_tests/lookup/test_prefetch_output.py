@@ -22,6 +22,7 @@ from prefetch_helpers import (
     Score,
     make_model,
     make_cache_model,
+    make_executor,
     batch,
     lookup,
 )
@@ -76,7 +77,6 @@ def test_custom_initializer_keeps_placement_and_uses_padded_rows(monkeypatch):
 def test_initialized_rows_can_be_gathered_without_exchange(monkeypatch, pdl):
     from dynamicemb.lookup.prefetch_executor import (
         InitializationPlan,
-        PrefetchExecutor,
         GatherPlan,
     )
     from dynamicemb.state import exchange
@@ -87,9 +87,7 @@ def test_initialized_rows_can_be_gathered_without_exchange(monkeypatch, pdl):
     monkeypatch.setenv("DYNAMICEMB_SEQUENCE_PDL", pdl)
     monkeypatch.setattr(exchange.RowExchange, "submit", unexpected_exchange)
     model = make_model(cache=True)
-    executor = PrefetchExecutor(
-        model.cache._state.buffers, model.tables._state.buffers, model._initializer, model.optimizer
-    )
+    executor = make_executor(model)
     keys = torch.tensor([17, 41], device="cuda")
     tids = torch.zeros_like(keys)
     slots = torch.tensor([3, 1], device="cuda")

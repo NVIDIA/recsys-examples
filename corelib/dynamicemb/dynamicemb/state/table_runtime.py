@@ -12,12 +12,12 @@ import torch
 import torch.distributed as dist
 
 from .storage_layout import StorageLayout
-from .table_access import TableAccessGate, table_section
+from .table_access import TableAccessGate
 
 if TYPE_CHECKING:
     from dynamicemb.lookup.embedding_batch import BatchPlacement, EmbeddingBatch
-    from dynamicemb.lookup.prefetch_executor import PrefetchStreams
     from dynamicemb.lookup.prefetch import PrefetchState
+    from dynamicemb.lookup.prefetch_executor import PrefetchConfig, PrefetchStreams
 
 
 class TableRuntime:
@@ -33,14 +33,16 @@ class TableRuntime:
         device_id: int,
         writeback_waits: Iterable[Callable[[], None]] = (),
         *,
+        prefetch_config: Optional["PrefetchConfig"],
         prefetch_streams: Optional["PrefetchStreams"],
     ):
         self.device_id = device_id
         self._writeback_waits = tuple(writeback_waits)
+        self.prefetch_config = prefetch_config
         self.prefetch_streams = prefetch_streams
         self._prefetch_queue: Deque["PrefetchState"] = deque()
         self._hbm_direct = storage_layout.hbm_direct
-        self._allows_multiple_forwards = storage_layout.caching or self._hbm_direct
+        self._allows_multiple_forwards = not storage_layout.placement_in_forward
         # Placement and erase share the table gate. Pinned cache rows can
         # receive optimizer updates independently of a later prefetch.
         self.table_gate = TableAccessGate()
@@ -146,7 +148,7 @@ class TableRuntime:
             if refill_stream is not None:
                 raise ValueError("Access to updated cache rows must wait for refill")
             return self._acquire_both_gates()
-        return table_section(self.table_gate, refill_stream=refill_stream)
+        return self.table_gate(refill_stream=refill_stream)
 
     @contextmanager
     def _acquire_both_gates(self):

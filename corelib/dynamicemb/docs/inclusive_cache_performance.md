@@ -83,11 +83,23 @@ state. For FP32 D128, SGD transfers 512 bytes per row and Adam transfers
 |---|---|---|
 | `DYNAMICEMB_PREFETCH_REFILL_STREAM` | Off | Set to `1` and pass the consumer's `forward_stream` to explicit prefetch to order refills on a separate stream. |
 | `DYNAMICEMB_SEQUENCE_PDL` | Off | Set to `1` to request programmatic dependent launch for an eligible inline exchange and early gather. Explicit prefetch leaves gather to forward. |
-| `DYNAMICEMB_PDL_COMBINED_WAIT` | `host` | For an inline PDL gather with fresh rows, `host` waits on the initialization event on the CPU. `event` orders the producer with a stream wait. `before` queues that dependency before exchange. Capture uses stream ordering. |
+| `DYNAMICEMB_PDL_COMBINED_WAIT` | `host` | For an inline PDL gather with fresh rows, `host` waits on the initialization event on the CPU. `event` orders the producer with a stream wait. `before` queues that dependency before exchange. Capture uses stream ordering. With PDL enabled, local inclusive tables reject other values at construction. |
 | `DYNAMICEMB_HOST_WRITEBACK` | `auto` | Use CPU scatter for eligible rows up to 512 bytes. Set `1` to try wider rows or `0` for GPU writes. |
 | `DYNAMICEMB_BACKGROUND_WRITEBACK` | Off | Set to `1` to let an ordered background worker finish eligible CPU writes. |
 | `DYNAMICEMB_HOST_READ` | `auto` | Set `gpu` for direct GPU reads or `cpu` to try CPU gathering followed by dense H2D and GPU scatter. |
 | `DYNAMICEMB_HOST_PAGE_POLICY` | `system` | `base` requests base pages and `thp` requests transparent huge pages before host memory is touched and registered. Actual coverage depends on Linux. |
+
+**Early gather.** Both schedules initialize fresh cache rows before rejected
+rows on the auxiliary stream to preserve RNG order. The default gather runs
+on that stream. A PDL gather skips rejected positions, so it only needs the
+event recorded after the fresh stores. The producer joins the auxiliary
+stream before publishing the batch.
+
+The internal [PrefetchConfig](../dynamicemb/lookup/prefetch_executor.py)
+sets the auxiliary gather limit to 264 blocks for fresh rows, as measured
+on H100. Without fresh rows, the limit is four blocks per SM when the
+caller must finish a deferred writeback and one block per two SMs otherwise.
+The [native PDL gather](../src/dynamic_emb_op.cu) has its own 264-block cap.
 
 **Writeback.** For uniform contiguous rows, CPU scatter needs at least
 8 MiB of payload and four PyTorch intra-op threads. The copy stream can
@@ -102,7 +114,8 @@ pinned buffers in chunks of 32,768 rows. Its workers use up to 28 physical
 cores local to the GPU and allowed by process affinity, independently of
 PyTorch's intra-op pool. Automatic selection requires all 28 cores, uniform
 FP32 D128 rows without optimizer state, enabled background host writeback
-and a separate refill stream with at least four earlier prefetches queued.
+and a separate refill stream. The default minimum depth is five, counting
+the current submission and four earlier prefetches still queued.
 On-demand forward and Adam therefore use GPU reads in automatic mode.
 
 CUDA graph capture bypasses both CPU transfers. The PDL gather path uses GPU

@@ -4,14 +4,19 @@
 """Schedule row exchange, fresh cache rows and early embedding gathers."""
 
 import os
-from typing import Callable, NamedTuple, Optional
+from dataclasses import dataclass
+from enum import Enum, auto
+from functools import cached_property
+from typing import TYPE_CHECKING, Callable, NamedTuple, Optional
 
 import torch
 from dynamicemb.initializer import MultiTableInitializer
 from dynamicemb.lookup.initialization import InitializationPlan, create_initialized_rows
 from dynamicemb.optimizer import BaseDynamicEmbeddingOptimizer
 from dynamicemb.state.exchange import ExchangePlan, RowExchange
-from dynamicemb.state.mixed_dim_buffers import MixedDimBuffers
+
+if TYPE_CHECKING:
+    from dynamicemb.state.table_runtime import TableRuntime
 
 
 class GatherPlan(NamedTuple):
@@ -23,29 +28,75 @@ class GatherPlan(NamedTuple):
     output: torch.Tensor
 
 
+class GatherMode(Enum):
+    AUXILIARY_STREAM = auto()
+    PDL_HOST_WAIT = auto()
+    PDL_EVENT_WAIT = auto()
+    PDL_WAIT_BEFORE_EXCHANGE = auto()
+
+
+@dataclass(frozen=True)
+class PrefetchConfig:
+    """Scheduling preferences captured once when the table is constructed."""
+
+    gather_mode: GatherMode = GatherMode.AUXILIARY_STREAM
+    use_refill_stream: bool = False
+    # Measured on H100. Depth includes the batch being submitted.
+    min_host_read_depth: int = 5
+    fresh_gather_max_blocks: int = 264
+
+    def has_read_ahead_depth(self, num_queued_batches: int) -> bool:
+        """Depth threshold for automatic host reads on a separate refill stream."""
+        return num_queued_batches + 1 >= self.min_host_read_depth
+
+    def auxiliary_gather_blocks(
+        self, num_sms: int, *, has_fresh_rows: bool, has_deferred_writeback: bool
+    ) -> int:
+        """Limit gather's grid while it shares the device with exchange."""
+        if has_fresh_rows:
+            return self.fresh_gather_max_blocks
+        return 4 * num_sms if has_deferred_writeback else max(1, num_sms // 2)
+
+    @classmethod
+    def from_env(cls) -> "PrefetchConfig":
+        mode = GatherMode.AUXILIARY_STREAM
+        if os.getenv("DYNAMICEMB_SEQUENCE_PDL") == "1":
+            wait = os.getenv("DYNAMICEMB_PDL_COMBINED_WAIT", "host")
+            modes = {
+                "host": GatherMode.PDL_HOST_WAIT,
+                "event": GatherMode.PDL_EVENT_WAIT,
+                "before": GatherMode.PDL_WAIT_BEFORE_EXCHANGE,
+            }
+            if wait not in modes:
+                raise ValueError(
+                    "DYNAMICEMB_PDL_COMBINED_WAIT must be host, event or before, "
+                    f"got {wait!r}"
+                )
+            mode = modes[wait]
+        return cls(
+            gather_mode=mode,
+            use_refill_stream=os.getenv("DYNAMICEMB_PREFETCH_REFILL_STREAM") == "1",
+        )
+
+
 class PrefetchStreams:
-    """Allocate streams lazily, keeping the same stream identities across batches."""
+    """Lazy CUDA resources shared by all batches on one table device."""
 
-    def __init__(self):
-        self.use_pdl = os.getenv("DYNAMICEMB_SEQUENCE_PDL") == "1"
-        self.pdl_wait = os.getenv("DYNAMICEMB_PDL_COMBINED_WAIT", "host")
-        self._separate_refill = os.getenv("DYNAMICEMB_PREFETCH_REFILL_STREAM") == "1"
-        self._refill = None
-        self._auxiliary = None
+    def __init__(self, device: torch.device):
+        self.device = device
 
-    def refill(self, device: torch.device) -> Optional[torch.cuda.Stream]:
-        if not self._separate_refill or torch.cuda.is_current_stream_capturing():
-            return None
-        if self._refill is None:
-            self._refill = torch.cuda.Stream(device=device)
-        return self._refill
+    @cached_property
+    def refill_stream(self) -> torch.cuda.Stream:
+        return torch.cuda.Stream(device=self.device)
 
-    def auxiliary(self, device: torch.device) -> torch.cuda.Stream:
+    @cached_property
+    def auxiliary_stream(self) -> torch.cuda.Stream:
         # Fresh and rejected rows share the initializer's RNG state.
-        if self._auxiliary is None:
-            self._auxiliary = torch.cuda.Stream(device=device)
-            self.num_sms = torch.cuda.get_device_properties(device).multi_processor_count
-        return self._auxiliary
+        return torch.cuda.Stream(device=self.device)
+
+    @cached_property
+    def num_sms(self) -> int:
+        return torch.cuda.get_device_properties(self.device).multi_processor_count
 
 
 class PrefetchExecutor:
@@ -53,21 +104,21 @@ class PrefetchExecutor:
 
     def __init__(
         self,
-        cache_buffers: MixedDimBuffers,
-        storage_buffers: MixedDimBuffers,
+        row_exchange: RowExchange,
         initializer: MultiTableInitializer,
         optimizer: BaseDynamicEmbeddingOptimizer,
         *,
-        streams: Optional[PrefetchStreams] = None,
-        read_ahead: bool = False,
+        config: PrefetchConfig,
+        streams: PrefetchStreams,
         refill_stream: Optional[torch.cuda.Stream] = None,
     ):
-        self.cache = cache_buffers
-        self.streams = streams if streams is not None else PrefetchStreams()
+        self.row_exchange = row_exchange
+        self.cache = row_exchange.cache
+        self.config = config
+        self.streams = streams
         self.initializer = initializer
         self.optimizer = optimizer
         self.refill_stream = refill_stream
-        self.row_exchange = RowExchange(storage_buffers, cache_buffers, read_ahead=read_ahead)
 
     @classmethod
     def for_inclusive(
@@ -77,32 +128,30 @@ class PrefetchExecutor:
         initializer: MultiTableInitializer,
         optimizer: BaseDynamicEmbeddingOptimizer,
         *,
-        table_gate,
-        streams: PrefetchStreams,
+        runtime: "TableRuntime",
         forward_stream: Optional[torch.cuda.Stream],
-        pending_prefetches: int,
     ) -> "PrefetchExecutor":
         """Select the streams before taking the gate or changing table capacity."""
-        if getattr(table_gate, "exclusive_unique", False) is not True:
-            raise ValueError(
-                "Inclusive prefetch requires exclusive access to the unique batch"
-            )
+        config, streams = runtime.prefetch_config, runtime.prefetch_streams
+        assert config is not None and streams is not None
         backing = storage._state.buffers
         refill_stream = None
         if (
-            backing.kind == "host"
+            config.use_refill_stream
+            and backing.kind == "host"
             and forward_stream is not None
-            and getattr(table_gate, "ordered_refill", False) is True
+            and not torch.cuda.is_current_stream_capturing()
         ):
-            refill_stream = streams.refill(backing.device)
+            refill_stream = streams.refill_stream
+        read_ahead = refill_stream is not None and config.has_read_ahead_depth(
+            runtime.num_queued_batches
+        )
         return cls(
-            cache._state.buffers,
-            backing,
+            RowExchange(backing, cache._state.buffers, read_ahead=read_ahead),
             initializer,
             optimizer,
+            config=config,
             streams=streams,
-            # Four queued batches give the host reader a depth-five schedule.
-            read_ahead=refill_stream is not None and pending_prefetches >= 4,
             refill_stream=refill_stream,
         )
 
@@ -114,13 +163,28 @@ class PrefetchExecutor:
         gather: Optional[GatherPlan] = None,
         initialize_rejected: Optional[Callable[[], None]] = None,
     ) -> None:
-        if initialization is None and gather is None and initialize_rejected is None:
+        use_pdl = (
+            exchange is not None
+            and gather is not None
+            and self.config.gather_mode is not GatherMode.AUXILIARY_STREAM
+        )
+        # Exchange alone or a PDL gather of existing rows needs no auxiliary stream.
+        needs_initialization = initialization is not None or initialize_rejected is not None
+        if not needs_initialization and (gather is None or use_pdl):
             if exchange is not None:
-                self._submit_exchange(exchange)
-        elif exchange is not None and gather is not None and self.streams.use_pdl:
-            self._submit_pdl(exchange, initialization, gather, initialize_rejected)
-        else:
-            self._submit_streams(exchange, initialization, gather, initialize_rejected)
+                self._submit_exchange(exchange, pdl_gather=gather)
+            return
+
+        producer = torch.cuda.current_stream(self.cache.device)
+        auxiliary = self.streams.auxiliary_stream
+        auxiliary.wait_stream(producer)  # Include the victim snapshot, exclude exchange.
+        try:
+            if use_pdl:
+                self._submit_pdl(exchange, initialization, gather, initialize_rejected)
+            else:
+                self._submit_streams(exchange, initialization, gather, initialize_rejected)
+        finally:
+            producer.wait_stream(auxiliary)
 
     def _submit_exchange(
         self,
@@ -162,6 +226,24 @@ class PrefetchExecutor:
             )
             self.cache.store_from_padded(plan.cache_slots, plan.table_ids, rows.values)
 
+    def _initialize_rows(
+        self,
+        initialization: Optional[InitializationPlan],
+        initialize_rejected: Optional[Callable[[], None]],
+        *,
+        signal_fresh: bool,
+    ) -> Optional[torch.cuda.Event]:
+        """Run on the auxiliary stream, preserving the initializer's RNG order."""
+        fresh_ready = None
+        if initialization is not None:
+            self.initialize_cache_rows(initialization)
+            if signal_fresh:
+                fresh_ready = self.streams.auxiliary_stream.record_event()
+        # Rejected rows have negative slots. The gather never reads them.
+        if initialize_rejected is not None:
+            initialize_rejected()
+        return fresh_ready
+
     def _submit_streams(
         self,
         exchange: Optional[ExchangePlan],
@@ -169,38 +251,23 @@ class PrefetchExecutor:
         gather: Optional[GatherPlan],
         initialize_rejected: Optional[Callable[[], None]],
     ) -> None:
-        """Overlap exchange with initialization followed by gather on the auxiliary stream."""
-        producer = torch.cuda.current_stream(self.cache.device)
-        auxiliary = self.streams.auxiliary(self.cache.device)
-        auxiliary.wait_stream(producer)  # Include the victim snapshot, exclude exchange.
+        """Gather on the same stream as initialization, concurrently with exchange."""
         finish_writeback = None
         try:
             if exchange is not None:
                 finish_writeback = self._submit_exchange(exchange, defer_writeback=True)
-            with torch.cuda.stream(auxiliary):
-                if initialization is not None:
-                    self.initialize_cache_rows(initialization)
-                if initialize_rejected is not None:
-                    initialize_rejected()
+            with torch.cuda.stream(self.streams.auxiliary_stream):
+                self._initialize_rows(initialization, initialize_rejected, signal_fresh=False)
                 if gather is not None:
-                    sms = self.streams.num_sms
-                    max_blocks = 4 * sms if finish_writeback is not None else max(1, sms // 2)
-                    if initialization is not None:
-                        # Measured with fresh rows on the H100, using the same cap as PDL.
-                        max_blocks = 264
-                    self.cache.gather_emb_by_entry(
-                        gather.cache_slots,
-                        gather.table_ids,
-                        gather.reverse_indices,
-                        gather.output,
-                        max_blocks=max_blocks,
+                    max_blocks = self.config.auxiliary_gather_blocks(
+                        self.streams.num_sms,
+                        has_fresh_rows=initialization is not None,
+                        has_deferred_writeback=finish_writeback is not None,
                     )
+                    self.cache.gather_emb_by_entry(*gather, max_blocks=max_blocks)
         finally:
-            try:
-                if finish_writeback is not None:
-                    finish_writeback()
-            finally:
-                producer.wait_stream(auxiliary)
+            if finish_writeback is not None:
+                finish_writeback()
 
     def _submit_pdl(
         self,
@@ -209,36 +276,26 @@ class PrefetchExecutor:
         gather: GatherPlan,
         initialize_rejected: Optional[Callable[[], None]],
     ) -> None:
-        """Only fresh slots must be visible to the PDL gather before it starts."""
-        if initialization is None and initialize_rejected is None:
-            self._submit_exchange(exchange, pdl_gather=gather)
-            return
-
-        producer = torch.cuda.current_stream(self.cache.device)
-        auxiliary = self.streams.auxiliary(self.cache.device)
-        auxiliary.wait_stream(producer)
+        """Order the producer's PDL gather after fresh slots become visible."""
+        mode = self.config.gather_mode
 
         def prepare_gather():
-            with torch.cuda.stream(auxiliary):
-                if initialization is not None:
-                    self.initialize_cache_rows(initialization)
-                    init_done = auxiliary.record_event()
-                # These unique rows have negative slots in both gathers. They
-                # can finish independently, after fresh has consumed its RNG.
-                if initialize_rejected is not None:
-                    initialize_rejected()
-            if initialization is None:
+            with torch.cuda.stream(self.streams.auxiliary_stream):
+                fresh_ready = self._initialize_rows(
+                    initialization, initialize_rejected, signal_fresh=True
+                )
+            if fresh_ready is None:
                 return
-            if self.streams.pdl_wait != "host" or torch.cuda.is_current_stream_capturing():
-                producer.wait_event(init_done)
+            if (
+                mode is GatherMode.PDL_HOST_WAIT
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                fresh_ready.synchronize()
             else:
-                init_done.synchronize()
+                torch.cuda.current_stream(self.cache.device).wait_event(fresh_ready)
 
-        try:
-            if self.streams.pdl_wait == "before":
-                prepare_gather()
-                self._submit_exchange(exchange, pdl_gather=gather)
-            else:
-                self._submit_exchange(exchange, pdl_gather=gather, prepare_gather=prepare_gather)
-        finally:
-            producer.wait_stream(auxiliary)
+        if mode is GatherMode.PDL_WAIT_BEFORE_EXCHANGE:
+            prepare_gather()
+            self._submit_exchange(exchange, pdl_gather=gather)
+        else:
+            self._submit_exchange(exchange, pdl_gather=gather, prepare_gather=prepare_gather)

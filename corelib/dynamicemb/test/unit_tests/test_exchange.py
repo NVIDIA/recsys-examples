@@ -8,9 +8,12 @@ from __future__ import annotations
 import pytest
 import torch
 from dynamicemb.lookup.prefetch_executor import (
-    InitializationPlan,
-    PrefetchExecutor,
+    GatherMode,
     GatherPlan,
+    InitializationPlan,
+    PrefetchConfig,
+    PrefetchExecutor,
+    PrefetchStreams,
 )
 from dynamicemb.state.exchange import CacheRefill, CacheWriteback, ExchangePlan, RowExchange
 
@@ -18,6 +21,65 @@ from dynamicemb_extensions import FlatTablesView, exchange_flat_table_rows
 from buffer_helpers import make, idx
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+
+
+def test_prefetch_streams_are_lazy_and_reused():
+    from unittest.mock import patch
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    with patch.object(torch.cuda, "Stream", wraps=torch.cuda.Stream) as create_stream:
+        streams = PrefetchStreams(device)
+        properties = torch.cuda.get_device_properties(device)
+        assert streams.num_sms == properties.multi_processor_count
+        create_stream.assert_not_called()
+        auxiliary = streams.auxiliary_stream
+        create_stream.assert_called_once_with(device=device)
+        refill = streams.refill_stream
+        assert streams.auxiliary_stream is auxiliary
+        assert streams.refill_stream is refill
+        assert create_stream.call_count == 2
+    assert auxiliary != refill
+    assert auxiliary.device == refill.device == device
+
+
+def test_prefetch_config_checks_wait_only_when_pdl_is_enabled(monkeypatch):
+    monkeypatch.delenv("DYNAMICEMB_SEQUENCE_PDL", raising=False)
+    monkeypatch.setenv("DYNAMICEMB_PDL_COMBINED_WAIT", "invalid")
+    assert PrefetchConfig.from_env().gather_mode is GatherMode.AUXILIARY_STREAM
+    monkeypatch.setenv("DYNAMICEMB_SEQUENCE_PDL", "1")
+    with pytest.raises(ValueError, match="DYNAMICEMB_PDL_COMBINED_WAIT"):
+        PrefetchConfig.from_env()
+    monkeypatch.delenv("DYNAMICEMB_PDL_COMBINED_WAIT")
+    assert PrefetchConfig.from_env().gather_mode is GatherMode.PDL_HOST_WAIT
+
+
+def test_prefetch_scheduling_limits():
+    config = PrefetchConfig()
+    assert not config.has_read_ahead_depth(3)
+    assert config.has_read_ahead_depth(4)
+    assert config.auxiliary_gather_blocks(
+        132, has_fresh_rows=True, has_deferred_writeback=False
+    ) == 264
+    config = PrefetchConfig(min_host_read_depth=2, fresh_gather_max_blocks=17)
+    assert config.has_read_ahead_depth(1)
+    assert config.auxiliary_gather_blocks(
+        80, has_fresh_rows=True, has_deferred_writeback=True
+    ) == 17
+    assert config.auxiliary_gather_blocks(
+        80, has_fresh_rows=False, has_deferred_writeback=True
+    ) == 320
+    assert config.auxiliary_gather_blocks(
+        80, has_fresh_rows=False, has_deferred_writeback=False
+    ) == 40
+
+
+def make_executor(cache, storage, *, read_ahead=False, refill_stream=None):
+    return PrefetchExecutor(
+        RowExchange(storage, cache, read_ahead=read_ahead), None, None,
+        config=PrefetchConfig.from_env(),
+        streams=PrefetchStreams(cache.device),
+        refill_stream=refill_stream,
+    )
 
 
 def exchange_rows(
@@ -53,7 +115,7 @@ def test_sequence_hits_join_the_producer_before_cache_reuse(dim):
         reverse = torch.arange(n, device="cuda") % 2
         output = torch.full((n, dim), -1.0, device="cuda")
         cache.tensor(0)[0].fill_(3.0)
-        PrefetchExecutor(cache, cache, None, None).submit(
+        make_executor(cache, cache).submit(
             gather=GatherPlan(slots, tids, reverse, output)
         )
         cache.tensor(0)[0].zero_()
@@ -78,13 +140,15 @@ def test_pdl_sequence_only_reads_pinned_hits(dim, fill_miss, monkeypatch):
         sequence = GatherPlan(idx([0, -1]), idx([0, 0]), reverse, output)
         empty = idx([])
         rows = idx([0]) if fill_miss else empty
-        PrefetchExecutor(cache, storage, None, None).submit(
+        executor = make_executor(cache, storage)
+        executor.submit(
             exchange=ExchangePlan(
                 CacheRefill(rows, rows + 1, rows, rows.numel()),
                 CacheWriteback(empty, empty, output[:0]),
             ),
             gather=sequence,
         )
+        assert "auxiliary_stream" not in vars(executor.streams)
         cache.tensor(0)[0].zero_()
     torch.cuda.current_stream().wait_stream(producer)
     assert (output[::2] == 3).all()
@@ -210,7 +274,7 @@ def test_host_writeback_across_chunks_after_growth(value_dim, schedule, monkeypa
                     gather=sequence,
                 )
             else:
-                PrefetchExecutor(cache, storage, None, None).submit(
+                make_executor(cache, storage).submit(
                     exchange=ExchangePlan(
                         CacheRefill(read_rows, slots, read_tids, 2),
                         CacheWriteback(writes, tids, values),
@@ -390,10 +454,19 @@ def test_exchange_across_regions_after_host_growth(policy, region_bytes, monkeyp
 
 @pytest.mark.parametrize("dim", [7, 128])
 @pytest.mark.parametrize("exchange_active", [False, True])
-@pytest.mark.parametrize("wait", ["host", "event", "before"])
-def test_pdl_gather_waits_for_fresh_rows(dim, exchange_active, wait, monkeypatch):
-    monkeypatch.setenv("DYNAMICEMB_SEQUENCE_PDL", "1")
-    monkeypatch.setenv("DYNAMICEMB_PDL_COMBINED_WAIT", wait)
+@pytest.mark.parametrize(
+    "wait,mode",
+    [
+        (None, GatherMode.AUXILIARY_STREAM),
+        ("host", GatherMode.PDL_HOST_WAIT),
+        ("event", GatherMode.PDL_EVENT_WAIT),
+        ("before", GatherMode.PDL_WAIT_BEFORE_EXCHANGE),
+    ],
+)
+def test_gather_waits_for_fresh_rows(dim, exchange_active, wait, mode, monkeypatch):
+    monkeypatch.setenv("DYNAMICEMB_SEQUENCE_PDL", "0" if wait is None else "1")
+    if wait is not None:
+        monkeypatch.setenv("DYNAMICEMB_PDL_COMBINED_WAIT", wait)
     # The gather reads one hit and the freshly initialized slots, skipping
     # the last slot even if a concurrent exchange fills it from backing.
     n = 8192
@@ -414,11 +487,18 @@ def test_pdl_gather_waits_for_fresh_rows(dim, exchange_active, wait, monkeypatch
         rows = torch.zeros((n, 3 * dim), device=cache.device)
         rows[:, :dim].fill_(mean)
 
+        order = []
+
         def initialize(plan):
+            order.append(("fresh", torch.cuda.current_stream()))
             torch.cuda._sleep(2_000_000)
             cache.store_from_padded(plan.cache_slots, plan.table_ids, rows)
 
-        executor = PrefetchExecutor(cache, storage, None, None)
+        def initialize_rejected():
+            order.append(("rejected", torch.cuda.current_stream()))
+
+        executor = make_executor(cache, storage)
+        assert executor.config.gather_mode is mode
         monkeypatch.setattr(executor, "initialize_cache_rows", initialize)
         executor.submit(
             exchange=ExchangePlan(
@@ -427,7 +507,10 @@ def test_pdl_gather_waits_for_fresh_rows(dim, exchange_active, wait, monkeypatch
             ),
             initialization=InitializationPlan(fresh, tids[1:-1], fresh),
             gather=GatherPlan(visible, tids, reverse, output),
+            initialize_rejected=initialize_rejected,
         )
+        auxiliary = executor.streams.auxiliary_stream
+        assert order == [("fresh", auxiliary), ("rejected", auxiliary)]
         expected = torch.full_like(output, mean)
         expected[reverse == 0] = -9
         expected[reverse == n + 1] = -17
@@ -516,7 +599,7 @@ def test_deferred_writeback_runs_once_after_auxiliary_failure(monkeypatch, backg
     monkeypatch.setenv("DYNAMICEMB_BACKGROUND_WRITEBACK", str(int(background)))
     storage = make("host")
     cache = make()
-    executor = PrefetchExecutor(cache, storage, None, None)
+    executor = make_executor(cache, storage)
     empty = idx([])
     plan = ExchangePlan(
         CacheRefill(empty, empty, empty, 0),
@@ -591,7 +674,6 @@ def test_exchange_plan_filters_both_source_and_destination(
     from types import SimpleNamespace
 
     from dynamicemb.state import exchange
-    from dynamicemb.lookup.prefetch_executor import PrefetchExecutor
     from dynamicemb.state.exchange import CacheRefill, CacheWriteback, ExchangePlan
 
     rows = torch.tensor([-1, 7, 9, 10], device="cuda")
@@ -627,11 +709,9 @@ def test_exchange_plan_filters_both_source_and_destination(
     monkeypatch.setattr(exchange.RowExchange, "_select_host_reader", reader)
     monkeypatch.setattr(exchange.RowExchange, "submit", transfer)
     plan = ExchangePlan(CacheRefill(rows, slots, tids, valid), CacheWriteback(empty, empty, empty))
-    PrefetchExecutor(
+    make_executor(
         SimpleNamespace(device=rows.device),
         SimpleNamespace(),
-        None,
-        None,
         read_ahead=True,
         refill_stream=refill,
     ).submit(exchange=plan)

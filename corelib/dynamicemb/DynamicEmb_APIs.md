@@ -2179,10 +2179,9 @@ For cross-stream prefetch, call `prefetch` on the producer and pass the
 distinct consumer as `forward_stream`. For same-stream use, omit it. See
 [the two-batch example](docs/table_runtime.md#streams-and-ownership).
 
-The built-in table access gate gives placement exclusive access to each
-deduplicated batch. A custom gate must provide the same ordering and declare
-`exclusive_unique = True`. Prefetch checks this before growing the table or
-running admission.
+Prefetch deduplicates keys separately for each table. Local inclusive
+placement uses the runtime's `TableAccessGate` to order growth and
+admission with other table operations.
 
 Placement supports single scores and the combined LRU/LFU policy. Setting
 `DEMB_DETERMINISM_MODE` enables deterministic ordering. With a custom
@@ -2211,12 +2210,14 @@ The inclusive path ranks the cache by timestamp only. The NINE path (non-inclusi
 
 ## Table expansion
 
-V2 schedules any required size refresh before deduplication. Under the
-table gate it checks that the snapshot is still current and grows storage
-using each table's unique count. This happens before local inclusive
-placement, HBM-direct insertion or the handoff to generic forward. Hybrid
-storage expands its host tier. Local cache writeback only updates existing
-storage rows. It does not insert missing keys or trigger growth.
+V2 checks capacity under the same table gate as insertion. For direct HBM
+and cached local storage, prefetch can start copying table sizes before
+deduplication. It refreshes stale counts before placement.
+
+For host-only DDR and hybrid storage, prefetch keeps each batch's per-table
+unique counts on the CPU. Forward checks capacity immediately before lookup
+and insertion, so it sees keys inserted by earlier queued batches. Hybrid
+storage grows its host tier. Local cache writeback only updates existing rows.
 
 Growing storage uses `RowMapping.INDIRECT`. Rehash can move hash slots while
 preserving the physical value rows used by batches in flight. A growth

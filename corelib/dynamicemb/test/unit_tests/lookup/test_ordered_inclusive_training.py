@@ -128,7 +128,8 @@ def train(optimizer, mapping, placement_case, pipeline):
             with torch.cuda.stream(producer):
                 for args in pair:
                     model.prefetch(*args, forward_stream=forward)
-            assert model.runtime.table_gate._refill_stream is not None
+            refill_stream = model.runtime.prefetch_streams.refill_stream
+            assert model.runtime.table_gate._last_refill_stream is refill_stream
         outputs = []
         for args in pair:
             result = model(*args)

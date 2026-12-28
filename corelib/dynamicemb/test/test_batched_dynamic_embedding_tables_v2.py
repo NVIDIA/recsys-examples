@@ -4130,6 +4130,63 @@ def test_fill_tables(
         )
 
 
+def _make_ps_table(*, caching, ddr_bytes):
+    options = DynamicEmbTableOptions(
+        dim=8,
+        max_capacity=256,
+        index_type=torch.int64,
+        embedding_dtype=torch.float32,
+        device_id=0,
+        score_strategy=DynamicEmbScoreStrategy.TIMESTAMP,
+        caching=caching,
+        local_hbm_for_values=1024 if caching else 0,
+        local_ddr_for_values=ddr_bytes,
+        external_storage=PyDictStorage,
+    )
+    return BatchedDynamicEmbeddingTablesV2(
+        table_names=["t0"],
+        table_options=[options],
+        feature_table_map=[0],
+        pooling_mode=DynamicEmbPoolingMode.NONE,
+        optimizer=EmbOptimType.SGD,
+        use_index_dedup=True,
+        learning_rate=0.1,
+    )
+
+
+@pytest.mark.parametrize(
+    "caching, ddr_bytes, collect, expand, keys",
+    [
+        pytest.param(False, 0, True, False, [], id="external-empty"),
+        pytest.param(False, 0, False, True, [1, 1], id="external-expand-only"),
+        pytest.param(True, 0, True, True, [1, 2, 1], id="nine"),
+        pytest.param(True, 2048, True, True, [1, 2, 1], id="ps-below-ddr"),
+    ],
+)
+def test_external_storage_expansion_hooks(caching, ddr_bytes, collect, expand, keys):
+    module = _make_ps_table(caching=caching, ddr_bytes=ddr_bytes)
+    ps = module._external_storage if ddr_bytes else module._storage
+    assert isinstance(ps, PyDictStorage)
+    calls = []
+    if collect:
+        ps.collect_table_sizes = lambda non_blocking: calls.append(("collect", non_blocking))
+    if expand:
+        ps.expand_if_need = lambda counts: calls.append(("expand", counts.tolist()))
+
+    indices = torch.tensor(keys, device="cuda:0", dtype=torch.int64)
+    offsets = torch.tensor([0, len(keys)], device="cuda:0")
+    with torch.no_grad():
+        module.prefetch(indices, offsets)
+        expected = []
+        if not ddr_bytes and collect:
+            expected.append(("collect", bool(keys)))
+        if not ddr_bytes and expand:
+            expected.append(("expand", [len(set(keys))]))
+        assert calls == expected
+        module(indices, offsets)
+        assert calls == expected
+
+
 @pytest.mark.parametrize("nine", [False, True], ids=["inclusive", "nine"])
 def test_caching_ps_takes_the_evictions(nine):
     """What is evicted lands in the PS and comes back unchanged when looked up
@@ -4141,27 +4198,7 @@ def test_caching_ps_takes_the_evictions(nine):
       own evictions land in it.
     """
     device = torch.device("cuda:0")
-    options = DynamicEmbTableOptions(
-        dim=8,
-        max_capacity=256,
-        index_type=torch.int64,
-        embedding_dtype=torch.float32,
-        device_id=0,
-        score_strategy=DynamicEmbScoreStrategy.TIMESTAMP,
-        caching=True,
-        local_hbm_for_values=1024,
-        local_ddr_for_values=0 if nine else 2048,
-        external_storage=PyDictStorage,
-    )
-    bdebt = BatchedDynamicEmbeddingTablesV2(
-        table_names=["t0"],
-        table_options=[options],
-        feature_table_map=[0],
-        pooling_mode=DynamicEmbPoolingMode.NONE,
-        optimizer=EmbOptimType.SGD,
-        use_index_dedup=True,
-        learning_rate=0.1,
-    )
+    bdebt = _make_ps_table(caching=True, ddr_bytes=0 if nine else 2048)
     if nine:
         assert bdebt._storage_layout == StorageLayout(
             StorageTier.HBM | StorageTier.EXTERNAL, CachePolicy.NINE

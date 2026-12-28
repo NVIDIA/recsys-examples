@@ -106,19 +106,22 @@ update if its key has been erased.
 
 ### 4.4 The gate
 
-`TableAccessGate` (`async_erase.py`), one per `BatchedDynamicEmbeddingTablesV2`
-(`module._table_gate`). A section is one `with gate():`.
+The erase worker shares [TableAccessGate](../dynamicemb/state/table_access.py)
+with placement through `module.runtime.table_gate`. Each chunk enters
+`with gate():`. The following shows the ordinary access case without a
+pending table size read or a separate refill stream.
 
 ```python
 with self._lock:                                   # host: one section at a time
     stream = torch.cuda.current_stream()
-    if self._last_access is not None:
-        stream.wait_event(self._last_access)       # device: after the section before
+    if self._producer_done is not None:
+        stream.wait_event(self._producer_done)
+    access_done = torch.cuda.Event()
     try:
-        yield
+        yield access_done
     finally:                                       # also after a failure
-        event = torch.cuda.Event(); event.record(stream)
-        self._last_access = event
+        self._producer_done = stream.record_event(access_done)
+        self._access_done = access_done
 ```
 
 The runtime owns the gate. Its lock orders submissions across threads.
@@ -126,21 +129,22 @@ CUDA events order their work across streams. An erase chunk waits for the
 preceding table access, including outstanding refills. Consecutive placements
 that share an ordered refill stream can overlap earlier value work.
 
-On the host-only path, forward takes the gate for lookup and insertion and
-backward takes it for writeback. Direct HBM uses the gate again to refresh
+On the host-only path, forward takes the gate for growth, lookup and
+insertion. Backward takes it for writeback. Direct HBM uses the gate again to refresh
 slots after rehash before unpinning. Local inclusive backward updates pinned
 cache rows under the separate cache backward gate. See
 [TableRuntime](table_runtime.md#streams-and-ownership).
 
 **Who takes it.**
 
-- [Prefetch](../dynamicemb/lookup/prefetch.py) deduplicates the batch before
-  entering `runtime.table_access`. The section covers expansion, placement
-  and submission of value work. A separate refill stream can overlap later
-  placement. Erase waits for refill before touching the table.
+- For direct HBM and caching, [prefetch](../dynamicemb/lookup/prefetch.py)
+  deduplicates the batch before entering `runtime.table_access`. The
+  section covers expansion, placement and submission of value work.
+  A separate refill stream can overlap later placement. Erase waits for
+  refill before touching the table.
 - **Erase** takes a section per chunk of its scan (§4.8, `_erase_state_by_score`). Inside
   it the key map and the table's bucket range are read **again** each time: between two
-  chunks a prefetch may have expanded the table and freed the old key map, so a plan made
+  chunks training may have expanded the table and freed the old key map, so a plan made
   earlier would address a buffer that no longer exists.
 
 `key_map_generation` (a counter on `DynamicEmbTableState`, bumped by

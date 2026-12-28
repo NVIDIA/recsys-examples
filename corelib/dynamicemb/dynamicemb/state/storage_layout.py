@@ -84,6 +84,11 @@ class StorageLayout:
         )
 
     @property
+    def storage_is_external(self) -> bool:
+        """A PS is the immediate storage only for external-only and NINE tables."""
+        return self.tiers == StorageTier.EXTERNAL or self.cache_policy == CachePolicy.NINE
+
+    @property
     def erasable(self) -> bool:
         """Whether an erase by score can scan this layout's keys.
 
@@ -101,6 +106,11 @@ class StorageLayout:
         """Whether the values are read and written in place in GPU memory: one
         tier, HBM, no cache."""
         return self.cache_policy is None and self.tiers == StorageTier.HBM
+
+    @property
+    def placement_in_forward(self) -> bool:
+        """Whether forward handles key lookup and insertion for this layout."""
+        return not self.caching and not self.hbm_direct
 
     def __str__(self) -> str:
         names = "+".join(tier.name for tier in StorageTier if tier in self.tiers)

@@ -42,7 +42,7 @@ from dynamicemb.batched_dynamicemb_function import (
 from dynamicemb.lookup.embedding_batch import EmbeddingBatch
 from dynamicemb.lookup.output import OutputAlloc, OutputSpec
 from dynamicemb.lookup.prefetch import dynamicemb_prefetch
-from dynamicemb.lookup.prefetch_executor import PrefetchStreams
+from dynamicemb.lookup.prefetch_executor import PrefetchConfig, PrefetchStreams
 from dynamicemb.checkpoint.files import (  # noqa: F401 - preserve checkpoint helper exports
     encode_checkpoint_file_path,
     encode_counter_checkpoint_file_path,
@@ -643,11 +643,16 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             writeback_waits = tuple(
                 tier.buffers.wait_for_writeback for tier in self._storage.tables
             )
+        prefetch_config = prefetch_streams = None
+        if self._storage_layout.local_inclusive:
+            prefetch_config = PrefetchConfig.from_env()
+            prefetch_streams = PrefetchStreams(self._cache._state.device)
         self._runtime = TableRuntime(
             self._storage_layout,
             self.device_id,
             writeback_waits,
-            prefetch_streams=PrefetchStreams() if self._storage_layout.local_inclusive else None,
+            prefetch_config=prefetch_config,
+            prefetch_streams=prefetch_streams,
         )
         self._create_initializers()
         self._create_admitter()

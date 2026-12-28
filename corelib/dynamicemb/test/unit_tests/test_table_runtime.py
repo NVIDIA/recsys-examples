@@ -21,27 +21,29 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA requ
 
 
 @pytest.mark.parametrize("sample_sizes", [False, True])
-def test_ordinary_table_access_joins_inflight_refill(sample_sizes):
+@pytest.mark.parametrize("switch_refill", [False, True])
+def test_table_access_joins_inflight_refill(sample_sizes, switch_refill):
     gate = TableAccessGate()
     producer, refill = torch.cuda.Stream(), torch.cuda.Stream()
-    x = torch.zeros(1, device="cuda")
+    next_refill = torch.cuda.Stream() if switch_refill else None
+    x = torch.zeros(2, device="cuda")
     producer.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(producer), gate(refill_stream=refill):
         refill.wait_stream(producer)
         with torch.cuda.stream(refill):
             torch.cuda._sleep(5_000_000)
-            x.fill_(7)
+            x[0].fill_(7)
     if sample_sizes:
         with torch.cuda.stream(producer):
-            snapshot = gate.read_metadata(lambda: None)
-    with gate():
+            sizes_ready = gate.submit_table_size_read(lambda: x[1].fill_(3))
+    with gate(refill_stream=next_refill):
         if sample_sizes:
-            assert gate.snapshot_is_current(snapshot)
+            assert gate.is_table_size_read_current(sizes_ready)
         observed = x.clone()
-    assert observed.item() == 7
+    assert observed.tolist() == [7, 3 if sample_sizes else 0]
 
 
-def test_metadata_reads_order_retries_and_the_next_writer():
+def test_table_size_reads_order_retries_and_the_next_writer():
     gate = TableAccessGate()
     first, second = torch.cuda.Stream(), torch.cuda.Stream()
     value = torch.zeros(1, device="cuda")
@@ -53,15 +55,18 @@ def test_metadata_reads_order_retries_and_the_next_writer():
         raise ValueError("interrupted")
 
     with torch.cuda.stream(first), pytest.raises(ValueError, match="interrupted"):
-        gate.read_metadata(interrupted_read)
+        gate.submit_table_size_read(interrupted_read)
     with torch.cuda.stream(second):
-        snapshot = gate.read_metadata(lambda: value.add_(2))
+        first_read = gate.submit_table_size_read(lambda: value.add_(2))
+    with torch.cuda.stream(first):
+        sizes_ready = gate.submit_table_size_read(lambda: value.mul_(2))
     with gate():
-        assert gate.snapshot_is_current(snapshot)
+        assert not gate.is_table_size_read_current(first_read)
+        assert gate.is_table_size_read_current(sizes_ready)
         observed = value.clone()
     with gate():
-        assert not gate.snapshot_is_current(snapshot)
-    assert observed.item() == 3
+        assert not gate.is_table_size_read_current(sizes_ready)
+    assert observed.item() == 6
 
 
 @pytest.mark.parametrize("layout", ALL_LAYOUTS)
@@ -202,18 +207,14 @@ def test_eval_on_another_stream_reads_the_cache_update():
 
 @pytest.mark.parametrize("operation", ["prefetch", "flush"])
 def test_gate_failure_stops_training(monkeypatch, operation):
-    from contextlib import contextmanager
-
     model, _ = make_model(DynamicEmbPoolingMode.NONE, "cache")
 
-    @contextmanager
-    def unavailable():
-        raise RuntimeError("gate unavailable")
-        yield
+    class UnavailableGate(TableAccessGate):
+        def __call__(self, **kwargs):
+            raise RuntimeError("gate unavailable")
 
-    unavailable.exclusive_unique = True
     with monkeypatch.context() as patch:
-        patch.setattr(model.runtime, "table_gate", unavailable)
+        patch.setattr(model.runtime, "table_gate", UnavailableGate())
         with pytest.raises(RuntimeError, match="gate unavailable"):
             if operation == "prefetch":
                 model.prefetch(*batch(0))
@@ -366,6 +367,35 @@ def test_model_access_checks_hidden_tables_before_maintenance(tmp_path):
     assert not other.runtime.has_exclusive_access
 
 
+@pytest.mark.parametrize("layout", ["host", "hbm", "cache"])
+def test_no_eviction_load_consumes_size_refresh(tmp_path, monkeypatch, layout):
+    def new_model():
+        return make_model(
+            DynamicEmbPoolingMode.NONE, layout, score_strategy=DynamicEmbScoreStrategy.NO_EVICTION
+        )[0]
+
+    source = new_model()
+    source(*batch(0)).sum().backward()
+    source.dump(str(tmp_path))
+    model = new_model()
+    model.load(str(tmp_path))
+    assert not model.tables.needs_size_refresh
+
+    def unexpected_refresh(*args, **kwargs):
+        pytest.fail("a completed load should not force a size copy on every batch")
+
+    monkeypatch.setattr(model.tables, "collect_table_sizes", unexpected_refresh)
+    # Both batches fit without growing. The first one reads the checkpoint.
+    for index in (0, 1):
+        keys, offsets = batch(index)
+        output = model(keys, offsets)
+        expected = keys.float()[:, None].expand(-1, DIM)
+        if index == 0:
+            expected = expected - 0.25
+        torch.testing.assert_close(output, expected)
+        output.sum().backward()
+
+
 @pytest.mark.parametrize("layout", ["cache", "hybrid"])
 def test_invalid_first_shard_preserves_optimizer_and_stops_training(tmp_path, layout):
     from dynamicemb.checkpoint.files import encode_checkpoint_file_path
@@ -483,6 +513,50 @@ def test_pin_release_failure_keeps_batch_active(monkeypatch, layout, with_backwa
     with pytest.raises(RuntimeError, match="table failed") as failed:
         model.prefetch(*batch(1))
     assert failed.value.__cause__ is error
+
+
+def test_queued_host_batches_grow_before_insert():
+    model, _ = make_model(
+        DynamicEmbPoolingMode.NONE, "host", score_strategy=DynamicEmbScoreStrategy.NO_EVICTION
+    )
+    state = model.tables._state
+    # Each batch fits alone. Rechecking GPU sizes at P2 would miss all of P1.
+    initial_rows = state.buffers.num_rows(0)
+    n = initial_rows * 9 // 16
+    keys = torch.arange(n, device="cuda")
+    offsets = torch.tensor([0, n, 2 * n], device="cuda")
+    batches = [(torch.cat((keys, keys + 10000)) + start, offsets) for start in (0, n)]
+    forward = torch.cuda.current_stream()
+    producer = torch.cuda.Stream()
+    producer.wait_stream(forward)
+    with torch.cuda.stream(producer):
+        for inputs in batches:
+            model.prefetch(*inputs, forward_stream=forward)
+    assert state.estimated_table_sizes.tolist() == [0, 0]
+    for inputs in batches:
+        out = model(*inputs)
+        check_values(out, inputs[0], DynamicEmbPoolingMode.NONE)
+        out.sum().backward()
+    assert state.key_index_map.row_counters_.tolist() == [2 * n, 2 * n]
+    assert all(state.buffers.num_rows(tid) >= 2 * n for tid in range(2))
+    with torch.no_grad():
+        for inputs in batches:
+            expected = inputs[0].float()[:, None].expand(-1, DIM) - 0.25
+            torch.testing.assert_close(model(*inputs), expected)
+
+
+@pytest.mark.parametrize("layout", ["host", "hybrid"])
+@torch.no_grad()
+def test_generic_size_refresh_runs_at_forward(layout):
+    model, _ = make_model(DynamicEmbPoolingMode.NONE, layout)
+    host = model.tables.tables[-1]
+    host.collect_table_sizes_flag = True
+    inputs = batch(0)
+    model.prefetch(*inputs)
+    assert host.collect_table_sizes_flag
+    model(*inputs)
+    assert not host.collect_table_sizes_flag
+    assert host.estimated_table_sizes.tolist() == [16, 16]
 
 
 def test_runtime_tracks_fifo_until_each_batch_finishes():

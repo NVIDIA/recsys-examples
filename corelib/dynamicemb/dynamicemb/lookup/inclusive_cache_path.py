@@ -154,7 +154,7 @@ def forward_inclusive_cache_path(
     prefetched_embs = prefetch_state.prefetched_embs
     if prefetched_embs is None:
         initialization_stream = (
-            streams.auxiliary(buffers.device)
+            streams.auxiliary_stream
             if placement.non_admitted_positions is not None
             else None
         )

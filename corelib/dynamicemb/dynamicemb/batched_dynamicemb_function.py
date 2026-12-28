@@ -49,6 +49,7 @@ from dynamicemb.lookup.prefetch import (
 )
 from dynamicemb.lookup.unique import segmented_unique
 from dynamicemb.optimizer import BaseDynamicEmbeddingOptimizer
+from dynamicemb.state.expansion import expand_tables_if_needed
 from dynamicemb.state.mixed_dim_buffers import (
     PaddedBuffer,
     padded_values,
@@ -970,6 +971,11 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
                     EvictStrategy(evict_strategy.value) if evict_strategy else None
                 )
                 with runtime.table_access():
+                    if prefetch_state.unique_size_per_table is not None:
+                        expand_tables_if_needed(
+                            storage, prefetch_state.unique_size_per_table, runtime.table_gate,
+                            num_keys=unique_batch.keys.numel(),
+                        )
                     unique_values, persisted_unique_indices = _generic_forward_path(
                         storage,
                         optimizer,

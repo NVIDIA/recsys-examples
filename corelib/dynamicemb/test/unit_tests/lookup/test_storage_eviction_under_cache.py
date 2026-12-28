@@ -22,12 +22,11 @@ from dynamicemb.embedding_admission import MultiTableFrequencyAdmitter, MultiTab
 from dynamicemb.key_ownership import murmur3_fmix64
 from dynamicemb.lookup.embedding_batch import EmbeddingBatch
 from dynamicemb.lookup.inclusive_cache_path import prefetch_inclusive_cache_path
-from dynamicemb.lookup.prefetch_executor import PrefetchExecutor
 from dynamicemb.scored_hashtable import ScoreArg, ScorePolicy
 from dynamicemb.state.key_index_ops import _find_keys
 from dynamicemb.types import CopyMode
 
-from prefetch_helpers import CACHE_ROWS, DIM, STORAGE_CAPACITY, WIDTH, batch, make_model
+from prefetch_helpers import CACHE_ROWS, DIM, STORAGE_CAPACITY, WIDTH, batch, make_executor, make_model
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
@@ -435,9 +434,7 @@ def test_lfu_insert_inherits_admission_total_without_explicit_frequencies(
         for expected_score in (3, 4):
             result = prefetch_inclusive_cache_path(
                 EmbeddingBatch(keys, tids), cache, storage, module._admitter,
-                PrefetchExecutor(
-                    cache._state.buffers, storage._state.buffers, module._initializer, module.optimizer
-                ),
+                make_executor(module),
                 table_score=1,
             )
             cache.decrement_counter(result.cache_slots, tids)
@@ -504,9 +501,7 @@ def test_placement_probability_and_pins(monkeypatch, lookup_impl, probability):
         with module.runtime.table_gate():
             result = prefetch_inclusive_cache_path(
                 EmbeddingBatch(keys, tids, increments), cache, storage, admitter,
-                PrefetchExecutor(
-                    cache._state.buffers, storage._state.buffers, module._initializer, module.optimizer
-                ),
+                make_executor(module),
                 table_score=1,
             )
     slots, rejected = result.cache_slots, result.non_admitted_positions
