@@ -1278,6 +1278,13 @@ initializes the optimizer state of loaded rows. Set `optim=True` on both
 dump and load to restore saved state, and `counter=True` on both to
 restore the admission counter.
 
+When `counter=True`, the built-in [KVCounter](#counter) checks for saved
+counts missing after the last file for each local table has loaded. By
+default it warns and continues. Set `restore_check_mode=DynamicEmbCheckMode.ERROR`
+on the destination counter to fail the load on all participating ranks, or
+`IGNORE` to skip this check. A missing count can delay admission when the
+key next appears. A layout change alone does not trigger this warning.
+
 Follow the [checkpoint selection rules](#dynamicembdump). For example,
 `DynamicEmbLoad(path, model, table_names={"model.embeddings": ["items"]})`
 leaves other tables and collections untouched.
@@ -1899,6 +1906,8 @@ class KVCounter:
         capacity: int,
         bucket_capacity: Optional[int] = None,
         key_type: torch.dtype = torch.int64,
+        *,
+        restore_check_mode: DynamicEmbCheckMode = DynamicEmbCheckMode.WARNING,
     )
 ```
 
@@ -1909,6 +1918,15 @@ An explicit width takes precedence and can differ from the storage width.
 To preserve the previous bucket layout, including when restoring a counter
 checkpoint, pass `bucket_capacity=1024`. Changing the width can change
 capacity rounding and which keys compete for eviction.
+
+With `counter=True`, the table metadata records the effective counter
+`bucket_capacity` and rounded `capacity` in `counter_layout`. The top-level
+`bucket_capacity` still describes key sharding. Loading uses the destination
+configuration and also checks older checkpoints that lack `counter_layout`.
+When merging into a populated counter, the check rereads the key files in
+batches to verify that the saved keys assigned to this shard survived.
+It does not protect unrelated keys already in the destination.
+`restore_check_mode` is independent of the training option `safe_check_mode`.
 
 ## AdmissionStrategy and MultiTableAdmitter
 

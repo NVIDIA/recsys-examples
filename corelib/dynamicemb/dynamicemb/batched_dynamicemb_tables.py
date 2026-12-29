@@ -69,7 +69,10 @@ from dynamicemb.dynamicemb_config import (
     score_strategy_has_timestamp_column,
     warning_for_cstm_score,
 )
-from dynamicemb.embedding_admission import FrequencyAdmissionStrategy
+from dynamicemb.embedding_admission import (
+    FrequencyAdmissionStrategy,
+    MultiTableKVCounter,
+)
 from dynamicemb.initializer import MultiTableInitializer, fp8_out_of_range_risk
 from dynamicemb.key_ownership import OwnershipRule
 from dynamicemb.key_value_table import (
@@ -1905,7 +1908,9 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             return self._shard_pg
         return pg if pg is not None else dist.group.WORLD
 
-    def _write_shard_meta(self, meta_file_path: str, table_id: int) -> None:
+    def _write_shard_meta(
+        self, meta_file_path: str, table_id: int, *, counter: bool
+    ) -> None:
         with open(meta_file_path) as meta_file:
             meta_data = json.load(meta_file)
         meta_data["sharding_type"] = self._sharding_type
@@ -1918,11 +1923,15 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         option = self._dynamicemb_options[table_id]
         meta_data["global_capacity"] = option.global_capacity
         meta_data["bucket_capacity"] = option.bucket_capacity
+        if counter and isinstance(self._admission_counter, MultiTableKVCounter):
+            meta_data["counter_layout"] = self._admission_counter.checkpoint_layout(
+                table_id
+            )
         with open(meta_file_path, "w") as meta_file:
             json.dump(meta_data, meta_file, indent=4)
 
     def _checkpoint_layout_matches(
-        self, meta_json_file: str, table_id: int, table_name: str
+        self, meta: Optional[dict], meta_json_file: str, table_id: int, table_name: str
     ) -> bool:
         """Whether the checkpoint's keys were partitioned the way this table's are.
 
@@ -1931,9 +1940,8 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         what the table's rule gives it -- a lossy step for full buckets, said
         once per table by shard 0.
         """
-        if not os.path.exists(meta_json_file):
+        if meta is None:
             return True
-        meta = load_from_json(meta_json_file)
         option = self._dynamicemb_options[table_id]
         ckpt_dist_type = meta.get("dist_type", "roundrobin")
         why = None
@@ -2032,7 +2040,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                 timestamp=dump_timestamp,
             )
             if rank == 0:
-                self._write_shard_meta(meta_file_path, table_id)
+                self._write_shard_meta(meta_file_path, table_id, counter=counter)
 
             # No counter means no counter-based admission (e.g. probabilistic
             # admission), so there is nothing to dump.
@@ -2084,6 +2092,11 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                 continue
 
             meta_json_file = encode_meta_json_file_path(save_dir, table_name)
+            meta = (
+                load_from_json(meta_json_file)
+                if os.path.exists(meta_json_file)
+                else None
+            )
 
             (
                 emb_key_files,
@@ -2099,7 +2112,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                 world_size=world_size,
                 sorted_file_names=sorted_file_names,
                 read_all=not self._checkpoint_layout_matches(
-                    meta_json_file, table_id, table_name
+                    meta, meta_json_file, table_id, table_name
                 ),
             )
             if len(emb_key_files) == 0:
@@ -2145,9 +2158,19 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                         f"Counter table is none and will not load for table: {table_name}"
                     )
                 continue
-            num_counter_key_files = len(counter_key_files)
             option = self._dynamicemb_options[table_id]
-            for i in range(num_counter_key_files):
+            if isinstance(counter_table, MultiTableKVCounter):
+                counter_table.load_files(
+                    counter_key_files,
+                    counter_frequency_files,
+                    table_id,
+                    OwnershipRule.of(option, world_size),
+                    rank,
+                    table_name=table_name,
+                    saved_layout=meta.get("counter_layout") if meta else None,
+                )
+                continue
+            for i in range(len(counter_key_files)):
                 counter_table.load(
                     counter_key_files[i],
                     counter_frequency_files[i],

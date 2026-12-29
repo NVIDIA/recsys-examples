@@ -15,12 +15,16 @@
 
 
 import math
+import os
 import warnings
 from copy import copy
-from typing import List, NamedTuple, Optional
+from typing import List, NamedTuple, Optional, Sequence, Tuple
 
 import torch
+from dynamicemb.checkpoint.files import iter_owned_checkpoint_keys
+from dynamicemb.dynamicemb_config import DynamicEmbCheckMode
 from dynamicemb.initializer import MultiTableInitializer
+from dynamicemb.key_ownership import OwnershipRule
 from dynamicemb.scored_hashtable import (
     LinearBucketTable,
     ScoreArg,
@@ -31,6 +35,7 @@ from dynamicemb.scored_hashtable import (
 from dynamicemb.types import (
     DEFAULT_UNIFORM_LOWER,
     DEFAULT_UNIFORM_UPPER,
+    KEY_TYPE,
     AdmissionStrategy,
     Counter,
     DynamicEmbInitializerArgs,
@@ -51,6 +56,7 @@ class KVCounter:
     hash table. An omitted bucket capacity inherits the storage's effective
     bucket width when the module creates the counter. Standalone counters
     and modules without local storage keep the historical width of 1024.
+    By default, restoring a checkpoint warns if any saved counts are lost.
     """
 
     def __init__(
@@ -58,10 +64,13 @@ class KVCounter:
         capacity: int,
         bucket_capacity: Optional[int] = None,
         key_type: torch.dtype = torch.int64,
+        *,
+        restore_check_mode: DynamicEmbCheckMode = DynamicEmbCheckMode.WARNING,
     ):
         self.capacity = capacity
         self.bucket_capacity = bucket_capacity
         self.key_type = key_type
+        self.restore_check_mode = DynamicEmbCheckMode(restore_check_mode)
 
     def get_grouped_key(self):
         """What has to match for two tables to share one fused counter.
@@ -90,6 +99,8 @@ class MultiTableKVCounter(Counter):
             raise ValueError("kv_counters must be non-empty")
 
         capacities = [kv.capacity for kv in kv_counters]
+        # Checking is per logical table and does not constrain fusion.
+        self._restore_check_modes = [kv.restore_check_mode for kv in kv_counters]
         self.score_name_ = "counter"
         self.score_specs_ = [
             ScoreSpec(name=self.score_name_, policy=ScorePolicy.ACCUMULATE)
@@ -136,6 +147,7 @@ class MultiTableKVCounter(Counter):
         global_capacity: Optional[int] = None,
         bucket_capacity: Optional[int] = None,
     ) -> None:
+        """Read one file. load_files checks the complete restore across files."""
         self.table_.load(
             key_file,
             {self.score_name_: counter_file},
@@ -146,6 +158,97 @@ class MultiTableKVCounter(Counter):
             global_capacity=global_capacity,
             bucket_capacity=bucket_capacity,
         )
+
+    def checkpoint_layout(self, table_id: int) -> dict:
+        """Physical counter dimensions after inheritance and capacity rounding."""
+        return {
+            "bucket_capacity": self.table_.bucket_capacity_,
+            "capacity": self.table_.capacity(table_id),
+        }
+
+    def load_files(
+        self,
+        key_files: Sequence[str],
+        counter_files: Sequence[str],
+        table_id: int,
+        ownership: OwnershipRule,
+        shard_index: int,
+        *,
+        table_name: Optional[str] = None,
+        saved_layout: Optional[dict] = None,
+    ) -> None:
+        """Check the final contents once, since later files can evict earlier keys."""
+        if len(key_files) != len(counter_files):
+            raise ValueError("Expected one frequency file per counter key file")
+        if not key_files:
+            return
+        mode = self._restore_check_modes[table_id]
+        check = mode != DynamicEmbCheckMode.IGNORE
+        initially_empty = check and self.table_.size(table_id).item() == 0
+        for key_file, counter_file in zip(key_files, counter_files):
+            self.load(
+                key_file,
+                counter_file,
+                table_id=table_id,
+                dist_type=ownership.dist_type,
+                shard_index=shard_index,
+                num_shards=ownership.num_shards,
+                global_capacity=ownership.global_capacity,
+                bucket_capacity=ownership.bucket_capacity,
+            )
+        if not check:
+            return
+
+        num_expected, num_missing = self._count_missing_after_restore(
+            key_files, table_id, ownership, shard_index, initially_empty
+        )
+        if not num_missing:
+            return
+        source = (
+            saved_layout if saved_layout is not None else "unknown (legacy checkpoint)"
+        )
+        table = table_name if table_name is not None else table_id
+        message = (
+            f"Counter restore for table {table!r}, shard {shard_index} "
+            f"lost {num_missing} of {num_expected} saved counts. "
+            f"Saved layout {source}. Destination layout {self.checkpoint_layout(table_id)}. "
+            "Match the saved counter bucket_capacity and capacity or increase capacity."
+        )
+        if mode == DynamicEmbCheckMode.ERROR:
+            raise RuntimeError(message)
+        warnings.warn(message, UserWarning, stacklevel=2)
+
+    def _count_missing_after_restore(
+        self,
+        key_files: Sequence[str],
+        table_id: int,
+        ownership: OwnershipRule,
+        shard_index: int,
+        initially_empty: bool,
+    ) -> Tuple[int, int]:
+        # A clean restore has one entry per owned checkpoint key.
+        batches = iter_owned_checkpoint_keys(
+            key_files, ownership, shard_index, self.table_.device
+        )
+        if initially_empty:
+            if ownership.num_shards == 1:
+                expected = sum(
+                    os.path.getsize(p) // KEY_TYPE.itemsize for p in key_files
+                )
+            else:
+                expected = sum(keys.numel() for keys in batches)
+            return expected, expected - self.table_.size(table_id).item()
+
+        # Overwrites do not increase size. Check the saved keys without
+        # updating their frequencies or counting unrelated existing entries.
+        expected = 0
+        missing = torch.zeros((), dtype=torch.int64, device=self.table_.device)
+        for keys in batches:
+            if keys.numel():
+                expected += keys.numel()
+                slots = self.table_.slots_of(keys, torch.full_like(keys, table_id))
+                missing += (slots < 0).sum()
+        return expected, missing.item()
 
     def dump(self, key_file, counter_file, table_id: int) -> None:
         self.table_.dump(key_file, {self.score_name_: counter_file}, table_id=table_id)
