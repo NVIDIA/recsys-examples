@@ -271,6 +271,28 @@ def test_gather_emb_by_entry_gathers_and_skips_negative_rows():
     assert (out[2] == -7.0).all()  # the missing row: left as it was
 
 
+@pytest.mark.parametrize("width", [7, 8])
+@pytest.mark.parametrize("zero_missing", [False, True])
+def test_gather_missing_rows_respect_output_mapping_and_stride(width, zero_missing):
+    buffers = make(emb_dims=(4, width), value_dims=(4, width))
+    buffers.tensor(1)[0].fill_(5)
+    # Both negative indices follow the same policy, including repeated entries.
+    padded = torch.full((4, 12), -7.0, device="cuda")
+    buffers.gather_emb_by_entry(
+        idx([0, -1, -2]),
+        idx([1, 1, 1]),
+        idx([1, 0, 1, 2]),
+        padded[:, :width],
+        idx([1, 3, 0, 2]).int(),
+        zero_missing=zero_missing,
+    )
+    expected = torch.full_like(padded, -7.0)
+    expected[3, :width] = 5
+    if zero_missing:
+        expected[:3, :width] = 0
+    torch.testing.assert_close(padded, expected)
+
+
 def _padded_view(emb_dims, max_value_dim, device="cuda"):
     return PaddedBufferView(
         torch.tensor(emb_dims, dtype=torch.int64, device=device),

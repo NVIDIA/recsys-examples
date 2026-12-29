@@ -156,7 +156,8 @@ The view is the first parameter (it says which tables to operate on, like `self`
 void load_from_flat_table_emb(const FlatTablesView &view, at::Tensor indices,
                               at::Tensor table_ids, at::Tensor output,
                               c10::optional<at::Tensor> entry_of_row,
-                              c10::optional<at::Tensor> out_row);
+                              c10::optional<at::Tensor> out_row, int max_blocks,
+                              bool zero_missing = false);
 void store_to_flat_table_value(const FlatTablesView &view, at::Tensor indices,
                                at::Tensor table_ids, at::Tensor input);
 // Optimizers (flat)
@@ -171,6 +172,7 @@ void adam_update_for_padded_buffer(const PaddedBufferView &view, at::Tensor grad
                                    float weight_decay, uint32_t iter_num);
 ```
 
+- Partial gathers skip negative indices to preserve rows written by another pass. The HBM-direct forward sets `zero_missing` so an unplaced key produces zeros even in a reused output buffer. Admission rejections still receive their configured initializer.
 - A flat optimizer's `max_emb_dim`, `all_dims_vec4` and `table_dtype` all come from the view and are no longer passed separately.
 - A padded optimizer's `emb_dim` (that is, `max_emb_dim`, where the optimizer state starts), `value_dim` (that is, `max_value_dim`, the row stride of `values`) and `all_dims_vec4` all come from the `PaddedBufferView`. The entry checks `values.dim() == 2`, `values.stride(1) == 1` and `values.stride(0) == view.max_value_dim`, and raises if any fails (host-side shape only, no synchronization). The dtype is that of the `values` tensor.
 - A `PaddedBufferView` must have `emb_dims`; the kernels' former `table_emb_dims == nullptr` ("every row has the same dim") fallback is gone. It can come back when a caller needs it.

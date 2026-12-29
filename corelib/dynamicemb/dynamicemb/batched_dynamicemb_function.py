@@ -626,6 +626,7 @@ def _prefetch_hbm_direct_path(
                         score_arg,
                         collect_evicted=True,
                         return_slots=True,
+                        pin=True,
                     )
                     _append_evicted(state, evicted_keys, evicted_table_ids, num_evicted)
                 else:
@@ -634,15 +635,13 @@ def _prefetch_hbm_direct_path(
                         admitted_tids,
                         score_arg,
                         return_slots=True,
+                        pin=True,
                     )
             # The insert returns rows, and the slots as well. Keep both: the
             # counter is indexed by slot, the value buffer by row.
             new_rows = new_indices
             with torch.cuda.nvtx.range("op:store_to_flat"):
                 state.buffers.store_from_padded(new_rows, admitted_tids, init_values)
-
-            # Keys the insert could not place (-1) are skipped by the kernel.
-            storage.increment_counter(new_slots, admitted_tids)
 
             slot_indices[admitted_unique_positions] = new_slots
             rows[admitted_unique_positions] = new_rows

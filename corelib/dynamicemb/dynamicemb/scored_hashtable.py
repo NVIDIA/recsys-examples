@@ -836,11 +836,15 @@ class LinearBucketTable(ScoredHashTable):
         score_out: Optional[torch.Tensor] = None,
         collect_evicted: bool = False,
         return_slots: bool = False,
+        *,
+        pin: bool = False,
     ):
         """
         Keys have to be unique.
         Args:
-            table_ids: int32 tensor of same length as keys, identifying which logical table each key belongs to.
+            table_ids: logical table for each key.
+            pin: hold each successful slot until the caller releases it, including
+                across deterministic waves. Failed inserts do not acquire pins.
         Returns:
             indices; or, when ``collect_evicted`` is True, the 4-tuple
             ``(indices, num_evicted, evicted_keys, evicted_table_ids)`` where the
@@ -850,6 +854,8 @@ class LinearBucketTable(ScoredHashTable):
         With ``return_slots`` the hash slots follow as the last element of what is
         returned (they are the indices unless the table stores rows).
         """
+        if pin:
+            self._check_has_ref_counter()
         score_value, policy = self._parse_score(score)
         num_scores = self.num_scores_
 
@@ -864,34 +870,22 @@ class LinearBucketTable(ScoredHashTable):
                     torch.empty_like(table_ids),
                 )
             slots = self._deterministic_insert(
-                keys, table_ids, score_value, policy, score_out, insert_results, victims
+                keys,
+                table_ids,
+                score_value,
+                policy,
+                score_out,
+                insert_results,
+                victims,
+                pin=pin,
             )
             rows = self._rows_of(slots, table_ids, True)
             if victims is not None:
                 return (rows, *victims, slots) if return_slots else (rows, *victims)
             return (rows, slots) if return_slots else rows
 
-        if collect_evicted:
-            indices, *rest = table_insert_collect_evicted(
-                self.table_storage_,
-                self.table_bucket_offsets_,
-                self.bucket_capacity_,
-                self.bucket_sizes,
-                keys,
-                table_ids,
-                score_value,
-                policy,
-                self._ref_counter,
-                insert_results,
-                score_out,
-                num_scores=num_scores,
-                eviction_policy=self.eviction_policy_,
-                table_global_capacities=self.table_global_capacities_,
-            )
-            rows = self._rows_of(indices, table_ids, True)
-            return (rows, *rest, indices) if return_slots else (rows, *rest)
-
-        indices = table_insert(
+        insert = table_insert_collect_evicted if collect_evicted else table_insert
+        result = insert(
             self.table_storage_,
             self.table_bucket_offsets_,
             self.bucket_capacity_,
@@ -907,8 +901,13 @@ class LinearBucketTable(ScoredHashTable):
             eviction_policy=self.eviction_policy_,
             table_global_capacities=self.table_global_capacities_,
         )
-        rows = self._rows_of(indices, table_ids, True)
-        return (rows, indices) if return_slots else rows
+        slots = result[0] if collect_evicted else result
+        if pin:
+            self.increment_counter(slots, table_ids)
+        rows = self._rows_of(slots, table_ids, True)
+        if collect_evicted:
+            return (rows, *result[1:], slots) if return_slots else (rows, *result[1:])
+        return (rows, slots) if return_slots else rows
 
     @_changes_occupancy
     def insert_and_evict(
@@ -2302,6 +2301,8 @@ class LinearBucketTable(ScoredHashTable):
         score_out: Optional[torch.Tensor] = None,
         insert_results: Optional[torch.Tensor] = None,
         victims: Optional[_WaveEvictions] = None,
+        *,
+        pin: bool = False,
     ) -> torch.Tensor:
         """Deterministic insert: bucketize, insert one wave at a time, then
         lookup to get final indices."""
@@ -2346,6 +2347,10 @@ class LinearBucketTable(ScoredHashTable):
                 eviction_policy=self.eviction_policy_,
                 table_global_capacities=self.table_global_capacities_,
             )
+            if pin:
+                # A later wave may otherwise evict a low-frequency key from this batch.
+                wave_slots = result[0] if victims is not None else result
+                self.increment_counter(wave_slots, vt)
             if victims is not None:
                 victims.append(*result[1:])
             if insert_results is not None:

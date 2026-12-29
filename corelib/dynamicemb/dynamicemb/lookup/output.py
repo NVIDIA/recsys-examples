@@ -147,6 +147,9 @@ def gather_output_from_placement(
     buffers = placement.slot_owner._state.buffers
     unique_batch = prefetch_state.unique_batch
     rejected = placement.non_admitted_positions
+    # HBM-direct can run out of unpinned slots. Admission rejections, if any,
+    # get their configured initializer after the gather.
+    zero_missing = prefetch_state.storage_layout.hbm_direct
     if output_spec.can_gather_directly(buffers.dtype, rejected):
         output, output_row_indices = output_spec.allocate_sequence(unique_batch.keys.device)
         with torch.cuda.nvtx.range("op:load_from_flat"):
@@ -156,12 +159,16 @@ def gather_output_from_placement(
                 prefetch_state.reverse_indices,
                 output,
                 output_row_indices,
+                zero_missing=zero_missing,
             )
         return output, output_row_indices
 
     with torch.cuda.nvtx.range("op:load_from_flat"):
         unique_embs = buffers.load_to_padded(
-            placement.value_rows, unique_batch.tids, copy_mode=CopyMode.EMBEDDING
+            placement.value_rows,
+            unique_batch.tids,
+            copy_mode=CopyMode.EMBEDDING,
+            zero_missing=zero_missing,
         )
     if rejected is not None:
         initialize_non_admitted(

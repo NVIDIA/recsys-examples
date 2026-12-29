@@ -449,8 +449,9 @@ reduce_grads(at::Tensor inverse_index, at::Tensor grads, int64_t num_unique,
 // When NumRegions==0, scalar_table_id is used directly (table_ids may be
 // nullptr). Output row i takes entry entry_of_row[i] of indices and table_ids
 // (entry i when entry_of_row is nullptr), and lies at row out_row[i] of output
-// (row i when out_row is nullptr).
-template <int NumRegions, typename IndexT, typename ValueT, bool PDL>
+// (row i when out_row is nullptr). A partial gather must preserve rows
+// already written by another pass. A complete gather can zero missing rows.
+template <int NumRegions, typename IndexT, typename ValueT, bool PDL, bool ZeroMissing>
 __global__ void load_from_flat_table_kernel_vec4(
     int64_t batch, int64_t output_dim, int64_t output_stride,
     ValueT *__restrict__ output, IndexT const *__restrict__ indices,
@@ -486,8 +487,14 @@ __global__ void load_from_flat_table_kernel_vec4(
        emb_id < batch; emb_id += gridDim.x * warp_num_per_block) {
     int64_t entry = entry_of_row != nullptr ? entry_of_row[emb_id] : emb_id;
     IndexT index = indices[entry];
-    if (index < 0)
+    if (index < 0) {
+      if constexpr (ZeroMissing) {
+        const int64_t row = out_row != nullptr ? out_row[emb_id] : emb_id;
+        for (int64_t i = lane_id; i < output_dim; i += kWarpSize)
+          output[row * output_stride + i] = ValueT(0.0f);
+      }
       continue;
+    }
 
     int64_t table_id = NumRegions == 0 ? scalar_table_id : table_ids[entry];
     int64_t vdim = table_value_dims[table_id];
@@ -520,7 +527,7 @@ __global__ void load_from_flat_table_kernel_vec4(
 #endif
 }
 
-template <int NumRegions, typename IndexT, typename ValueT, bool PDL>
+template <int NumRegions, typename IndexT, typename ValueT, bool PDL, bool ZeroMissing>
 __global__ void load_from_flat_table_kernel(
     int64_t batch, int64_t output_dim, int64_t output_stride,
     ValueT *__restrict__ output, IndexT const *__restrict__ indices,
@@ -536,8 +543,14 @@ __global__ void load_from_flat_table_kernel(
   for (int64_t emb_id = blockIdx.x; emb_id < batch; emb_id += gridDim.x) {
     int64_t entry = entry_of_row != nullptr ? entry_of_row[emb_id] : emb_id;
     IndexT index = indices[entry];
-    if (index < 0)
+    if (index < 0) {
+      if constexpr (ZeroMissing) {
+        const int64_t row = out_row != nullptr ? out_row[emb_id] : emb_id;
+        for (int64_t i = threadIdx.x; i < output_dim; i += blockDim.x)
+          output[row * output_stride + i] = ValueT(0.0f);
+      }
       continue;
+    }
 
     int64_t table_id = NumRegions == 0 ? scalar_table_id : table_ids[entry];
     int64_t vdim = table_value_dims[table_id];
@@ -671,7 +684,7 @@ __global__ void store_to_flat_table_kernel(
   }
 }
 
-template <int NumRegions, bool PDL = false>
+template <int NumRegions, bool PDL = false, bool ZeroMissing = false>
 void load_from_flat_table_impl(
     const FlatTablesView &view, at::Tensor indices,
     int64_t const *table_ids_ptr, int64_t scalar_table_id, at::Tensor output,
@@ -757,7 +770,7 @@ void load_from_flat_table_impl(
         } else {
           grid_size = max_grid_size;
         }
-        launch(load_from_flat_table_kernel_vec4<NumRegions, IndexType, ValueType, PDL>,
+        launch(load_from_flat_table_kernel_vec4<NumRegions, IndexType, ValueType, PDL, ZeroMissing>,
                grid_size, BLOCK_SIZE_VEC);
       } else {
         int block_size = output_dim < device_prop.max_thread_per_block
@@ -765,7 +778,7 @@ void load_from_flat_table_impl(
                              : device_prop.max_thread_per_block;
         if (block_size < 1)
           block_size = 1;
-        launch(load_from_flat_table_kernel<NumRegions, IndexType, ValueType, PDL>,
+        launch(load_from_flat_table_kernel<NumRegions, IndexType, ValueType, PDL, ZeroMissing>,
                max_blocks ? std::min<int64_t>(num_total, max_blocks) : num_total,
                block_size);
       }
@@ -783,10 +796,17 @@ void load_from_flat_table_contiguous(const FlatTablesView &view,
 void load_from_flat_table_emb(const FlatTablesView &view, at::Tensor indices,
                               at::Tensor table_ids, at::Tensor output,
                               c10::optional<at::Tensor> entry_of_row,
-                              c10::optional<at::Tensor> out_row, int max_blocks) {
+                              c10::optional<at::Tensor> out_row, int max_blocks,
+                              bool zero_missing = false) {
   TORCH_CHECK(max_blocks >= 0, "max_blocks must be nonnegative");
-  load_from_flat_table_impl<1>(view, indices, get_pointer<int64_t>(table_ids),
-                               0, output, entry_of_row, out_row, max_blocks);
+  auto *tids = get_pointer<int64_t>(table_ids);
+  if (zero_missing) {
+    load_from_flat_table_impl<1, false, true>(view, indices, tids, 0, output,
+                                             entry_of_row, out_row, max_blocks);
+  } else {
+    load_from_flat_table_impl<1>(view, indices, tids, 0, output, entry_of_row,
+                                out_row, max_blocks);
+  }
 }
 
 void load_from_flat_table_value(const FlatTablesView &view, at::Tensor indices,
@@ -1424,10 +1444,12 @@ void bind_dyn_emb_op(py::module &m) {
         "Load from flat table: emb-only copy (NumRegions=1, EMBEDDING mode); "
         "output row i takes entry entry_of_row[i] of indices and table_ids if "
         "entry_of_row is given, and lies at row out_row[i] (int32) of output "
-        "if out_row is given.",
+        "if out_row is given. Negative indices skip the destination unless "
+        "zero_missing is set.",
         py::arg("view"), py::arg("indices"), py::arg("table_ids"),
         py::arg("output"), py::arg("entry_of_row") = py::none(),
-        py::arg("out_row") = py::none(), py::arg("max_blocks") = 0);
+        py::arg("out_row") = py::none(), py::arg("max_blocks") = 0,
+        py::arg("zero_missing") = false);
 
   m.def("load_from_flat_table_value", &load_from_flat_table_value,
         "Load from flat table: 2-region copy (NumRegions=2, VALUE mode).",
