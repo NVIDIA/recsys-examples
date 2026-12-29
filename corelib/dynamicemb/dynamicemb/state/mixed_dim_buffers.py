@@ -47,6 +47,7 @@ from dynamicemb_extensions import load_from_flat_table_contiguous as _load_conti
 from dynamicemb_extensions import load_from_flat_table_emb as _load_emb
 from dynamicemb_extensions import load_from_flat_table_value as _load_value
 from dynamicemb_extensions import store_to_flat_table_contiguous as _store_contiguous
+from dynamicemb_extensions import store_to_flat_table_emb as _store_emb
 from dynamicemb_extensions import store_to_flat_table_value as _store_value
 
 
@@ -289,14 +290,20 @@ class MixedDimBuffers:
         return out
 
     def store_from_padded(
-        self, rows: torch.Tensor, table_ids: torch.Tensor, values: torch.Tensor
+        self,
+        rows: torch.Tensor,
+        table_ids: torch.Tensor,
+        values: torch.Tensor,
+        copy_mode: CopyMode = CopyMode.VALUE,
     ) -> None:
-        """Write padded value rows (each as wide as the widest table, in the layout
-        ``load_to_padded`` returns) to (row, table) pairs; only the columns a table uses are
-        written."""
+        """Write padded rows (each as wide as the widest table, in the layout
+        ``load_to_padded`` returns for ``copy_mode``) to (row, table) pairs; only
+        the columns a table uses are written. ``CopyMode.EMBEDDING`` writes only
+        the embedding columns and leaves optimizer-state columns untouched."""
         if values.dim() == 1:
             values = values.unsqueeze(1)
-        _store_value(
+        kernel = _store_emb if copy_mode == CopyMode.EMBEDDING else _store_value
+        kernel(
             self.flat_tables_view(),
             self._on_device_rows(rows),
             table_ids,

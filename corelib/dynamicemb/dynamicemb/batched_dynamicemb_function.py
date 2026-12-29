@@ -41,7 +41,7 @@ from dynamicemb.optimizer import BaseDynamicEmbeddingOptimizer
 from dynamicemb.state.mixed_dim_buffers import PaddedBuffer, padded_values
 from dynamicemb.state.storage_layout import CachePolicy, StorageLayout
 from dynamicemb.types import CopyMode, MultiTableAdmitter
-from dynamicemb.utils import decode_table_values, gradient_dtype
+from dynamicemb.utils import gradient_dtype
 from dynamicemb_extensions import (
     EvictStrategy,
     PaddedBufferView,
@@ -1076,8 +1076,14 @@ def dynamicemb_eval_forward(
     frequency_counters: Optional[torch.Tensor] = None,
     pooling_weights: Optional[torch.Tensor] = None,
     output_alloc: Optional[OutputAlloc] = None,
+    fill_cache: bool = False,
 ) -> torch.Tensor:
     """Eval-only forward for all storage configurations (no autograd).
+
+    Deduplicates ``(table_id, key)`` pairs via ``segmented_unique`` on both
+    pooling and non-pooling paths (avoiding duplicate ``storage.find`` lookups
+    and guaranteeing unique keys when ``fill_cache=True`` backfills the GPU
+    cache).
 
     A sequence lookup's rows go where ``output_alloc`` says, if it has a
     buffer for them (a call on the hierarchical dist whose lookup a pipeline
@@ -1089,56 +1095,30 @@ def dynamicemb_eval_forward(
 
         is_pooling = layout.is_pooling
 
-        evict_strat = EvictStrategy(evict_strategy.value) if evict_strategy else None
-
-        indices_table_range = get_table_range(offsets, feature_offsets)
-
-        if not is_pooling:
-            table_ids = expand_table_ids_cuda(
-                indices_table_range,
-                indices.numel(),
-            )
-            frequency_counts_int64 = (
-                frequency_counters.long() if frequency_counters is not None else None
-            )
-            output_embs = eval_lookup(
-                storage,
-                indices,
-                table_ids,
-                initializer,
-                cache=cache,
-            )
-            # Decode first: the allocator's copies below only convert dtypes, so
-            # an fp8 table's stored codes (256x the weights) would be copied out.
-            # Always: for any other table this is a ``.to`` that returns the
-            # tensor itself when the dtype already matches.
-            output_embs = decode_table_values(output_embs, output_dtype)
-            alloc = (
-                output_alloc(*layout.sequence_shape(), output_dtype)
-                if output_alloc is not None
-                else None
-            )
-            if alloc is not None:
-                out, out_rows = alloc
-                if out_rows is None:
-                    return out.copy_(output_embs)
-                return out.index_copy_(0, out_rows.long(), output_embs.to(out.dtype))
-            return output_embs
-
+        need_lfu_freq = (
+            fill_cache
+            and cache is not None
+            and isinstance(cache, DynamicEmbCache)
+            and cache.evict_strategy() == EvictStrategy.KLfu
+        )
+        dedup_evict_strat = EvictStrategy.KLfu if need_lfu_freq else None
         frequency_counts_int64 = (
-            frequency_counters.long() if frequency_counters is not None else None
+            frequency_counters.long()
+            if (need_lfu_freq and frequency_counters is not None)
+            else None
         )
 
+        indices_table_range = get_table_range(offsets, feature_offsets)
         (
             unique_indices,
             reverse_indices,
             unique_indices_table_range,
             lfu_accumulated_frequency,
-            unique_size_per_table,
+            _unique_size_per_table,
         ) = segmented_unique(
             indices,
             indices_table_range,
-            evict_strat,
+            dedup_evict_strat,
             frequency_counts_int64,
         )
 
@@ -1153,26 +1133,53 @@ def dynamicemb_eval_forward(
             unique_table_ids,
             initializer,
             cache=cache,
+            fill_cache=fill_cache,
+            score_input=lfu_accumulated_frequency,
         )
+
+        if not is_pooling:
+            alloc = (
+                output_alloc(*layout.sequence_shape(), output_dtype)
+                if output_alloc is not None
+                else None
+            )
+            if alloc is None:
+                output_embs = torch.empty(
+                    *layout.sequence_shape(),
+                    dtype=output_dtype,
+                    device=indices.device,
+                )
+                out_rows = None
+            else:
+                output_embs, out_rows = alloc
+            with torch.cuda.nvtx.range("op:gather_embedding"):
+                gather_embedding(
+                    unique_embs,
+                    output_embs,
+                    reverse_indices,
+                    out_rows,
+                )
+            return output_embs
 
         output_embs = torch.empty(
             *layout.pooled_shape(),
             dtype=output_dtype,
             device=indices.device,
         )
-        gather_embedding_pooled(
-            unique_embs,
-            output_embs,
-            reverse_indices,
-            offsets,
-            layout.pooling_mode,
-            layout.total_D,
-            layout.batch_size,
-            layout.D_offsets,
-            layout.max_D,
-            pooling_weights,
-            layout.feature_dims_vec4,
-        )
+        with torch.cuda.nvtx.range("op:gather_embedding"):
+            gather_embedding_pooled(
+                unique_embs,
+                output_embs,
+                reverse_indices,
+                offsets,
+                layout.pooling_mode,
+                layout.total_D,
+                layout.batch_size,
+                layout.D_offsets,
+                layout.max_D,
+                pooling_weights,
+                layout.feature_dims_vec4,
+            )
         return output_embs
 
 
