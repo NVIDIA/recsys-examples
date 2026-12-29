@@ -458,15 +458,19 @@ Other profile modes:
 
 ### Cache footprint sizing (TestCaching)
 
-`TestCaching` is parametrized by `cache_footprint_ratio` (currently
-`[0.8, 1.0]`).  At runtime the harness:
+`TestCaching` generates all batches before building the tables. It counts
+each distinct key once per table across the entire workload. This count
+is the table's **key footprint**.
 
-1. Generates the full sparse-feature stream before any table is built.
-2. Counts distinct keys touched per table across all iterations -- the
-   workload's true HBM footprint.
-3. Resizes the cache so it holds
-   `footprint × cache_footprint_ratio` rows per table
-   (DynamicEmb `local_hbm_for_values`, FBGEMM `cache_load_factor`).
+The **cache budget** (`cache_footprint_ratio`) sets the target number of
+cache rows as a fraction of that count. The default cases use 80% and
+100%. For example, if a table has 10 million rows and the batches touch
+one million distinct keys, the 80% case targets 800,000 cache rows.
+The hit rate depends on access order and eviction.
+
+DynamicEmb converts each table's target to bytes for embeddings and
+optimizer state. FBGEMM pools the row targets across tables and divides
+by total table capacity to set `cache_load_factor`.
 
 This means TestCaching emits one config per ratio in the suite, with
 labels like `..._caching_..._cfr=0.8` / `..._cfr=1.0`.  The other three
@@ -547,7 +551,7 @@ Run configuration:
 - embedding_dim: 128
 - num_tables: 10 (per-table batch = total / 10 = 104,857; total batch = 1,048,570)
 - cache_algorithm: lru
-- gpu_ratio: 1.0 (`TestGpu`) / footprint × `cache_footprint_ratio`
+- gpu_ratio: 1.0 (`TestGpu`) / [computed from the cache budget](#cache-footprint-sizing-testcaching)
   (`TestCaching`) / 0.1 (`TestNoCaching`) / 0.0 (`TestNoHbm`)
 - per-table capacity: 1,677,721 rows for `TestGpu` and 26,843,545 rows for the other suites
 - optimizers: adam (`eps=1e-8`) and sgd
@@ -576,6 +580,81 @@ a 66-block gather limit. The table, JSON and plot retain the initial
 10.737 ms measurement. The isolated runs did not reproduce the slowdown.
 
 ![benchmark of BatchedDynamicEmbeddingTables vs TorchRec TBE](./plots/benchmark_bdet_plot.png)
+
+#### Cached training across GPU platforms
+
+With `caching=True`, training was **1.40× to 4.17× faster than NVIDIA main**
+across 16 configurations. Each comparison uses the same GPU and host
+for both revisions. Main (`1c4bbadb`) used `SLOT` and this PR (`64f4767f`)
+used `INDIRECT`, so the speedups include the effect of row mapping.
+The [row mapping comparison](#row-mapping-comparison) below measures
+that effect separately on H100.
+
+**Cache budget** is the target number of cache rows divided by the
+number of distinct keys observed over all 100 batches. For a table with
+one million distinct keys, 80% targets 800,000 rows and 100% targets one
+million. The measured hit rate can be lower even at 100%.
+
+![Training time for TorchRec static tables, DynamicEmb main and this PR on H100, B200, B300 and GB300 with SGD and Adam at 80% and 100% cache budgets](./plots/caching-platforms.png)
+
+Each bar shows forward plus backward time in ms per step. Lower is faster.
+The ratios below the GPU names divide main time by PR time using unrounded
+measurements. The orange bars show separate TorchRec static table runs
+using FBGEMM TBE. The PR recorded lower times than TBE in all eight
+Adam cases and four of the eight SGD cases. The Blackwell TBE runs used
+different hosts, so only the two DynamicEmb revisions enter the speedup
+calculation.
+
+**Evaluation took longer on this PR than on main on all four platforms
+at the 100% cache budget.**
+
+<details>
+<summary>Training and evaluation times in ms per step, with benchmark conditions</summary>
+
+| GPU | Optimizer | Cache budget | Runs per revision | TorchRec train | main train | PR train | PR vs main | TorchRec eval | main eval | PR eval |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| H100 | SGD | 80% | 1 | 4.781 | 19.709 | 4.722 | **4.17×** | 4.027 | 3.117 | 1.976 |
+| H100 | SGD | 100% | 1 | 4.146 | 10.073 | 3.184 | **3.16×** | 3.381 | 1.081 | 1.504 |
+| H100 | Adam | 80% | 1 | 14.981 | 23.040 | 9.173 | **2.51×** | 4.027 | 3.249 | 2.072 |
+| H100 | Adam | 100% | 1 | 14.359 | 11.596 | 5.388 | **2.15×** | 3.394 | 1.089 | 1.512 |
+| B200 | SGD | 80% | 3 | 5.051 | 11.745 | 7.456 | **1.58×** | 3.668 | 1.531 | 1.910 |
+| B200 | SGD | 100% | 2 | 3.621 | 6.321 | 4.527 | **1.40×** | 2.916 | 0.612 | 1.561 |
+| B200 | Adam | 80% | 1 | 14.715 | 15.079 | 8.201 | **1.84×** | 3.718 | 1.607 | 1.906 |
+| B200 | Adam | 100% | 1 | 14.404 | 7.956 | 4.403 | **1.81×** | 2.918 | 0.617 | 1.513 |
+| B300 | SGD | 80% | 1 | 4.401 | 11.399 | 4.734 | **2.41×** | 3.761 | 1.488 | 2.331 |
+| B300 | SGD | 100% | 1 | 3.619 | 6.332 | 3.277 | **1.93×** | 2.916 | 0.635 | 1.839 |
+| B300 | Adam | 80% | 1 | 15.719 | 15.338 | 8.442 | **1.82×** | 3.694 | 1.604 | 2.013 |
+| B300 | Adam | 100% | 1 | 14.934 | 8.057 | 4.472 | **1.80×** | 2.897 | 0.640 | 1.626 |
+| GB300 | SGD | 80% | 3 | 2.968 | 12.986 | 3.857 | **3.37×** | 2.364 | 1.719 | 1.433 |
+| GB300 | SGD | 100% | 3 | 2.789 | 6.933 | 2.612 | **2.65×** | 2.191 | 0.653 | 1.350 |
+| GB300 | Adam | 80% | 3 | 6.349 | 15.820 | 5.413 | **2.92×** | 2.363 | 1.972 | 1.765 |
+| GB300 | Adam | 100% | 3 | 6.178 | 8.170 | 3.447 | **2.37×** | 2.201 | 0.668 | 1.474 |
+
+The run counts apply to each DynamicEmb revision. Each process ran
+`TestCaching` with `--no-torchrec`, eight PyTorch CPU threads and on-demand
+prefetch. It replayed 100 batches after one warmup pass. The workload used
+ten unpooled FP32 tables of dimension 128, 1,048,570 input positions per
+batch and LRU eviction. Each column reports the median of the per-run
+means when a case ran more than once. On B200, SGD at 80% varied from
+7.419 to 8.877 ms on this PR.
+
+Each TorchRec bar shows one 100-step run. The H100 values come from
+[the original comparison](benchmark_results.json) above. On Blackwell,
+we ran FBGEMM TBE alone on separate hosts. We verified that the input
+keys matched the corresponding DynamicEmb runs by SHA-256 and checked
+precomputed offsets against CPU FBGEMM before warmup.
+
+The static runs used PyTorch 2.14 with FBGEMM 1.9 on B200 and B300, and
+PyTorch 2.12 dev with FBGEMM 2026.5.21 on GB300. The B300 host used a
+Xeon Platinum 8570 for TBE and a Xeon 6776P for DynamicEmb. Software
+versions and host hardware can affect the timings.
+
+On B200 and B300 the DynamicEmb container lacked a working FBGEMM CUDA
+offsets operation. Both revisions used offsets computed before warmup
+and checked against CPU FBGEMM for each batch. The H100 and GB300
+DynamicEmb runs used native offsets.
+
+</details>
 
 #### Row mapping comparison
 
