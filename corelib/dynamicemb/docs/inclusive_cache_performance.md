@@ -193,16 +193,34 @@ exchange with the union of other batches' compute intervals. Summing kernel
 times double-counts overlap. PDL gather can remain in flight during a
 dependency wait.
 
-![Adam batches 50 to 53. With depth five, all four green readiness marks precede their forward arrival triangles.](images/adam_prefetch_readiness.png)
+### Prefetch and MLP overlap on H100
 
-This historical H100 trace used GPU backing reads, 4 KiB pages and background
-8 MiB victim copies for Adam. Each panel aligns its own batch 50 forward
-arrival to zero. Orange shows work still pending at arrival. The plotted
-intervals include stalls. Across the middle 80 of 100 batches the average
-exposed wait was 7.397 ms on demand, 2.340 ms at depth one and zero at
-depth five. At depth five the average exchange still took 6.080 ms, of which
-3.301 ms overlapped other batches' compute. The wall-clock runs below
-include pipeline fill and drain.
+The [dense training benchmark](../benchmark/README.md#h100-prefetch-and-mlp-overlap)
+compared GPU row transfers on main (`1c4bbadb`) with CPU gather and background
+writeback on this branch (`d6276da5`). The experiment explicitly enabled CPU
+reads for both optimizers. It used an 80% cache budget and a BF16 MLP.
+
+Each row follows one CUDA stream. Brackets identify which batch owns the
+work. At depth 0, training batch B finishes before prefetch for B+1 starts.
+At depth 2, the SGD trace shows training for B, cache refill for B+1 and
+key placement for B+2 running concurrently.
+
+![SGD on H100. Speedup over main rises from 2.59× at depth 0 to 3.69× at depth 2.](../benchmark/plots/mlp-prefetch-sgd.png)
+
+In the Adam trace, S13 alternates between victim copies for B+1 and work
+for B+2. Green bands mark MLP kernels overlapping later prefetch work.
+The gray interval on S7 runs from the dense update to the next embedding
+forward. It can include delays unrelated to refill.
+
+![Adam on H100. Speedup over main rises from 1.83× at depth 0 to 2.55× at depth 2.](../benchmark/plots/mlp-prefetch-adam.png)
+
+The three-step view uses the recorded batch numbers. Follow the dashed
+arrow from cache fill on S21 to the same batch's forward on S7. SGD batch
+13 finished refill 3.63 ms before forward. Adam batch 15 finished just
+4.9 µs before forward, even though prefetch overlapped 99% of active MLP
+time on average.
+
+![Three consecutive steps at depth 2 showing CPU gather, transfers, cache fill and training for SGD and Adam.](../benchmark/plots/mlp-prefetch-cpu.png)
 
 ## Earlier H100 experiments
 
@@ -212,6 +230,13 @@ are sensitive to CPU affinity, cache pressure, optimizer state and overlap
 with the rest of the model.
 
 ### Continuous training with dense compute
+
+An earlier Adam trace used GPU backing reads, 4 KiB pages and background
+8 MiB victim copies. Across the middle 80 of 100 batches the average
+exposed wait was 7.397 ms on demand, 2.340 ms at depth one and zero at
+depth five. At depth five the average exchange still took 6.080 ms, of
+which 3.301 ms overlapped other batches' compute. The wall-clock runs
+below include pipeline fill and drain.
 
 The workload had ten FP32 D128 tables, cache footprint ratio 0.8 and
 1,048,570 sequence positions per batch. Training included two BF16 dense

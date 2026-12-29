@@ -656,6 +656,47 @@ DynamicEmb runs used native offsets.
 
 </details>
 
+#### H100 prefetch and MLP overlap
+
+The explicit prefetch benchmark
+ran on one H100 80 GB with an 80% cache budget and a BF16 MLP
+(1280 → 1024 → 128). Main (`1c4bbadb`) used GPU row transfers. This PR
+(`d6276da5`) used CPU gather and background victim writeback. Both ran
+the MLP on the GPU.
+
+| Optimizer | Depth | main (ms/step) | This PR (ms/step) | Speedup over main | PR MLP overlap |
+|---|---:|---:|---:|---:|---:|
+| SGD | 0 | 23.51 | 9.10 | **2.59×** | 0.0% |
+| SGD | 2 | 22.09 | 6.00 | **3.69×** | 75.2% |
+| Adam | 0 | 26.64 | 14.58 | **1.83×** | 0.0% |
+| Adam | 2 | 25.13 | 9.86 | **2.55×** | 99.0% |
+
+Step time measures the interval between successive embedding forwards.
+Speedups use the unrounded means of the middle 20 steps in each 32-step
+Nsight Systems capture. These times include profiling overhead and exclude
+queue fill and drain. Each timeline shows one representative step.
+
+At depth 0, prefetch follows training. At depth 2, the SGD trace shows
+training batch **B** while refilling **B+1** and placing keys for **B+2**.
+Each row follows one stream. Brackets label the batch for each group of
+operations, including switches between batches on the same stream.
+
+![SGD training and prefetch on H100 by stream and batch at depths 0 and 2](./plots/mlp-prefetch-sgd.png)
+
+Green bands show the share of active MLP kernel time that overlaps prefetch
+kernels, copies or CPU gather callbacks for later batches. Each overlapping
+interval counts once. Gray shows the gap between the dense update and the
+next embedding forward.
+
+![Adam training and prefetch on H100 by stream and batch at depths 0 and 2](./plots/mlp-prefetch-adam.png)
+
+The [three-step example](../docs/inclusive_cache_performance.md#prefetch-and-mlp-overlap-on-h100)
+tracks the same batch from cache fill to forward at depth 2. The dashed
+arrows show how early the rows were ready for SGD batch 13 and Adam batch 15.
+The traces do not isolate CPU scatter time.
+
+![Three steps at depth 2. Cache fill leads forward by 3.63 ms for SGD and 4.9 µs for Adam.](./plots/mlp-prefetch-cpu.png)
+
 #### Row mapping comparison
 
 These [TestCaching runs](#value-row-mapping) use a cache footprint ratio
