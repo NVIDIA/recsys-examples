@@ -15,16 +15,18 @@
 
 """Growing the key map and the value buffers of a state when a table fills up.
 
-A state is expanded before an insert when needed. Used in: the HBM-direct prefetch,
-the cache write-back, the generic forward path and ``HybridStorage.load``.
+A state grows before insertion during cache or direct HBM prefetch, generic
+forward, or checkpoint load.
 """
 
 import math
+import os
 from typing import List, Optional, Tuple
 
 import torch
 from dynamicemb.dynamicemb_config import align_to_table_size
 from dynamicemb.scored_hashtable import ScoreArg, ScorePolicy, get_scored_table
+from dynamicemb.state.table_access import TableAccessGate
 from dynamicemb.state.table_state import (
     NO_EVICTION_LOAD_FACTOR,
     DynamicEmbTableState,
@@ -32,6 +34,20 @@ from dynamicemb.state.table_state import (
     collect_table_sizes_for_state,
     collect_table_sizes_to_device,
 )
+
+
+def _move_rehashed_rows(
+    state: DynamicEmbTableState, table_id: int, dst_slot_by_src: torch.Tensor
+) -> None:
+    # Source and destination share the value buffer. Snapshot every live
+    # row before a write can overwrite another source, even in a later chunk.
+    src_slots = torch.nonzero(dst_slot_by_src >= 0, as_tuple=True)[0]
+    snapshots = [
+        (dst_slot_by_src[slots], state.buffers.load(table_id, slots))
+        for slots in src_slots.split(65536)
+    ]
+    for dst_slots, values in snapshots:
+        state.buffers.store(table_id, dst_slots, values)
 
 
 def _expand_tables_impl(
@@ -46,14 +62,10 @@ def _expand_tables_impl(
         When provided and tables_to_expand[i] is True, new capacity for table i is
         target_capacities[i]; otherwise expanding tables get 2x current capacity.
 
-    For tables that need expand: (1) create new key_index_map with new per_table_capacity
-    for those tables; (2) extend existing ExtendableBuffer for those tables; (3) for each
-    such table, for each export batch (key, score, src_index): insert that batch into new
-    key_index_map, load values at src_index, collect (dst_index, values), then store each
-    batch's values to dst_index (no key concatenation; load-then-store per batch avoids
-    src/dst overlap). For tables that do not expand, key_index_map for that table is
-    copied directly from the old key_index_map (copy_table_from). Updates key_index_map,
-    capacity (expansion does not change the key set). Mutates state.
+    Unchanged tables are copied directly. In deterministic mode migrate the
+    index in source slot order before growing any value buffers. Otherwise
+    export and reinsert in batches. INDIRECT keeps its rows. SLOT moves full
+    value rows after growth, reading all old rows before any write.
 
     A table that never evicts keeps its value buffer out of this: it is sized by the
     rows the table has handed out, not by the key map (see
@@ -97,7 +109,7 @@ def _expand_tables_impl(
         enable_overflow=enable_overflow,
         # Preserve the eviction routing (default Lex or custom score_function)
         # across rehash.
-        score_fn_key=state.key_index_map.score_fn_key_,
+        eviction_policy=state.key_index_map.eviction_policy_,
         # And whether a key keeps a value row of its own: the expansion below
         # carries rows when it does, and moves values by slot when it does not.
         use_rows=state.key_index_map.use_rows_,
@@ -105,6 +117,20 @@ def _expand_tables_impl(
         # And whether it counts references at all.
         use_ref_counter=state.key_index_map.use_ref_counter_,
     )
+    old_key_index_map = state.key_index_map
+    ordered = not enable_overflow and "DEMB_DETERMINISM_MODE" in os.environ
+    slot_maps_by_table: dict[int, torch.Tensor] = {}
+    if ordered:
+        # An irregular resize may merge too many keys into one destination
+        # bucket. Finish the migration before changing the original state.
+        for table_id, expand in enumerate(tables_to_expand):
+            if expand:
+                dst_slot_by_src = new_key_index_map.rehash_ordered_from(
+                    old_key_index_map, table_id
+                )
+                if dst_slot_by_src is not None:
+                    slot_maps_by_table[table_id] = dst_slot_by_src
+
     for i in range(state.num_tables):
         if tables_to_expand[i]:
             if state.no_eviction:
@@ -122,10 +148,13 @@ def _expand_tables_impl(
             else:
                 state.buffers.grow_to(i, 2 * state.buffers.num_rows(i))
 
-    old_key_index_map = state.key_index_map
     for table_id in range(state.num_tables):
         if not tables_to_expand[table_id]:
             new_key_index_map.copy_table_from(old_key_index_map, table_id)
+            continue
+        if ordered:
+            if table_id in slot_maps_by_table:
+                _move_rehashed_rows(state, table_id, slot_maps_by_table.pop(table_id))
             continue
         # The ref counters are flat over the tables: the counter of a table's
         # slot is at its first bucket times the bucket capacity, plus the slot.
@@ -372,6 +401,48 @@ def _expand_if_need_no_eviction(
     rows_est.add_(unique_size_per_table)
 
 
+# External stores can implement either hook independently. They do not share
+# the local key map's refresh flag or its table-size event.
+def collect_external_table_sizes(storage, *, num_keys: int) -> None:
+    collect = getattr(storage, "collect_table_sizes", None)
+    if collect is not None:
+        collect(non_blocking=bool(num_keys))
+
+
+def expand_external_tables_if_needed(storage, unique_size_per_table: torch.Tensor) -> None:
+    expand = getattr(storage, "expand_if_need", None)
+    if expand is not None:
+        expand(unique_size_per_table)
+
+
+def prefetch_table_sizes(
+    storage, table_gate: TableAccessGate, *, num_keys: int
+) -> Optional[torch.cuda.Event]:
+    """Queue the size copy before the nonempty unique's existing CPU wait."""
+    if num_keys and storage.needs_size_refresh:
+        return table_gate.submit_table_size_read(storage.collect_table_sizes)
+    return None
+
+
+def expand_tables_if_needed(
+    storage,
+    unique_size_per_table: torch.Tensor,
+    table_gate: TableAccessGate,
+    *,
+    num_keys: int,
+    sizes_ready: Optional[torch.cuda.Event] = None,
+) -> None:
+    """Check capacity under the same gate as the batch's lookup and insertion."""
+    if not num_keys:
+        # Empty batches leave the pending refresh for the next nonempty batch.
+        return
+    if storage.needs_size_refresh:
+        # Generic forward has no early read. An erase during unique invalidates one.
+        if sizes_ready is None or not table_gate.is_table_size_read_current(sizes_ready):
+            storage.collect_table_sizes(non_blocking=False)
+    storage.expand_if_need(unique_size_per_table)
+
+
 def expand_if_need_impl(
     state: DynamicEmbTableState,
     unique_size_per_table: torch.Tensor,
@@ -392,6 +463,8 @@ def expand_if_need_impl(
         )
     if state.no_eviction:
         _expand_if_need_no_eviction(state, unique_size_per_table)
+        # The refreshed counts (including those read by load) have been consumed.
+        state.collect_table_sizes_flag = False
         return
     estimated_results, target_capacities = get_expand_info(
         state, state.estimated_table_sizes, unique_size_per_table

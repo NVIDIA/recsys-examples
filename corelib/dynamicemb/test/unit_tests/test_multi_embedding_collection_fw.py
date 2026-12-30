@@ -357,7 +357,9 @@ def run(args):
             local_batch_size=args.batch_size // world_size,
             offset=mid,
         )
-        rets = model(feature1, feature2)  # => this is awaitable
+        # This forward-only test must release both collections' pins before reload.
+        with torch.no_grad():
+            ret1, ret2 = model(feature1, feature2)
         if i == 0:
             for tables, options in zip(
                 collection_tables, collection_output_dist_options
@@ -365,7 +367,6 @@ def run(args):
                 hier_switch.check_path(
                     model, options, tables=[table_idx_to_name(t) for t in tables]
                 )
-        ret1, ret2 = rets[0], rets[1]
         feature1_names, feature2_names = [], []
         jagged_tensors1, jagged_tensors2 = [], []
         for k, v in ret1.items():

@@ -44,7 +44,7 @@ from torchrec.distributed.types import (
 from torchrec.modules.embedding_modules import EmbeddingCollection
 from torchrec.sparse.jagged_tensor import KeyedJaggedTensor
 
-from ..batched_dynamicemb_function import largest_score_per_unique_key
+from ..lookup.unique import largest_score_per_unique_key
 from ..dynamicemb_config import (
     DynamicEmbKernel,
     DynamicEmbScoreStrategy,

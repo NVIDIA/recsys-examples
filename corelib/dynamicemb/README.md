@@ -13,6 +13,7 @@ The lookup kernel algorithms implemented in DynamicEmb primarily leverage portio
 - [Installation](#installation)
 - [DynamicEmb APIs](#dynamicemb-apis)
 - [Usage Notes](#usage-notes)
+  - [Training with host-backed tables](#training-with-host-backed-tables)
   - [DynamicEmb Insertion Behavior Checking Modes](#dynamicemb-insertion-behavior-checking-modes)
 - [Getting Started](#getting-started)
 - [Future Plans](#future-plans)
@@ -159,6 +160,23 @@ Regarding how to use the DynamicEmb APIs and their parameters, please refer to t
    See the [verified example](./example/exportable_embedding/README.md).
 
 8. A table can take a score per key from the input (`DynamicEmbScoreStrategy.PRECISE_CUSTOMIZED`, with a `ScoredKeyedJaggedTensor` as input), for row-wise `EmbeddingCollection` and `EmbeddingBagCollection`. See "Per-key score" in [DynamicEmb_APIs.md](./DynamicEmb_APIs.md).
+
+### Training with host-backed tables
+
+A local inclusive cache keeps the latest embeddings and optimizer state on
+the GPU. Forward can prefetch on demand or consume a batch prefetched on
+another stream. Pass the consumer's `forward_stream` to `prefetch` when the
+two streams differ. The producer exchanges values and initializes fresh
+rows in order. Forward waits for its batch and gathers the output.
+
+- [Batch dependencies and value ownership](docs/inclusive_cache.md) covers
+  admission, placement, initialization, gather and backward.
+- [Training batches and table access](docs/table_runtime.md) explains the
+  prefetch queue, CUDA events, backward lifetime and error recovery.
+- [Exclusive access](DynamicEmb_APIs.md#dynamicembexclusiveaccess) describes
+  how to finish a training interval before checkpointing or resetting.
+- [Deterministic mode](DynamicEmb_APIs.md#deterministic-mode) lists the
+  conditions needed to reproduce placement.
 
 ### DynamicEmb Insertion Behavior Checking Modes
 

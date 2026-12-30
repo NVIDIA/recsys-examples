@@ -12,6 +12,7 @@ TEST=$ADMISSION/test_embedding_admission.py
 # first and fail before the end-to-end cases below.
 pytest -svv $ADMISSION/test_probabilistic_admission.py \
              $ADMISSION/test_admission_counter_deprecation.py \
+             $ADMISSION/test_counter_restore.py \
              $ADMISSION/test_frequency_admission_totals.py || exit 1
 
 for num_gpus in 1 2 8; do

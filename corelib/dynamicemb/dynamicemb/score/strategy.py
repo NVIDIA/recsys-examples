@@ -21,26 +21,20 @@ from typing import Callable, List, Optional, Tuple, Union
 
 class DynamicEmbScoreStrategy(enum.IntEnum):
     """
-    Enumeration for different modes to set index-embedding's score.
-    The index-embedding pair with smaller scores will be more likely to be evicted from the embedding table when the table is full.
+    Choose how a table scores its keys for eviction.
 
-    dynamicemb allows configuring scores by table.
-    For a table, the scores in the subsequent forward passes are larger than those in the previous ones for modes TIMESTAMP and STEP.
-    Users can also provide customized score(mode CUSTOMIZED) for each table's forward pass,
-    or a score for every key (mode PRECISE_CUSTOMIZED).
     Attributes
     ----------
     TIMESTAMP:
-        In a forward pass, embedding table's scores will be set to global nanosecond timer of device, and due to the timing of GPU scheduling,
-          different scores may have slight differences.
-        Users must not set scores under TIMESTAMP mode.
+        The device supplies timestamps at key access. Keys in one batch
+        can have different timestamps.
     STEP:
-        Each embedding table has a member `step` which will increment for every forward pass.
-        All scores in each forward pass are the same which is step's value.
+        Each training batch uses the step captured at prefetch. The step advances
+        once when the batch is queued, including when forward prefetches its own batch.
         Users must not set scores under STEP mode.
     CUSTOMIZED:
-        Each embedding table's score are managed by users.
-        Users have to set the score before every forward pass using `set_score` interface.
+        Call set_score before prefetch, or before forward when prefetch is implicit.
+        A later call to set_score leaves previously queued batches unchanged.
     LFU:
         If there are not enough slots inside the bucket to store new keys, the least used key in the bucket will be evicted.
     PRECISE_CUSTOMIZED:
@@ -55,12 +49,16 @@ class DynamicEmbScoreStrategy(enum.IntEnum):
         Within one collection either every table uses it or none does, and a collection that does holds
         DynamicEmb tables only.
     NO_EVICTION:
-        The table’s capacity doubles whenever there are not enough slots for new keys, and this continues until available memory is exhausted.
-        Alone it keeps no score; it may be combined with CUSTOMIZED or PRECISE_CUSTOMIZED as `(NO_EVICTION, CUSTOMIZED)`.
-        With such a combination do not use a score of 0: an erased key's slot is cleared to 0, and a full bucket gives up
-        the slot with the smallest score, so a key scored 0 ties with an erased slot and can be the one given up.
-        Incremental dump and replay are not supported for such tables.
-        When the memory resources are insufficient, there will be a warning message, and training can continue but the accuracy of eviction cannot be guaranteed.
+        Storage grows to preserve existing keys. A bucket can still fill
+        after growth. In local inclusive training, failure to place an
+        admitted key raises before cache placement. Other inserts may have
+        succeeded. Stop using the failed instance and restore a known good
+        checkpoint into a new instance.
+
+        Used alone, this strategy keeps no score. Pair it with CUSTOMIZED or
+        PRECISE_CUSTOMIZED in either order to retain a user score. Use scores
+        of at least 1 because erased slots have score 0. Incremental dump
+        and replay do not support these tables.
     """
 
     TIMESTAMP = 0
@@ -211,6 +209,14 @@ def get_eviction_score_strategy(
         # Supported compounds always contain exactly one non-TIMESTAMP element.
         return non_timestamp[0] if non_timestamp else DynamicEmbScoreStrategy.TIMESTAMP
     return score_strategy
+
+
+def get_initial_table_score(score_strategy: ScoreStrategy) -> int:
+    """Initial STEP and the frequency of a single LFU insertion are both one."""
+    strategy = get_eviction_score_strategy(score_strategy)
+    if strategy in (DynamicEmbScoreStrategy.STEP, DynamicEmbScoreStrategy.LFU):
+        return 1
+    return 0
 
 
 def score_strategy_has_timestamp_column(score_strategy: ScoreStrategy) -> bool:

@@ -22,7 +22,6 @@ has no use for it, such as CUSTOMIZED tables next to LFU ones.
 asked for frequencies would have them misread as scores.
 """
 
-import inspect
 import logging
 from unittest.mock import Mock, patch
 
@@ -62,7 +61,7 @@ def device():
 
 
 def _make_module(
-    score_strategy, device, admit_strategy=None
+    score_strategy, device, admit_strategy=None, *, safe_check_mode=DynamicEmbCheckMode.IGNORE
 ) -> BatchedDynamicEmbeddingTablesV2:
     option = DynamicEmbTableOptions(
         dim=DIM,
@@ -72,7 +71,7 @@ def _make_module(
         embedding_dtype=torch.float32,
         device_id=device,
         bucket_capacity=128,
-        safe_check_mode=DynamicEmbCheckMode.IGNORE,
+        safe_check_mode=safe_check_mode,
         local_hbm_for_values=1024**3,
         score_strategy=score_strategy,
         admit_strategy=admit_strategy,
@@ -98,16 +97,13 @@ def _batch(device):
 
 
 def _spy_prefetch(monkeypatch):
-    """Record the ``frequency_counters`` each ``dynamicemb_prefetch`` call gets."""
+    """Record the ``frequencies`` each ``dynamicemb_prefetch`` call gets."""
     seen = []
     real = tables_module.dynamicemb_prefetch
-    signature = inspect.signature(real)
 
-    def spy(*args, **kwargs):
-        # By name: the parameters' positions move with the signature.
-        bound = signature.bind(*args, **kwargs)
-        seen.append(bound.arguments.get("frequency_counters"))
-        return real(*args, **kwargs)
+    def spy(input_batch, *args, **kwargs):
+        seen.append(input_batch.frequencies)
+        return real(input_batch, *args, **kwargs)
 
     monkeypatch.setattr(tables_module, "dynamicemb_prefetch", spy)
     return seen
@@ -189,6 +185,41 @@ def test_admitting_group_receives_counters(device, monkeypatch):
     assert len(seen) == 1
     assert seen[0] is not None
     assert torch.equal(seen[0].cpu(), counters.cpu())
+
+
+@torch.no_grad()
+def test_inline_prefetch_checks_scores_once(device):
+    module = _make_module(
+        DynamicEmbScoreStrategy.PRECISE_CUSTOMIZED,
+        device,
+        safe_check_mode=DynamicEmbCheckMode.WARNING,
+    )
+    indices, offsets, _ = _batch(device)
+    scores = torch.tensor([1, 2, 3, -1], device=device)
+    with pytest.warns(UserWarning, match="scores must be non-negative") as warnings:
+        module(indices, offsets, scores=scores)
+    assert len(warnings) == 1
+
+
+@torch.no_grad()
+def test_explicit_prefetch_and_forward_validate_their_own_scores(device):
+    module = _make_module(
+        DynamicEmbScoreStrategy.PRECISE_CUSTOMIZED,
+        device,
+        safe_check_mode=DynamicEmbCheckMode.ERROR,
+    )
+    indices, offsets, _ = _batch(device)
+    scores = torch.ones_like(indices)
+    with pytest.raises(ValueError, match="scores must be non-negative"):
+        module.prefetch(indices, offsets, scores=-scores)
+    assert module.runtime.num_queued_batches == 0
+
+    module.prefetch(indices, offsets, scores=scores)
+    with pytest.raises(ValueError, match="scores must be non-negative"):
+        module(indices, offsets, scores=-scores)
+    assert module.runtime.num_queued_batches == 1
+    module(indices, offsets, scores=scores)
+    assert module.runtime.num_queued_batches == 0
 
 
 def test_grouped_pooled_lookup_prefetch_dispatch(caplog):

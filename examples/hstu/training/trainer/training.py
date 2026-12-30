@@ -13,8 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import os
-from itertools import chain, count, cycle, islice
-from typing import Iterator, Optional, Union
+from itertools import count, cycle, islice
+from typing import Optional, Union
 
 import commons.checkpoint as checkpoint
 import torch  # pylint: disable-unused-import
@@ -30,6 +30,7 @@ from commons.utils.logger import print_rank_0
 from commons.utils.perf import cal_hstu_flops, cal_mfu
 from commons.utils.stringify import stringify_dict
 from commons.utils.watchdog import watched_iter
+from dynamicemb import DynamicEmbExclusiveAccess
 from megatron.core import parallel_state
 from model import RankingGR, RetrievalGR
 from modules.metrics import RetrievalTaskMetricWithSampling
@@ -111,23 +112,19 @@ def save_ckpts(
     print_rank_0(f"Saving checkpoints to {ckpt_save_dir}")
     import shutil
 
+    failure = [None]
     if dist.get_rank() == 0:
-        if os.path.exists(ckpt_save_dir):
-            shutil.rmtree(ckpt_save_dir)
         try:
+            if os.path.exists(ckpt_save_dir):
+                shutil.rmtree(ckpt_save_dir)
             os.makedirs(ckpt_save_dir, exist_ok=True)
-        except Exception as e:
-            raise Exception("can't build path:", ckpt_save_dir) from e
-    dist.barrier(device_ids=[torch.cuda.current_device()])
+        except OSError as error:
+            failure[0] = str(error)
+    dist.broadcast_object_list(failure, src=0)
+    if failure[0] is not None:
+        raise OSError(f"Cannot prepare {ckpt_save_dir}: {failure[0]}")
     checkpoint.save(ckpt_save_dir, model, dense_optimizer=dense_optimizer)
     print_rank_0(f"Checkpoints saved!!")
-
-
-# TODO. Use itertools.batched if python version is 3.12+
-def batched(it: Iterator, n: int):
-    assert n >= 1
-    for x in it:
-        yield chain((x,), islice(it, n - 1))
 
 
 def _warm_up_data_parallel_collective() -> None:
@@ -166,30 +163,30 @@ def train_with_pipeline(
     # we support max_train_iters > n_batches, i.e. multiple epochs
     train_loader_iter = islice(cycle(iter(train_loader)), max_train_iters)
 
-    # every eval iter
-    n = trainer_args.eval_interval if trainer_args.eval_interval else max_train_iters
-    # data loader is split into num_iters / eval_interval (iters) slices where each slice contains n batches
-    iter_slices = batched(train_loader_iter, n)
+    save_interval = trainer_args.ckpt_save_interval
+    eval_interval = trainer_args.eval_interval
     start_iter = 0
     pipeline._model.train()
     _warm_up_data_parallel_collective()
-    for batched_iterator in iter_slices:
-        # for one slice(every eval interval)
+    while start_iter < max_train_iters:
+        # Drain lookahead at each save or eval, even when the intervals differ.
+        end_step = max_train_iters
+        for interval in (save_interval, eval_interval):
+            if interval and interval > 0:
+                end_step = min(end_step, (start_iter // interval + 1) * interval)
+        batched_iterator = islice(train_loader_iter, end_step - start_iter)
         for train_iter in watched_iter(count(start_iter), timeout=60, check_interval=1):
-            if trainer_args.profile and train_iter == trainer_args.profile_step_start:
+            profiling = train_iter < end_step and trainer_args.profile
+            if profiling and train_iter == trainer_args.profile_step_start:
                 dist.barrier(device_ids=[torch.cuda.current_device()])
                 torch.cuda.profiler.start()
-            if trainer_args.profile and train_iter == trainer_args.profile_step_end:
+            if (
+                trainer_args.profile
+                and train_iter == trainer_args.profile_step_end
+                and (train_iter < end_step or end_step == max_train_iters)
+            ):
                 torch.cuda.profiler.stop()
                 dist.barrier(device_ids=[torch.cuda.current_device()])
-            if (
-                train_iter * trainer_args.ckpt_save_interval > 0
-                and train_iter % trainer_args.ckpt_save_interval == 0
-            ):
-                save_path = os.path.join(
-                    trainer_args.ckpt_save_dir, f"iter{train_iter}"
-                )
-                save_ckpts(save_path, pipeline._model, dense_optimizer)
             try:
                 torch.cuda.nvtx.range_push(f"step {train_iter}")
                 (
@@ -271,13 +268,18 @@ def train_with_pipeline(
                 # next measured training interval.
                 last_td = 0
                 gpu_timer.start()
-        if train_iter > 0 and train_iter % trainer_args.eval_interval == 0:
-            # The training slice's batched_iterator is already exhausted
-            # at this point, so the pipeline has drained naturally
-            # (batch_i=None, batch_ip1=None).  evaluate() now uses an
-            # islice-limited iterator + StopIteration-driven loop, so
-            # the pipeline also drains after eval — no stale batches
-            # leak between train and eval.
+        if start_iter != end_step:
+            raise RuntimeError(
+                f"Pipeline stopped at step {start_iter}, expected {end_step}"
+            )
+        # Join background work before replacing a checkpoint, evaluating or exiting.
+        with DynamicEmbExclusiveAccess(
+            get_unwrapped_module(pipeline._model), pg=dist.group.WORLD
+        ):
+            if save_interval and save_interval > 0 and end_step % save_interval == 0:
+                save_path = os.path.join(trainer_args.ckpt_save_dir, f"iter{end_step}")
+                save_ckpts(save_path, pipeline._model, dense_optimizer)
+        if eval_interval and eval_interval > 0 and end_step % eval_interval == 0:
             pipeline._model.eval()
             evaluate(
                 pipeline,
