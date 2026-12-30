@@ -50,24 +50,18 @@ class RowExchange:
         storage: MixedDimBuffers,
         cache: MixedDimBuffers,
         *,
-        read_ahead: bool = False,
+        explicit_prefetch: bool = False,
     ):
         self.storage = storage
         self.cache = cache
-        self.read_ahead = read_ahead
+        self.explicit_prefetch = explicit_prefetch
 
     def _select_host_reader(self, num_reads: int) -> Optional[HostRowReader]:
         storage, cache = self.storage, self.cache
         reader = storage.host_reader
         if reader is None or reader.mode == "gpu" or not cache.on_device:
             return None
-        if reader.mode == "auto" and not (
-            self.read_ahead
-            and storage.host_writeback.background
-            and storage.host_writeback.tables
-            and storage.dtype == torch.float32
-            and storage.max_emb_dim == storage.max_value_dim == 128
-        ):
+        if reader.mode == "auto" and not self.explicit_prefetch:
             return None
         row_bytes = storage.max_value_dim * storage.dtype.itemsize
         if (
@@ -116,7 +110,11 @@ class RowExchange:
         read_rows, cache_rows, read_tids, _ = plan.refill
         write_rows, write_tids, write_values = plan.writeback
         writer = storage.host_writeback
-        background = writer is not None and writer.background
+        host_tables = ()
+        background = False
+        if writer is not None and cache.on_device:
+            host_tables = writer.tables_for(self.explicit_prefetch)
+            background = writer.use_background(self.explicit_prefetch)
         # Join the last victim write before either reader can touch the backing rows.
         storage_view = storage.borrow_row_view()
         if host_reader is not None:
@@ -134,7 +132,7 @@ class RowExchange:
                 write_tids,
                 write_values,
                 *(gather or ()),
-                host_tables=writer.tables if writer is not None and cache.on_device else (),
+                host_tables=host_tables,
                 defer_host_writeback=background or defer_writeback,
                 pdl_sequence=pdl,
                 **({"prepare_sequence": prepare_gather} if prepare_gather is not None else {}),

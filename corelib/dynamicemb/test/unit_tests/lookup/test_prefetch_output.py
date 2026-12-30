@@ -442,30 +442,32 @@ def test_inline_sequence_reads_fresh_rows_after_initialization(monkeypatch, pdl)
 
 
 @pytest.mark.usefixtures("nan_for_unwritten_memory")
-def test_explicit_refill_waits_at_forward_and_flush(monkeypatch):
+@pytest.mark.parametrize("separate_producer", [True, False])
+def test_explicit_refill_waits_at_forward_and_flush(monkeypatch, separate_producer):
     from dynamicemb.state.exchange import RowExchange
 
-    monkeypatch.setenv("DYNAMICEMB_PREFETCH_REFILL_STREAM", "1")
+    monkeypatch.delenv("DYNAMICEMB_PREFETCH_REFILL_STREAM", raising=False)
     model = make_cache_model()
     keys = torch.tensor([17, 41], device="cuda")
     tids = torch.zeros_like(keys)
     offsets = torch.arange(3, device="cuda")
     expected = torch.full((2, DIM), 13.0, device="cuda")
     model._storage.insert(keys, tids, expected)
-    producer = torch.cuda.Stream()
     forward = torch.cuda.current_stream()
+    producer = torch.cuda.Stream() if separate_producer else forward
     producer.wait_stream(forward)
     exchange = RowExchange.submit
 
     def delayed(*args, **kwargs):
+        assert args[0].explicit_prefetch
         assert torch.cuda.current_stream() not in (forward, producer)
         torch.cuda._sleep(5_000_000)
         return exchange(*args, **kwargs)
 
     monkeypatch.setattr(RowExchange, "submit", delayed)
     with torch.cuda.stream(producer):
-        model.prefetch(keys, offsets, forward_stream=forward)
-        model.prefetch(keys, offsets, forward_stream=forward)
+        model.prefetch(keys, offsets, forward_stream=forward if separate_producer else None)
+        model.prefetch(keys, offsets, forward_stream=forward if separate_producer else None)
         assert model.runtime.num_queued_batches == 2
         assert model.runtime.peek_prefetch().batch_ready is not None
     first = model(keys, offsets)

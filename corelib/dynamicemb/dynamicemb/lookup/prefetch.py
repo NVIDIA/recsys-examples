@@ -135,7 +135,8 @@ def dynamicemb_prefetch(
                 initializer,
                 optimizer,
                 runtime=runtime,
-                forward_stream=forward_stream,
+                # Explicit prefetch may also run on the consumer stream.
+                explicit_prefetch=output_spec is None,
             )
         storage_is_external = storage_layout.storage_is_external
         expand_in_forward = storage_layout.placement_in_forward and not storage_is_external

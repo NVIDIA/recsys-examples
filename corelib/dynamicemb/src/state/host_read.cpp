@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "host_read.h"
 #include "host_row_copy.h"
+#include "private_stream.h"
 #include <ATen/cuda/CUDAEvent.h>
 #include <algorithm>
 #include <array>
@@ -78,8 +79,7 @@ public:
                 const std::vector<at::Tensor> &cache, std::vector<int> cores)
       : cores_(std::move(cores)), cache_tables_(cache),
         device_(host.at(0).get_device()),
-        reader_(c10::cuda::getStreamFromPool(false, device_)),
-        fill_(c10::cuda::getStreamFromPool(false, device_)) {
+        reader_stream_(device_), fill_stream_(device_) {
     TORCH_CHECK(host.size() == cache.size() && !cores_.empty(),
                 "invalid host reader configuration");
     for (auto cpu : cores_)
@@ -134,25 +134,27 @@ public:
       return;
     c10::cuda::CUDAGuard guard(device_);
     auto producer = c10::cuda::getCurrentCUDAStream(device_);
+    auto reader = reader_stream_.get();
+    auto fill = fill_stream_.get();
     for (const auto &v : {rows, tids, slots})
       c10::cuda::CUDACachingAllocator::recordStream(v.storage().data_ptr(),
-                                                    reader_);
+                                                    reader);
     if (n > capacity_rows_) {
       done_.synchronize();
       reserve(n);
     }
     ready_.record(producer);
-    ready_.block(reader_);
-    done_.block(reader_);
+    ready_.block(reader);
+    done_.block(reader);
     try {
       auto src = addresses_.data_ptr<int64_t>(), dst = src + capacity_rows_;
       plan_host_reads(reinterpret_cast<const ReadTable *>(tables_.data_ptr<int64_t>()),
                       tables_.size(0), row_bytes_, rows.data_ptr<int64_t>(),
                       tids.data_ptr<int64_t>(), slots.data_ptr<int64_t>(), src, dst, n,
-                      reader_);
+                      reader);
       auto host_src = host_addresses_.data_ptr<int64_t>();
       C10_CUDA_CHECK(cudaMemcpyAsync(host_src, src, n * sizeof(int64_t),
-                                     cudaMemcpyDeviceToHost, reader_));
+                                     cudaMemcpyDeviceToHost, reader));
       auto host = static_cast<char *>(payload_.data_ptr()),
            stage = static_cast<char *>(stage_.data_ptr());
       // Gather the next chunk while the copy engine consumes this one.
@@ -161,23 +163,23 @@ public:
         auto buffer_idx = chunk_idx % copied_.size();
         auto dst_host = host + buffer_idx * kChunkRows * row_bytes_;
         auto count = std::min(kChunkRows, n - row_begin);
-        copied_[buffer_idx].block(reader_);
+        copied_[buffer_idx].block(reader);
         auto job = std::make_unique<Gather>(
             Gather{host_src + row_begin, dst_host, cores_, count, row_bytes_});
-        C10_CUDA_CHECK(cudaLaunchHostFunc(reader_, gather_rows, job.get()));
+        C10_CUDA_CHECK(cudaLaunchHostFunc(reader, gather_rows, job.get()));
         job.release();
-        gathered_.record(reader_);
-        gathered_.block(fill_);
+        gathered_.record(reader);
+        gathered_.block(fill);
         C10_CUDA_CHECK(cudaMemcpyAsync(stage + row_begin * row_bytes_, dst_host,
                                        count * row_bytes_, cudaMemcpyHostToDevice,
-                                       fill_));
-        copied_[buffer_idx].record(fill_);
+                                       fill));
+        copied_[buffer_idx].record(fill);
       }
-      scatter_host_reads(stage, dst, row_bytes_, n, fill_);
-      done_.record(fill_);
+      scatter_host_reads(stage, dst, row_bytes_, n, fill);
+      done_.record(fill);
     } catch (...) {
-      reader_.synchronize();
-      fill_.synchronize();
+      reader.synchronize();
+      fill.synchronize();
       throw;
     }
   }
@@ -198,7 +200,7 @@ private:
   std::vector<int> cores_;
   std::vector<at::Tensor> cache_tables_;
   c10::DeviceIndex device_;
-  c10::cuda::CUDAStream reader_, fill_;
+  PrivateStream reader_stream_, fill_stream_;
   at::cuda::CUDAEvent ready_, gathered_, done_;
   std::array<at::cuda::CUDAEvent, 2> copied_;
   at::Tensor tables_, addresses_, host_addresses_, payload_, stage_;
@@ -208,6 +210,11 @@ private:
 } // namespace dyn_emb
 
 void bind_host_row_reader(pybind11::module &m) {
+  pybind11::class_<dyn_emb::PrivateStream>(m, "_PrivateStream")
+      .def(pybind11::init<c10::DeviceIndex>())
+      .def_property_readonly("ptr", [](const dyn_emb::PrivateStream &stream) {
+        return reinterpret_cast<uintptr_t>(stream.get().stream());
+      });
   m.def("host_read_pci_bus_id", [](int device) {
     char bus_id[32];
     C10_CUDA_CHECK(cudaDeviceGetPCIBusId(bus_id, sizeof(bus_id), device));

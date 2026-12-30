@@ -24,22 +24,25 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA requ
 
 
 def test_prefetch_streams_are_lazy_and_reused():
-    from unittest.mock import patch
-
     device = torch.device("cuda", torch.cuda.current_device())
-    with patch.object(torch.cuda, "Stream", wraps=torch.cuda.Stream) as create_stream:
-        streams = PrefetchStreams(device)
-        properties = torch.cuda.get_device_properties(device)
-        assert streams.num_sms == properties.multi_processor_count
-        create_stream.assert_not_called()
-        auxiliary = streams.auxiliary_stream
-        create_stream.assert_called_once_with(device=device)
-        refill = streams.refill_stream
-        assert streams.auxiliary_stream is auxiliary
-        assert streams.refill_stream is refill
-        assert create_stream.call_count == 2
+    streams = PrefetchStreams(device)
+    assert streams.num_sms == torch.cuda.get_device_properties(device).multi_processor_count
+    assert "auxiliary_stream" not in vars(streams)
+    assert "refill_stream" not in vars(streams)
+    auxiliary = streams.auxiliary_stream
+    refill = streams.refill_stream
+    assert streams.auxiliary_stream is auxiliary
+    assert streams.refill_stream is refill
     assert auxiliary != refill
     assert auxiliary.device == refill.device == device
+    # Rotate through the ordinary PyTorch pool after the internal streams exist.
+    pooled = {torch.cuda.Stream(device=device).cuda_stream for _ in range(96)}
+    assert auxiliary.cuda_stream not in pooled
+    assert refill.cuda_stream not in pooled
+    other = PrefetchStreams(device)
+    assert len({s.cuda_stream for s in (
+        auxiliary, refill, other.auxiliary_stream, other.refill_stream,
+    )}) == 4
 
 
 def test_prefetch_config_checks_wait_only_when_pdl_is_enabled(monkeypatch):
@@ -53,13 +56,11 @@ def test_prefetch_config_checks_wait_only_when_pdl_is_enabled(monkeypatch):
     assert PrefetchConfig.from_env().gather_mode is GatherMode.PDL_HOST_WAIT
 
 
-def test_prefetch_scheduling_limits():
-    config = PrefetchConfig()
-    assert not config.has_read_ahead_depth(3)
-    assert config.has_read_ahead_depth(4)
-    assert config.fresh_gather_max_blocks == 264
-    config = PrefetchConfig(min_host_read_depth=2)
-    assert config.has_read_ahead_depth(1)
+def test_explicit_prefetch_uses_separate_refill_by_default(monkeypatch):
+    monkeypatch.delenv("DYNAMICEMB_PREFETCH_REFILL_STREAM", raising=False)
+    assert PrefetchConfig.from_env().use_refill_stream
+    monkeypatch.setenv("DYNAMICEMB_PREFETCH_REFILL_STREAM", "0")
+    assert not PrefetchConfig.from_env().use_refill_stream
 
 
 @pytest.mark.parametrize(
@@ -90,9 +91,9 @@ def test_auxiliary_gather_blocks(exchange_bytes, fresh, deferred, expected):
     ) == expected
 
 
-def make_executor(cache, storage, *, read_ahead=False, refill_stream=None):
+def make_executor(cache, storage, *, explicit_prefetch=False, refill_stream=None):
     return PrefetchExecutor(
-        RowExchange(storage, cache, read_ahead=read_ahead), None, None,
+        RowExchange(storage, cache, explicit_prefetch=explicit_prefetch), None, None,
         config=PrefetchConfig.from_env(),
         streams=PrefetchStreams(cache.device),
         refill_stream=refill_stream,
@@ -379,7 +380,7 @@ def test_background_writeback_is_visible_to_next_backing_access(monkeypatch, nex
             assert storage.grow_to(0, n + 3)
         elif next_access == "export":
             exported = storage.tensor(0)
-            assert not storage.host_writeback.background
+            assert not storage.host_writeback.use_background(True)
             torch.testing.assert_close(exported, values, rtol=0, atol=0)
         # The just-evicted last row is immediately requested on another stream.
         exchange_rows(
@@ -427,11 +428,13 @@ def test_host_writeback_auto_selects_narrow_rows(monkeypatch):
     monkeypatch.delenv("DYNAMICEMB_HOST_WRITEBACK", raising=False)
     storage = make("host", (8,), (128,), (128,))
     wide = make("host", (8,), (128,), (384,))
-    assert storage.host_writeback.tables and not wide.host_writeback.tables
+    assert storage.host_writeback.tables_for(False)
+    assert wide.host_writeback.tables_for(True)
+    assert not wide.host_writeback.tables_for(False)
     monkeypatch.setenv("DYNAMICEMB_HOST_WRITEBACK", "0")
-    assert not make("host", (8,), (128,), (128,)).host_writeback.tables
+    assert not make("host", (8,), (128,), (128,)).host_writeback.tables_for(True)
     assert storage.grow_to(0, 16)
-    table = storage.host_writeback.tables[0]
+    table = storage.host_writeback.tables_for(True)[0]
     assert table.shape == (16, 128) and table.data_ptr() == storage.tensor(0).data_ptr()
 
 
@@ -561,18 +564,18 @@ def test_gather_waits_for_fresh_rows(dim, exchange_active, wait, mode, monkeypat
 
 
 @pytest.mark.parametrize(
-    "mode,read_ahead,background,num_reads,use_cpu",
+    "mode,explicit_prefetch,background,num_reads,use_cpu",
     [
         ("auto", True, True, 16384, True),
         ("auto", False, True, 16384, False),
-        ("auto", True, False, 16384, False),
+        ("auto", True, False, 16384, True),
         ("auto", True, True, 16383, False),
         ("cpu", False, False, 16384, True),
         ("gpu", True, True, 16384, False),
     ],
 )
 def test_exchange_selects_host_reader_per_batch(
-    monkeypatch, mode, read_ahead, background, num_reads, use_cpu
+    monkeypatch, mode, explicit_prefetch, background, num_reads, use_cpu
 ):
     # A 128-float row reaches the 8 MiB threshold at 16,384 backing reads.
     monkeypatch.setenv("DYNAMICEMB_HOST_READ", mode)
@@ -582,8 +585,52 @@ def test_exchange_selects_host_reader_per_batch(
     cache = make("fixed", (8,), (128,), (128,))
     reader = object()
     monkeypatch.setattr(storage.host_reader, "get_or_create", lambda dest: reader)
-    exchange = RowExchange(storage, cache, read_ahead=read_ahead)
+    exchange = RowExchange(storage, cache, explicit_prefetch=explicit_prefetch)
+    assert storage.host_writeback.use_background(explicit_prefetch) is background
     assert exchange._select_host_reader(num_reads) is (reader if use_cpu else None)
+
+
+@pytest.mark.parametrize("value_dim", [128, 384])
+def test_explicit_cpu_exchange_then_inline_on_same_table(monkeypatch, value_dim):
+    import os
+    from dynamicemb.state import host_row_io
+
+    for name in ("HOST_READ", "HOST_WRITEBACK", "BACKGROUND_WRITEBACK"):
+        monkeypatch.delenv("DYNAMICEMB_" + name, raising=False)
+    monkeypatch.setattr(host_row_io, "gather_cores", lambda device: [min(os.sched_getaffinity(0))])
+    n = 16384
+    storage = make("host", (2 * n,), (128,), (value_dim,))
+    cache = make("fixed", (n,), (128,), (value_dim,))
+    writer = storage.host_writeback
+    expected = torch.randn(n, value_dim, device="cuda")
+    victims = torch.randn_like(expected)
+    rows = torch.arange(n, device="cuda")
+    tids = torch.zeros_like(rows)
+    # Borrow the view internally. Exporting a persistent alias disables background writes.
+    storage.store_from_padded(rows, tids, expected)
+    explicit = RowExchange(storage, cache, explicit_prefetch=True)
+    inline = RowExchange(storage, cache)
+    assert writer.use_background(True) and not writer.use_background(False)
+    assert writer.tables_for(True)
+    assert inline._select_host_reader(n) is None
+    assert bool(writer.tables_for(False)) == (value_dim == 128)
+    plan = ExchangePlan(
+        CacheRefill(rows, rows, tids, n),
+        CacheWriteback(rows + n, tids, victims),
+    )
+    plan, reader = explicit.prepare(plan)
+    assert reader is not None
+    explicit.submit(plan, host_reader=reader)
+    if torch.get_num_threads() >= 4:
+        assert writer._pending is not None
+    torch.testing.assert_close(cache.tensor(0), expected, rtol=0, atol=0)
+    # Forward uses GPU reads and must join the preceding batch's CPU scatter.
+    inline.submit(ExchangePlan(
+        CacheRefill(rows + n, rows, tids, n),
+        CacheWriteback(rows[:0], tids[:0], victims[:0]),
+    ))
+    assert writer._pending is None
+    torch.testing.assert_close(cache.tensor(0), victims, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("cache_kind", ["fixed", "device"])
@@ -604,7 +651,7 @@ def test_chunked_host_read_preserves_skipped_slots_and_grown_rows(monkeypatch, c
     rr = torch.where(skipped, -1, ids)
     cache.tensor(0).fill_(-1)
     st.tensor(0).copy_(ids[: n - 7, None].float())
-    exchange = RowExchange(st, cache, read_ahead=True)
+    exchange = RowExchange(st, cache, explicit_prefetch=True)
     for length in (n - 7, n):
         if length == n:
             assert st.grow_to(0, n)
@@ -798,7 +845,7 @@ def test_exchange_plan_filters_both_source_and_destination(
 
     def reader(self, count):
         assert torch.cuda.current_stream() == producer
-        assert count == valid and self.read_ahead
+        assert count == valid and self.explicit_prefetch
         return object() if cpu and count else None
 
     def transfer(self, plan, **kwargs):
@@ -821,7 +868,7 @@ def test_exchange_plan_filters_both_source_and_destination(
     make_executor(
         SimpleNamespace(device=rows.device),
         SimpleNamespace(),
-        read_ahead=True,
+        explicit_prefetch=True,
         refill_stream=refill,
     ).submit(exchange=plan)
     assert calls == [True]

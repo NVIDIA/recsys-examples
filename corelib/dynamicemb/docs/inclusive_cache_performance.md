@@ -87,13 +87,20 @@ Set these options before constructing tables. Row sizes include optimizer
 state. For FP32 D128, SGD transfers 512 bytes per row and Adam transfers
 1,536 bytes including both moments.
 
+For a local inclusive cache with host backing, each explicit `prefetch()`
+tries CPU gather for misses and background CPU scatter for victims. This
+also applies to same-stream prefetch and a queue depth of one. A forward
+that queues its own batch uses GPU reads and the existing row-width
+heuristic for writes. An explicit batch does not change the next forward's
+transfer policy.
+
 | Variable | Default | Effect |
 |---|---|---|
-| `DYNAMICEMB_PREFETCH_REFILL_STREAM` | Off | Set to `1` and pass the consumer's `forward_stream` to explicit prefetch to order refills on a separate stream. |
+| `DYNAMICEMB_PREFETCH_REFILL_STREAM` | On | Explicit host prefetch orders refills on a separate stream. Set `0` to order them on the producer. |
 | `DYNAMICEMB_SEQUENCE_PDL` | Off | Set to `1` to request programmatic dependent launch for an eligible inline exchange and early gather. Explicit prefetch leaves gather to forward. |
 | `DYNAMICEMB_PDL_COMBINED_WAIT` | `host` | For an inline PDL gather with fresh rows, `host` waits on the initialization event on the CPU. `event` orders the producer with a stream wait. `before` queues that dependency before exchange. Capture uses stream ordering. With PDL enabled, local inclusive tables reject other values at construction. |
-| `DYNAMICEMB_HOST_WRITEBACK` | `auto` | Use CPU scatter for eligible rows up to 512 bytes. Set `1` to try wider rows or `0` for GPU writes. |
-| `DYNAMICEMB_BACKGROUND_WRITEBACK` | Off | Set to `1` to let an ordered background worker finish eligible CPU writes. |
+| `DYNAMICEMB_HOST_WRITEBACK` | `auto` | Try CPU scatter for explicit prefetch and for inline rows up to 512 bytes. Set `1` to try it for both or `0` for GPU writes. |
+| `DYNAMICEMB_BACKGROUND_WRITEBACK` | Explicit prefetch only | Set `1` to use a background worker for both paths or `0` for synchronous CPU scatter. Exporting a persistent backing view disables background writes. |
 | `DYNAMICEMB_HOST_READ` | `auto` | Set `gpu` for direct GPU reads or `cpu` to try CPU gathering followed by dense H2D and GPU scatter. |
 | `DYNAMICEMB_HOST_PAGE_POLICY` | `system` | `base` requests base pages and `thp` requests transparent huge pages before host memory is touched and registered. Actual coverage depends on Linux. |
 
@@ -171,11 +178,9 @@ Growth and exclusive access also wait for outstanding writes.
 uniform layouts and a row width divisible by 16 bytes. It alternates two
 pinned buffers in chunks of 32,768 rows. Its workers use up to 28 physical
 cores local to the GPU and allowed by process affinity, independently of
-PyTorch's intra-op pool. Automatic selection requires all 28 cores, uniform
-FP32 D128 rows without optimizer state, enabled background host writeback
-and a separate refill stream. The default minimum depth is five, counting
-the current submission and four earlier prefetches still queued.
-On-demand forward and Adam therefore use GPU reads in automatic mode.
+PyTorch's intra-op pool. When no local core is available, the GPU handles
+the read. Read and write eligibility are independent. A small writeback
+can use the GPU while a large refill uses the CPU, or vice versa.
 
 CUDA graph capture bypasses both CPU transfers. The PDL gather path uses GPU
 reads. The [exchange](../dynamicemb/state/exchange.py) selects the reader
@@ -196,31 +201,33 @@ dependency wait.
 ### Prefetch and MLP overlap on H100
 
 The [dense training benchmark](../benchmark/README.md#h100-prefetch-and-mlp-overlap)
-compared GPU row transfers on main (`1c4bbadb`) with CPU gather and background
-writeback on this branch (`d6276da5`). The experiment explicitly enabled CPU
-reads for both optimizers. It used an 80% cache budget and a BF16 MLP.
+compares main (`1c4bbadb`) and this PR with an 80% cache budget, an
+unpooled lookup and a BF16 MLP. Both runs call `prefetch()` explicitly.
+Depth 0 serializes batches. A direct `forward()` with an empty queue
+instead uses the inline exchange policy described above.
 
-Each row follows one CUDA stream. Brackets identify which batch owns the
-work. At depth 0, training batch B finishes before prefetch for B+1 starts.
-At depth 2, the SGD trace shows training for B, cache refill for B+1 and
-key placement for B+2 running concurrently.
+![Depth 0 with SGD. Placement precedes cache refill and victim writeback. Forward waits for cache fill.](../benchmark/plots/mlp-prefetch-stages.png)
 
-![SGD on H100. Speedup over main rises from 2.59× at depth 0 to 3.69× at depth 2.](../benchmark/plots/mlp-prefetch-sgd.png)
+At depth 2, the application submits two batches before the first forward.
+The examples show training for B, cache refill for B+1 and key placement
+for B+2. Each row follows a single stream. Brackets identify the batch.
 
-In the Adam trace, S13 alternates between victim copies for B+1 and work
-for B+2. Green bands mark MLP kernels overlapping later prefetch work.
-The gray interval on S7 runs from the dense update to the next embedding
-forward. It can include delays unrelated to refill.
+![SGD on H100 by batch and CUDA stream. Speedup over main is 2.60× at depth 0 and 3.56× at depth 2.](../benchmark/plots/mlp-prefetch-sgd.png)
 
-![Adam on H100. Speedup over main rises from 1.83× at depth 0 to 2.55× at depth 2.](../benchmark/plots/mlp-prefetch-adam.png)
+The PR uses separate streams for CPU gather callbacks (S144), H2D and
+cache fill (S145), and D2H victim copies (S143). Training (S7) and prefetch
+preparation (S13) never share those queues in these traces. Green bands
+indicate overlap with MLP kernels. Stream IDs can change between runs.
 
-The three-step view uses the recorded batch numbers. Follow the dashed
-arrow from cache fill on S21 to the same batch's forward on S7. SGD batch
-13 finished refill 3.63 ms before forward. Adam batch 15 finished just
-4.9 µs before forward, even though prefetch overlapped 99% of active MLP
-time on average.
+![Adam on H100 by batch and CUDA stream. Speedup over main is 1.85× at depth 0 and 2.83× at depth 2.](../benchmark/plots/mlp-prefetch-adam.png)
 
-![Three consecutive steps at depth 2 showing CPU gather, transfers, cache fill and training for SGD and Adam.](../benchmark/plots/mlp-prefetch-cpu.png)
+The dashed arrow connects a cache fill to the forward that consumes it.
+SGD batch 57 finished refill 3.66 ms before forward. Adam batch 56 finished
+2.50 ms early. The gap between the previous dense update and that Adam
+forward was 3.54 ms. Part of that gap occurred after the cache was ready.
+The trace does not isolate CPU scatter time.
+
+![Three steps at depth 2. Refill finishes 3.66 ms before SGD batch 57 and 2.50 ms before Adam batch 56.](../benchmark/plots/mlp-prefetch-cpu.png)
 
 ## Earlier H100 experiments
 

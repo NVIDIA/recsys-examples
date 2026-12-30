@@ -10,6 +10,8 @@
 #include <array>
 #include <cstring>
 #include "host_row_copy.h"
+#include "private_stream.h"
+#include <unordered_map>
 
 namespace dyn_emb {
 namespace {
@@ -95,7 +97,11 @@ void writeback_host_rows(const std::vector<MappedHostTable> &tables,
                          const at::Tensor &rows, const at::Tensor &table_ids,
                          const at::Tensor &values, at::cuda::CUDAEvent &ready) {
   RECORD_FUNCTION("dynamicemb::host_writeback", std::vector<c10::IValue>());
-  auto writer = c10::cuda::getStreamFromPool(false, values.get_device());
+  // HostWriteback serializes its jobs on one worker. Other tables' workers
+  // have their own streams. Inline writes use the submitting thread's stream.
+  thread_local std::unordered_map<c10::DeviceIndex, PrivateStream> writers;
+  const auto device = values.get_device();
+  auto writer = writers.try_emplace(device, device).first->second.get();
   const int64_t row_bytes = values.size(1) * values.element_size();
   const int64_t chunk_rows = std::max<int64_t>(1, kChunkBytes / row_bytes);
   const int64_t n = rows.numel();

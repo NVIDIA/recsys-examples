@@ -61,7 +61,7 @@ class HostReader:
         if self._cache_key != cache_key:
             cpus = gather_cores(cache.emb_dims.device)
             reader = None
-            if cpus and (self.mode != "auto" or len(cpus) >= 28):
+            if cpus:
                 reader = HostRowReader(
                     [source.tensor() for source in self._sources],
                     [cache.tensor(t) for t in range(cache.num_tables)],
@@ -80,24 +80,35 @@ class HostWriteback:
     ):
         # A worker must keep the HostVMMTensor owners alive until scatter finishes.
         self._destinations = destinations
-        self.background = os.getenv("DYNAMICEMB_BACKGROUND_WRITEBACK") == "1"
+        self._background = os.getenv("DYNAMICEMB_BACKGROUND_WRITEBACK")
         self._executor = None
         self._pending = None
-        self.tables = []
+        self._tables = []
+        self._inline_writeback = False
         if uniform_dims:
             mode = os.getenv("DYNAMICEMB_HOST_WRITEBACK", "auto")
             if mode not in ("auto", "0", "1"):
                 raise ValueError("DYNAMICEMB_HOST_WRITEBACK must be auto, 0 or 1")
-            if mode == "1" or (mode == "auto" and row_bytes <= 512):
-                self.tables = [buffer.tensor() for buffer in destinations]
+            if mode != "0":
+                self._tables = [buffer.tensor() for buffer in destinations]
+                self._inline_writeback = mode == "1" or row_bytes <= 512
+
+    def tables_for(self, explicit_prefetch: bool):
+        # Forward-triggered exchange keeps the narrow-row heuristic.
+        return self._tables if explicit_prefetch or self._inline_writeback else ()
+
+    def use_background(self, explicit_prefetch: bool) -> bool:
+        if self._background is None:
+            return explicit_prefetch
+        return self._background == "1"
 
     def refresh(self, table: int) -> None:
-        if self.tables:
-            self.tables[table] = self._destinations[table].tensor()
+        if self._tables:
+            self._tables[table] = self._destinations[table].tensor()
 
     def disable_background(self) -> None:
         # Exported views can outlive the next exchange and bypass wait().
-        self.background = False
+        self._background = "0"
         self.wait()
 
     def wait(self) -> None:

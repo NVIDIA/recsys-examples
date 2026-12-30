@@ -92,7 +92,7 @@ def make_executor(model):
     return PrefetchExecutor.for_inclusive(
         model.cache, model.tables, model._initializer, model.optimizer,
         runtime=model.runtime,
-        forward_stream=None,
+        explicit_prefetch=False,
     )
 
 

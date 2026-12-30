@@ -14,6 +14,7 @@ from dynamicemb.initializer import MultiTableInitializer
 from dynamicemb.lookup.initialization import InitializationPlan, create_initialized_rows
 from dynamicemb.optimizer import BaseDynamicEmbeddingOptimizer
 from dynamicemb.state.exchange import ExchangePlan, RowExchange
+from dynamicemb_extensions import _PrivateStream
 
 if TYPE_CHECKING:
     from dynamicemb.state.table_runtime import TableRuntime
@@ -40,14 +41,8 @@ class PrefetchConfig:
     """Scheduling preferences captured once when the table is constructed."""
 
     gather_mode: GatherMode = GatherMode.AUXILIARY_STREAM
-    use_refill_stream: bool = False
-    # Measured on H100. Depth includes the batch being submitted.
-    min_host_read_depth: int = 5
+    use_refill_stream: bool = True
     fresh_gather_max_blocks: int = 264
-
-    def has_read_ahead_depth(self, num_queued_batches: int) -> bool:
-        """Depth threshold for automatic host reads on a separate refill stream."""
-        return num_queued_batches + 1 >= self.min_host_read_depth
 
     def auxiliary_gather_blocks(
         self,
@@ -97,7 +92,7 @@ class PrefetchConfig:
             mode = modes[wait]
         return cls(
             gather_mode=mode,
-            use_refill_stream=os.getenv("DYNAMICEMB_PREFETCH_REFILL_STREAM") == "1",
+            use_refill_stream=os.getenv("DYNAMICEMB_PREFETCH_REFILL_STREAM", "1") == "1",
         )
 
 
@@ -107,14 +102,22 @@ class PrefetchStreams:
     def __init__(self, device: torch.device):
         self.device = device
 
+    def _new_stream(self) -> torch.cuda.Stream:
+        # ExternalStream borrows the handle. Keep its lease on the stream so
+        # table gates can retain it past the batch that created it.
+        owner = _PrivateStream(self.device.index)
+        stream = torch.cuda.ExternalStream(owner.ptr, device=self.device)
+        stream._dynamicemb_owner = owner
+        return stream
+
     @cached_property
     def refill_stream(self) -> torch.cuda.Stream:
-        return torch.cuda.Stream(device=self.device)
+        return self._new_stream()
 
     @cached_property
     def auxiliary_stream(self) -> torch.cuda.Stream:
         # Fresh and rejected rows share the initializer's RNG state.
-        return torch.cuda.Stream(device=self.device)
+        return self._new_stream()
 
     @cached_property
     def num_sms(self) -> int:
@@ -151,7 +154,7 @@ class PrefetchExecutor:
         optimizer: BaseDynamicEmbeddingOptimizer,
         *,
         runtime: "TableRuntime",
-        forward_stream: Optional[torch.cuda.Stream],
+        explicit_prefetch: bool,
     ) -> "PrefetchExecutor":
         """Select the streams before taking the gate or changing table capacity."""
         config, streams = runtime.prefetch_config, runtime.prefetch_streams
@@ -161,15 +164,12 @@ class PrefetchExecutor:
         if (
             config.use_refill_stream
             and backing.kind == "host"
-            and forward_stream is not None
+            and explicit_prefetch
             and not torch.cuda.is_current_stream_capturing()
         ):
             refill_stream = streams.refill_stream
-        read_ahead = refill_stream is not None and config.has_read_ahead_depth(
-            runtime.num_queued_batches
-        )
         return cls(
-            RowExchange(backing, cache._state.buffers, read_ahead=read_ahead),
+            RowExchange(backing, cache._state.buffers, explicit_prefetch=explicit_prefetch),
             initializer,
             optimizer,
             config=config,

@@ -47,8 +47,9 @@ forward. It can queue the next prefetch in the meantime.
 
 For a local inclusive cache, the following example queues two batches on a
 producer stream. Run it on the tables' CUDA device. Inputs are produced on
-the consumer stream before the loop. Set `DYNAMICEMB_PREFETCH_REFILL_STREAM=1`
-before table construction to run host refills on a separate stream.
+the consumer stream before the loop. Explicit host refills run on a separate
+stream by default. Set `DYNAMICEMB_PREFETCH_REFILL_STREAM=0` before table
+construction to order them on the producer.
 
 ```python
 consumer = torch.cuda.current_stream()
@@ -92,7 +93,11 @@ both the previous access and any subsequent size read.
 For local inclusive caching, the runtime holds an immutable `PrefetchConfig`
 and a set of `PrefetchStreams` bound to the cache device. Configuration is
 read once at construction. Each CUDA stream is created on first use and
-reused across batches. The executor checks refill eligibility on each call,
+reused across batches. Refill scheduling, initialization, CPU gather,
+H2D copies and victim writeback use separate nonblocking streams outside
+the PyTorch stream pool. This keeps a background writer from taking the
+training or prefetch stream when the pool wraps around. The executor
+checks refill eligibility on each call,
 including whether CUDA graph capture is active.
 
 A separate cache backward gate orders optimizer updates to pinned cache

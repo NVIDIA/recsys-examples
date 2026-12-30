@@ -658,44 +658,53 @@ DynamicEmb runs used native offsets.
 
 #### H100 prefetch and MLP overlap
 
-The explicit prefetch benchmark
-ran on one H100 80 GB with an 80% cache budget and a BF16 MLP
-(1280 → 1024 → 128). Main (`1c4bbadb`) used GPU row transfers. This PR
-(`d6276da5`) used CPU gather and background victim writeback. Both ran
-the MLP on the GPU.
+We compared main (`1c4bbadb`) and this PR on the same H100 node with
+PyTorch 2.13, an 80% cache budget and a BF16 MLP (1280 → 1024 → 128).
+Main used GPU row transfers. This PR used the default CPU gather and
+background writeback for explicit prefetch. Both ran the MLP on the GPU.
 
-| Optimizer | Depth | main (ms/step) | This PR (ms/step) | Speedup over main | PR MLP overlap |
-|---|---:|---:|---:|---:|---:|
-| SGD | 0 | 23.51 | 9.10 | **2.59×** | 0.0% |
-| SGD | 2 | 22.09 | 6.00 | **3.69×** | 75.2% |
-| Adam | 0 | 26.64 | 14.58 | **1.83×** | 0.0% |
-| Adam | 2 | 25.13 | 9.86 | **2.55×** | 99.0% |
+| Optimizer | Depth | main (ms/step) | This PR (ms/step) | vs main | main overlap | PR overlap |
+|---|---:|---:|---:|---:|---:|---:|
+| SGD | 0 | 23.77 | 9.15 | **2.60×** | 0.0% | 0.0% |
+| SGD | 2 | 22.26 | 6.25 | **3.56×** | 63.6% | 70.9% |
+| Adam | 0 | 26.87 | 14.55 | **1.85×** | 0.0% | 0.0% |
+| Adam | 2 | 25.34 | 8.95 | **2.83×** | 64.0% | 99.7% |
 
-Step time measures the interval between successive embedding forwards.
-Speedups use the unrounded means of the middle 20 steps in each 32-step
-Nsight Systems capture. These times include profiling overhead and exclude
-queue fill and drain. Each timeline shows one representative step.
+Each 100-step Nsight Systems window contains 99 intervals between embedding
+forward starts. We dropped six intervals at each end and averaged the
+remaining 87. Speedups use unrounded means and include profiling overhead.
+Overlap is the fraction of active MLP forward and backward kernel time
+that coincides with later batches’ prefetch kernels, copies or CPU gather
+callbacks. Concurrent work counts once.
 
-At depth 0, prefetch follows training. At depth 2, the SGD trace shows
-training batch **B** while refilling **B+1** and placing keys for **B+2**.
-Each row follows one stream. Brackets label the batch for each group of
-operations, including switches between batches on the same stream.
+**Depth 0 uses explicit prefetch.** After training batch B, the application
+calls `prefetch()` for B+1 immediately before its forward. Once placement
+has identified the victims and their values are saved, refill and writeback
+can overlap. Forward waits for the cache fill. The next dependent backing
+access waits for CPU scatter.
 
-![SGD training and prefetch on H100 by stream and batch at depths 0 and 2](./plots/mlp-prefetch-sgd.png)
+![Depth 0 with SGD. Placement precedes cache refill and victim writeback. Forward waits for cache fill.](./plots/mlp-prefetch-stages.png)
 
-Green bands show the share of active MLP kernel time that overlaps prefetch
-kernels, copies or CPU gather callbacks for later batches. Each overlapping
-interval counts once. Gray shows the gap between the dense update and the
-next embedding forward.
+**Depth 2 queues two batches ahead of the first forward.** While the GPU
+trains B, it can refill B+1 and place keys for B+2. Each row follows one
+stream. Brackets label batches. The colored bars show activity in one
+representative step.
 
-![Adam training and prefetch on H100 by stream and batch at depths 0 and 2](./plots/mlp-prefetch-adam.png)
+![SGD on H100 by batch and CUDA stream. Speedup over main is 2.60× at depth 0 and 3.56× at depth 2.](./plots/mlp-prefetch-sgd.png)
 
-The [three-step example](../docs/inclusive_cache_performance.md#prefetch-and-mlp-overlap-on-h100)
-tracks the same batch from cache fill to forward at depth 2. The dashed
-arrows show how early the rows were ready for SGD batch 13 and Adam batch 15.
-The traces do not isolate CPU scatter time.
+In both PR traces, S7 runs training and S13 runs prefetch preparation.
+S144 orders CPU gather callbacks, S145 transfers rows to the GPU and fills
+the cache, and S143 copies victims to the host. These IDs are specific to
+the captures. Green bands show MLP overlap. Gray marks the gap from the
+dense update to the next embedding forward.
 
-![Three steps at depth 2. Cache fill leads forward by 3.63 ms for SGD and 4.9 µs for Adam.](./plots/mlp-prefetch-cpu.png)
+![Adam on H100 by batch and CUDA stream. Speedup over main is 1.85× at depth 0 and 2.83× at depth 2.](./plots/mlp-prefetch-adam.png)
+
+The [three-step view](../docs/inclusive_cache_performance.md#prefetch-and-mlp-overlap-on-h100)
+links each highlighted cache fill to its forward. CPU scatter time was
+not measured separately.
+
+![Three steps at depth 2. Refill finishes 3.66 ms before SGD batch 57 and 2.50 ms before Adam batch 56.](./plots/mlp-prefetch-cpu.png)
 
 #### Row mapping comparison
 
