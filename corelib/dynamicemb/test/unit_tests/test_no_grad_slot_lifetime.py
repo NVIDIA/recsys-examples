@@ -104,35 +104,50 @@ def test_admission_grad_forward_pins_only_admitted_keys(pooling, layout):
 @pytest.mark.parametrize("layout", PINNING_LAYOUTS)
 @pytest.mark.parametrize("admit", [False, True])
 @pytest.mark.parametrize("grad_first", [False, True])
-def test_no_grad_release_leaves_other_batch_pinned(pooling, layout, admit, grad_first):
-    """Two batches in flight: releasing one must leave the other's pins alone."""
+def test_prefetch_fifo_and_pin_lifetime(pooling, layout, admit, grad_first):
+    """Forward consumes batches in order. Only the grad batch stays pinned until backward."""
     model, counter = make_model(pooling, layout, admit)
+    runtime = model.runtime
     batches = [batch(0), batch(1)]
     if admit:
         for keys, offsets in batches:  # first sight: rejected; admitted from now on
             no_grad_forward(model, keys, offsets, pooling)
 
+    def forward(inputs, *, grad_enabled):
+        keys, offsets = inputs
+        with torch.set_grad_enabled(grad_enabled):
+            output = model(keys, offsets)
+        assert output.requires_grad == grad_enabled
+        check_values(output, keys, pooling)
+        return output
+
     model.prefetch(*batches[0])
+    first = runtime.peek_prefetch()
+    assert first is not None
+    assert (runtime.num_queued_batches, runtime.num_active_batches) == (1, 0)
     one_batch = pins(counter)
     assert one_batch > 0
+
     model.prefetch(*batches[1])
+    assert runtime.peek_prefetch() is first
+    assert (runtime.num_queued_batches, runtime.num_active_batches) == (2, 0)
     # The batches share no key, so their pins add up.
     assert pins(counter) == 2 * one_batch
 
-    # Forwards pop the prefetched batches in order.
-    modes = [not grad_first, grad_first]  # True: under no_grad
-    outputs = []
-    for (keys, offsets), no_grad in zip(batches, modes):
-        with torch.set_grad_enabled(not no_grad):
-            output = model(keys, offsets)
-        assert output.requires_grad != no_grad
-        check_values(output, keys, pooling)
-        outputs.append(output)
+    first_output = forward(batches[0], grad_enabled=grad_first)
+    second = runtime.peek_prefetch()
+    assert second is not None and second is not first
+    assert (runtime.num_queued_batches, runtime.num_active_batches) == (1, int(grad_first))
+    assert pins(counter) == (2 if grad_first else 1) * one_batch
 
-    # Only the no-grad batch gave its pins back; the grad one waits for backward.
+    second_output = forward(batches[1], grad_enabled=not grad_first)
+    assert runtime.peek_prefetch() is None
+    assert (runtime.num_queued_batches, runtime.num_active_batches) == (0, 1)
     assert pins(counter) == one_batch
-    grad_output = outputs[1 if not grad_first else 0]
+
+    grad_output = first_output if grad_first else second_output
     grad_output.backward(torch.zeros_like(grad_output))
+    assert (runtime.num_queued_batches, runtime.num_active_batches) == (0, 0)
     assert torch.count_nonzero(counter).item() == 0
 
 

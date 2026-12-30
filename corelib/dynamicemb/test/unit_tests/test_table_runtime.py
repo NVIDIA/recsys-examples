@@ -636,26 +636,6 @@ def test_generic_size_refresh_runs_at_forward(layout):
     assert host.estimated_table_sizes.tolist() == [16, 16]
 
 
-def test_runtime_tracks_fifo_until_each_batch_finishes():
-    model, _ = make_model(DynamicEmbPoolingMode.NONE, "cache")
-    runtime = model.runtime
-    inputs = [batch(0), batch(1)]
-    model.prefetch(*inputs[0])
-    first = runtime.peek_prefetch()
-    model.prefetch(*inputs[1])
-    assert runtime.peek_prefetch() is first
-    assert (runtime.num_queued_batches, runtime.num_active_batches) == (2, 0)
-    output = model(*inputs[0])
-    assert runtime.peek_prefetch() is not first
-    assert (runtime.num_queued_batches, runtime.num_active_batches) == (1, 1)
-    with torch.no_grad():
-        model(*inputs[1])
-    assert runtime.peek_prefetch() is None
-    assert (runtime.num_queued_batches, runtime.num_active_batches) == (0, 1)
-    output.sum().backward()
-    assert (runtime.num_queued_batches, runtime.num_active_batches) == (0, 0)
-
-
 def test_exclusive_access_propagates_last_writeback_failure():
     model, _ = make_model(DynamicEmbPoolingMode.NONE, "cache")
     storage = model._storage._state.buffers
