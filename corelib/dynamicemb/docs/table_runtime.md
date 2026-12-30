@@ -22,7 +22,7 @@ prefetch saves the deduplicated inputs, offsets and a readiness event in
 hybrid storage, it also keeps the per-table unique counts. Forward checks
 capacity under the table gate immediately before lookup and insertion.
 This lets a second queued batch account for the first batch's inserts.
-Forward gathers each batch after its readiness event.
+Only inline prefetch can gather output early.
 
 | Host submission | Queued batches | Active batches |
 |---|---:|---:|
@@ -47,8 +47,9 @@ forward. It can queue the next prefetch in the meantime.
 
 For a local inclusive cache, the following example queues two batches on a
 producer stream. Run it on the tables' CUDA device. Inputs are produced on
-the consumer stream before the loop. The producer submits the GPU row
-exchange and then initializes new rows on its own stream.
+the consumer stream before the loop. Explicit host refills run on a separate
+stream by default. Set `DYNAMICEMB_PREFETCH_REFILL_STREAM=0` before table
+construction to order them on the producer.
 
 ```python
 consumer = torch.cuda.current_stream()
@@ -75,18 +76,41 @@ storage still in use. Order dependent reads after updates on the same
 stream or add an explicit dependency between them.
 
 The [table gate](../dynamicemb/state/table_access.py) orders submissions
-across threads and streams. Each operation waits on the preceding event
-and publishes a new event on its producer stream. Placement, cache
-optimizer updates and pin releases use the same gate. A table size read
-can run during deduplication. Placement refreshes stale counts if another
-operation entered the gate after sampling.
+across threads and streams. It tracks two completion events. The producer
+event covers the last table operation on the submitting stream or a later
+table size read. The access event also joins the refill for that table
+operation. Consecutive placements on the same refill stream need only the
+producer event because the stream already orders the transfers.
+
+For direct HBM and cache placement, `submit_table_size_read()` queues a
+copy of key and row counts to the CPU before deduplication. The copy can
+overlap refill. Deduplication's existing CPU wait covers the copy. Under the gate,
+`is_table_size_read_current()` compares event identity to detect another
+read or access since sampling. Placement refreshes stale counts before
+deciding whether to grow. An erase or a change of refill stream waits for
+both the previous access and any subsequent size read.
+
+For local inclusive caching, the runtime holds an immutable `PrefetchConfig`
+and a set of `PrefetchStreams` bound to the cache device. Configuration is
+read once at construction. Each CUDA stream is created on first use and
+reused across batches. Refill and auxiliary work use separate nonblocking
+streams outside the PyTorch stream pool. The executor checks CUDA graph
+capture before choosing a separate refill stream. Set
+`DYNAMICEMB_SEQUENCE_PDL=1` to request programmatic dependent launch for
+eligible inline gathers. `DYNAMICEMB_PDL_COMBINED_WAIT` accepts `host`
+(the default), `event` or `before` when PDL is enabled.
+
+A separate cache backward gate orders optimizer updates to pinned cache
+rows, allowing later placement to proceed. See the
+[local inclusive path](inclusive_cache.md) for the victim snapshot and
+output dependencies.
 
 | Operation | Ordering and caller obligations |
 |---|---|
 | Growth and placement | Enter the table gate. Refresh sampled sizes if another operation intervened. Growth can replace the key map. |
 | Backward | Keep pins through the last update. Direct HBM refreshes slots after rehash under the table gate before unpinning. |
 | Async erase | Acquire the table gate per chunk. Wait on the handle before standalone evaluation or reading removal records. |
-| Flush and evaluation | Enter the table gate. Flush writes back values for surviving storage members and keeps cache entries. |
+| Flush and evaluation | Join table access and local cache backward in that order. Flush writes back values for surviving storage members and keeps cache entries. |
 | Local inclusive cache reset | Enter exclusive access, flush and clear the cache. A cache-only key has no backing row to restore. |
 | Dump, load, export, incremental dump and replay | Finish the training pipeline first. The V2 entry points acquire exclusive access. |
 

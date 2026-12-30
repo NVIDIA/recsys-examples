@@ -20,6 +20,29 @@ from runtime_helpers import DIM, ALL_LAYOUTS, PINNING_LAYOUTS, make_model, batch
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
 
+@pytest.mark.parametrize("sample_sizes", [False, True])
+@pytest.mark.parametrize("switch_refill", [False, True])
+def test_table_access_joins_inflight_refill(sample_sizes, switch_refill):
+    gate = TableAccessGate()
+    producer, refill = torch.cuda.Stream(), torch.cuda.Stream()
+    next_refill = torch.cuda.Stream() if switch_refill else None
+    x = torch.zeros(2, device="cuda")
+    producer.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(producer), gate(refill_stream=refill):
+        refill.wait_stream(producer)
+        with torch.cuda.stream(refill):
+            torch.cuda._sleep(5_000_000)
+            x[0].fill_(7)
+    if sample_sizes:
+        with torch.cuda.stream(producer):
+            sizes_ready = gate.submit_table_size_read(lambda: x[1].fill_(3))
+    with gate(refill_stream=next_refill):
+        if sample_sizes:
+            assert gate.is_table_size_read_current(sizes_ready)
+        observed = x.clone()
+    assert observed.tolist() == [7, 3 if sample_sizes else 0]
+
+
 def test_table_size_reads_order_retries_and_the_next_writer():
     gate = TableAccessGate()
     first, second = torch.cuda.Stream(), torch.cuda.Stream()
@@ -248,6 +271,23 @@ def test_queued_forward_handoff_failure_stops_training(monkeypatch):
     with pytest.raises(RuntimeError, match="table failed: handoff failed"):
         model(*inputs)
     with pytest.raises(RuntimeError, match="handoff failed"):
+        with model.exclusive_access():
+            pytest.fail("exclusive entry should have failed")
+
+
+def test_handoff_failure_after_early_gather_stops_training(monkeypatch):
+    from dynamicemb.lookup.prefetch import PrefetchState
+
+    model, _ = make_model(DynamicEmbPoolingMode.NONE, "cache")
+
+    def fail(state, stream):
+        assert state.prefetched_embs is not None
+        raise RuntimeError("handoff failed after gather")
+
+    monkeypatch.setattr(PrefetchState, "record_stream", fail)
+    with pytest.raises(RuntimeError, match="handoff failed after gather"):
+        model(*batch(0))
+    with pytest.raises(RuntimeError, match="handoff failed after gather"):
         with model.exclusive_access():
             pytest.fail("exclusive entry should have failed")
 

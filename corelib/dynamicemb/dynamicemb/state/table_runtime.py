@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from dynamicemb.async_erase import AsyncEraser, EraseHandle
     from dynamicemb.lookup.embedding_batch import BatchPlacement, EmbeddingBatch
     from dynamicemb.lookup.prefetch import PrefetchState
+    from dynamicemb.lookup.prefetch_executor import PrefetchConfig, PrefetchStreams
 
 
 class TableRuntime:
@@ -34,11 +35,22 @@ class TableRuntime:
         self,
         storage_layout: StorageLayout,
         device_id: int,
+        *,
+        prefetch_config: Optional["PrefetchConfig"],
+        prefetch_streams: Optional["PrefetchStreams"],
     ):
         self.device_id = device_id
+        self.prefetch_config = prefetch_config
+        self.prefetch_streams = prefetch_streams
         self._prefetch_queue: Deque["PrefetchState"] = deque()
+        self._hbm_direct = storage_layout.hbm_direct
         self._allows_multiple_forwards = not storage_layout.placement_in_forward
+        # Placement and erase share the table gate. Pinned cache rows can
+        # receive optimizer updates independently of a later prefetch.
         self.table_gate = TableAccessGate()
+        self.cache_backward_gate = (
+            TableAccessGate() if storage_layout.local_inclusive else nullcontext
+        )
         self._num_active_batches = 0
         self._error = None
         self._erase_handles: List["EraseHandle"] = []
@@ -103,7 +115,9 @@ class TableRuntime:
         if not self._num_active_batches:
             raise RuntimeError("DynamicEmb has no active batch to finish.")
         if placement is not None:
-            with self.table_access():
+            # Only direct HBM can rehash pinned slots. Keep the lookup and
+            # decrement together, but let cache unpins overlap later prefetches.
+            with self.table_access() if self._hbm_direct else nullcontext():
                 placement.release_pins(unique_batch)
         self._num_active_batches -= 1
 
@@ -122,12 +136,28 @@ class TableRuntime:
                 "Complete the previous backward before the next training forward."
             )
 
-    def table_access(self):
-        """Order placement, updates and reads on the current stream."""
+    def table_access(
+        self, *, include_cache_backward: bool = False, refill_stream=None
+    ):
+        """Order table work on the current stream, reusing a drained exclusive scope.
+
+        Flush and eval also join cache updates. Only placement can overlap a
+        previous refill by providing the ordered refill stream.
+        """
         if self.has_exclusive_access:
             self._check_exclusive_owner()
             return nullcontext()
-        return self.table_gate()
+        if include_cache_backward:
+            if refill_stream is not None:
+                raise ValueError("Access to updated cache rows must wait for refill")
+            return self._acquire_both_gates()
+        return self.table_gate(refill_stream=refill_stream)
+
+    @contextmanager
+    def _acquire_both_gates(self):
+        # Acquire in table-first order and release in reverse order.
+        with self.table_gate() as ready, self.cache_backward_gate():
+            yield ready
 
     def submit_erase(
         self,

@@ -165,9 +165,9 @@ Regarding how to use the DynamicEmb APIs and their parameters, please refer to t
 
 A local inclusive cache keeps the latest embeddings and optimizer state on
 the GPU. Forward can prefetch on demand or consume a batch prefetched on
-another stream. Pass the consumer's `forward_stream` to `prefetch` when the
-two streams differ. The producer exchanges values and initializes fresh
-rows in order. Forward waits for its batch and gathers the output.
+another stream. To overlap later placement with host reads, set
+`DYNAMICEMB_PREFETCH_REFILL_STREAM=1` before constructing the tables and
+pass the consumer's `forward_stream` to `prefetch`.
 
 - [Batch dependencies and value ownership](docs/inclusive_cache.md) covers
   admission, placement, initialization, gather and backward.

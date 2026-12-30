@@ -92,15 +92,34 @@ class FairLock:
 
 
 class TableAccessGate:
-    """Serialize table operations across CUDA streams."""
+    """Order submissions on the host and device for one group of table operations.
+
+    Each gate has its own lock and CUDA events. On exit the holder records an
+    event on its stream. The next ordinary holder waits on that event before
+    launching work. TableRuntime uses separate gates for table operations and
+    in-place cache updates so placement and backward can run concurrently.
+
+    The lock is held while launching, not while waiting for the device, and it is fair
+    (:class:`FairLock`): a thread that waits for it is let in after the section that
+    holds it, not after however many the other thread can run in a row. What the
+    other thread has already queued on the device is bounded by the erase itself (see
+    ``ERASE_MAX_CHUNKS_IN_FLIGHT``).
+
+    ``gate()`` returns the context manager of one section; a section runs on, and
+    orders, the current stream of the thread that enters it. Inclusive placement
+    can also supply its ordered refill stream. The yielded event joins both
+    streams for the batch consumer and subsequent ordinary holders.
+    """
 
     def __init__(self) -> None:
         self._lock = FairLock()
+        self._access_done: Optional[torch.cuda.Event] = None
         self._producer_done: Optional[torch.cuda.Event] = None
         self._producer_is_size_read = False
+        self._last_refill_stream: Optional[torch.cuda.Stream] = None
 
     def submit_table_size_read(self, collect_sizes: Callable[[], None]) -> torch.cuda.Event:
-        """Queue key and row counts after the last producer."""
+        """Queue key and row counts after the last producer, independently of refill."""
         with self._lock:
             stream = torch.cuda.current_stream()
             if self._producer_done is not None:
@@ -118,18 +137,38 @@ class TableAccessGate:
         return self._producer_is_size_read and self._producer_done is sizes_ready
 
     @contextlib.contextmanager
-    def __call__(self):
+    def __call__(self, *, refill_stream: Optional[torch.cuda.Stream] = None):
         with self._lock:
-            stream = torch.cuda.current_stream()
-            if self._producer_done is not None:
+            stream = torch.cuda.current_stream(
+                refill_stream.device if refill_stream is not None else None
+            )
+            # Reusing the refill stream orders its transfers without stalling placement.
+            # Some PyTorch versions return False for both None == stream and None != stream.
+            same_refill_stream = (
+                refill_stream is not None and refill_stream == self._last_refill_stream
+            )
+            if self._last_refill_stream is not None and not same_refill_stream:
+                # The last access joined both streams, but a later size read ran independently.
+                if self._producer_is_size_read:
+                    stream.wait_event(self._producer_done)
+                stream.wait_event(self._access_done)
+            elif self._producer_done is not None:
                 stream.wait_event(self._producer_done)
-            done = torch.cuda.Event()
+            access_done = torch.cuda.Event()
             try:
-                yield done
+                yield access_done
             finally:
-                done.record(stream)
-                self._producer_done = done
                 self._producer_is_size_read = False
+                self._producer_done = stream.record_event(
+                    access_done if refill_stream is None else None
+                )
+                self._last_refill_stream = refill_stream
+                if refill_stream is not None:
+                    # Joins fresh initialization and placement too. Ordinary
+                    # table users (including erase and flush) wait for both.
+                    refill_stream.wait_event(self._producer_done)
+                    access_done.record(refill_stream)
+                self._access_done = access_done
 
     def __reduce__(self):
         # A lock and an event belong to one process and one device; a copy of the
@@ -138,5 +177,12 @@ class TableAccessGate:
         return (TableAccessGate, ())
 
 
-def table_section(gate: Optional[Callable[..., ContextManager]]) -> ContextManager:
-    return contextlib.nullcontext() if gate is None else gate()
+def table_section(
+    gate: Optional[Callable[..., ContextManager]],
+    *,
+    refill_stream: Optional[torch.cuda.Stream] = None,
+) -> ContextManager:
+    """Use the gate's ordered refill protocol only for a separate refill stream."""
+    if gate is None:
+        return contextlib.nullcontext()
+    return gate() if refill_stream is None else gate(refill_stream=refill_stream)
