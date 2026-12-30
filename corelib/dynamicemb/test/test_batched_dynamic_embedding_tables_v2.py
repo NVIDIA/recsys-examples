@@ -56,6 +56,7 @@ from dynamicemb.optimizer import (
     DynamicEmbOptimType,
     RowWiseAdaGradDynamicEmbeddingOptimizer,
     get_optimizer_ckpt_state_dim,
+    get_optimizer_state_dim,
 )
 from dynamicemb.state.storage_layout import CachePolicy, StorageLayout, StorageTier
 from dynamicemb.types import KEY_TYPE, CopyMode
@@ -1601,110 +1602,112 @@ For torchrec's adam optimizer, it will increment the optimizer_step in every for
 """
 
 
-@pytest.mark.parametrize(
-    "opt_type,opt_params",
-    [
-        (EmbOptimType.SGD, {"learning_rate": 0.3}),
-        (
-            EmbOptimType.ADAM,
-            {
-                "learning_rate": 0.3,
-                "weight_decay": 0.06,
-                "eps": 3e-5,
-                "beta1": 0.8,
-                "beta2": 0.888,
-            },
-        ),
-        (
-            EmbOptimType.EXACT_ADAGRAD,
-            {
-                "learning_rate": 0.3,
-                "eps": 3e-5,
-            },
-        ),
-        (
-            EmbOptimType.EXACT_ROWWISE_ADAGRAD,
-            {
-                "learning_rate": 0.3,
-                "eps": 3e-5,
-            },
-        ),
-    ],
+_HBM_ONLY = StorageLayout(StorageTier.HBM)
+_CACHE_DDR = StorageLayout(StorageTier.HBM | StorageTier.DDR, CachePolicy.INCLUSIVE)
+_CACHE_PS = StorageLayout(StorageTier.HBM | StorageTier.EXTERNAL, CachePolicy.NINE)
+_CACHE_DDR_PS = StorageLayout(
+    StorageTier.HBM | StorageTier.DDR | StorageTier.EXTERNAL, CachePolicy.INCLUSIVE
 )
-@pytest.mark.parametrize(
-    "caching, pooling_mode, dims",
-    [
-        (True, DynamicEmbPoolingMode.NONE, [8, 8, 8]),
-        (False, DynamicEmbPoolingMode.NONE, [16, 16, 16]),
-        (False, DynamicEmbPoolingMode.NONE, [17, 17, 17]),
-        (False, DynamicEmbPoolingMode.SUM, [128, 32, 16]),
-        (False, DynamicEmbPoolingMode.MEAN, [4, 8, 16]),
-    ],
-)
+_CACHE_LAYOUTS = (_CACHE_DDR, _CACHE_PS, _CACHE_DDR_PS)
+
+_TRAINING_OPTIMIZERS = [
+    (EmbOptimType.SGD, {"learning_rate": 0.3}),
+    (
+        EmbOptimType.ADAM,
+        {
+            "learning_rate": 0.3,
+            "weight_decay": 0.06,
+            "eps": 3e-5,
+            "beta1": 0.8,
+            "beta2": 0.888,
+        },
+    ),
+    (EmbOptimType.EXACT_ADAGRAD, {"learning_rate": 0.3, "eps": 3e-5}),
+    (EmbOptimType.EXACT_ROWWISE_ADAGRAD, {"learning_rate": 0.3, "eps": 3e-5}),
+]
+
+
+def _training_table_options(
+    dims,
+    opt_type,
+    layout: StorageLayout,
+    *,
+    max_capacity,
+    init_capacity=None,
+    score_strategy=DynamicEmbScoreStrategy.TIMESTAMP,
+):
+    # A table that fits in HBM bypasses the cache even with caching=True.
+    # Budget one 1,024-row cache bucket per table, including optimizer state.
+    hbm_rows = 1024 if layout.caching else max_capacity
+    has_ps = StorageTier.EXTERNAL in layout.tiers
+    options = []
+    for dim in dims:
+        state_dim = get_optimizer_state_dim(opt_type, dim, torch.float32)
+        row_bytes = (dim + state_dim) * torch.float32.itemsize
+        options.append(
+            DynamicEmbTableOptions(
+                dim=dim,
+                init_capacity=init_capacity,
+                max_capacity=max_capacity,
+                index_type=torch.int64,
+                embedding_dtype=torch.float32,
+                device_id=0,
+                score_strategy=score_strategy,
+                caching=layout.caching,
+                local_hbm_for_values=hbm_rows * row_bytes,
+                local_ddr_for_values=128 * 1024 if layout == _CACHE_DDR_PS else 0,
+                external_storage=PyDictStorage if has_ps else None,
+            )
+        )
+    return options
+
+
+def _assert_training_layout(model, layout: StorageLayout):
+    assert model._storage_layout == layout
+    assert (model.cache is not None) == layout.caching
+
+
+@pytest.mark.parametrize("opt_type,opt_params", _TRAINING_OPTIMIZERS)
 @pytest.mark.parametrize("deterministic", [True, False])
 @pytest.mark.parametrize(
-    "PS, local_ddr_for_values",
+    "layout, pooling_mode, dims",
     [
-        (None, 0),  # cache ⊂ DynamicEmbStorage
-        (PyDictStorage, 0),  # NINE: cache + PS
-        (PyDictStorage, 128 * 1024),  # cache ⊂ DynamicEmbStorage ⊂ PS
+        (_HBM_ONLY, DynamicEmbPoolingMode.NONE, [8, 8, 8]),
+        (_CACHE_DDR, DynamicEmbPoolingMode.NONE, [8, 8, 8]),
+        (_CACHE_PS, DynamicEmbPoolingMode.NONE, [8, 8, 8]),
+        (_CACHE_DDR_PS, DynamicEmbPoolingMode.NONE, [8, 8, 8]),
+        (_HBM_ONLY, DynamicEmbPoolingMode.NONE, [16, 16, 16]),
+        (_HBM_ONLY, DynamicEmbPoolingMode.NONE, [17, 17, 17]),
+        (_HBM_ONLY, DynamicEmbPoolingMode.SUM, [128, 32, 16]),
+        (_HBM_ONLY, DynamicEmbPoolingMode.MEAN, [4, 8, 16]),
     ],
+    ids=str,
 )
 def test_backward(
-    opt_type,
-    opt_params,
-    caching,
-    pooling_mode,
-    dims,
-    deterministic,
-    PS,
-    local_ddr_for_values,
-    monkeypatch,
+    opt_type, opt_params, layout, pooling_mode, dims, deterministic, monkeypatch
 ):
     print(f"step in test_backward , opt_type = {opt_type} opt_params = {opt_params}")
 
     _set_determinism(monkeypatch, deterministic)
 
     assert torch.cuda.is_available()
-    device_id = 0
-    device = torch.device(f"cuda:{device_id}")
-
+    device = torch.device("cuda:0")
     table_names = ["table0", "table1", "table2"]
     key_type = torch.int64
-    value_type = torch.float32
-
     max_capacity = 2048
-
-    dyn_emb_table_options_list = []
-    cmp_with_torchrec = True
-    for dim in dims:
-        if dim % 4 != 0:
-            cmp_with_torchrec = False
-        dyn_emb_table_options = DynamicEmbTableOptions(
-            dim=dim,
-            max_capacity=max_capacity,
-            index_type=key_type,
-            embedding_dtype=value_type,
-            device_id=device_id,
-            score_strategy=DynamicEmbScoreStrategy.TIMESTAMP,
-            caching=caching,
-            # HBM-only mode ignores external_storage; a PS needs a cache smaller
-            # than the table so a cache path is the one under test.
-            local_hbm_for_values=64 * 1024 if (caching and PS) else 1024**3,
-            local_ddr_for_values=local_ddr_for_values,
-            external_storage=PS,
-        )
-        dyn_emb_table_options_list.append(dyn_emb_table_options)
-
+    cmp_with_torchrec = all(dim % 4 == 0 for dim in dims)
     feature_table_map = [0, 0, 1, 2]
     bdeb = BatchedDynamicEmbeddingTablesV2(
         table_names=table_names,
-        table_options=dyn_emb_table_options_list,
+        table_options=_training_table_options(
+            dims, opt_type, layout, max_capacity=max_capacity
+        ),
         feature_table_map=feature_table_map,
         pooling_mode=pooling_mode,
         optimizer=opt_type,
         **opt_params,
     )
+    _assert_training_layout(bdeb, layout)
     num_embs = [max_capacity // 2 for d in dims]
 
     if cmp_with_torchrec:
@@ -1781,47 +1784,11 @@ def _unique_table_keys(indices, offsets, feature_table_map):
     return pairs
 
 
-@pytest.mark.parametrize(
-    "opt_type,opt_params",
-    [
-        (EmbOptimType.SGD, {"learning_rate": 0.3}),
-        (
-            EmbOptimType.ADAM,
-            {
-                "learning_rate": 0.3,
-                "weight_decay": 0.06,
-                "eps": 3e-5,
-                "beta1": 0.8,
-                "beta2": 0.888,
-            },
-        ),
-        (
-            EmbOptimType.EXACT_ADAGRAD,
-            {
-                "learning_rate": 0.3,
-                "eps": 3e-5,
-            },
-        ),
-        (
-            EmbOptimType.EXACT_ROWWISE_ADAGRAD,
-            {
-                "learning_rate": 0.3,
-                "eps": 3e-5,
-            },
-        ),
-    ],
-)
+@pytest.mark.parametrize("opt_type,opt_params", _TRAINING_OPTIMIZERS)
 @pytest.mark.parametrize("deterministic", [True, False])
-@pytest.mark.parametrize(
-    "PS, local_ddr_for_values",
-    [
-        (None, 0),  # cache ⊂ DynamicEmbStorage
-        (PyDictStorage, 0),  # NINE: cache + PS
-        (PyDictStorage, 128 * 1024),  # cache ⊂ DynamicEmbStorage ⊂ PS
-    ],
-)
+@pytest.mark.parametrize("layout", _CACHE_LAYOUTS, ids=str)
 def test_prefetch_flush_in_cache(
-    opt_type, opt_params, deterministic, PS, local_ddr_for_values, monkeypatch
+    opt_type, opt_params, deterministic, layout, monkeypatch
 ):
     print(
         f"step in test_prefetch_flush , opt_type = {opt_type} opt_params = {opt_params}"
@@ -1829,44 +1796,28 @@ def test_prefetch_flush_in_cache(
     _set_determinism(monkeypatch, deterministic)
 
     assert torch.cuda.is_available()
-    device_id = 0
-    device = torch.device(f"cuda:{device_id}")
-
+    device = torch.device("cuda:0")
     table_names = ["table0", "table1", "table2"]
     key_type = torch.int64
-    value_type = torch.float32
-
     max_capacity = 2048
     dims = [8, 8, 8]
-
-    dyn_emb_table_options_list = []
-    for dim in dims:
-        dyn_emb_table_options = DynamicEmbTableOptions(
-            dim=dim,
-            max_capacity=max_capacity,
-            index_type=key_type,
-            embedding_dtype=value_type,
-            device_id=device_id,
-            score_strategy=DynamicEmbScoreStrategy.STEP,
-            caching=True,
-            # HBM-only mode ignores external_storage; a PS needs a cache smaller
-            # than the table so a cache path is the one under test.
-            local_hbm_for_values=64 * 1024 if PS else 1024**3,
-            local_ddr_for_values=local_ddr_for_values,
-            external_storage=PS,
-        )
-        dyn_emb_table_options_list.append(dyn_emb_table_options)
-
     feature_table_map = [0, 0, 1, 2]
     bdeb = BatchedDynamicEmbeddingTablesV2(
         table_names=table_names,
-        table_options=dyn_emb_table_options_list,
+        table_options=_training_table_options(
+            dims,
+            opt_type,
+            layout,
+            max_capacity=max_capacity,
+            score_strategy=DynamicEmbScoreStrategy.STEP,
+        ),
         feature_table_map=feature_table_map,
         pooling_mode=DynamicEmbPoolingMode.NONE,
         optimizer=opt_type,
         enable_prefetch=False,
         **opt_params,
     )
+    _assert_training_layout(bdeb, layout)
     bdeb.enable_prefetch = True
     bdeb.set_record_cache_metrics(True)
 
@@ -1948,13 +1899,11 @@ def test_prefetch_flush_in_cache(
         torch.testing.assert_close(embs_bdeb_A, embs_stbe_A, rtol=1e-06, atol=1e-06)
         torch.testing.assert_close(loss_bdet_A, loss_stbe_A, rtol=1e-06, atol=1e-06)
 
-        cache = bdeb.cache
-        if cache is not None:
-            # Prefetch is the only thing that looks the cache up, and a cold
-            # cache holds none of A's keys; cache_metrics reports the last lookup.
-            metrics = cache.cache_metrics
-            assert metrics[0].item() == len(keys_A)
-            assert metrics[1].item() == 0
+        # Prefetch is the only thing that looks the cache up, and a cold
+        # cache holds none of A's keys; cache_metrics reports the last lookup.
+        metrics = bdeb.cache.cache_metrics
+        assert metrics[0].item() == len(keys_A)
+        assert metrics[1].item() == 0
 
     with torch.no_grad():
         bdeb.flush()
@@ -1991,13 +1940,11 @@ def test_prefetch_flush_in_cache(
         torch.testing.assert_close(embs_bdeb_B, embs_stbe_B, rtol=1e-06, atol=1e-06)
         torch.testing.assert_close(loss_bdet_B, loss_stbe_B, rtol=1e-06, atol=1e-06)
 
-        cache = bdeb.cache
-        if cache is not None:
-            # The last prefetch is B; the cache holds A and nothing else, so
-            # only the keys B shares with A hit.
-            metrics = cache.cache_metrics
-            assert metrics[0].item() == len(keys_B)
-            assert metrics[1].item() == len(keys_A & keys_B)
+        # The last prefetch is B; the cache holds A and nothing else, so
+        # only the keys B shares with A hit.
+        metrics = bdeb.cache.cache_metrics
+        assert metrics[0].item() == len(keys_B)
+        assert metrics[1].item() == len(keys_A & keys_B)
 
 
 def test_prefetch_pipeline_keeps_ref_counts_through_expansion():
@@ -2203,12 +2150,9 @@ def test_deterministic_insert(
     ],
 )
 @pytest.mark.parametrize("dim", [7, 8])
-@pytest.mark.parametrize("caching", [True, False])
+@pytest.mark.parametrize("layout", [_HBM_ONLY, _CACHE_DDR], ids=str)
 @pytest.mark.parametrize("deterministic", [True, False])
-@pytest.mark.parametrize("PS", [None])
-def test_empty_batch(
-    opt_type, opt_params, dim, caching, deterministic, PS, monkeypatch
-):
+def test_empty_batch(opt_type, opt_params, dim, layout, deterministic, monkeypatch):
     print(
         f"step in test_forward_train_eval_empty_batch , opt_type = {opt_type} opt_params = {opt_params}"
     )
@@ -2216,44 +2160,20 @@ def test_empty_batch(
     _set_determinism(monkeypatch, deterministic)
 
     assert torch.cuda.is_available()
-    device_id = 0
-    device = torch.device(f"cuda:{device_id}")
-
-    dims = [dim, dim, dim]
-    table_names = ["table0", "table1", "table2"]
+    device = torch.device("cuda:0")
     key_type = torch.int64
-    value_type = torch.float32
-
-    init_capacity = 1024
-    max_capacity = 2048
-
-    dyn_emb_table_options_list = []
-    for dim in dims:
-        dyn_emb_table_options = DynamicEmbTableOptions(
-            dim=dim,
-            init_capacity=init_capacity,
-            max_capacity=max_capacity,
-            index_type=key_type,
-            embedding_dtype=value_type,
-            device_id=device_id,
-            score_strategy=DynamicEmbScoreStrategy.TIMESTAMP,
-            caching=caching,
-            # HBM-only mode ignores external_storage; a PS needs a cache smaller
-            # than the table so the three-tier path is the one under test.
-            local_hbm_for_values=64 * 1024 if (caching and PS) else 1024**3,
-            external_storage=PS,
-        )
-        dyn_emb_table_options_list.append(dyn_emb_table_options)
-
     bdebt = BatchedDynamicEmbeddingTablesV2(
-        table_names=table_names,
-        table_options=dyn_emb_table_options_list,
+        table_names=["table0", "table1", "table2"],
+        table_options=_training_table_options(
+            [dim] * 3, opt_type, layout, init_capacity=1024, max_capacity=2048
+        ),
         feature_table_map=[0, 0, 1, 2],
         pooling_mode=DynamicEmbPoolingMode.NONE,
         optimizer=opt_type,
         use_index_dedup=True,
         **opt_params,
     )
+    _assert_training_layout(bdebt, layout)
     bdebt.enable_prefetch = True
     """
     feature number = 4, batch size = 1
@@ -2269,7 +2189,7 @@ def test_empty_batch(
     pretch_stream = torch.cuda.Stream()
     forward_stream = torch.cuda.Stream()
 
-    if caching:
+    if layout.caching:
         with torch.cuda.stream(pretch_stream):
             bdebt.prefetch(indices, offsets, forward_stream)
             torch.cuda.synchronize()
