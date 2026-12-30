@@ -19,7 +19,11 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.distributed as dist
-from dynamicemb.dump_load import find_sharded_modules, get_dynamic_emb_module
+from dynamicemb.dump_load import (
+    DynamicEmbExclusiveAccess,
+    find_sharded_modules,
+    get_dynamic_emb_module,
+)
 from dynamicemb.dynamicemb_config import ReplayContent
 from dynamicemb.types import ReplayStats
 from torch import nn
@@ -41,9 +45,7 @@ class DeltaDumpResult:
         Per-table matched keys on host (created/modified keys to upsert).
     values : List[torch.Tensor]
         Per-table ``[N, dim]`` embeddings on host, aligned with ``keys``.
-        **Embeddings only**: the rest of each stored row is in
-        ``optimizer_states``, and concatenating the two along dim 1 reproduces
-        the row as the table holds it.
+        Optimizer state travels separately at checkpoint width.
     optimizer_states : List[Optional[torch.Tensor]]
         Per-table optimizer state on host, aligned with ``keys`` -- the trailing
         part of the same value row as ``values``, at the **same width the file
@@ -67,10 +69,8 @@ class DeltaDumpResult:
         retaining evictions has to be decided up front, since it swaps in a
         collecting insert kernel.
 
-        ``replay_increment`` never applies this list: the key that took an
-        evicted key's slot is in the same delta and overwrites it, so the
-        eviction is reproduced by the write. It is here for other consumers of
-        the dump.
+        Replay overwrites the corresponding storage slots and uses reported
+        evictions to invalidate stale entries in a target cache.
     erased_keys : List[Optional[torch.Tensor]]
         Per-table keys on host that an **explicit erase** removed since the last
         ``incremental_dump`` *and asked to have recorded* -- that is each
@@ -79,18 +79,17 @@ class DeltaDumpResult:
         was recorded. ``replay_increment`` reads ``None`` as empty too, for
         deltas assembled by hand.
 
-        These are the removals a replica has to perform for itself -- nothing
-        takes over the slot, so no write reproduces them. Whether
-        ``replay_increment`` applies them is ``meta[i]["replay_mode"]``'s call.
+        Replay applies these removals before the upserts, so a key erased
+        and reinserted within the same window survives.
 
     Both lists drain and release their buffer, so each key is reported exactly
     once across successive ``incremental_dump`` calls, and both hold only keys
     that were really in the table.
     meta : List[Dict[str, Any]]
         Per-table dump metadata, aligned with ``table_names``. A flat dict with:
-            meta[i]["current_score"]:    int  -- table's score after this dump;
-                also the next forward pass's score / next ``incremental_dump``
-                threshold.
+            meta[i]["current_score"]:    int  -- device timestamp at dump time
+                for timestamp-based tables, or the current table score otherwise.
+                For STEP this is the next step to submit.
             meta[i]["slot_index"]:       torch.Tensor -- int64 host tensor aligned
                 with ``keys[i]``; the storage slot each dumped key occupies, used
                 by ``replay_increment``. For tables that store a row per key it
@@ -179,16 +178,17 @@ def is_valid_score_threshold(score_threshold: Any) -> bool:
 def set_score(
     model: torch.nn.Module, table_score: Union[int, Dict[str, Dict[str, int]]]
 ) -> None:
-    """Set the score for each dynamic embedding table. It will not reset the scores of each embedding table, but register a score for the
+    """Set the CUSTOMIZED score for subsequent training batches.
+
+    Set it before explicit prefetch, or before forward for implicit prefetch.
+    Queued batches keep the score they captured. The setting persists until
+    changed. A fused group with differing scores warns and uses the maximum.
 
     Args:
-        model(torch.nn.Module): The model containing dynamic embedding tables.
-        table_score(Union[int, Dict[str, Dict[str, int]]):
-            int: all embedding table's scores will be set to this integer.
-            Dict[str, Dict[str, int]]: the first `str` is the name of embedding collection in the model. 'str' in Dict[str, int] is the name of dynamic embedding table, and `int` in Dict[str, int] is the table's score which will broadcast to all scores in the same batch for the table.
-
-    Returns:
-        None.
+        model: Model containing the dynamic embedding tables.
+        table_score: A nonzero integer for all tables, or a nested mapping
+            keyed by collection name and table name. For a collection at
+            ``model.embeddings``, use ``{"embeddings": {"items": 100}}``.
     """
     # TODO:do we need a cuda sync?
     # if torch.cuda.is_available():
@@ -283,20 +283,16 @@ def set_score(
 
 
 def get_score(model: torch.nn.Module) -> Union[Dict[str, Dict[str, int]], None]:
-    """Get score for each dynamic embediing table.
+    """Return current table scores by collection path and table name.
 
-    Args:
-        model(torch.nn.Module): The model containing dynamic embedding tables.
+    STEP returns the step for the next prefetch. CUSTOMIZED returns the
+    configured score. Previously queued batches keep their captured scores.
+    Tables with a TIMESTAMP column report the current device timer. Other
+    tables report their stored table score.
 
     Returns:
-        Dict[str, Dict[str,int]]:
-            - The first `str` is the name of embedding collection in the model.
-            - The second `str` is the name of dynamic embedding table.
-            - `int` represents:
-                * TIMESTAMP mode: global timer of device
-                * STEP mode: table's step after last forward pass
-                * CUSTOMIZED mode: score set in last forward pass
-            - Returns None if no dynamic embedding tables exist or scores unavailable
+        A mapping such as ``{"model.embeddings": {"items": 3}}``, or ``None``
+        if the model has no dynamic embedding tables.
     """
 
     # TODO:do we need a cuda sync?
@@ -358,16 +354,16 @@ def incremental_dump(
     keys (for retain-enabled tables) and meta (see :class:`DeltaDumpResult`). An
     empty dict if the model has no dynamic embedding tables.
 
-    A table whose ``score_strategy`` contains ``NO_EVICTION`` (alone, or as
-    ``(NO_EVICTION, CUSTOMIZED)``) is skipped with a ``UserWarning`` and is absent
-    from the result: it has no timestamp to take a delta by, and its erased keys
-    are the user's to manage. Skipping drains nothing from it.
+    Local inclusive tables flush values for keys still in storage. Cache-only
+    keys contribute no value rows. Any strategy containing ``NO_EVICTION``
+    causes the dump to skip the table with a ``UserWarning`` and leave its
+    retained records intact.
 
     Args:
         model(nn.Module):The model containing dynamic embedding tables.
-         score_threshold(Uinon[int, Dict[str, Dict[str, int]]]):
-            int: All embedding table's score threshold will be this integer. It will dump matched results for all tables in the model.
-            Dict[str, Dict[str, int]]: the first `str` is the name of embedding collection in the model. 'str' in Dict[str, int] is the name of dynamic embedding table, and `int` in Dict[str, int] is the table's score threshold. It will dump for only tables whose names present in this Dict.
+        score_threshold: A single threshold for all tables or a mapping from
+            full collection paths to per-table thresholds, as returned by
+            :func:`get_score`. A mapping selects only the listed tables.
         pg(Optional[dist.ProcessGroup]): optional. The process group used to control the communication scope in the dump. Defaults to None.
 
     Returns
@@ -377,6 +373,11 @@ def incremental_dump(
         collection's module path. See that class for the per-table columns and
         the ``meta`` keys.
     """
+    with DynamicEmbExclusiveAccess(model, pg):
+        return _incremental_dump(model, score_threshold, pg)
+
+
+def _incremental_dump(model, score_threshold, pg):
 
     if isinstance(score_threshold, int):
         set_all_table = True
@@ -573,11 +574,9 @@ def replay_increment(
     whenever the fan-out is more than one rank (``incremental_dump`` already
     refuses to dump such a table at all).
 
-    **Optimizer state** is not part of a delta. A key that already occupies its
-    target row keeps its optimizer state; a row taken over from another key (or a
-    brand-new one) is reset to the table's initial optimizer state. This is what
-    happens when *content* omits ``OPTIMIZER_STATE``; including it writes the
-    state the source dumped, for every key.
+    With ``OPTIMIZER_STATE``, replay restores the source state. When
+    omitted, a key already on its target row keeps its optimizer state.
+    A new occupant receives the initial state.
 
     Args:
         model (nn.Module): the model containing dynamic embedding tables.
@@ -607,6 +606,11 @@ def replay_increment(
             the metadata matched. Unlike the checks above this fires mid-write,
             so that table may hold a partial replay.
     """
+    with DynamicEmbExclusiveAccess(model):
+        return _replay_increment(model, deltas, content)
+
+
+def _replay_increment(model, deltas, content):
     collections_list: List[Tuple[str, str, nn.Module]] = find_sharded_modules(model, "")
     if len(collections_list) == 0:
         warnings.warn(

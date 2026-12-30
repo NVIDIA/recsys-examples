@@ -19,7 +19,7 @@ from typing import Optional, Tuple
 
 import torch
 from dynamicemb.dynamicemb_config import EvictedItemMode
-from dynamicemb.score.args import get_find_score_arg, get_insert_score_arg
+from dynamicemb.score.args import ScoreArg, get_find_score_arg, get_insert_score_arg
 from dynamicemb.state.evicted_items import _append_evicted
 from dynamicemb.state.table_state import DynamicEmbTableState
 from dynamicemb_extensions import flagged_compact
@@ -31,14 +31,21 @@ def _find_keys(
     table_ids: torch.Tensor,
     score_input: Optional[torch.Tensor] = None,
     *,
-    const_lookup: bool = False,
+    update_scores: bool = False,
+    table_score: Optional[int] = None,
     return_slots: bool = False,
+    compact_missing: bool = True,
+    exclusive_unique: bool = False,
 ) -> Tuple:
     """Key-only find: lookup in hash table, return missing info + indices.
 
     The indices are value rows for a table that stores them, hash slots otherwise.
     With ``return_slots`` the hash slots follow as a ninth element: the reference
     counters are keyed by slot.
+
+    ``compact_missing=False`` skips the compaction of the missing keys, and with it
+    the read of their count: the first four elements are then empty (``None``) and
+    only ``founds`` and the indices are meaningful.
 
     ``score_input`` is the one tensor a table's score is made from, as
     :func:`score_source` chose it (see :func:`get_find_score_arg`).
@@ -54,7 +61,8 @@ def _find_keys(
         batch,
         device,
         score_input,
-        const_lookup=const_lookup,
+        update_scores=update_scores,
+        table_score=table_score,
     )
 
     if batch == 0:
@@ -84,8 +92,22 @@ def _find_keys(
             unique_keys, table_ids, score_arg, return_slots=True
         )
     else:
-        score_out, founds, indices = km.lookup(unique_keys, table_ids, score_arg)
+        score_out, founds, indices = km.lookup(
+            unique_keys, table_ids, score_arg, exclusive_unique=exclusive_unique
+        )
 
+    if not compact_missing:
+        return (
+            None,
+            None,
+            None,
+            None,
+            None,
+            founds,
+            score_out,
+            indices,
+            *((slots,) * return_slots),
+        )
     missing = torch.logical_not(founds)
     (
         h_num_missing,
@@ -109,6 +131,22 @@ def _find_keys(
     )
 
 
+def resolve_writeback_rows(
+    storage_state: DynamicEmbTableState, keys: torch.Tensor, table_ids: torch.Tensor
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Resolve victim keys under the table gate before deferring row I/O."""
+    if keys.numel():
+        lookup_result = _find_keys(
+            storage_state, keys, table_ids, update_scores=False, compact_missing=False
+        )
+        in_storage, rows = lookup_result[5], lookup_result[7]
+        write_rows = torch.where(in_storage, rows, -1)
+    else:
+        in_storage = torch.empty(0, dtype=torch.bool, device=keys.device)
+        write_rows = torch.empty(0, dtype=torch.int64, device=keys.device)
+    return in_storage, write_rows
+
+
 def _insert_key_values(
     state: DynamicEmbTableState,
     unique_keys: torch.Tensor,
@@ -116,6 +154,8 @@ def _insert_key_values(
     unique_values: torch.Tensor,
     scores: Optional[torch.Tensor] = None,
     preserve_existing: bool = False,
+    *,
+    table_score: Optional[int] = None,
 ) -> None:
     score_arg = get_insert_score_arg(
         state,
@@ -123,23 +163,27 @@ def _insert_key_values(
         unique_keys.device,
         scores,
         preserve_existing,
+        table_score=table_score,
     )
-    if EvictedItemMode.RETAIN_KEY in state.evicted_item_mode:
-        (
-            indices,
-            num_evicted,
-            evicted_keys,
-            evicted_table_ids,
-        ) = state.key_index_map.insert(
-            unique_keys,
-            table_ids,
-            score_arg,
-            collect_evicted=True,
-        )
-        _append_evicted(state, evicted_keys, evicted_table_ids, num_evicted)
-    else:
-        indices = state.key_index_map.insert(unique_keys, table_ids, score_arg)
+    indices = _insert_storage_keys(state, unique_keys, table_ids, score_arg)
     state.buffers.store_from_padded(indices, table_ids, unique_values)
+
+
+def _insert_storage_keys(
+    state: DynamicEmbTableState,
+    keys: torch.Tensor,
+    table_ids: torch.Tensor,
+    score_arg: ScoreArg,
+) -> torch.Tensor:
+    """Place keys and record actual replacements for both insert and checkpoint load."""
+    if EvictedItemMode.RETAIN_KEY not in state.evicted_item_mode:
+        return state.key_index_map.insert(keys, table_ids, score_arg)
+
+    rows, num_evicted, evicted_keys, evicted_tids = state.key_index_map.insert(
+        keys, table_ids, score_arg, collect_evicted=True
+    )
+    _append_evicted(state, evicted_keys, evicted_tids, num_evicted)
+    return rows
 
 
 def _insert_and_evict_keys(
@@ -148,6 +192,8 @@ def _insert_and_evict_keys(
     table_ids: torch.Tensor,
     scores: Optional[torch.Tensor] = None,
     preserve_existing: bool = False,
+    *,
+    table_score: Optional[int] = None,
 ) -> Tuple[torch.Tensor, int, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Key-only insert_and_evict. Returns (indices, num_evicted, evicted_keys,
     evicted_table_ids, evicted_indices, evicted_scores).
@@ -162,6 +208,7 @@ def _insert_and_evict_keys(
         keys.device,
         scores,
         preserve_existing,
+        table_score=table_score,
     )
     (
         indices,

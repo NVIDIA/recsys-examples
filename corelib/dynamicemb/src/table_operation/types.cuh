@@ -52,6 +52,18 @@ __device__ __forceinline__ CounterType atomicAdd(CounterType *address,
                                   (unsigned long long)val);
 }
 
+// Cache backward may release pins on another stream during victim selection.
+// Storage tables without a pin counter have no pinned slots.
+__device__ __forceinline__ int32_t load_pin_count(const int32_t *pins,
+                                                   int64_t slot) {
+  if (!pins)
+    return 0;
+  // The counter is mutable, but eviction receives a read-only view.
+  cuda::atomic_ref<int32_t, cuda::thread_scope_device> count(
+      const_cast<int32_t &>(pins[slot]));
+  return count.load(cuda::memory_order_relaxed);
+}
+
 enum class InsertResult : uint8_t {
   Insert,     // Insert into an empty slot.
   Reclaim,    // Insert into a reclaimed slot.
@@ -311,6 +323,25 @@ struct LinearBucket {
     Failed = 4,
     Absent = 5,
   };
+  // Search a loaded 16-slot segment, in slot order. A digest match is only a
+  // candidate: empty and live keys can share the same digest.
+  __device__ __forceinline__ Iterator find_in_segment(
+      DigestBuffer buffer, Iterator base, DigestVector digest, KeyType key) const {
+    DigestVector words[NumVectorPerBuffer];
+    digest_buffer_to_vector(buffer, words);
+#pragma unroll
+    for (int w = 0; w < NumVectorPerBuffer; ++w) {
+      auto matches = VectorComparator::compare(words[w], digest);
+      for (int i = VectorComparator::equal_index(matches); i >= 0;
+           i = VectorComparator::equal_index(matches)) {
+        Iterator slot = base + w * VectorDim + i;
+        auto candidate = reinterpret_cast<const AtomicKey *>(keys(slot));
+        if (candidate->load(cuda::std::memory_order_relaxed) == key) return slot;
+      }
+    }
+    return -1;
+  }
+
   /*
   Let iter and step have a state, and if they have been probed, they will not be
   probed again
@@ -342,63 +373,17 @@ struct LinearBucket {
     auto empty_digest = key_to_digest(EmptyKey);
     auto empty_vec = digest_to_vector(empty_digest);
 
-    ProbeResult result = ProbeResult::Init;
-
     for (; step < capacity_; step += Stride) {
-
-      auto buffer = *(reinterpret_cast<DigestBuffer *>(digests(iter)));
-      // DigestBuffer buffer;
-
-      constexpr int Length = NumVectorPerBuffer;
-
-      DigestVector vec[Length] = {buffer.x, buffer.y, buffer.z, buffer.w};
-      // digest_buffer_to_vector(buffer, vec);
-
-      // vec[0] = buffer.x;
-      // vec[1] = buffer.y;
-      // vec[2] = buffer.z;
-      // vec[3] = buffer.w;
-
-      for (int i = 0; i < Length; i++) {
-
-        int cmp_res = VectorComparator::compare(vec[i], digest_vec);
-        while (true) {
-          int offset = VectorComparator::equal_index(cmp_res);
-          if (offset < 0)
-            break;
-
-          auto possible_iter = iter + i * VectorDim + offset;
-
-          auto possible_key_slot =
-              reinterpret_cast<AtomicKey *>(keys(possible_iter));
-
-          auto possible_key =
-              possible_key_slot->load(cuda::std::memory_order_relaxed);
-
-          if (possible_key == key) {
-            iter = possible_iter;
-            return ProbeResult::Existed;
-          }
-        }
-        cmp_res = VectorComparator::compare(vec[i], empty_vec);
-        while (true) {
-          int offset = VectorComparator::equal_index(cmp_res);
-          if (offset < 0)
-            break;
-
-          auto possible_iter = iter + i * VectorDim + offset;
-
-          auto possible_key_slot =
-              reinterpret_cast<AtomicKey *>(keys(possible_iter));
-
-          auto possible_key =
-              possible_key_slot->load(cuda::std::memory_order_relaxed);
-
-          if (possible_key == EmptyKey) {
-            iter = possible_iter;
-            return ProbeResult::Empty;
-          }
-        }
+      const auto buffer = *reinterpret_cast<const DigestBuffer *>(digests(iter));
+      auto slot = find_in_segment(buffer, iter, digest_vec, key);
+      if (slot >= 0) {
+        iter = slot;
+        return ProbeResult::Existed;
+      }
+      slot = find_in_segment(buffer, iter, empty_vec, EmptyKey);
+      if (slot >= 0) {
+        iter = slot;
+        return ProbeResult::Empty;
       }
       iter = (iter + Stride) % capacity_;
     }
@@ -457,18 +442,13 @@ struct LinearBucket {
         for (int j = 0; j < Stride; j += 1) {
           ScoreType temp_score = temp_scores[j];
           if (temp_score < dst_score) {
-            auto temp_key_slot =
-                reinterpret_cast<AtomicKey *>(keys(iter + k + j));
-
-            auto temp_key =
-                temp_key_slot->load(cuda::std::memory_order_relaxed);
-
-            if (temp_key != LockedKey && temp_key != EmptyKey) {
-              int64_t flat_idx = counter_offset + iter + k + j;
-              if (counter != nullptr && counter[flat_idx] > 0)
-                continue;
-
-              dst_iter = iter + k + j;
+            // Issue both independent loads before filtering the candidate.
+            const auto slot = iter + k + j;
+            auto temp_key = reinterpret_cast<AtomicKey *>(keys(slot))
+                                ->load(cuda::std::memory_order_relaxed);
+            const auto pin_count = load_pin_count(counter, counter_offset + slot);
+            if (temp_key != LockedKey && temp_key != EmptyKey && pin_count <= 0) {
+              dst_iter = slot;
               dst_key = temp_key;
               dst_score = temp_score;
               succeed = true;
@@ -532,10 +512,8 @@ struct LinearBucket {
         if (Comparator::less(r, dst_rank)) {
           auto temp_key = reinterpret_cast<AtomicKey *>(keys(key_it))
                               ->load(cuda::std::memory_order_relaxed);
-          if (temp_key != LockedKey && temp_key != EmptyKey) {
-            int64_t flat_idx = counter_offset + key_it;
-            if (counter != nullptr && counter[flat_idx] > 0)
-              continue;
+          const auto pin_count = load_pin_count(counter, counter_offset + key_it);
+          if (temp_key != LockedKey && temp_key != EmptyKey && pin_count <= 0) {
             dst_iter = key_it;
             dst_key = temp_key;
             dst_rank = r;
@@ -665,5 +643,11 @@ template <typename BucketType_> struct LinearBucketTable {
   // or nullptr / <= 0 for "this table's own capacity". See home_bucket().
   int64_t const *__restrict__ global_capacities_;
 };
+
+namespace table {
+using Key = uint64_t;
+using Bucket = LinearBucket<Key>;
+using Table = LinearBucketTable<Bucket>;
+} // namespace table
 
 } // namespace dyn_emb

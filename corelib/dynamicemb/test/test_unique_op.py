@@ -44,6 +44,200 @@ def setup_device():
 # ============================================================================
 
 
+@pytest.mark.parametrize("dtype", [torch.int64, torch.uint64])
+@pytest.mark.parametrize("mode", ["none", "count", "sum", "min", "max"])
+def test_segmented_unique_deterministic(setup_device, monkeypatch, dtype, mode):
+    # Duplicates span blocks, with the same key on both sides of an empty table.
+    edge = 2**64 - 1 if dtype == torch.uint64 else -(2**63)
+    left = [9, edge, 4, 9, 2] * 1501
+    right = [2, 9, 2, edge] * 1031
+    raw = left + right + [9]
+    offsets = [0, 0, len(left), len(left), len(raw) - 1, len(raw), len(raw)]
+    expected_keys = [9, edge, 4, 2, 2, 9, edge, 9]
+    expected_reverse = [0, 1, 2, 0, 3] * 1501 + [4, 5, 4, 6] * 1031 + [7]
+    weights = [(i * 37) % 113 - 55 for i in range(len(raw))]
+    grouped = [[] for _ in expected_keys]
+    for j, value in zip(expected_reverse, weights):
+        grouped[j].append(value)
+    combine = {"count": len, "max": max, "min": min}.get(mode, sum)
+    expected_freq = [combine(group) for group in grouped]
+
+    keys = torch.tensor(raw, dtype=dtype, device=setup_device)
+    ranges = torch.tensor(offsets, device=setup_device)
+    freq = None
+    if mode != "none":
+        freq = torch.tensor(
+            [] if mode == "count" else weights, dtype=torch.int64, device=setup_device
+        )
+    reduce = mode if mode in ("min", "max") else "sum"
+    monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
+    segmented_unique_cuda(keys, ranges, len(offsets) - 1, freq, reduce)
+    monkeypatch.setenv("DEMB_DETERMINISM_MODE", "ON")
+    for stream in (torch.cuda.current_stream(), torch.cuda.Stream()):
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            n, unique, reverse, ends, reduced = segmented_unique_cuda(
+                keys, ranges, len(offsets) - 1, freq, reduce
+            )
+            assert n.item() == len(expected_keys)
+            assert unique[: len(expected_keys)].tolist() == expected_keys
+            assert reverse.tolist() == expected_reverse
+            assert ends.tolist() == [0, 0, 4, 4, 7, 8, 8]
+            if mode == "none":
+                assert reduced.numel() == 0
+            else:
+                assert reduced[: len(expected_keys)].tolist() == expected_freq
+
+
+def _reduction_cases():
+    yield pytest.param(
+        "frequency_count", "count", torch.int64, False, id="frequency_count"
+    )
+    yield pytest.param(
+        "custom_frequency", "sum", torch.int64, False, id="custom_frequency"
+    )
+    for case in ("random_small", "random_large"):
+        for mode in ("sum", "min", "max"):
+            yield pytest.param(case, mode, torch.int64, False, id=f"{case}-{mode}")
+    for mode in ("count", "sum", "min", "max"):
+        yield pytest.param("warp", mode, torch.int64, False, id=f"warp-{mode}")
+        yield pytest.param("warp", mode, torch.int64, True, id=f"warp-stable-{mode}")
+        yield pytest.param("block", mode, torch.int64, False, id=f"block-int64-{mode}")
+        yield pytest.param(
+            "block", mode, torch.uint64, False, id=f"block-uint64-{mode}"
+        )
+
+
+def _reduction_inputs(case, device):
+    if case == "warp":
+        # Non-contiguous duplicates, a table boundary inside the first warp
+        # and a partial final warp.
+        i = torch.arange(1031, device=device)
+        offsets = torch.tensor([0, 13, 13, i.numel()], device=device)
+        weights = torch.where(i % 2 == 0, 2**35 + i, -(2**36 + i))
+        return i % 3, offsets, weights
+
+    if case == "block":
+        # More distinct keys than shared slots per slice, with duplicates
+        # across warps, an empty table and a partial final block.
+        n = 2**20 + 13
+        i = torch.arange(n, device=device)
+        offsets = torch.tensor([0, n // 2, n // 2, n], device=device)
+        weights = torch.where(i % 3 == 0, 2**40 + i, -(2**39 + i))
+        return i % 509, offsets, weights
+
+    num_keys, num_tables, key_range = {
+        "frequency_count": (100_000, 4, 1000),
+        "custom_frequency": (1000, 2, 100),
+        "random_small": (1000, 3, 100),
+        "random_large": (200_000, 3, 5000),
+    }[case]
+    rng = torch.Generator(device=device).manual_seed(42)
+    keys = torch.randint(key_range, (num_keys,), generator=rng, device=device)
+    tids = torch.randint(num_tables, (num_keys,), generator=rng, device=device)
+    order, offsets = make_segmented_range(tids, num_tables, device)
+    if case == "custom_frequency":
+        weights = torch.full_like(keys, 2)
+    elif case == "frequency_count":
+        weights = keys[:0]
+    else:
+        weights = torch.randint(2**40, (num_keys,), generator=rng, device=device)
+    return keys[order], offsets, weights
+
+
+def _assert_segmented_reduction(keys, offsets, values, mode, result):
+    num_unique, unique_keys, reverse, unique_offsets, frequencies = result
+    assert unique_keys.dtype == keys.dtype
+    assert frequencies.dtype == torch.int64
+    assert frequencies.shape == reverse.shape == keys.shape
+    assert unique_offsets.shape == offsets.shape
+    input_bounds = offsets.tolist()
+    output_bounds = unique_offsets.tolist()
+    assert output_bounds[0] == 0
+    assert output_bounds[-1] == num_unique.item()
+    # Index only the valid prefix. The uint64 test keys also fit in int64.
+    keys = keys.long()
+    unique_keys = unique_keys[: output_bounds[-1]].long()
+
+    # Build the reference within each input table, independent of the kernel's
+    # reverse indices and the order in which it emitted the unique keys.
+    reduce = {"count": "sum", "sum": "sum", "min": "amin", "max": "amax"}[mode]
+    for tid, (start, end) in enumerate(zip(input_bounds, input_bounds[1:])):
+        table_keys = keys[start:end]
+        distinct, group = torch.unique(table_keys, return_inverse=True)
+        lo, hi = output_bounds[tid : tid + 2]
+        assert hi - lo == distinct.numel(), f"table {tid}: wrong unique count"
+        indices = reverse[start:end]
+        assert (
+            (lo <= indices) & (indices < hi)
+        ).all(), f"table {tid}: invalid reverse index"
+        torch.testing.assert_close(unique_keys[indices], table_keys)
+
+        weights = torch.ones_like(table_keys) if mode == "count" else values[start:end]
+        expected = torch.empty_like(distinct)
+        expected.scatter_reduce_(0, group, weights, reduce=reduce, include_self=False)
+        torch.testing.assert_close(frequencies[indices], expected[group])
+
+
+@pytest.mark.parametrize("case, mode, dtype, stable", list(_reduction_cases()))
+def test_segmented_unique_reduction(
+    setup_device, monkeypatch, case, mode, dtype, stable
+):
+    if stable:
+        monkeypatch.setenv("DEMB_DETERMINISM_MODE", "ON")
+    else:
+        monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
+
+    keys, offsets, weights = _reduction_inputs(case, setup_device)
+    keys = keys.to(dtype)
+    values = weights[:0] if mode == "count" else weights
+    args = (keys, offsets, offsets.numel() - 1, values)
+    if case in ("frequency_count", "custom_frequency"):
+        result = segmented_unique_cuda(*args)  # Exercise the default sum.
+    else:
+        result = segmented_unique_cuda(*args, "sum" if mode == "count" else mode)
+    _assert_segmented_reduction(keys, offsets, values, mode, result)
+
+
+@pytest.mark.parametrize("keep_num_valid", [False, True])
+def test_unique_batch_keeps_table_local_counts_and_max_scores(keep_num_valid):
+    from dynamicemb.lookup.embedding_batch import EmbeddingBatch
+    from dynamicemb.lookup.unique import deduplicate_batch
+
+    raw = EmbeddingBatch(
+        keys=torch.tensor([3, 5, 3, 3, 3], device="cuda"),
+        frequencies=torch.tensor([1, 2, 3, 4, 5], device="cuda", dtype=torch.int32),
+        customized_scores=torch.tensor([-5, 6, -7, 9, 10], device="cuda"),
+    )
+    unique_batch, reverse, sizes = deduplicate_batch(
+        raw, raw.keys.new_tensor([0, 3, 5]), keep_num_valid=keep_num_valid
+    )
+    assert sizes.is_cuda == keep_num_valid
+    if keep_num_valid:
+        assert unique_batch.num_valid.is_cuda and unique_batch.num_valid.item() == 3
+        assert unique_batch.keys.numel() == raw.keys.numel()
+    else:
+        assert unique_batch.num_valid is None and unique_batch.keys.numel() == 3
+    assert sizes.tolist() == [2, 1]
+    torch.testing.assert_close(unique_batch.keys[reverse], raw.keys)
+    assert unique_batch.tids[reverse].tolist() == [0, 0, 0, 1, 1]
+    assert unique_batch.frequencies[reverse].tolist() == [4, 2, 4, 9, 9]
+    assert unique_batch.customized_scores[reverse].tolist() == [-5, 6, -5, 10, 10]
+
+
+def test_device_count_empty_batch():
+    from dynamicemb.lookup.embedding_batch import EmbeddingBatch
+    from dynamicemb.lookup.unique import deduplicate_batch
+
+    raw = EmbeddingBatch(torch.empty(0, device="cuda", dtype=torch.long))
+    unique_batch, reverse, sizes = deduplicate_batch(
+        raw, raw.keys.new_tensor([0, 0, 0]), keep_num_valid=True
+    )
+    assert unique_batch.num_valid.is_cuda and unique_batch.num_valid.item() == 0
+    assert sizes.is_cuda and sizes.tolist() == [0, 0]
+    assert unique_batch.keys.numel() == reverse.numel() == unique_batch.tids.numel() == 0
+
+
 def test_segmented_unique_basic(setup_device):
     """Test basic segmented unique operation with large input (1M keys)."""
     device = setup_device
@@ -336,113 +530,6 @@ def test_segmented_unique_stress(setup_device):
     )
 
 
-def test_segmented_unique_with_frequency_counters(setup_device):
-    """Test segmented unique with frequency counting enabled."""
-    device = setup_device
-    torch.cuda.get_device_properties(device).multi_processor_count
-
-    num_tables = 4
-    num_keys = 100000
-
-    keys_raw = torch.randint(0, 1000, (num_keys,), dtype=torch.int64, device=device)
-    table_assignments = torch.randint(
-        0, num_tables, (num_keys,), dtype=torch.int64, device=device
-    )
-    sort_idx, segmented_range = make_segmented_range(
-        table_assignments, num_tables, device
-    )
-    keys = keys_raw[sort_idx]
-
-    # Enable frequency counting by passing an empty tensor (numel==0)
-    # This enables counting with each key occurrence counted as 1
-    empty_freq_tensor = torch.empty(0, dtype=torch.int64, device=device)
-
-    (
-        num_uniques,
-        unique_keys,
-        output_indices,
-        table_offsets,
-        freq_counters,
-    ) = segmented_unique_cuda(keys, segmented_range, num_tables, empty_freq_tensor)
-    torch.cuda.synchronize()
-
-    # freq_counters should have values
-    total_unique = num_uniques.item()
-    assert (
-        freq_counters.numel() == num_keys
-    ), "freq_counters should have num_keys elements"
-
-    # Sum of frequencies should equal num_keys (each input counted once)
-    freq_sum = freq_counters[:total_unique].sum().item()
-    assert (
-        freq_sum == num_keys
-    ), f"Sum of frequencies should be {num_keys}, got {freq_sum}"
-
-    # Verify reconstruction still works
-    unique_keys_cpu = unique_keys.cpu()
-    output_indices_cpu = output_indices.cpu()
-    keys_cpu = keys.cpu()
-
-    reconstructed = unique_keys_cpu[output_indices_cpu]
-    assert torch.equal(
-        reconstructed, keys_cpu
-    ), "Reconstruction failed with freq counters"
-
-    print(
-        f"Segmented unique with frequency counters test passed: {total_unique} unique, freq_sum={freq_sum}"
-    )
-
-
-def test_segmented_unique_with_custom_frequencies(setup_device):
-    """Test segmented unique with custom input frequencies."""
-    device = setup_device
-    torch.cuda.get_device_properties(device).multi_processor_count
-
-    num_tables = 2
-    num_keys = 1000
-
-    keys_raw = torch.randint(0, 100, (num_keys,), dtype=torch.int64, device=device)
-    table_assignments = torch.randint(
-        0, num_tables, (num_keys,), dtype=torch.int64, device=device
-    )
-    sort_idx, segmented_range = make_segmented_range(
-        table_assignments, num_tables, device
-    )
-    keys = keys_raw[sort_idx]
-
-    # Custom frequencies: each key occurrence has frequency 2 (sorted same as keys)
-    input_frequencies = torch.full((num_keys,), 2, dtype=torch.int64, device=device)
-
-    (
-        num_uniques,
-        unique_keys,
-        output_indices,
-        table_offsets,
-        freq_counters,
-    ) = segmented_unique_cuda(keys, segmented_range, num_tables, input_frequencies)
-    torch.cuda.synchronize()
-
-    total_unique = num_uniques.item()
-
-    # Sum of frequencies should equal 2 * num_keys (each input counted as 2)
-    freq_sum = freq_counters[:total_unique].sum().item()
-    assert (
-        freq_sum == 2 * num_keys
-    ), f"Sum of frequencies should be {2 * num_keys}, got {freq_sum}"
-
-    # Verify reconstruction still works
-    unique_keys_cpu = unique_keys.cpu()
-    output_indices_cpu = output_indices.cpu()
-    keys_cpu = keys.cpu()
-
-    reconstructed = unique_keys_cpu[output_indices_cpu]
-    assert torch.equal(
-        reconstructed, keys_cpu
-    ), "Reconstruction failed with custom freq"
-
-    print(f"Segmented unique with custom frequencies test passed: freq_sum={freq_sum}")
-
-
 def test_expand_table_ids(setup_device):
     """Test expand_table_ids_cuda (identity mapping, local_batch_size=1)."""
     device = setup_device
@@ -544,46 +631,6 @@ def test_flagged_compact(setup_device, N, flag_mode, input_spec):
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
-
-
-@pytest.mark.parametrize("reduce", ["sum", "max", "min"])
-@pytest.mark.parametrize("num_keys,key_range", [(1000, 100), (200000, 5000)])
-def test_segmented_unique_reduce(setup_device, reduce, num_keys, key_range):
-    """A repeated key's value is reduced by `reduce` (sum / max / min)."""
-    device = setup_device
-    num_tables = 3
-
-    keys_raw = torch.randint(
-        0, key_range, (num_keys,), dtype=torch.int64, device=device
-    )
-    table_assignments = torch.randint(
-        0, num_tables, (num_keys,), dtype=torch.int64, device=device
-    )
-    sort_idx, segmented_range = make_segmented_range(
-        table_assignments, num_tables, device
-    )
-    keys = keys_raw[sort_idx]
-    # Large non-negative values: a narrower accumulator would lose bits.
-    values = torch.randint(0, 2**40, (num_keys,), dtype=torch.int64, device=device)
-
-    num_uniques, unique_keys, output_indices, _, freq = segmented_unique_cuda(
-        keys, segmented_range, num_tables, values, reduce
-    )
-    torch.cuda.synchronize()
-
-    total_unique = num_uniques.item()
-    assert torch.equal(unique_keys[:total_unique][output_indices], keys)
-
-    # Reference: reduce `values` into the unique slot each input maps to.
-    ref_op = {"sum": "sum", "max": "amax", "min": "amin"}[reduce]
-    init = {"sum": 0, "max": 0, "min": 2**62}[reduce]
-    # Every unique slot has at least one occurrence, so include_self=False
-    # leaves no slot at `init`.
-    expected = torch.full((total_unique,), init, dtype=torch.int64, device=device)
-    expected.scatter_reduce_(
-        0, output_indices, values, reduce=ref_op, include_self=(reduce == "sum")
-    )
-    assert torch.equal(freq[:total_unique], expected)
 
 
 @pytest.mark.parametrize("reduce", ["max", "min"])

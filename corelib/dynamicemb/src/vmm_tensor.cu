@@ -328,7 +328,8 @@ private:
 class HostVMMTensor {
 
 public:
-  HostVMMTensor(std::size_t numel, torch::Dtype dtype, int device)
+  HostVMMTensor(std::size_t numel, torch::Dtype dtype, int device,
+                const std::string &page_policy)
       : dtype_(dtype), device_(device), m_logical_numel(numel) {
 
     if (numel == 0) {
@@ -339,6 +340,9 @@ public:
       throw std::runtime_error("Invalid device id\n");
     }
 
+    TORCH_CHECK(page_policy == "system" || page_policy == "base" ||
+                    page_policy == "thp",
+                "HostVMMTensor page_policy must be system, base or thp");
     auto scalar_type = static_cast<torch::ScalarType>(dtype);
     auto dtype_bytes = get_size(scalar_type);
     std::size_t required_bytes = numel * dtype_bytes;
@@ -362,9 +366,9 @@ public:
     if (page_size == -1) {
       throw std::runtime_error("sysconf error\n");
     }
-    m_page_size = page_size;
+    m_base_page_size = page_size;
     m_size =
-        (required_bytes + m_page_size - 1) / m_page_size * m_page_size;
+        (required_bytes + m_base_page_size - 1) / m_base_page_size * m_base_page_size;
     // Map exactly the bytes we back. The previous implementation mmap'd the
     // whole machine's RAM per tensor as a "reservation"; with many tables those
     // multi-TB mappings accumulate and exhaust the process virtual address
@@ -380,6 +384,17 @@ public:
                                " bytes): " + std::strerror(errno));
     }
 
+    // Set the VMA policy before the first fault. mremap preserves the VMA
+    // flags on growth and relocation, including when mlock populates the tail.
+    if (page_policy != "system" &&
+        madvise(m_addr_h, m_size, page_policy == "thp" ? MADV_HUGEPAGE
+                                                       : MADV_NOHUGEPAGE) == -1) {
+      const int error = errno;
+      munmap(m_addr_h, m_size);
+      throw std::runtime_error("HostVMMTensor madvise(" + page_policy +
+                               ") failed: " + std::strerror(error));
+    }
+
     // MADV_WILLNEED is only a readahead hint; the memset loop below and mlock()
     // are what actually fault in and pin the pages, so a failure here is
     // non-fatal. Surface it as a warning rather than aborting (or swallowing).
@@ -388,12 +403,9 @@ public:
                 << std::strerror(errno) << " (non-fatal)\n";
     }
 
-    // memset(m_addr_h, 0, m_size);
-    uintptr_t aligned_ptr =
-        (((uintptr_t)m_addr_h + m_page_size - 1) & ~(m_page_size - 1));
-    for (uintptr_t p = aligned_ptr; p < ((uintptr_t)m_addr_h + m_size);
-         p += m_page_size) {
-      memset((void *)p, 0, 1);
+    // THP is best effort. Fault every base page, including partial huge pages.
+    for (std::size_t offset = 0; offset < m_size; offset += m_base_page_size) {
+      static_cast<char *>(m_addr_h)[offset] = 0;
     }
 
     // Lock the physical page corresponding to the virtual address
@@ -489,10 +501,10 @@ public:
     }
 
     std::size_t new_bytes =
-        (required_bytes + m_page_size - 1) / m_page_size * m_page_size;
+        (required_bytes + m_base_page_size - 1) / m_base_page_size * m_base_page_size;
     std::size_t total_ram = getTotalPhysicalMemory();
     std::size_t total_ram_aligned =
-        (total_ram + m_page_size - 1) / m_page_size * m_page_size;
+        (total_ram + m_base_page_size - 1) / m_base_page_size * m_base_page_size;
     if (new_bytes > total_ram_aligned) {
       throw std::runtime_error(
           "Requested HostVMMTensor size exceeds total physical memory");
@@ -536,11 +548,8 @@ public:
       std::cerr << "HostVMMTensor::extend: madvise(MADV_WILLNEED) failed: "
                 << std::strerror(errno) << " (non-fatal)\n";
     }
-    uintptr_t aligned_ptr =
-        (((uintptr_t)tail_start + m_page_size - 1) & ~(m_page_size - 1));
-    for (uintptr_t p = aligned_ptr; p < ((uintptr_t)m_addr_h + new_bytes);
-         p += m_page_size) {
-      memset((void *)p, 0, 1);
+    for (std::size_t offset = old_size; offset < new_bytes; offset += m_base_page_size) {
+      static_cast<char *>(m_addr_h)[offset] = 0;
     }
 
     if (mlock(m_addr_h, new_bytes) == -1) {
@@ -629,7 +638,7 @@ private:
 
   void *m_addr_h = nullptr;
   CUdeviceptr m_addr_d = 0;
-  std::size_t m_page_size = 0;
+  std::size_t m_base_page_size = 0;
   std::size_t m_size = 0;           // allocated bytes (page-aligned)
   std::size_t m_logical_numel = 0;  // user-visible element count
   std::size_t m_reserved = 0;
@@ -654,8 +663,8 @@ void bind_vmm_op(py::module &m) {
            "Bytes actually mapped (page-aligned); >= logical bytes.");
 
   py::class_<dyn_emb::HostVMMTensor>(m, "HostVMMTensor")
-      .def(py::init<std::size_t, torch::Dtype, int>(), py::arg("numel"),
-           py::arg("dtype"), py::arg("device"))
+      .def(py::init<std::size_t, torch::Dtype, int, const std::string &>(), py::arg("numel"),
+           py::arg("dtype"), py::arg("device"), py::arg("page_policy") = "system")
       .def("extend", &dyn_emb::HostVMMTensor::extend,
            py::arg("new_total_logical_numel"),
            "Set logical size to new_total_logical_numel; uses slack, then allocates if needed.")

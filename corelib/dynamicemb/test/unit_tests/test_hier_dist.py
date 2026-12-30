@@ -787,12 +787,21 @@ class Probe:
     def __init__(self, ec: ShardedDynamicEmbeddingCollection, dim: int) -> None:
         self.kjt: Optional[KeyedJaggedTensor] = None
         self.grad: Optional[torch.Tensor] = None
+        self.communication_only = False
+        self.grad_calls = 0
         lookup = ec._lookups[rw_index(ec)]
         orig = lookup.forward
         hier = getattr(lookup, "_hier", None)
 
         def forward(features):
-            out = orig(features)
+            if self.communication_only:
+                # Release table pins through its normal no-grad path. The leaf
+                # still exercises the real row mapping and output dist twice.
+                with torch.no_grad():
+                    out = orig(features)
+                out = out.detach().requires_grad_(True)
+            else:
+                out = orig(features)
             self.kjt = features
             rows = (
                 hier.key_rows(features)
@@ -804,6 +813,7 @@ class Probe:
             return out
 
         def keep(grad, rows):
+            self.grad_calls += 1
             grad = grad.detach().view(-1, dim)
             self.grad = (grad if rows is None else grad[rows]).clone()
 
@@ -1915,15 +1925,26 @@ def orders_of(
     failures += step("two forwards, one backward")
 
     losses = {}
-    for side, ec in (("ref", pair.ref), ("hier", pair.hier)):
-        run = run_model(ec, batch(iteration), False)
-        losses[side] = loss_of(case, case_idx, iteration, rank, run.out)
-        losses[side].backward(retain_graph=True)
-        losses[side].backward()
-    checks = {
-        "second bwd": same_keys_grads(case, pair),
-        "tables": same_tables(case, pair, world_size)[0],
-    }
+    for side, ec, probe in (
+        ("ref", pair.ref, pair.ref_probe),
+        ("hier", pair.hier, pair.hier_probe),
+    ):
+        probe.communication_only = True
+        try:
+            run = run_model(ec, batch(iteration), False)
+            losses[side] = loss_of(case, case_idx, iteration, rank, run.out)
+        finally:
+            probe.communication_only = False
+        probe.grad_calls = 0
+    checks = {"op": run.result is not None}
+    for i in range(2):
+        for loss in losses.values():
+            loss.backward(retain_graph=i == 0)
+        checks[f"bwd {i}"] = (
+            pair.ref_probe.grad_calls == pair.hier_probe.grad_calls == i + 1
+            and same_keys_grads(case, pair)
+        )
+    checks["tables"] = same_tables(case, pair, world_size)[0]
     del losses
     failures += report(f"{case.name}: a second backward (retain_graph)", checks, log)
     iteration += 1

@@ -4,9 +4,11 @@
 
 import pytest
 import torch
-from dynamicemb import DynamicEmbScoreStrategy, DynamicEmbTableOptions
+from dynamicemb import DynamicEmbScoreStrategy, DynamicEmbTableOptions, RowMapping
 from dynamicemb.key_value_table import (
+    DynamicEmbStorage,
     _expand_tables_impl,
+    _resolve_value_row_mapping,
     create_table_state,
     get_expand_info,
 )
@@ -20,8 +22,13 @@ from dynamicemb.scored_hashtable import ScoreArg, ScorePolicy
     "score_strategy",
     [DynamicEmbScoreStrategy.TIMESTAMP, DynamicEmbScoreStrategy.STEP],
 )
-def test_expansion_value_capacity(on_host, max_capacity, score_strategy):
+@pytest.mark.parametrize("ordered", [False, True])
+def test_expansion_value_capacity(on_host, max_capacity, score_strategy, ordered, monkeypatch):
     """Every slot in an expanded key map must have a writable value row."""
+    if ordered:
+        monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
+    else:
+        monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
     device = torch.device("cuda", torch.cuda.current_device())
     option = DynamicEmbTableOptions(
         dim=128,
@@ -130,3 +137,37 @@ def test_no_eviction_expansion_target_honors_max_load_factor():
     assert flags == [True]
     assert targets[0] >= n_keys / option.max_load_factor
     assert targets[0] > option.max_capacity
+
+
+def test_row_mapping_options():
+    default = DynamicEmbTableOptions()
+    assert default.value_row_mapping is RowMapping.AUTO
+    assert len({DynamicEmbTableOptions(value_row_mapping=m) for m in RowMapping}) == 3
+    with pytest.raises(TypeError, match="value_row_mapping"):
+        DynamicEmbTableOptions(value_row_mapping="indirect")
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        dict(init_capacity=1024),
+        dict(score_strategy=DynamicEmbScoreStrategy.NO_EVICTION),
+    ],
+)
+def test_rehash_requires_indirect_rows(options):
+    option = DynamicEmbTableOptions(
+        dim=8,
+        max_capacity=4096,
+        init_capacity=options.get("init_capacity", 4096),
+        score_strategy=options.get("score_strategy", DynamicEmbScoreStrategy.TIMESTAMP),
+        bucket_capacity=128,
+        local_hbm_for_values=1024**3,
+        device_id=torch.cuda.current_device(),
+    )
+    for mapping in (RowMapping.AUTO, RowMapping.INDIRECT):
+        option.value_row_mapping = mapping
+        assert _resolve_value_row_mapping([option]) is RowMapping.INDIRECT
+
+    option.value_row_mapping = RowMapping.SLOT
+    with pytest.raises(ValueError, match="value_row_mapping=SLOT"):
+        DynamicEmbStorage([option], AdamDynamicEmbeddingOptimizer(OptimizerArgs()))

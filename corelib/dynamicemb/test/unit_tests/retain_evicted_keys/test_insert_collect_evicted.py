@@ -116,7 +116,7 @@ def test_collect_evicted_lrulfu_cubin_matches_oracle(current_device):
     device = current_device
     bc = 128
     table = _lru_lfu_table(bc, bucket_capacity=bc)  # single bucket: all compete
-    assert table.score_fn_key_ == 0, "default path must use the built-in Lex cubin"
+    assert not table.eviction_policy_.is_custom, "default path must use the built-in Lex cubin"
 
     G, per = 10, 10
     n = G * per
@@ -271,24 +271,31 @@ def test_collect_evicted_no_eviction_empty(current_device):
     assert evicted_keys.numel() == 0 and evicted_tids.numel() == 0
 
 
-def test_collect_evicted_determinism_mode_raises(current_device, monkeypatch):
-    """collect_evicted is unsupported under DEMB_DETERMINISM_MODE -> RuntimeError
-    (raised before the deterministic-insert path, so num_scores is irrelevant)."""
+def test_deterministic_collect_evicted_across_waves(current_device, monkeypatch):
+    """The first wave replaces one resident, the next two replace two each."""
+    table = _assign_table([128, 128])
+    keys = torch.arange(1, 256, device=current_device)
+    tids = (keys > 128).long()
+    _plain_insert(table, keys, tids, keys.to(torch.uint64), ScorePolicy.ASSIGN, "score1")
+
     monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
-    device = current_device
-    table = _assign_table(128, bucket_capacity=128)
-    n = 8
-    keys = torch.arange(1, 1 + n, dtype=torch.int64, device=device)
-    tids = torch.zeros(n, dtype=torch.int64, device=device)
-    scores = torch.arange(1, 1 + n, dtype=torch.int64, device=device).to(torch.uint64)
-    with pytest.raises(RuntimeError, match="collect_evicted"):
-        table.insert(
-            keys,
-            tids,
-            ScoreArg(name="score1", value=scores, policy=ScorePolicy.ASSIGN),
-            _ir(n, table, device),
-            collect_evicted=True,
-        )
+    incoming = torch.arange(1000, 1006, device=current_device)
+    results = _ir(len(incoming), table, current_device)
+    rows, count, victims, victim_tids, slots = table.insert(
+        incoming,
+        incoming % 2,
+        ScoreArg("score1", incoming.to(torch.uint64), ScorePolicy.ASSIGN),
+        results,
+        collect_evicted=True,
+        return_slots=True,
+    )
+    assert count.item() == 5
+    assert (results == InsertResult.EVICT.value).sum().item() == 5
+    assert (rows >= 0).all()
+    torch.testing.assert_close(rows, slots)
+    assert sorted(zip(victim_tids[:5].tolist(), victims[:5].tolist())) == [
+        (0, 1), (0, 2), (0, 3), (1, 129), (1, 130)
+    ]
 
 
 # ---------------------------------------------------------------------------

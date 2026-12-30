@@ -24,88 +24,10 @@ from dynamicemb import (
     EmbOptimType,
 )
 from dynamicemb.batched_dynamicemb_tables import BatchedDynamicEmbeddingTablesV2
-from dynamicemb.embedding_admission import FrequencyAdmissionStrategy, KVCounter
 
-DIM = 8
-CAPACITY = 4096
-# Bytes of one table's values (SGD keeps no optimizer state).
-TABLE_BYTES = CAPACITY * DIM * 4
+from runtime_helpers import DIM, ALL_LAYOUTS, PINNING_LAYOUTS, make_model, batch, pins, check_values
+
 POOLINGS = [DynamicEmbPoolingMode.NONE, DynamicEmbPoolingMode.SUM]
-# Layouts whose slots are pinned, and so have a ref counter to look at.
-PINNING_LAYOUTS = ["hbm", "cache"]
-ALL_LAYOUTS = ["hbm", "cache", "hybrid", "host"]
-
-
-def make_model(pooling, layout, admit=False):
-    assert torch.cuda.is_available()
-    caching = layout == "cache"
-    # Each table's HBM budget against its bytes picks the layout.
-    local_hbm = {
-        "hbm": 1024**3,
-        "cache": 1024 * DIM * 4,  # a cache smaller than the working set
-        "hybrid": TABLE_BYTES // 2,  # half of the table in HBM
-        "host": 0,
-    }[layout]
-    options = [
-        DynamicEmbTableOptions(
-            dim=DIM,
-            max_capacity=CAPACITY,
-            init_capacity=CAPACITY,
-            bucket_capacity=128,
-            device_id=torch.cuda.current_device(),
-            index_type=torch.int64,
-            embedding_dtype=torch.float32,
-            local_hbm_for_values=local_hbm,
-            caching=caching,
-            initializer_args=DynamicEmbInitializerArgs(
-                mode=DynamicEmbInitializerMode.DEBUG
-            ),
-            # A key is rejected the first time it is seen and admitted the second.
-            admit_strategy=FrequencyAdmissionStrategy(
-                threshold=2, counter=KVCounter(CAPACITY)
-            )
-            if admit
-            else None,
-        )
-        for _ in range(2)
-    ]
-    model = BatchedDynamicEmbeddingTablesV2(
-        table_options=options,
-        table_names=["t0", "t1"],
-        feature_table_map=[0, 1],
-        output_dtype=torch.float32,
-        pooling_mode=pooling,
-        optimizer=EmbOptimType.SGD,
-        learning_rate=0.25,
-    )
-    assert model.training
-    assert (model._cache is not None) == caching
-    if layout in PINNING_LAYOUTS:
-        owner = model._cache if caching else model._storage
-        return model, owner._state.key_index_map._ref_counter
-    return model, None
-
-
-def batch(iteration):
-    keys = torch.cat(
-        [torch.arange(16) + 16 * iteration, torch.arange(16) + 10000 + 16 * iteration]
-    ).cuda()
-    offsets = torch.arange(0, 33, 8, dtype=torch.int64, device="cuda")
-    return keys, offsets
-
-
-def check_values(output, keys, pooling):
-    # DEBUG initializer: a row holds its key, also for a key admission rejects.
-    values = (keys % 100000).float()
-    if pooling == DynamicEmbPoolingMode.NONE:
-        expected = values[:, None].expand(-1, DIM)
-    else:
-        expected = values.reshape(2, 2, DIM).sum(-1).T.repeat_interleave(DIM, dim=1)
-    torch.testing.assert_close(output, expected, rtol=0, atol=0)
-
-
-def pins(counter):
-    return counter.sum().item()
 
 
 def no_grad_forward(model, keys, offsets, pooling):
@@ -160,7 +82,12 @@ def test_admission_grad_forward_pins_only_admitted_keys(pooling, layout):
     keys, offsets = batch(0)
     # First sight: every key is rejected (slot -1). Nothing is pinned, and backward
     # has nothing to release.
+    model.prefetch(keys, offsets)
+    placement = model.runtime.peek_prefetch().placement
+    assert placement.non_admitted_positions is not None
     output = model(keys, offsets)
+    assert output.grad_fn.placement.non_admitted_positions is None
+    assert output.grad_fn.placement.slots is placement.slots
     check_values(output, keys, pooling)
     assert pins(counter) == 0
     output.backward(torch.zeros_like(output))
@@ -177,40 +104,58 @@ def test_admission_grad_forward_pins_only_admitted_keys(pooling, layout):
 @pytest.mark.parametrize("layout", PINNING_LAYOUTS)
 @pytest.mark.parametrize("admit", [False, True])
 @pytest.mark.parametrize("grad_first", [False, True])
-def test_no_grad_release_leaves_other_batch_pinned(pooling, layout, admit, grad_first):
-    """Two batches in flight: releasing one must leave the other's pins alone."""
+def test_prefetch_fifo_and_pin_lifetime(pooling, layout, admit, grad_first):
+    """Forward consumes batches in order. Only the grad batch stays pinned until backward."""
     model, counter = make_model(pooling, layout, admit)
+    runtime = model.runtime
     batches = [batch(0), batch(1)]
     if admit:
         for keys, offsets in batches:  # first sight: rejected; admitted from now on
             no_grad_forward(model, keys, offsets, pooling)
 
+    def forward(inputs, *, grad_enabled):
+        keys, offsets = inputs
+        with torch.set_grad_enabled(grad_enabled):
+            output = model(keys, offsets)
+        assert output.requires_grad == grad_enabled
+        check_values(output, keys, pooling)
+        return output
+
     model.prefetch(*batches[0])
+    first = runtime.peek_prefetch()
+    assert first is not None
+    assert (runtime.num_queued_batches, runtime.num_active_batches) == (1, 0)
     one_batch = pins(counter)
     assert one_batch > 0
+
     model.prefetch(*batches[1])
+    assert runtime.peek_prefetch() is first
+    assert (runtime.num_queued_batches, runtime.num_active_batches) == (2, 0)
     # The batches share no key, so their pins add up.
     assert pins(counter) == 2 * one_batch
 
-    # Forwards pop the prefetched batches in order.
-    modes = [not grad_first, grad_first]  # True: under no_grad
-    outputs = []
-    for (keys, offsets), no_grad in zip(batches, modes):
-        with torch.set_grad_enabled(not no_grad):
-            output = model(keys, offsets)
-        assert output.requires_grad != no_grad
-        check_values(output, keys, pooling)
-        outputs.append(output)
+    first_output = forward(batches[0], grad_enabled=grad_first)
+    second = runtime.peek_prefetch()
+    assert second is not None and second is not first
+    assert (runtime.num_queued_batches, runtime.num_active_batches) == (1, int(grad_first))
+    assert pins(counter) == (2 if grad_first else 1) * one_batch
 
-    # Only the no-grad batch gave its pins back; the grad one waits for backward.
+    second_output = forward(batches[1], grad_enabled=not grad_first)
+    assert runtime.peek_prefetch() is None
+    assert (runtime.num_queued_batches, runtime.num_active_batches) == (0, 1)
     assert pins(counter) == one_batch
-    grad_output = outputs[1 if not grad_first else 0]
+
+    grad_output = first_output if grad_first else second_output
     grad_output.backward(torch.zeros_like(grad_output))
+    assert (runtime.num_queued_batches, runtime.num_active_batches) == (0, 0)
     assert torch.count_nonzero(counter).item() == 0
 
 
 @pytest.mark.parametrize("grad_first", [False, True])
-def test_no_grad_release_after_rehash_by_a_later_prefetch(grad_first):
+@pytest.mark.parametrize("pooling", POOLINGS)
+def test_no_grad_release_after_rehash_by_a_later_prefetch(
+    grad_first, pooling, monkeypatch
+):
     """The second batch's prefetch expands the tables (a rehash), which moves the
     first batch's keys to other slots. Whichever batch runs under no_grad gives
     its pins back at the slots its keys hold now: no counter goes below 0, the
@@ -220,6 +165,7 @@ def test_no_grad_release_after_rehash_by_a_later_prefetch(grad_first):
     options = [
         DynamicEmbTableOptions(
             dim=DIM,
+            initializer_args=DynamicEmbInitializerArgs(mode=DynamicEmbInitializerMode.DEBUG),
             init_capacity=1024,
             max_capacity=16384,
             index_type=torch.int64,
@@ -236,7 +182,7 @@ def test_no_grad_release_after_rehash_by_a_later_prefetch(grad_first):
         table_options=options,
         table_names=names,
         feature_table_map=[0, 1],
-        pooling_mode=DynamicEmbPoolingMode.SUM,
+        pooling_mode=pooling,
         optimizer=EmbOptimType.SGD,
         learning_rate=0.3,
     )
@@ -260,6 +206,9 @@ def test_no_grad_release_after_rehash_by_a_later_prefetch(grad_first):
     counts = [len(names) * len(first_keys), len(names) * len(second_keys)]
 
     model.prefetch(*batches[0])
+    first = model.runtime.peek_prefetch()
+    old_slots = first.placement.slots.clone()
+    old_rows = first.placement.value_rows.clone()
     capacities = [capacity(t) for t in range(len(names))]
     model.prefetch(*batches[1])
     assert all(
@@ -267,10 +216,31 @@ def test_no_grad_release_after_rehash_by_a_later_prefetch(grad_first):
     ), "the second prefetch did not expand every table"
     assert pins(counter()) == sum(counts)
 
+    from dynamicemb.state.key_index_ops import _find_keys
+
+    *_, rows, slots = _find_keys(
+        model.tables._state, first.unique_batch.keys, first.unique_batch.tids,
+        update_scores=False, return_slots=True, compact_missing=False,
+    )
+    assert (old_slots != slots).any()
+    torch.testing.assert_close(rows, old_rows)
+
+    def unexpected_compaction(*args, **kwargs):
+        pytest.fail("Refreshing pinned slots must not read a missing-key count")
+
+    monkeypatch.setattr(
+        "dynamicemb.state.key_index_ops.flagged_compact", unexpected_compaction
+    )
     outputs = []
     for no_grad in [not grad_first, grad_first]:
         with torch.set_grad_enabled(not no_grad):
-            outputs.append(model(*batches[len(outputs)]))
+            inputs = batches[len(outputs)]
+            output = model(*inputs)
+            expected = inputs[0].float()[:, None].expand(-1, DIM)
+            if pooling == DynamicEmbPoolingMode.SUM:
+                expected = torch.cat(expected.chunk(2), dim=1)
+            torch.testing.assert_close(output, expected)
+            outputs.append(output)
         assert (counter() >= 0).all(), "a ref counter went below 0"
     # Only the no-grad batch gave its pins back.
     assert pins(counter()) == counts[0 if grad_first else 1]

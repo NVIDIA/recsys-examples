@@ -141,9 +141,9 @@ class PaddedBuffer:
     def state(self) # values[:, max_emb_dim:], a writable view
 ```
 
-- Functions that make rows (`_initialize_rows`, the HBM-direct and cache paths) take a `PaddedBufferView` and return a `PaddedBuffer`; backward updates from `ctx.unique_values.view` and `.values`, so it no longer rebuilds the view from the storage.
+- For new cache rows, `create_initialized_rows` uses the cached `buffers.padded_buffer_view()` and `buffers.dtype` to allocate a `PaddedBuffer`. The initializer fills the embeddings and the supplied optimizer resets any state.
 - Resetting the optimizer state is not a method of `PaddedBuffer`: each caller does `if buf.has_state: optimizer.reset_optimizer_states(buf.state(), [indices=...], emb_dims=view.emb_dims[table_ids])`.
-- `_padded_buffer_view(storage)` (in `batched_dynamicemb_function.py`) builds the view once per batch from `storage.embedding_dims(on_device=True)`, `max_embedding_dim()`, `max_value_dim()` and `all_dims_vec4()`.
+- HBM-direct prefetch and forward use `padded_view_for_storage(storage)` in `state/mixed_dim_buffers.py` to build the view from `storage.embedding_dims(on_device=True)`, `max_embedding_dim()`, `max_value_dim()` and `all_dims_vec4()`.
 
 `find` of our own storages (`DynamicEmbStorage`, `HybridStorage`) returns the found rows as a `PaddedBuffer`: the padding was always there, hidden in the shape. They, and `DynamicEmbCache`, no longer inherit from `Storage` / `Cache`, which now name only the interface of an external store, whose `find` still returns a tensor. A caller that takes either kind reads the rows through `padded_values(rows)` (`PaddedBuffer` -> `.values`, a tensor as it is) or wraps a tensor in a `PaddedBuffer` with its own view (the generic forward).
 
@@ -156,7 +156,8 @@ The view is the first parameter (it says which tables to operate on, like `self`
 void load_from_flat_table_emb(const FlatTablesView &view, at::Tensor indices,
                               at::Tensor table_ids, at::Tensor output,
                               c10::optional<at::Tensor> entry_of_row,
-                              c10::optional<at::Tensor> out_row);
+                              c10::optional<at::Tensor> out_row, int max_blocks,
+                              bool zero_missing = false);
 void store_to_flat_table_value(const FlatTablesView &view, at::Tensor indices,
                                at::Tensor table_ids, at::Tensor input);
 // Optimizers (flat)
@@ -171,6 +172,7 @@ void adam_update_for_padded_buffer(const PaddedBufferView &view, at::Tensor grad
                                    float weight_decay, uint32_t iter_num);
 ```
 
+- Partial gathers skip negative indices to preserve rows written by another pass. The HBM-direct forward sets `zero_missing` so an unplaced key produces zeros even in a reused output buffer. Admission rejections still receive their configured initializer.
 - A flat optimizer's `max_emb_dim`, `all_dims_vec4` and `table_dtype` all come from the view and are no longer passed separately.
 - A padded optimizer's `emb_dim` (that is, `max_emb_dim`, where the optimizer state starts), `value_dim` (that is, `max_value_dim`, the row stride of `values`) and `all_dims_vec4` all come from the `PaddedBufferView`. The entry checks `values.dim() == 2`, `values.stride(1) == 1` and `values.stride(0) == view.max_value_dim`, and raises if any fails (host-side shape only, no synchronization). The dtype is that of the `values` tensor.
 - A `PaddedBufferView` must have `emb_dims`; the kernels' former `table_emb_dims == nullptr` ("every row has the same dim") fallback is gone. It can come back when a caller needs it.
@@ -189,7 +191,7 @@ One-shot replacement, no old overloads kept: each family of entry points (row I/
 
 1. **Add the two views.** `mixed_dim_params.cuh` and `mixed_dim_view.h` / `.cu` under `src/state/`: the `PaddedBufferView` / `FlatTablesView` classes, the two Params structs and the pybind. No existing entry point changes. Tests: construction, validation branches, `params()`.
 2. **Row I/O.** The seven entry points of `dynamic_emb_op.cu` and their kernels take a `FlatTablesView`. `MixedDimBuffers` gains `flat_tables_view()` / `padded_buffer_view()` and its row I/O uses them. Only `MixedDimBuffers` calls these seven extension functions from Python (no test calls them directly), so it is the only call site. The `BuffersView` dataclass is deleted in this step (nothing used it).
-3. **Optimizers.** The five flat and five padded entry points and their kernels change signature (flat takes a `FlatTablesView`, padded a `PaddedBufferView`, the view first). The padded kernels' `table_emb_dims == nullptr` branch is deleted, and the padded entries check `values.stride(0) == view.max_value_dim` and `values.stride(1) == 1`. The Python optimizer interface becomes `(view, grads, indices, table_ids)` / `(view, grads, values, table_ids)`. In `batched_dynamicemb_function.py` the flat path uses `state.buffers.flat_tables_view()` and the padded path builds a `PaddedBufferView` at the call site from `storage.embedding_dims(on_device=True)` and friends (step 4 moves this into `_padded_buffer_view(storage)`). The tests that call the extension directly (`test_padded_buffer_optimizer.py`, `test_optimizer_row_offsets.py`, `test_ftrl_optimizer.py`, `test_fp8_table_storage.py`, `test_rowwise_adagrad_state_precision.py`) and the one that spies on the optimizer methods (`test_batched_dynamic_embedding_tables_v2.py`) change with it.
+3. **Optimizers.** The five flat and five padded entry points and their kernels change signature (flat takes a `FlatTablesView`, padded a `PaddedBufferView`, the view first). The padded kernels' `table_emb_dims == nullptr` branch is deleted, and the padded entries check `values.stride(0) == view.max_value_dim` and `values.stride(1) == 1`. The Python optimizer interface becomes `(view, grads, indices, table_ids)` / `(view, grads, values, table_ids)`. In `batched_dynamicemb_function.py` the flat path uses `state.buffers.flat_tables_view()` and the padded path builds a `PaddedBufferView` at the call site from `storage.embedding_dims(on_device=True)` and friends (step 4 moves this into `padded_view_for_storage(storage)`). The tests that call the extension directly (`test_padded_buffer_optimizer.py`, `test_optimizer_row_offsets.py`, `test_ftrl_optimizer.py`, `test_fp8_table_storage.py`, `test_rowwise_adagrad_state_precision.py`) and the one that spies on the optimizer methods (`test_batched_dynamic_embedding_tables_v2.py`) change with it.
 4. **`PaddedBuffer`.** Replaces the loose `max_emb_dim, max_val_dim` and the hand-written slicing in `batched_dynamicemb_function.py` and `nine_cache_path.py` (section 3.5). The padded path's view is built once per batch.
 5. **`find` returns `PaddedBuffer`.** In our own storages (`DynamicEmbStorage`, `HybridStorage`), with the `Storage` / `Cache` bases dropped. Every caller of `find` that can be given an external store is updated: `_lookup_next_tier`, the two eval lookups, the generic forward and the NINE prefetch. The `Storage` interface and external stores are unchanged.
 6. **Cache.** PR #506's `cache.cu` uses the views directly instead of spelling out the parameters again. This waits until the PR lands on this branch.
