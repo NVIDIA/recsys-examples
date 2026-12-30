@@ -40,6 +40,7 @@ from dynamicemb.state.extendable_buffer import (
     FixedDeviceBuffer,
     HostExtendableBuffer,
 )
+from dynamicemb.state.host_row_io import HostReader, HostWriteback
 from dynamicemb.types import CopyMode, Storage
 from dynamicemb.utils import encode_table_values
 from dynamicemb_extensions import FlatTablesView, PaddedBufferView
@@ -192,11 +193,18 @@ class MixedDimBuffers:
             make((int(rows), vd), dtype, device)
             for rows, vd in zip(row_capacities, self.value_dims_list)
         ]
-        self.ptrs = self._base_pointers()
+        self._ptrs = self._base_pointers()
         self._flat_view = self._make_flat_view()
         self.uniform_dims = (
             len(set(self.emb_dims_list)) == 1 and len(set(self.value_dims_list)) == 1
         )
+        self.host_reader: Optional[HostReader] = None
+        self.host_writeback: Optional[HostWriteback] = None
+        if kind == "host":
+            self.host_reader = HostReader(self._buffers)
+            self.host_writeback = HostWriteback(
+                self._buffers, self.uniform_dims, self.max_value_dim * dtype.itemsize
+            )
         # Only the dims decide a padded buffer's view, and a growth leaves them alone.
         self._padded_views = {
             mode: self._make_padded_view(mode)
@@ -205,17 +213,36 @@ class MixedDimBuffers:
 
     # -- views --------------------------------------------------------------
 
+    def wait_for_writeback(self) -> None:
+        if self.host_writeback is not None:
+            self.host_writeback.wait()
+
+    def _expose_backing(self):
+        if self.host_writeback is not None:
+            self.host_writeback.disable_background()
+
+    @property
+    def ptrs(self):
+        self._expose_backing()
+        return self._ptrs
+
+    def borrow_row_view(self) -> FlatTablesView:
+        """Use only within the current table operation. For persistent views use flat_tables_view."""
+        self.wait_for_writeback()
+        return self._flat_view
+
     def flat_tables_view(self) -> FlatTablesView:
         """The tables' own buffers as the kernels take them. A row is the embedding
         (``emb_dims[t]`` wide for table ``t``) followed by the optimizer state, ``value_dims[t]``
         wide in all. Built at construction and again whenever a buffer grows (``grow_to``),
         so it always holds the current pointers; ``ptrs`` is also refreshed in place, so a
         view taken before a growth sees the new pointers too."""
+        self._expose_backing()
         return self._flat_view
 
     def _make_flat_view(self) -> FlatTablesView:
         return FlatTablesView(
-            self.ptrs,
+            self._ptrs,
             self.value_dims,
             self.emb_dims,
             self.max_emb_dim,
@@ -267,6 +294,7 @@ class MixedDimBuffers:
         return self._buffers[0].is_device_buffer()
 
     def tensor(self, table: int) -> torch.Tensor:
+        self._expose_backing()
         return self._buffers[table].tensor()
 
     def num_rows(self, table: int) -> int:
@@ -284,9 +312,14 @@ class MixedDimBuffers:
         have = self.num_rows(table)
         if num_rows <= have:
             return False
+        self.wait_for_writeback()
+        if self.host_reader is not None:
+            self.host_reader.invalidate()
         self._buffers[table].extend((num_rows - have, self.value_dims_list[table]))
-        self.ptrs.copy_(self._base_pointers())
+        self._ptrs.copy_(self._base_pointers())
         self._flat_view = self._make_flat_view()
+        if self.host_writeback is not None:
+            self.host_writeback.refresh(table)
         return True
 
     def emb_dim(self, table: int) -> int:
@@ -321,7 +354,7 @@ class MixedDimBuffers:
                     rows, table_ids, None, out, zero_missing=zero_missing
                 )
             else:
-                _load_value(self.flat_tables_view(), rows, table_ids, out)
+                _load_value(self.borrow_row_view(), rows, table_ids, out)
         return out
 
     def store_from_padded(
@@ -333,7 +366,7 @@ class MixedDimBuffers:
         if values.dim() == 1:
             values = values.unsqueeze(1)
         _store_value(
-            self.flat_tables_view(),
+            self.borrow_row_view(),
             self.row_indices_on_device(rows),
             table_ids,
             encode_table_values(values, self.dtype),
@@ -362,7 +395,7 @@ class MixedDimBuffers:
             device=self.device,
         )
         if rows.numel() > 0:
-            _load_contiguous(self.flat_tables_view(), rows, table, out)
+            _load_contiguous(self.borrow_row_view(), rows, table, out)
         return out
 
     def store(self, table: int, rows: torch.Tensor, values: torch.Tensor) -> None:
@@ -372,7 +405,7 @@ class MixedDimBuffers:
         if values.dim() == 1:
             values = values.unsqueeze(1)
         _store_contiguous(
-            self.flat_tables_view(),
+            self.borrow_row_view(),
             self.row_indices_on_device(rows),
             table,
             encode_table_values(values, self.dtype),
@@ -397,7 +430,7 @@ class MixedDimBuffers:
         destination in the communication buffer.
         """
         _load_emb(
-            self.flat_tables_view(),
+            self.borrow_row_view(),
             rows,
             table_ids,
             out,

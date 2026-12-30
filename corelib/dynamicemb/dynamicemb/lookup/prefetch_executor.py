@@ -49,6 +49,7 @@ class PrefetchConfig:
         num_sms: int,
         *,
         has_fresh_rows: bool,
+        has_deferred_writeback: bool,
         num_output_rows: int,
         exchange_bytes: Optional[int],
     ) -> int:
@@ -59,6 +60,12 @@ class PrefetchConfig:
         """
         if has_fresh_rows:
             return self.fresh_gather_max_blocks
+        # H100 sweep, in transfer bytes per output position. With CPU
+        # writeback, four blocks per SM already hide most gathers.
+        if has_deferred_writeback:
+            if exchange_bytes is not None and exchange_bytes < 20 * num_output_rows:
+                return 0
+            return 4 * num_sms
         # Each position needs an index lookup even for narrow embeddings.
         # Leave more resources for a long bidirectional GPU exchange.
         if exchange_bytes is None or exchange_bytes >= 160 * num_output_rows:
@@ -162,7 +169,7 @@ class PrefetchExecutor:
         ):
             refill_stream = streams.refill_stream
         return cls(
-            RowExchange(backing, cache._state.buffers),
+            RowExchange(backing, cache._state.buffers, explicit_prefetch=explicit_prefetch),
             initializer,
             optimizer,
             config=config,
@@ -205,9 +212,10 @@ class PrefetchExecutor:
         self,
         plan: ExchangePlan,
         *,
+        defer_writeback: bool = False,
         pdl_gather: Optional[GatherPlan] = None,
         prepare_gather: Optional[Callable[[], None]] = None,
-    ) -> None:
+    ) -> Optional[Callable[[], None]]:
         stream = self.refill_stream
         # PDL pairs the GPU exchange and gather on the producer. Explicit
         # prefetch leaves all gathering to forward.
@@ -218,15 +226,20 @@ class PrefetchExecutor:
                     plan, gather=pdl_gather, pdl=True, prepare_gather=prepare_gather
                 )
 
+        plan, reader = self.row_exchange.prepare(plan)
         with torch.cuda.nvtx.range("op:exchange_rows"):
             if stream is None:
-                return self.row_exchange.submit(plan)
-            # Include victim snapshots in the dependency. The gate publishes refill
+                return self.row_exchange.submit(
+                    plan, host_reader=reader, defer_writeback=defer_writeback
+                )
+            # Include compaction in the dependency. The gate publishes refill
             # completion to forward without making the producer wait for it.
             stream.wait_stream(torch.cuda.current_stream(self.cache.device))
             with torch.cuda.stream(stream):
                 plan.record_stream(stream)
-                return self.row_exchange.submit(plan)
+                return self.row_exchange.submit(
+                    plan, host_reader=reader, defer_writeback=defer_writeback
+                )
 
     def initialize_cache_rows(self, plan: InitializationPlan) -> None:
         with torch.cuda.nvtx.range("op:initialize_cache_rows"):
@@ -279,18 +292,24 @@ class PrefetchExecutor:
         initialize_rejected: Optional[Callable[[], None]],
     ) -> None:
         """Gather on the same stream as initialization, concurrently with exchange."""
-        if exchange is not None:
-            self._submit_exchange(exchange)
-        with torch.cuda.stream(self.streams.auxiliary_stream):
-            self._initialize_rows(initialization, initialize_rejected, signal_fresh=False)
-            if gather is not None:
-                max_blocks = self.config.auxiliary_gather_blocks(
-                    self.streams.num_sms,
-                    has_fresh_rows=initialization is not None,
-                    num_output_rows=gather.output.size(0),
-                    exchange_bytes=self._sequence_exchange_bytes(gather, exchange),
-                )
-                self.cache.gather_emb_by_entry(*gather, max_blocks=max_blocks)
+        finish_writeback = None
+        try:
+            if exchange is not None:
+                finish_writeback = self._submit_exchange(exchange, defer_writeback=True)
+            with torch.cuda.stream(self.streams.auxiliary_stream):
+                self._initialize_rows(initialization, initialize_rejected, signal_fresh=False)
+                if gather is not None:
+                    max_blocks = self.config.auxiliary_gather_blocks(
+                        self.streams.num_sms,
+                        has_fresh_rows=initialization is not None,
+                        has_deferred_writeback=finish_writeback is not None,
+                        num_output_rows=gather.output.size(0),
+                        exchange_bytes=self._sequence_exchange_bytes(gather, exchange),
+                    )
+                    self.cache.gather_emb_by_entry(*gather, max_blocks=max_blocks)
+        finally:
+            if finish_writeback is not None:
+                finish_writeback()
 
     def _submit_pdl(
         self,

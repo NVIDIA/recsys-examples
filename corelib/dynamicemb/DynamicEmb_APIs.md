@@ -1117,7 +1117,7 @@ takes exclusive access. For example, after the last backward you can call
 Use `with DynamicEmbExclusiveAccess(model, pg=None):` when the first action
 outside DynamicEmb also needs completed tables, or when several operations
 share a boundary. For one `BatchedDynamicEmbeddingTablesV2` module use
-`with tables.exclusive_access():`. Entry waits for erase jobs,
+`with tables.exclusive_access():`. Entry waits for erase and writeback jobs,
 synchronizes each affected CUDA device once and reports failures. Resident
 cache rows stay in place. For a [local inclusive cache](#caching-and-prefetch),
 `tables.flush()` updates existing backing rows only. [Dump](#dynamicembdump)
@@ -2171,7 +2171,8 @@ The size of the table is finite, but the set of keys during training may be infi
 dynamicemb supports caching hot embeddings on GPU memory, and you can prefetch keys from host to device like torchrec. Caching and prefetch work for both sequence mode (`NONE`) and pooling modes (`SUM`/`MEAN`). See `test_prefetch_flush_in_cache` in [test prefetch](./test/test_batched_dynamic_embedding_tables_v2.py) for usage examples.
 
 [Local inclusive training](docs/inclusive_cache.md) uses placement with or
-without admission. See [stream ordering](docs/table_runtime.md#streams-and-ownership).
+without admission. See [transfer options](docs/inclusive_cache_performance.md#choosing-a-transfer-path)
+for prefetch streams, host reads, background writeback and host page policy.
 
 For `STEP` and `CUSTOMIZED`, [score selection](#dynamicembscorestrategy)
 happens at prefetch, including when forward prefetches its own batch.
@@ -2291,6 +2292,9 @@ When this variable is set at the time of a `segmented_unique` call, each table's
 When set before constructing the modules, this mode also makes the initial RNG state reproducible: each random initializer seeds its cuRAND stream from PyTorch's CPU RNG, mixed with the `torch.distributed` rank if a process group is initialized. Call `torch.manual_seed(seed)` and initialize the process group before constructing the modules. This reproduces the initial RNG state; reproducible embedding values additionally require identical initialization row ordering, RNG consumption, and execution ordering.
 
 ## Environment Variables
+
+For host transfer policy, separate refill streams and programmatic dependent
+launch see [inclusive cache options](docs/inclusive_cache_performance.md#choosing-a-transfer-path).
 
 The following environment variables control runtime behavior of dynamicemb:
 

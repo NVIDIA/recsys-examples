@@ -4,7 +4,7 @@
 `DeltaDumpResult` per embedding collection, keyed by its module path.
 Finish the [training interval](table_runtime.md#ending-a-training-interval)
 before calling it. Entry waits for submitted table work, including async
-erase. A dump also consumes removal records for the
+erase and background writes. A dump also consumes removal records for the
 selected tables. Store the result if more than one consumer needs it.
 
 ## Selecting tables and rows

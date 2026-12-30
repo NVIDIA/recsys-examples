@@ -65,7 +65,8 @@ def build_panels(results: List[dict]):
         panels.append(("caching", None))
     panels.append(("no_caching", None))
     panels.append(("no_hbm", None))
-    return panels
+    present = {(parse_mode(r["label"]), r.get("cache_footprint_ratio")) for r in results}
+    return [panel for panel in panels if panel in present]
 
 
 def panel_label(mode: str, cfr) -> str:
@@ -143,7 +144,7 @@ def make_figure(
     fig, axes = plt.subplots(
         len(optimizers),
         1,
-        figsize=(max(2.6 * len(panels), 10.0), 4.2 * len(optimizers)),
+        figsize=(max(2.6 * len(panels), 10.0), 1.2 + 3.6 * len(optimizers)),
         squeeze=False,
     )
     axes = [row[0] for row in axes]
@@ -153,64 +154,32 @@ def make_figure(
     panel_gap = 0.9  # blank space between panels
     panel_step = panel_inner_width + panel_gap
 
-    first_handles = None  # captured from first non-empty group for fig-level legend
+    legend = {}
     for row, opt in enumerate(optimizers):
         ax = axes[row]
         for col, (mode, cfr) in enumerate(panels):
             dyn_v, trc_v = collect_panel(results, opt, mode, cfr)
             if dyn_v is None:
                 continue
-            dyn_fwd, dyn_bwd, dyn_train, dyn_eval = dyn_v
-            trc_fwd, trc_bwd, trc_train, trc_eval = trc_v
+            backends = [("DynamicEmb", dyn_v, DYN_FWD_COLOR, DYN_BWD_COLOR)]
+            if all(value is not None for value in trc_v):
+                backends.append(("TorchRec", trc_v, TRC_FWD_COLOR, TRC_BWD_COLOR))
 
-            x_train = col * panel_step
-            x_eval = col * panel_step + 1
-
-            # Train: stacked forward (bottom) + backward (top) per backend.
-            ax.bar(
-                x_train - width / 2,
-                dyn_fwd,
-                width,
-                color=DYN_FWD_COLOR,
-                label="DynamicEmb · fwd / eval",
-            )
-            ax.bar(
-                x_train - width / 2,
-                dyn_bwd,
-                width,
-                bottom=dyn_fwd,
-                color=DYN_BWD_COLOR,
-                label="DynamicEmb · bwd",
-            )
-            ax.bar(
-                x_train + width / 2,
-                trc_fwd,
-                width,
-                color=TRC_FWD_COLOR,
-                label="TorchRec · fwd / eval",
-            )
-            ax.bar(
-                x_train + width / 2,
-                trc_bwd,
-                width,
-                bottom=trc_fwd,
-                color=TRC_BWD_COLOR,
-                label="TorchRec · bwd",
-            )
-
-            # Eval is forward-only on each backend so it shares the fwd shade.
-            ax.bar(x_eval - width / 2, dyn_eval, width, color=DYN_FWD_COLOR)
-            ax.bar(x_eval + width / 2, trc_eval, width, color=TRC_FWD_COLOR)
-
-            if show_values:
-                # Annotate train totals (= top of stack) and eval values.
-                _annotate_total(ax, x_train - width / 2, dyn_train)
-                _annotate_total(ax, x_train + width / 2, trc_train)
-                _annotate_total(ax, x_eval - width / 2, dyn_eval)
-                _annotate_total(ax, x_eval + width / 2, trc_eval)
-
-            if first_handles is None:
-                first_handles = ax.get_legend_handles_labels()
+            for i, (name, values, fwd_color, bwd_color) in enumerate(backends):
+                fwd, bwd, train, evaluation = values
+                offset = (i - (len(backends) - 1) / 2) * width
+                x_train = col * panel_step + offset
+                x_eval = x_train + 1
+                legend[f"{name} · fwd / eval"] = ax.bar(
+                    x_train, fwd, width, color=fwd_color
+                )
+                legend[f"{name} · bwd"] = ax.bar(
+                    x_train, bwd, width, bottom=fwd, color=bwd_color
+                )
+                ax.bar(x_eval, evaluation, width, color=fwd_color)
+                if show_values:
+                    _annotate_total(ax, x_train, train)
+                    _annotate_total(ax, x_eval, evaluation)
 
         # Dotted separators between panel regions
         for i in range(1, len(panels)):
@@ -227,6 +196,7 @@ def make_figure(
         ax.set_xticklabels(xticklabels, fontsize=8)
         ax.set_xlim(-panel_gap / 2, len(panels) * panel_step - panel_gap / 2)
         ax.set_ylabel("ms")
+        ax.margins(y=0.10)
         ax.grid(axis="y", alpha=0.3)
         if log:
             ax.set_yscale("log")
@@ -244,28 +214,29 @@ def make_figure(
         # Optimizer name above the panel-header strip.
         ax.set_title(opt, fontsize=12, fontweight="bold", pad=24)
 
-    fig.suptitle(
-        "BatchedDynamicEmbeddingTablesV2 vs TorchRec TBE  (lower is better)",
-        fontsize=12,
-    )
-    # n_lines: vertical-space budget for the subtitle strip (0 = no subtitle,
-    # 1 = hardware only, 2 = hardware + workload).  Each line takes ~2.5% of
-    # the figure height; legend and tight_layout shift down accordingly.
+    title = "BatchedDynamicEmbeddingTablesV2"
+    if any(r.get("trc_train_ms") is not None for r in results):
+        title += " vs TorchRec TBE"
+    fig.suptitle(f"{title}  (lower is better)", fontsize=12)
+    # Text height is fixed even for a single optimizer. Reserve header
+    # space in inches so filtered runs keep the same line spacing.
+    height = fig.get_figheight()
     n_lines = subtitle.count("\n") + 1 if subtitle else 0
+    subtitle_y = 0.98 - 0.26 / height
+    legend_y = subtitle_y - 0.19 * n_lines / height
     if subtitle:
-        fig.text(0.5, 0.955, subtitle, ha="center", va="top", fontsize=10, color="#444")
-    if first_handles is not None:
-        handles, labels = first_handles
+        fig.text(0.5, subtitle_y, subtitle, ha="center", va="top", fontsize=10, color="#444")
+    if legend:
         fig.legend(
-            handles,
-            labels,
+            list(legend.values()),
+            list(legend),
             loc="upper center",
-            bbox_to_anchor=(0.5, 0.95 - 0.025 * n_lines),
-            ncol=len(labels),
+            bbox_to_anchor=(0.5, legend_y),
+            ncol=len(legend),
             frameon=False,
             fontsize=9,
         )
-    fig.tight_layout(rect=(0, 0, 1, 0.93 - 0.025 * n_lines))
+    fig.tight_layout(rect=(0, 0, 1, legend_y - 0.05 / height))
     return fig
 
 
@@ -307,6 +278,9 @@ def _meta_str(results: List[dict]):
     if r0.get("pooling_mode"):
         wk.append(f"pool={r0['pooling_mode']}")
 
+    if r0.get("value_row_mapping"):
+        wk.append(f"requested mapping={r0['value_row_mapping']}")
+
     lines = []
     if hw:
         lines.append("  ·  ".join(hw))
@@ -336,14 +310,22 @@ def main() -> None:
     parser.add_argument(
         "--no-values", action="store_true", help="hide numeric labels on bars"
     )
+    parser.add_argument(
+        "--value-row-mapping", type=str.lower, choices=("auto", "slot", "indirect"),
+        help="select one requested mapping from a combined results file",
+    )
     args = parser.parse_args()
 
     os.makedirs(args.out_dir, exist_ok=True)
 
     with open(args.results) as f:
         results = filter_timing_entries(json.load(f))
+    if args.value_row_mapping:
+        results = [r for r in results if r.get("value_row_mapping") == args.value_row_mapping]
     if not results:
-        raise SystemExit(f"No timing entries found in {args.results}")
+        raise SystemExit(f"No matching timing entries found in {args.results}")
+    if len({r.get("value_row_mapping") for r in results}) > 1:
+        parser.error("select one mapping with --value-row-mapping")
 
     # All cache_footprint_ratio variants share a single figure now: the
     # caching column is fanned out into one panel per ratio, so cfr=0.8 and
