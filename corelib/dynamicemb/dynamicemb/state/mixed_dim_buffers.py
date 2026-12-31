@@ -271,21 +271,30 @@ class MixedDimBuffers:
     # -- rows -----------------------------------------------------------------
 
     def load_to_padded(
-        self, rows: torch.Tensor, table_ids: torch.Tensor, copy_mode: CopyMode
+        self,
+        rows: torch.Tensor,
+        table_ids: torch.Tensor,
+        copy_mode: CopyMode,
+        *,
+        zero_missing: bool = False,
     ) -> torch.Tensor:
         """Rows of the given (row, table) pairs, padded to the widest table: the embedding
         only for ``CopyMode.EMBEDDING`` (``max_emb_dim`` columns), the whole value row
         otherwise (``max_value_dim`` columns). A value row is laid out as the embedding,
         padded to ``max_emb_dim``, followed by the optimizer state; columns a table does
-        not use are uninitialized."""
-        if copy_mode == CopyMode.EMBEDDING:
-            width, kernel = self.max_emb_dim, _load_emb
-        else:
-            width, kernel = self.max_value_dim, _load_value
+        not use are uninitialized. For embedding reads, zero_missing fills
+        unplaced rows before pooling or dtype conversion."""
+        embedding_only = copy_mode == CopyMode.EMBEDDING
+        width = self.max_emb_dim if embedding_only else self.max_value_dim
         rows = self._on_device_rows(rows)
         out = torch.empty(rows.numel(), width, dtype=self.dtype, device=self.device)
         if rows.numel() > 0:
-            kernel(self.flat_tables_view(), rows, table_ids, out)
+            if embedding_only:
+                self.gather_emb_by_entry(
+                    rows, table_ids, None, out, zero_missing=zero_missing
+                )
+            else:
+                _load_value(self.flat_tables_view(), rows, table_ids, out)
         return out
 
     def store_from_padded(
@@ -346,15 +355,25 @@ class MixedDimBuffers:
         self,
         rows: torch.Tensor,
         table_ids: torch.Tensor,
-        entry_of_row: torch.Tensor,
+        entry_of_row: Optional[torch.Tensor],
         out: torch.Tensor,
         out_rows: Optional[torch.Tensor] = None,
+        *,
+        zero_missing: bool = False,
     ) -> None:
-        """Into row ``i`` of ``out`` (``[entry_of_row.numel(), columns]``, of the buffers'
-        dtype; row ``out_rows[i]`` (int32) with ``out_rows``) the embedding of row
-        ``rows[entry_of_row[i]]`` of table ``table_ids[entry_of_row[i]]``. Rows whose
-        index is negative are left as they are.
+        """Read one embedding per entry or expand by entry_of_row.
 
-        This is ``load_to_padded`` (embedding only) followed by ``gather_embedding``
-        over ``entry_of_row``, in one kernel and without the intermediate buffer."""
-        _load_emb(self.flat_tables_view(), rows, table_ids, out, entry_of_row, out_rows)
+        Negative rows preserve earlier writes in a partial gather. Set
+        zero_missing for a complete gather that needs zeros for missing rows.
+        The optional int32 out_rows tensor maps each occurrence to its
+        destination in the communication buffer.
+        """
+        _load_emb(
+            self.flat_tables_view(),
+            rows,
+            table_ids,
+            out,
+            entry_of_row,
+            out_rows,
+            zero_missing=zero_missing,
+        )

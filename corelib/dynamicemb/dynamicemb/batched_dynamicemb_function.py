@@ -853,6 +853,7 @@ def _prefetch_hbm_direct_path(
                 # victims are dropped here (unlike the cache path, which spills
                 # to storage). Retain them when configured -- this is the
                 # forward-path analogue of the _insert_key_values collection.
+                # Pin successful inserts before the next wave can evict them.
                 if EvictedItemMode.RETAIN_KEY in state.evicted_item_mode:
                     (
                         new_indices,
@@ -866,6 +867,7 @@ def _prefetch_hbm_direct_path(
                         score_arg,
                         collect_evicted=True,
                         return_slots=True,
+                        pin=True,
                     )
                     _append_evicted(state, evicted_keys, evicted_table_ids, num_evicted)
                 else:
@@ -874,15 +876,13 @@ def _prefetch_hbm_direct_path(
                         admitted_tids,
                         score_arg,
                         return_slots=True,
+                        pin=True,
                     )
             # The insert returns rows, and the slots as well. Keep both: the
             # counter is indexed by slot, the value buffer by row.
             new_rows = new_indices
             with torch.cuda.nvtx.range("op:store_to_flat"):
                 state.buffers.store_from_padded(new_rows, admitted_tids, init_values)
-
-            # Keys the insert could not place (-1) are skipped by the kernel.
-            storage.increment_counter(new_slots, admitted_tids)
 
             slot_indices[admitted_unique_positions] = new_slots
             rows[admitted_unique_positions] = new_rows
@@ -1386,6 +1386,7 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
             direct = False
             if use_counter:
                 state = prefetch_state.slot_owner._state
+                zero_missing = prefetch_state.storage_layout.hbm_direct
                 direct = (
                     not is_pooling
                     and prefetch_state.non_admitted_positions is None
@@ -1398,6 +1399,7 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
                             prefetch_state.value_row_indices,
                             prefetch_state.unique_table_ids,
                             copy_mode=CopyMode.EMBEDDING,
+                            zero_missing=zero_missing,
                         )
                 if prefetch_state.non_admitted_positions is not None:
                     na = prefetch_state.non_admitted_positions
@@ -1485,6 +1487,7 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
                             prefetch_state.reverse_indices,
                             output_embs,
                             out_rows,
+                            zero_missing=zero_missing,
                         )
                 else:
                     with torch.cuda.nvtx.range("op:gather_embedding"):

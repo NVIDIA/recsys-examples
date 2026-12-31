@@ -130,6 +130,7 @@ from dynamicemb.utils import (  # noqa: F401 (re-exported)
 )
 from dynamicemb_extensions import (
     EvictStrategy,
+    KeyTable,
     device_timestamp,
     flagged_compact,
     select_insert_failed_values,
@@ -176,6 +177,9 @@ class DynamicEmbCache:
         unique_keys: torch.Tensor,
         table_ids: torch.Tensor,
         score_input: Optional[torch.Tensor] = None,
+        *,
+        pin: bool = False,
+        exclusive_unique: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Lookup with overflow fallback. Returns (score_out, founds, indices).
 
@@ -191,7 +195,11 @@ class DynamicEmbCache:
             score_input,
         )
         result = state.key_index_map.lookup_with_overflow(
-            unique_keys, table_ids, score_arg
+            unique_keys,
+            table_ids,
+            score_arg,
+            pin=pin,
+            exclusive_unique=exclusive_unique,
         )
         if self._record_cache_metrics:
             self._cache_metrics[0] = unique_keys.size(0)
@@ -275,6 +283,11 @@ class DynamicEmbCache:
     def key_index_map(self):
         return self._state.key_index_map
 
+    @property
+    def key_table(self) -> KeyTable:
+        """Return the current native table. Reacquire after expansion."""
+        return self.key_index_map.key_table
+
 
 # ---------------------------------------------------------------------------
 # DynamicEmbStorage – Storage interface (find with values, insert, dump, load)
@@ -312,6 +325,11 @@ class DynamicEmbStorage:
     @property
     def key_index_map(self):
         return self._state.key_index_map
+
+    @property
+    def key_table(self) -> KeyTable:
+        """Return the current native table. Reacquire after expansion."""
+        return self.key_index_map.key_table
 
     def erase_by_score(
         self,

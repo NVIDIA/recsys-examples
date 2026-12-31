@@ -20,6 +20,7 @@ the cache write-back, the generic forward path and ``HybridStorage.load``.
 """
 
 import math
+import os
 from typing import List, Optional, Tuple
 
 import torch
@@ -34,6 +35,20 @@ from dynamicemb.state.table_state import (
 )
 
 
+def _move_rehashed_rows(
+    state: DynamicEmbTableState, table_id: int, dst_slot_by_src: torch.Tensor
+) -> None:
+    # Source and destination share the value buffer. Snapshot every live
+    # row before a write can overwrite another source, even in a later chunk.
+    src_slots = torch.nonzero(dst_slot_by_src >= 0, as_tuple=True)[0]
+    snapshots = [
+        (dst_slot_by_src[slots], state.buffers.load(table_id, slots))
+        for slots in src_slots.split(65536)
+    ]
+    for dst_slots, values in snapshots:
+        state.buffers.store(table_id, dst_slots, values)
+
+
 def _expand_tables_impl(
     state: DynamicEmbTableState,
     tables_to_expand: List[bool],
@@ -46,14 +61,10 @@ def _expand_tables_impl(
         When provided and tables_to_expand[i] is True, new capacity for table i is
         target_capacities[i]; otherwise expanding tables get 2x current capacity.
 
-    For tables that need expand: (1) create new key_index_map with new per_table_capacity
-    for those tables; (2) extend existing ExtendableBuffer for those tables; (3) for each
-    such table, for each export batch (key, score, src_index): insert that batch into new
-    key_index_map, load values at src_index, collect (dst_index, values), then store each
-    batch's values to dst_index (no key concatenation; load-then-store per batch avoids
-    src/dst overlap). For tables that do not expand, key_index_map for that table is
-    copied directly from the old key_index_map (copy_table_from). Updates key_index_map,
-    capacity (expansion does not change the key set). Mutates state.
+    Unchanged tables are copied directly. In deterministic mode migrate the
+    index in source slot order before growing any value buffers. Otherwise
+    export and reinsert in batches. INDIRECT keeps its rows. SLOT moves full
+    value rows after growth, reading all old rows before any write.
 
     A table that never evicts keeps its value buffer out of this: it is sized by the
     rows the table has handed out, not by the key map (see
@@ -97,7 +108,7 @@ def _expand_tables_impl(
         enable_overflow=enable_overflow,
         # Preserve the eviction routing (default Lex or custom score_function)
         # across rehash.
-        score_fn_key=state.key_index_map.score_fn_key_,
+        eviction_policy=state.key_index_map.eviction_policy_,
         # And whether a key keeps a value row of its own: the expansion below
         # carries rows when it does, and moves values by slot when it does not.
         use_rows=state.key_index_map.use_rows_,
@@ -105,6 +116,20 @@ def _expand_tables_impl(
         # And whether it counts references at all.
         use_ref_counter=state.key_index_map.use_ref_counter_,
     )
+    old_key_index_map = state.key_index_map
+    ordered = not enable_overflow and "DEMB_DETERMINISM_MODE" in os.environ
+    slot_maps_by_table: dict[int, torch.Tensor] = {}
+    if ordered:
+        # An irregular resize may merge too many keys into one destination
+        # bucket. Finish the migration before changing the original state.
+        for table_id, expand in enumerate(tables_to_expand):
+            if expand:
+                dst_slot_by_src = new_key_index_map.rehash_ordered_from(
+                    old_key_index_map, table_id
+                )
+                if dst_slot_by_src is not None:
+                    slot_maps_by_table[table_id] = dst_slot_by_src
+
     for i in range(state.num_tables):
         if tables_to_expand[i]:
             if state.no_eviction:
@@ -122,10 +147,13 @@ def _expand_tables_impl(
             else:
                 state.buffers.grow_to(i, 2 * state.buffers.num_rows(i))
 
-    old_key_index_map = state.key_index_map
     for table_id in range(state.num_tables):
         if not tables_to_expand[table_id]:
             new_key_index_map.copy_table_from(old_key_index_map, table_id)
+            continue
+        if ordered:
+            if table_id in slot_maps_by_table:
+                _move_rehashed_rows(state, table_id, slot_maps_by_table.pop(table_id))
             continue
         # The ref counters are flat over the tables: the counter of a table's
         # slot is at its first bucket times the bucket capacity, plus the slot.
