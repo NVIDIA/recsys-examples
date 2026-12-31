@@ -22,7 +22,7 @@ struct StoragePlacementCounts {
 // Keep the exact lengths with the offsets that produced them. Mixing counts
 // from a different batch could underallocate the compacted outputs.
 struct CachePlacement {
-  at::Tensor keys, tids, status, rows, hits, slots, previous_keys, offsets, host_counts;
+  at::Tensor keys, tids, rows, actions, slots, previous_keys, offsets, host_counts;
   c10::cuda::CUDAStream stream;
   std::shared_ptr<table::KeyTable> cache;
   at::cuda::CUDAEvent counts_ready;

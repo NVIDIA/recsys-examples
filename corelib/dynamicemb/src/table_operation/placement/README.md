@@ -16,7 +16,10 @@ The three CUDA translation units register their Python bindings in
 3. Python calls `placement.synchronize()` before
    [compact_placement_results](compact/compact_placement_results.cu) allocates
    exact-sized outputs and builds the [work lists](compact/worklists.cuh) on
-   the original stream. Both passes use the same block size and bit fields in
+   the original stream. Publication replaces the private hit bytes with each
+   key's action, so callers can reuse storage status after publication on that
+   stream. Keep keys, table IDs and storage rows unchanged until compaction
+   finishes. Both passes use the same block size and bit fields in
    [counts.cuh](counts.cuh). Value exchange runs downstream of placement.
 
 ## Implementation boundaries

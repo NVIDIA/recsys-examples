@@ -53,7 +53,7 @@ __device__ void finalize_cache_slot(int64_t i, CacheView cache, int *sizes,
 template <bool CountWork>
 __global__ void finalize_cache_placement(
     CacheView cache, int *sizes, int *overflow_sizes, const int64_t *tids, int64_t n,
-    const bool *hits, const int64_t *slots, const Key *keys, const Key *previous_keys,
+    bool *hits, const int64_t *slots, const Key *keys, const Key *previous_keys,
     const int64_t *refused, const uint8_t *status, uint64_t *block_counts,
     const ScoreType *batch_time) {
   const int64_t i = int64_t(blockIdx.x) * kBlock + threadIdx.x;
@@ -63,8 +63,15 @@ __global__ void finalize_cache_placement(
     // Hits, refusals and the partial final block all participate in the reduction.
     using Reduce = cub::BlockReduce<uint64_t, kBlock>;
     __shared__ typename Reduce::TempStorage scratch;
-    const auto flags =
-        i < n ? pack_worklist_flags(hits[i], status[i], previous_keys[i]) : 0;
+    uint64_t flags = 0;
+    if (i < n) {
+      // This thread is the last reader of hits[i]. Reuse its byte so the
+      // second pass never reads the caller's mutable storage status.
+      static_assert(sizeof(bool) == sizeof(CacheAction));
+      const auto action = classify_cache_key(hits[i], status[i]);
+      reinterpret_cast<uint8_t *>(hits)[i] = static_cast<uint8_t>(action);
+      flags = pack_worklist_flags(action, previous_keys[i]);
+    }
     const auto counts = Reduce(scratch).Sum(flags);
     if (threadIdx.x == 0)
       block_counts[blockIdx.x] = counts;

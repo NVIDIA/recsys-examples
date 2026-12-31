@@ -20,7 +20,11 @@ auto compact_placement_results(const CachePlacement &placement, bool can_reject,
   TORCH_CHECK(stream == placement.stream,
               "compact_placement_results must run on the "
               "cache_key_placement stream");
-  const int64_t n = keys.numel(), blocks = (n + kBlock - 1) / kBlock;
+  const int64_t n = placement.actions.numel(), blocks = (n + kBlock - 1) / kBlock;
+  TORCH_CHECK(keys.numel() == n, "placement keys changed size before compaction");
+  check_tensor_vector(tids, keys.device(), at::kLong, n, "table IDs");
+  check_tensor_vector(placement.rows, keys.device(), at::kLong, n, "storage rows");
+  check_tensor_vector(placement.slots, keys.device(), at::kLong, n, "cache slots");
   auto longs = [&](int64_t count) {
     return at::empty({count}, tids.options());
   };
@@ -59,7 +63,7 @@ auto compact_placement_results(const CachePlacement &placement, bool can_reject,
         ready_slots.numel() ? ready_slots.data_ptr<int64_t>() : nullptr,
         pending_slots.data_ptr<int64_t>()};
     compact_placement_worklists<<<blocks, kBlock, 0, stream.stream()>>>(
-        placement.hits.data_ptr<bool>(), placement.status.data_ptr<uint8_t>(),
+        placement.actions.data_ptr<uint8_t>(),
         checked_key_ptr(placement.previous_keys), placement.slots.data_ptr<int64_t>(),
         placement.rows.data_ptr<int64_t>(), tids.data_ptr<int64_t>(),
         checked_key_ptr(keys), n, placement.offsets.data_ptr<int64_t>(), outputs);

@@ -22,7 +22,7 @@ __device__ int64_t worklist_offset(WorkList list, const int64_t *offsets,
          ((local >> worklist_bit_offset(list)) & 255);
 }
 
-__global__ void compact_placement_worklists(const bool *hits, const uint8_t *status,
+__global__ void compact_placement_worklists(const uint8_t *actions,
                                             const Key *previous_keys,
                                             const int64_t *slots, const int64_t *rows,
                                             const int64_t *tids, const Key *keys,
@@ -30,10 +30,9 @@ __global__ void compact_placement_worklists(const bool *hits, const uint8_t *sta
                                             PlacementOutputs out) {
   const auto i = int64_t(blockIdx.x) * kBlock + threadIdx.x;
   const bool valid = i < n;
-  const bool hit = valid && hits[i];
-  const auto state = valid ? status[i] : uint8_t(ProbeStatus::Skipped);
+  const auto action = valid ? static_cast<CacheAction>(actions[i]) : CacheAction::Reject;
   const auto previous = valid ? previous_keys[i] : Bucket::EmptyKey;
-  const auto flags = valid ? pack_worklist_flags(hit, state, previous) : 0;
+  const auto flags = valid ? pack_worklist_flags(action, previous) : 0;
   using Scan = cub::BlockScan<uint64_t, kBlock>;
   __shared__ typename Scan::TempStorage scratch;
   uint64_t local;
@@ -41,13 +40,13 @@ __global__ void compact_placement_worklists(const bool *hits, const uint8_t *sta
   if (!valid)
     return;
   const auto slot = slots[i];
-  if (!hit && state != ProbeStatus::Skipped) {
+  if (needs_cache_slot(action)) {
     const auto j = worklist_offset(WorkList::Miss, offsets, local);
-    out.miss_read_rows[j] = state == ProbeStatus::Hit ? rows[i] : -1;
+    out.miss_read_rows[j] = action == CacheAction::Read ? rows[i] : -1;
     out.miss_slots[j] = slot;
     out.miss_tids[j] = tids[i];
   }
-  if (!hit && is_admitted(state)) {
+  if (action == CacheAction::Initialize) {
     const auto j = worklist_offset(WorkList::Initialize, offsets, local);
     out.init_slots[j] = slot;
     out.init_tids[j] = tids[i];
@@ -59,10 +58,10 @@ __global__ void compact_placement_worklists(const bool *hits, const uint8_t *sta
     out.victim_slots[j] = slot;
     out.victim_tids[j] = tids[i];
   }
-  if (out.non_admitted_positions && !hit && state == ProbeStatus::Skipped)
+  if (out.non_admitted_positions && action == CacheAction::Reject)
     out.non_admitted_positions[worklist_offset(WorkList::Rejected, offsets, local)] = i;
   if (out.ready_slots) {
-    const bool ready = hit || is_admitted(state);
+    const bool ready = action != CacheAction::Read && action != CacheAction::Reject;
     out.ready_slots[i] = ready ? slot : -1;
     out.pending_slots[i] = ready ? -1 : slot;
   }

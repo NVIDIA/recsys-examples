@@ -147,7 +147,8 @@ CachePlacement cache_key_placement(const std::shared_ptr<KeyTable> &table,
   auto host_counts = at::empty_like(
       work_counts, work_counts.options().device(at::kCPU).pinned_memory(true));
   host_counts.copy_(work_counts, /*non_blocking=*/true);
-  CachePlacement placement{keys,  tids,          status,  rows,        hits,
+  // finalize_cache_placement changed each hit byte into a CacheAction.
+  CachePlacement placement{keys,  tids,          rows,    hits.view(at::kByte),
                            slots, previous_keys, offsets, host_counts, stream, table};
   placement.counts_ready.record(stream);
   return placement;

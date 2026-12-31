@@ -177,33 +177,47 @@ def test_fixed_cache_dispatch_skips_sampling(monkeypatch, width, impl):
     assert table.key_table.estimated_size is None
 
 
-def test_cache_rows_require_the_placement_wait_and_producer_stream(monkeypatch):
+@pytest.mark.parametrize("n", [2, 129])
+def test_cache_rows_require_the_placement_wait_and_producer_stream(monkeypatch, n):
     from dynamicemb_extensions import cache_key_placement, compact_placement_results
 
     monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
     monkeypatch.delenv("DYNAMICEMB_CACHE_LOOKUP_IMPL", raising=False)
     table = get_scored_table(capacity=[1024], bucket_capacity=1024, enable_overflow=True)
-    keys = torch.arange(32, device="cuda")
+    keys = torch.arange(n, device="cuda")
     tids = torch.zeros_like(keys)
+    status = torch.ones_like(keys, dtype=torch.uint8)
+    status[-1] = 0
     placement = cache_key_placement(
         table.key_table,
         keys,
         tids,
-        torch.ones_like(keys, dtype=torch.uint8),
+        status,
         keys,
     )
     with pytest.raises(RuntimeError, match="placement.synchronize"):
         compact_placement_results(placement, False, False)
     assert table.key_table.estimated_size == 0
     placement.synchronize()
-    assert table.key_table.estimated_size == keys.numel()
+    assert table.key_table.estimated_size == n - 1
     placement.synchronize()
-    assert table.key_table.estimated_size == keys.numel()
+    assert table.key_table.estimated_size == n - 1
     with torch.cuda.stream(torch.cuda.Stream()):
         with pytest.raises(RuntimeError, match="cache_key_placement stream"):
             compact_placement_results(placement, False, False)
-    slots, (reads, _, _), *_ = compact_placement_results(placement, False, False)
-    torch.testing.assert_close(reads, keys)
+    # The second case swaps the last two classifications across a block
+    # boundary, preserving the global counts but changing both local scans.
+    if n == 2:
+        status[1] = 1
+    else:
+        status[-2:].copy_(status[-2:].flip(0))
+    slots, (reads, _, _), _, _, rejected, (ready, pending), *_ = (
+        compact_placement_results(placement, True, True)
+    )
+    torch.testing.assert_close(reads, keys[:-1])
+    assert rejected.tolist() == [n - 1]
+    assert (ready == -1).all()
+    torch.testing.assert_close(pending, slots)
     table.decrement_counter(slots, tids)
 
 
