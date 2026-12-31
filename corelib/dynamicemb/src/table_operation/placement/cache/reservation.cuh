@@ -148,7 +148,9 @@ __global__ void reserve_pending_cache_slots(
     previous_keys[i] = Bucket::EmptyKey;
   if (hits[i] || slots[i] >= 0 || status[i] == ProbeStatus::Skipped)
     return;
-  auto key = keys[i];
+  const auto key = keys[i];
+  if (!Bucket::is_valid(key))
+    return;
   auto tid = tids[i];
   auto hash = Table::hash(key);
   auto h = get_home_bucket(cache.map, tid, hash);
