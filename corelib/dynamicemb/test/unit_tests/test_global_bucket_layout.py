@@ -58,7 +58,6 @@ from dynamicemb.dynamicemb_config import (
     _sharded_table_bucket_layout,
 )
 from dynamicemb.key_ownership import (
-    INT64_MAX,
     OwnershipRule,
     hashed_shard_capacity,
     murmur3_fmix64,
@@ -81,6 +80,8 @@ from dynamicemb_extensions import ScorePolicy, block_bucketize_sparse_features
 from torchrec.distributed.types import ShardingType
 from torchrec.modules.embedding_configs import EmbeddingConfig
 from torchrec.sparse.jagged_tensor import KeyedJaggedTensor
+
+from table_operation.hash_helpers import oracle_hash
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="requires a CUDA device"
@@ -106,11 +107,6 @@ def current_device():
 # ---------------------------------------------------------------------------
 # Oracles, spelled out independently of the production code
 # ---------------------------------------------------------------------------
-
-
-def oracle_hash(keys: np.ndarray) -> np.ndarray:
-    """``murmur3(key) & INT64_MAX`` -- what LinearBucket::hash computes."""
-    return (murmur3_fmix64(keys) & np.uint64(INT64_MAX)).astype(np.int64)
 
 
 def oracle_global_bucket(keys: np.ndarray) -> np.ndarray:

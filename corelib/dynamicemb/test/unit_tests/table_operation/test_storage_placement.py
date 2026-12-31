@@ -13,6 +13,7 @@ from dynamicemb_extensions import (
     storage_key_placement,
 )
 
+from hash_helpers import keys_in_last_segment, oracle_hash
 from placement_helpers import (
     LRU_LFU_LFU_FIRST,
     evict_high_freq_first_lfu_first,
@@ -29,7 +30,7 @@ from placement_helpers import (
 def test_protected_bucket_scores_and_unplaced_miss(width, four_lanes):
     table = make_table(torch.int64, bucket_capacity=width)
     candidates = torch.arange(2048)
-    buckets = murmur3_fmix64(candidates.numpy()) % 128 // width
+    buckets = oracle_hash(candidates.numpy()) % 128 // width
     # Exercise the last bucket, including bucket zero for the 128-slot layout.
     bucket = 128 // width - 1
     colliding = candidates[torch.from_numpy(buckets == bucket)][: width + 2].cuda()
@@ -103,11 +104,8 @@ def test_concurrent_warps_take_lowest_unprotected_scores(four_lanes):
 @pytest.mark.parametrize("four_lanes", [False, True])
 def test_colliding_storage_misses_wrap_to_first_segment(four_lanes):
     table = make_table(torch.int64)
-    candidates = torch.arange(4096, device="cpu")
-    # Every key starts in the last 16-slot segment of the same 128-slot bucket.
-    home_slots = murmur3_fmix64(candidates.numpy()) % 128
-    keys = candidates[torch.from_numpy(home_slots >= 112)].cuda()
-    residents, incoming = keys[:12], keys[12:268]
+    keys = keys_in_last_segment(128, 12 + 256)
+    residents, incoming = keys[:12], keys[12:]
     ids = torch.zeros_like(incoming)
     table.insert(residents, ids[:12], ScoreArg(name="count", value=ids[:12]))
     table.erase(residents[:4], ids[:4])
@@ -228,13 +226,8 @@ def test_reclaimed_reservations_and_full_bucket(dtype, four_lanes, policy):
 
 @pytest.mark.parametrize("four_lanes", [False, True])
 def test_reservation_prefers_reclaimed_before_first_empty(four_lanes):
-    import numpy as np
-    from dynamicemb.key_ownership import murmur3_fmix64
-
     table = make_table(torch.int64)
-    # Wrap around from the last aligned segment to the first.
-    group = np.flatnonzero((murmur3_fmix64(np.arange(4096)) & 112) == 112)
-    keys = torch.as_tensor(group[:21], device="cuda")
+    keys = keys_in_last_segment(128, 21)
     ids = torch.zeros_like(keys)
     single_score = ScoreArg(name="count", value=torch.ones_like(keys[:1]))
     for i in range(20):

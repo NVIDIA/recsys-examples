@@ -5,7 +5,6 @@
 
 import pytest
 import torch
-from dynamicemb.key_ownership import murmur3_fmix64
 from dynamicemb.scored_hashtable import ScoreArg, ScoreSpec, get_scored_table
 from dynamicemb_extensions import (
     ScorePolicy,
@@ -13,6 +12,7 @@ from dynamicemb_extensions import (
     storage_key_placement,
 )
 
+from hash_helpers import keys_in_last_segment
 from placement_helpers import make_table, lookup_insert
 
 
@@ -89,9 +89,7 @@ def test_counter_reservations_count_once_across_retries(width, four_lanes, monke
     # All keys start in the last segment. Direct reservations compete for
     # the same slots and retries must wrap around to fill the bucket. Width
     # 272 also leaves one last segment after the 256th digest.
-    candidates = torch.arange(width * width // 8, device="cpu")
-    home = murmur3_fmix64(candidates.numpy()) % width
-    keys = candidates[torch.from_numpy(home >= width - 16)][:width].cuda()
+    keys = keys_in_last_segment(width, width)
     ids = torch.zeros_like(keys)
     for start, end in [(0, width - 1), (width - 1, width)]:
         lookup_insert(table, keys[start:end], ids[start:end], four_lanes, counter=(counter, 3))
