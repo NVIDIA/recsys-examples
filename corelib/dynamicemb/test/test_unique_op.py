@@ -199,6 +199,47 @@ def test_segmented_unique_reduction(
     _assert_segmented_reduction(keys, offsets, values, mode, result)
 
 
+@pytest.mark.parametrize("keep_num_valid", [False, True])
+def test_unique_batch_keeps_table_local_counts_and_max_scores(keep_num_valid):
+    from dynamicemb.lookup.embedding_batch import EmbeddingBatch
+    from dynamicemb.lookup.unique import deduplicate_batch
+
+    raw = EmbeddingBatch(
+        keys=torch.tensor([3, 5, 3, 3, 3], device="cuda"),
+        frequencies=torch.tensor([1, 2, 3, 4, 5], device="cuda", dtype=torch.int32),
+        customized_scores=torch.tensor([-5, 6, -7, 9, 10], device="cuda"),
+    )
+    unique_batch, reverse, sizes = deduplicate_batch(
+        raw, raw.keys.new_tensor([0, 3, 5]), keep_num_valid=keep_num_valid
+    )
+    assert sizes.is_cuda == keep_num_valid
+    if keep_num_valid:
+        assert unique_batch.num_valid.is_cuda and unique_batch.num_valid.item() == 3
+        assert unique_batch.keys.numel() == raw.keys.numel()
+    else:
+        assert unique_batch.num_valid is None and unique_batch.keys.numel() == 3
+    assert sizes.tolist() == [2, 1]
+    torch.testing.assert_close(unique_batch.keys[reverse], raw.keys)
+    assert unique_batch.tids[reverse].tolist() == [0, 0, 0, 1, 1]
+    assert unique_batch.frequencies[reverse].tolist() == [4, 2, 4, 9, 9]
+    assert unique_batch.customized_scores[reverse].tolist() == [-5, 6, -5, 10, 10]
+
+
+def test_device_count_empty_batch():
+    from dynamicemb.lookup.embedding_batch import EmbeddingBatch
+    from dynamicemb.lookup.unique import deduplicate_batch
+
+    raw = EmbeddingBatch(torch.empty(0, device="cuda", dtype=torch.long))
+    unique_batch, reverse, sizes = deduplicate_batch(
+        raw, raw.keys.new_tensor([0, 0, 0]), keep_num_valid=True
+    )
+    assert unique_batch.num_valid.is_cuda and unique_batch.num_valid.item() == 0
+    assert sizes.is_cuda and sizes.tolist() == [0, 0]
+    assert (
+        unique_batch.keys.numel() == reverse.numel() == unique_batch.tids.numel() == 0
+    )
+
+
 def test_segmented_unique_basic(setup_device):
     """Test basic segmented unique operation with large input (1M keys)."""
     device = setup_device

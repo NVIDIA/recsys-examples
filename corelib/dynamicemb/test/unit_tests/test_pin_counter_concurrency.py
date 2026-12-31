@@ -102,7 +102,9 @@ def test_unlocked_cache_lookup_pins_during_backward_release(monkeypatch):
     keys = torch.arange(4096, device="cuda")
     tids = torch.zeros_like(keys)
     cache.insert_and_evict(keys, tids)
-    _, hits, slots = cache.lookup(keys, tids, pin=True, exclusive_unique=True)
+    _, hits, slots = cache.lookup(
+        keys, tids, update_scores=True, pin=True, exclusive_unique=True
+    )
     assert hits.all()
 
     rounds = 32
@@ -117,7 +119,9 @@ def test_unlocked_cache_lookup_pins_during_backward_release(monkeypatch):
             torch.cuda._sleep(STALL_CYCLES)
     for _ in range(rounds):
         with torch.cuda.stream(pin_stream):
-            cache.lookup(keys, tids, pin=True, exclusive_unique=True)
+            cache.lookup(
+                keys, tids, update_scores=True, pin=True, exclusive_unique=True
+            )
         with torch.cuda.stream(release_stream):
             cache.decrement_counter(slots, tids)
     torch.cuda.current_stream().wait_stream(pin_stream)

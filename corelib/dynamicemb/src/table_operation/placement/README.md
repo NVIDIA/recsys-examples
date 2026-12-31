@@ -1,5 +1,8 @@
 # Key placement
 
+See the [batch dependencies](../../../docs/inclusive_cache.md) for how
+placement hands off to value exchange. Python calls these operations from
+[place_inclusive_keys](../../../dynamicemb/lookup/key_placement.py).
 The three CUDA translation units register their Python bindings in
 [table.cu](../table.cu). Each entry launches several kernels.
 
@@ -29,7 +32,8 @@ The three CUDA translation units register their Python bindings in
 ## Implementation boundaries
 
 - [KeyTable](../key_table.cuh) holds the tensors and eviction policy of one
-  physical hash table. Each `LinearBucketTable` exposes it as `key_table`. Fetch it after expansion for each batch. Rehash creates a new
+  physical hash table. Storage, cache and the built-in counter expose it as
+  `key_table`. Fetch it after expansion for each batch. Rehash creates a new
   object, while reset and in-place changes to row limits keep the same one.
   The constructor checks tensor layouts. Keep tensor shapes and backing
   allocations stable for that generation. Each launch checks the input

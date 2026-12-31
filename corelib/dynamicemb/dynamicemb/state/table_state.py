@@ -27,6 +27,7 @@ from dynamicemb.dynamicemb_config import (
 )
 from dynamicemb.optimizer import BaseDynamicEmbeddingOptimizer
 from dynamicemb.score.spec import get_score_policy
+from dynamicemb.score.strategy import get_initial_table_score
 from dynamicemb.scored_hashtable import ScorePolicy, ScoreSpec, get_scored_table
 from dynamicemb.state.mixed_dim_buffers import MixedDimBuffers
 from dynamicemb_extensions import EvictStrategy, segmented_sum_cuda
@@ -58,8 +59,8 @@ class DynamicEmbTableState:
     buffers: MixedDimBuffers
     optimizer: BaseDynamicEmbeddingOptimizer
     threads_in_wave: int
-    score: Optional[int] = None
-    training: bool = False
+    # Default for standalone operations such as fill_tables.
+    default_score: int
     # Overflow region fields (per-table, only set when overflow is enabled)
     overflow_caps: Optional[List[int]] = None
     # The table never evicts: it grows instead, its key map is kept sparse so a
@@ -291,8 +292,7 @@ def create_table_state(
         buffers=buffers,
         optimizer=optimizer,
         threads_in_wave=threads_in_wave,
-        score=None,
-        training=False,
+        default_score=get_initial_table_score(base_opt.score_strategy),
         overflow_caps=overflow_caps_list,
         no_eviction=no_eviction,
         estimated_table_sizes=torch.zeros(

@@ -241,7 +241,7 @@ def test_a_failed_section_lets_go_of_the_gate():
     with pytest.raises(RuntimeError, match="boom"):
         with gate():
             raise RuntimeError("boom")
-    assert gate._last_access is not None, "what was launched is still on the stream"
+    assert gate._producer_done is not None, "what was launched is still on the stream"
     with gate():  # would hang if the lock were still held
         pass
 
@@ -256,7 +256,7 @@ def test_a_copy_of_a_gate_or_a_worker_is_a_new_one(copy_it):
         pass
     new_gate = copy_it(gate)
     assert isinstance(new_gate, TableAccessGate) and new_gate is not gate
-    assert new_gate._last_access is None
+    assert new_gate._producer_done is None
     eraser = AsyncEraser()
     eraser.own_stream(torch.cuda.current_device())
     new_eraser = copy_it(eraser)
@@ -475,7 +475,7 @@ def test_a_prefetch_waits_for_the_chunk_the_scan_is_in_not_for_the_scan(
     module = module_with_old_keys
     state = module._storage._state
     new_keys = list(range(100_001, 120_001))
-    parked = WatchedGate(module._table_gate, at=3)
+    parked = WatchedGate(module.runtime.table_gate, at=3)
     generation_before = state.key_map_generation
     handle = scan(module, parked)
     assert parked.inside.wait(WAIT)
@@ -521,7 +521,7 @@ def test_training_goes_on_while_the_scan_runs_and_nothing_it_uses_is_lost(
     and nothing is evicted.
     """
     module = module_with_old_keys
-    watched = WatchedGate(module._table_gate)
+    watched = WatchedGate(module.runtime.table_gate)
     handles = [scan(module, watched, chunk_slots=8 * BUCKET) for _ in range(3)]
     kept = OLD[:500]
     new_keys, steps = [], 0

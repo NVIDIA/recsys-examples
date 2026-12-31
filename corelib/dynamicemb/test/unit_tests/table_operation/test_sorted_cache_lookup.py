@@ -35,7 +35,6 @@ def test_sorted_lookup_matches_scalar_scores_and_slots(
     for chunk in inserted.split(1 << 12):
         cache.insert_and_evict(chunk, torch.zeros_like(chunk))
 
-    cache.training = training
     table = cache.key_index_map
     generator = torch.Generator(device=device).manual_seed(0)
     count = inserted.numel() if fill == 1.0 else 4 * buckets * 16
@@ -55,7 +54,7 @@ def test_sorted_lookup_matches_scalar_scores_and_slots(
     def probe(query, tids):
         monkeypatch.setenv(IMPL, "scalar")
         read_only = get_find_score_arg(
-            cache._state, query.numel(), device, const_lookup=True
+            cache._state, query.numel(), device, update_scores=False
         )
         return table.lookup_with_overflow(query, tids, read_only)
 
@@ -66,7 +65,7 @@ def test_sorted_lookup_matches_scalar_scores_and_slots(
         assert expected_hits[0]
         for impl in ("scalar", "sorted"):
             monkeypatch.setenv(IMPL, impl)
-            scores, hits, slots = cache.lookup(query, tids)
+            scores, hits, slots = cache.lookup(query, tids, update_scores=training)
             torch.testing.assert_close(hits, expected_hits)
             torch.testing.assert_close(slots, expected_slots)
             after, _, _ = probe(query, tids)
@@ -84,7 +83,7 @@ def test_sorted_lookup_matches_scalar_scores_and_slots(
     torch.cuda.synchronize()
     assert cache.key_table.nearly_full() == (fill >= 1.0)
     monkeypatch.delenv(IMPL, raising=False)
-    _, hits, slots = cache.lookup(keys, torch.zeros_like(keys))
+    _, hits, slots = cache.lookup(keys, torch.zeros_like(keys), update_scores=training)
     torch.testing.assert_close(hits, expected_hits)
     torch.testing.assert_close(slots, expected_slots)
 

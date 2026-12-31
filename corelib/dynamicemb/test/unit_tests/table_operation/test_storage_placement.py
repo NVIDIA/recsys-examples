@@ -116,6 +116,8 @@ def test_colliding_storage_misses_wrap_to_first_segment(four_lanes):
     eviction_positions = (status == 4).nonzero().flatten()
     assert eviction_positions.numel() == incoming.numel() - 120
     # Eight unprotected residents can be replaced. Filter only the failed jobs.
+    from dynamicemb.lookup.key_placement import _retained_victims
+
     *_, refused, num_eviction_requests, num_failed_evictions = place_cache(
         get_scored_table([1024], 1024, enable_overflow=True),
         incoming,
@@ -127,10 +129,9 @@ def test_colliding_storage_misses_wrap_to_first_segment(four_lanes):
     assert refused == 0
     assert num_eviction_requests == eviction_positions.numel()
     assert num_eviction_requests - num_failed_evictions == 8
-    victim_keys, victim_tids = (buf[:num_eviction_requests] for buf in retained)
-    valid = victim_tids >= 0
-    evicted_keys = victim_keys[valid].view(incoming.dtype)
-    evicted_tids = victim_tids[valid]
+    evicted_keys, evicted_tids = _retained_victims(
+        retained, incoming.dtype, num_eviction_requests, num_failed_evictions
+    )
     torch.testing.assert_close(evicted_keys.sort().values, residents[4:].sort().values)
     assert (evicted_tids == 0).all()
     _, found, rows = table.lookup(

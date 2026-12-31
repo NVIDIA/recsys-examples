@@ -30,6 +30,7 @@ All rights reserved. # SPDX-License-Identifier: Apache-2.0
 #include "torch_utils.h"
 #include "utils.h"
 #include <c10/cuda/CUDAGuard.h>
+#include <cub/cub.cuh>
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -84,6 +85,8 @@ std::vector<int64_t> offsets_to_table_features_offsets(
 // row index[i] of input.
 void gather_embedding(at::Tensor input, at::Tensor output, at::Tensor index,
                       const std::optional<at::Tensor> &out_row = std::nullopt) {
+  TORCH_CHECK(output.is_contiguous(),
+              "gather_embedding requires a contiguous output tensor");
   auto stream = at::cuda::getCurrentCUDAStream().stream();
   auto &device_prop = DeviceProp::getDeviceProp(index.device().index());
   int num_sms = device_prop.num_sms;
@@ -674,7 +677,7 @@ void load_from_flat_table_impl(
     const FlatTablesView &view, at::Tensor indices,
     int64_t const *table_ids_ptr, int64_t scalar_table_id, at::Tensor output,
     c10::optional<at::Tensor> entry_of_row = c10::nullopt,
-    c10::optional<at::Tensor> out_row = c10::nullopt) {
+    c10::optional<at::Tensor> out_row = c10::nullopt, int max_blocks = 0) {
 
   int64_t num_total =
       entry_of_row.has_value() ? entry_of_row->size(0) : indices.size(0);
@@ -711,8 +714,8 @@ void load_from_flat_table_impl(
   auto &device_prop = DeviceProp::getDeviceProp();
 
   constexpr int kWarpSize = 32;
-  constexpr int BLOCK_SIZE_VEC = 64;
-  constexpr int WARP_PER_BLOCK = BLOCK_SIZE_VEC / kWarpSize;
+  const int BLOCK_SIZE_VEC = max_blocks ? 128 : 64;
+  const int WARP_PER_BLOCK = BLOCK_SIZE_VEC / kWarpSize;
   constexpr int MULTIPLIER = 4;
   const int max_grid_size =
       device_prop.num_sms * (device_prop.max_thread_per_sm / BLOCK_SIZE_VEC);
@@ -721,33 +724,34 @@ void load_from_flat_table_impl(
 
   DISPATCH_VALUE_DATATYPE_FUNCTION(val_type, ValueType, [&] {
     DISPATCH_OFFSET_INT_TYPE(index_type, IndexType, [&] {
-      if (all_dims_vec4 && output_dim >= 4) {
+      auto launch = [&](auto kernel, int grid, int block) {
+        kernel<<<grid, block, 0, stream>>>(num_total, output_dim, output_stride,
+            get_pointer<ValueType>(output), get_pointer<IndexType>(indices),
+            table_ids_ptr, params, scalar_table_id, entry_of_row_ptr, out_row_ptr);
+      };
+      if (all_dims_vec4 && output_dim >= 4 && output_stride % 4 == 0 &&
+          reinterpret_cast<uintptr_t>(output.data_ptr()) % (4 * sizeof(ValueType)) == 0) {
         int grid_size;
-        if (num_total / WARP_PER_BLOCK < max_grid_size) {
+        if (max_blocks) {
+          grid_size = std::min<int64_t>(max_blocks, (num_total - 1) / WARP_PER_BLOCK + 1);
+        } else if (num_total / WARP_PER_BLOCK < max_grid_size) {
           grid_size = (num_total - 1) / WARP_PER_BLOCK + 1;
         } else if (num_total / WARP_PER_BLOCK > max_grid_size * MULTIPLIER) {
           grid_size = max_grid_size * MULTIPLIER;
         } else {
           grid_size = max_grid_size;
         }
-        load_from_flat_table_kernel_vec4<NumRegions, IndexType, ValueType, ZeroMissing>
-            <<<grid_size, BLOCK_SIZE_VEC, 0, stream>>>(
-                num_total, output_dim, output_stride,
-                get_pointer<ValueType>(output), get_pointer<IndexType>(indices),
-                table_ids_ptr, params, scalar_table_id, entry_of_row_ptr,
-                out_row_ptr);
+        launch(load_from_flat_table_kernel_vec4<NumRegions, IndexType, ValueType, ZeroMissing>,
+               grid_size, BLOCK_SIZE_VEC);
       } else {
         int block_size = output_dim < device_prop.max_thread_per_block
                              ? static_cast<int>(output_dim)
                              : device_prop.max_thread_per_block;
         if (block_size < 1)
           block_size = 1;
-        load_from_flat_table_kernel<NumRegions, IndexType, ValueType, ZeroMissing>
-            <<<static_cast<int>(num_total), block_size, 0, stream>>>(
-                num_total, output_dim, output_stride,
-                get_pointer<ValueType>(output), get_pointer<IndexType>(indices),
-                table_ids_ptr, params, scalar_table_id, entry_of_row_ptr,
-                out_row_ptr);
+        launch(load_from_flat_table_kernel<NumRegions, IndexType, ValueType, ZeroMissing>,
+               max_blocks ? std::min<int64_t>(num_total, max_blocks) : num_total,
+               block_size);
       }
     });
   });
@@ -763,15 +767,16 @@ void load_from_flat_table_contiguous(const FlatTablesView &view,
 void load_from_flat_table_emb(const FlatTablesView &view, at::Tensor indices,
                               at::Tensor table_ids, at::Tensor output,
                               c10::optional<at::Tensor> entry_of_row,
-                              c10::optional<at::Tensor> out_row,
+                              c10::optional<at::Tensor> out_row, int max_blocks,
                               bool zero_missing = false) {
+  TORCH_CHECK(max_blocks >= 0, "max_blocks must be nonnegative");
   auto *tids = get_pointer<int64_t>(table_ids);
   if (zero_missing) {
     load_from_flat_table_impl<1, true>(view, indices, tids, 0, output,
-                                             entry_of_row, out_row);
+                                             entry_of_row, out_row, max_blocks);
   } else {
     load_from_flat_table_impl<1>(view, indices, tids, 0, output, entry_of_row,
-                                out_row);
+                                out_row, max_blocks);
   }
 }
 
@@ -856,6 +861,283 @@ void store_to_flat_table_value(const FlatTablesView &view, at::Tensor indices,
                                at::Tensor table_ids, at::Tensor input) {
   store_to_flat_table_impl<2>(view, indices, get_pointer<int64_t>(table_ids),
                               0, input);
+}
+
+
+// One kernel moves the rows a prefetch must bring into the cache from storage
+// and the rows it evicted back to storage.
+//   read  i: storage[read_tid[i]][read_row[i]] -> cache[read_tid[i]][read_dst[i]]
+//   write j: padded row j of write_values      -> storage[write_tid[j]][write_row[j]]
+// A negative row skips the entry. The cache and storage rows of a table must have
+// the same width (checked by the caller).
+//
+// The entries are put in one list ordered by the region of host memory
+// their storage row lies in (reads before writes inside a region, the rest in no
+// order): the copy between random rows of a large table waits for the translation
+// of the page of each row, and neighbours in the list share pages, and in a region
+// both directions of the link are busy together. A warp takes four entries at a
+// time (see the kernel).
+constexpr int64_t kDefaultExchangeRegionBytes = 4 * 1024;
+constexpr int kExchangeIndexBits = 34;
+constexpr uint64_t kExchangeRegionMask = ~0ull >> (kExchangeIndexBits + 1);
+
+// Store full source and destination addresses in input order (reads, then
+// writes). Zero addresses mark entries for the copy kernel to skip.
+template <typename ValueT>
+__global__ void build_exchange_addresses_and_sort_keys(
+    int region_bits, int64_t num_read_entries, int64_t const *__restrict__ read_rows,
+    int64_t const *__restrict__ read_tids, int64_t const *__restrict__ read_dst_rows,
+    int64_t num_write_entries, int64_t const *__restrict__ write_rows,
+    int64_t const *__restrict__ write_tids, ValueT const *__restrict__ write_values,
+    int64_t write_stride, FlatTablesParams storage, FlatTablesParams cache,
+    uint64_t *__restrict__ sort_keys, uint64_t *__restrict__ src_addr,
+    uint64_t *__restrict__ dst_addr) {
+  int64_t total = num_read_entries + num_write_entries;
+  for (int64_t k = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; k < total;
+       k += (int64_t)gridDim.x * blockDim.x) {
+    bool is_write = k >= num_read_entries;
+    int64_t request_idx = is_write ? k - num_read_entries : k;
+    int64_t row = is_write ? write_rows[request_idx] : read_rows[request_idx];
+    uint64_t region = kExchangeRegionMask;  // skipped
+    uint64_t src = 0, dst = 0;
+    if (row >= 0) {
+      int64_t tid = is_write ? write_tids[request_idx] : read_tids[request_idx];
+      uint64_t host = (uint64_t)storage.ptrs[tid] +
+                      (uint64_t)row * storage.value_dims[tid] * sizeof(ValueT);
+      // Region aliases only affect sort order. The copy uses the full addresses.
+      region = (host >> region_bits) & kExchangeRegionMask;
+      if (is_write) {
+        src = reinterpret_cast<uint64_t>(write_values + request_idx * write_stride);
+        dst = host;
+      } else {
+        int64_t dst_row = read_dst_rows[request_idx];
+        if (dst_row >= 0) {
+          src = host;
+          dst = (uint64_t)cache.ptrs[tid] +
+                (uint64_t)dst_row * cache.value_dims[tid] * sizeof(ValueT);
+        }
+      }
+    }
+    sort_keys[k] = (((region << 1) | (is_write ? 1u : 0u)) << kExchangeIndexBits) |
+                   (uint64_t)request_idx;
+    src_addr[k] = src;
+    dst_addr[k] = dst;
+  }
+}
+
+// A warp takes kRowsInFlight entries at a time, loads all of them, and only then
+// stores: more rows are in flight for each warp, which is what the translation of
+// the host pages needs. Entries that do not fit the registers are copied one by
+// one afterwards.
+constexpr int kRowsInFlight = 4;
+constexpr int kMaxStripes = 4;  // a row of up to 4 * 128 elements stays in registers
+
+template <typename ValueT>
+__global__ void exchange_flat_rows_kernel(int64_t total, int64_t num_read_entries,
+                                          uint64_t const *__restrict__ sort_keys,
+                                          uint64_t const *__restrict__ src_addr,
+                                          uint64_t const *__restrict__ dst_addr,
+                                          int64_t const *__restrict__ read_tids,
+                                          int64_t const *__restrict__ write_tids,
+                                          FlatTablesParams storage, bool vec4) {
+  constexpr int kWarpSize = 32;
+  const int lane = threadIdx.x % kWarpSize;
+  const int warp = threadIdx.x / kWarpSize;
+  const int warps = blockDim.x / kWarpSize;
+
+  auto copy = [&](ValueT const *src, ValueT *dst, int64_t len) {
+    if (vec4) {
+      Vec4T<ValueT> v;
+      int64_t aligned = (len / 4) * 4;
+      for (int i = 0; 4 * (kWarpSize * i + lane) < aligned; ++i) {
+        int idx4 = 4 * (kWarpSize * i + lane);
+        v.load(src + idx4);
+        v.store(dst + idx4);
+      }
+      for (int64_t i = aligned + lane; i < len; i += kWarpSize)
+        dst[i] = src[i];
+    } else {
+      for (int64_t i = lane; i < len; i += kWarpSize)
+        dst[i] = src[i];
+    }
+  };
+
+  for (int64_t base = (int64_t)blockIdx.x * warps * kRowsInFlight; base < total;
+       base += (int64_t)gridDim.x * warps * kRowsInFlight) {
+    ValueT const *src[kRowsInFlight];
+    ValueT *dst[kRowsInFlight];
+    int64_t len[kRowsInFlight], edim[kRowsInFlight];  // edim < 0: one region
+    Vec4T<ValueT> payload[kRowsInFlight][kMaxStripes];
+    bool staged[kRowsInFlight];
+#pragma unroll
+    for (int r = 0; r < kRowsInFlight; ++r) {
+      staged[r] = false;
+      src[r] = nullptr;
+      dst[r] = nullptr;
+      const int64_t k = base + (int64_t)r * warps + warp;
+      if (k >= total)
+        continue;
+      uint64_t sort_key = sort_keys[k];
+      int64_t request_idx = sort_key & ((1ull << kExchangeIndexBits) - 1);
+      bool is_write = (sort_key >> kExchangeIndexBits) & 1;
+      const int64_t address_idx =
+          is_write ? num_read_entries + request_idx : request_idx;
+      const uint64_t src_address = src_addr[address_idx];
+      const uint64_t dst_address = dst_addr[address_idx];
+      if (src_address == 0 || dst_address == 0)
+        continue;
+      const int64_t tid = is_write ? write_tids[request_idx] : read_tids[request_idx];
+      const int64_t vdim = storage.value_dims[tid];
+      src[r] = reinterpret_cast<ValueT const *>(src_address);
+      dst[r] = reinterpret_cast<ValueT *>(dst_address);
+      len[r] = vdim;
+      edim[r] = is_write ? storage.emb_dims[tid] : -1;
+    }
+    // Load phase
+#pragma unroll
+    for (int r = 0; r < kRowsInFlight; ++r) {
+      if (src[r] == nullptr)
+        continue;
+      const bool fits = vec4 && len[r] <= kMaxStripes * kWarpSize * 4 &&
+                        (edim[r] < 0 || (edim[r] % 4 == 0 &&
+                                         storage.max_emb_dim % 4 == 0));
+      if (!fits)
+        continue;
+      staged[r] = true;
+#pragma unroll
+      for (int v = 0; v < kMaxStripes; ++v) {
+        int64_t e = 4 * (kWarpSize * v + lane);
+        if (e < len[r]) {
+          int64_t src_offset =
+              (edim[r] < 0 || e < edim[r]) ? e : storage.max_emb_dim + (e - edim[r]);
+          payload[r][v].load(src[r] + src_offset);
+        }
+      }
+    }
+    // Store phase
+#pragma unroll
+    for (int r = 0; r < kRowsInFlight; ++r) {
+      if (src[r] == nullptr)
+        continue;
+      if (staged[r]) {
+#pragma unroll
+        for (int v = 0; v < kMaxStripes; ++v) {
+          int64_t e = 4 * (kWarpSize * v + lane);
+          if (e < len[r])
+            payload[r][v].store(dst[r] + e);
+        }
+      } else if (edim[r] < 0) {
+        copy(src[r], dst[r], len[r]);
+      } else {
+        copy(src[r], dst[r], edim[r]);
+        if (len[r] > edim[r])
+          copy(src[r] + storage.max_emb_dim, dst[r] + edim[r],
+               len[r] - edim[r]);
+      }
+    }
+  }
+}
+
+void exchange_flat_table_rows(
+    const FlatTablesView &storage_view, const FlatTablesView &cache_view,
+    at::Tensor read_rows, at::Tensor read_tids, at::Tensor read_dst_rows,
+    at::Tensor write_rows, at::Tensor write_tids, at::Tensor write_values,
+    int64_t region_bytes) {
+  int64_t num_read_entries = read_rows.size(0);
+  int64_t num_write_entries = write_rows.size(0);
+  TORCH_CHECK(region_bytes > 0 && (region_bytes & (region_bytes - 1)) == 0,
+              "exchange region_bytes must be a positive power of two");
+  const int region_bits = __builtin_ctzll(static_cast<uint64_t>(region_bytes));
+  for (const at::Tensor *t : {&read_rows, &read_tids, &read_dst_rows,
+                              &write_rows, &write_tids}) {
+    TORCH_CHECK(t->device() == read_rows.device() && t->is_cuda() &&
+                    t->dim() == 1 && t->is_contiguous() && t->scalar_type() == at::kLong,
+                "exchange_flat_table_rows takes contiguous CUDA int64 indices");
+  }
+  TORCH_CHECK(read_tids.numel() == num_read_entries &&
+                  read_dst_rows.numel() == num_read_entries &&
+                  write_tids.numel() == num_write_entries,
+              "exchange row and table index lengths differ");
+  TORCH_CHECK(write_values.layout() == at::kStrided && write_values.dim() == 2 &&
+                  write_values.device() == read_rows.device(),
+              "write_values must be a strided 2-D tensor on the exchange device");
+  TORCH_CHECK(write_values.size(0) == num_write_entries,
+              "write_values has a row per written index");
+  // The exchange uses write_values' element type for both directions.
+  TORCH_CHECK(write_values.scalar_type() == storage_view.dtype() &&
+                  write_values.scalar_type() == cache_view.dtype(),
+              "write_values, storage and cache must have the same dtype");
+  if (num_write_entries > 0) {
+    TORCH_CHECK(write_values.stride(1) == 1,
+                "write_values must have contiguous columns");
+    TORCH_CHECK(write_values.size(1) >= storage_view.max_value_dim(),
+                "write_values must have at least ", storage_view.max_value_dim(),
+                " columns for padded embeddings and optimizer state");
+  }
+  const c10::cuda::CUDAGuard guard(read_rows.device());
+  auto producer = at::cuda::getCurrentCUDAStream();
+  auto stream = producer.stream();
+  const int num_sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+  if (num_read_entries == 0 && num_write_entries == 0)
+    return;
+  // A slice can have an aligned row stride but start at an unaligned element.
+  const bool aligned_write_values =
+      num_write_entries == 0 ||
+      (write_values.stride(0) % 4 == 0 &&
+       reinterpret_cast<uintptr_t>(write_values.data_ptr()) %
+               (4 * write_values.element_size()) == 0);
+  const bool vec4 = storage_view.all_dims_vec4() && cache_view.all_dims_vec4() &&
+                    aligned_write_values;
+  TORCH_CHECK(num_read_entries <= (int64_t{1} << kExchangeIndexBits) &&
+                  num_write_entries <= (int64_t{1} << kExchangeIndexBits),
+              "exchange input index exceeds the sort key's 34-bit field");
+  const int64_t total = num_read_entries + num_write_entries;
+  auto val_type = get_data_type(write_values);
+  auto u64 = at::TensorOptions().dtype(at::kUInt64).device(read_rows.device());
+  at::Tensor sort_keys = at::empty({total}, u64);
+  at::Tensor sorted_keys = at::empty({total}, u64);
+  auto *sort_keys_ptr = reinterpret_cast<uint64_t *>(sort_keys.data_ptr());
+  auto *sorted_keys_ptr = reinterpret_cast<uint64_t *>(sorted_keys.data_ptr());
+  DISPATCH_VALUE_DATATYPE_FUNCTION(val_type, ValueType, [&] {
+    int key_grid = static_cast<int>(
+        std::max<int64_t>(1, std::min<int64_t>((total + 255) / 256, 1024)));
+    at::Tensor src_addr = at::empty({std::max<int64_t>(total, 1)}, u64);
+    at::Tensor dst_addr = at::empty({std::max<int64_t>(total, 1)}, u64);
+    build_exchange_addresses_and_sort_keys<ValueType><<<key_grid, 256, 0, stream>>>(
+        region_bits, num_read_entries, get_pointer<int64_t>(read_rows),
+        get_pointer<int64_t>(read_tids), get_pointer<int64_t>(read_dst_rows),
+        num_write_entries, get_pointer<int64_t>(write_rows),
+        get_pointer<int64_t>(write_tids), get_pointer<ValueType>(write_values),
+        write_values.stride(0), storage_view.params(), cache_view.params(),
+        sort_keys_ptr, reinterpret_cast<uint64_t *>(src_addr.data_ptr()),
+        reinterpret_cast<uint64_t *>(dst_addr.data_ptr()));
+    DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+    size_t temp_bytes = 0;
+    cub::DeviceRadixSort::SortKeys(nullptr, temp_bytes, sort_keys_ptr, sorted_keys_ptr,
+                                   total, kExchangeIndexBits, 64, stream);
+    at::Tensor temp = at::empty(
+        {static_cast<int64_t>(temp_bytes)},
+        at::TensorOptions().dtype(at::kByte).device(read_rows.device()));
+    cub::DeviceRadixSort::SortKeys(temp.data_ptr(), temp_bytes, sort_keys_ptr,
+                                   sorted_keys_ptr, total, kExchangeIndexBits, 64,
+                                   stream);
+    // Half a block of four warps per SM, which keeps about 264 warps and so
+    // about 1000 rows in flight. More of them and the pages of the host mapping
+    // they touch no longer stay translated; fewer and the link is not kept busy
+    // (measured on 132 SMs: 33 blocks 8.2 ms, 66 blocks 7.4, 132 blocks 7.7, 264
+    // blocks 8.0).
+    const int grid_limit = num_sms / 2;
+    int grid = static_cast<int>(std::max<int64_t>(
+        1, std::min<int64_t>((total + 15) / 16, grid_limit)));
+    auto exchange = exchange_flat_rows_kernel<ValueType>;
+    exchange<<<grid, 128, 0, stream>>>(
+        total, num_read_entries, sorted_keys_ptr,
+        reinterpret_cast<uint64_t const *>(src_addr.data_ptr()),
+        reinterpret_cast<uint64_t const *>(dst_addr.data_ptr()),
+        get_pointer<int64_t>(read_tids), get_pointer<int64_t>(write_tids),
+        storage_view.params(), vec4);
+  });
+  DEMB_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 template <typename IndexT, typename ValueT>
@@ -1064,7 +1346,7 @@ void bind_dyn_emb_op(py::module &m) {
         "zero_missing is set.",
         py::arg("view"), py::arg("indices"), py::arg("table_ids"),
         py::arg("output"), py::arg("entry_of_row") = py::none(),
-        py::arg("out_row") = py::none(), py::kw_only(),
+        py::arg("out_row") = py::none(), py::arg("max_blocks") = 0,
         py::arg("zero_missing") = false);
 
   m.def("load_from_flat_table_value", &load_from_flat_table_value,
@@ -1082,6 +1364,14 @@ void bind_dyn_emb_op(py::module &m) {
         "Store to flat table: 2-region copy (NumRegions=2, VALUE mode).",
         py::arg("view"), py::arg("indices"), py::arg("table_ids"),
         py::arg("input"));
+
+  m.def("exchange_flat_table_rows", &exchange_flat_table_rows,
+        "Read storage rows into cache rows and write padded rows "
+        "back to storage rows (negative rows are skipped).",
+        py::arg("storage_view"), py::arg("cache_view"), py::arg("read_rows"),
+        py::arg("read_tids"), py::arg("read_dst_rows"), py::arg("write_rows"),
+        py::arg("write_tids"), py::arg("write_values"),
+        py::arg("region_bytes") = kDefaultExchangeRegionBytes);
 
   m.def("select_insert_failed_values", &select_insert_failed_values,
         "select_insert_failed_values", py::arg("indices"),

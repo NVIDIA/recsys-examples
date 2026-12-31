@@ -100,6 +100,13 @@ def pytest_addoption(parser):
         ),
     )
     parser.addoption(
+        "--value-row-mapping",
+        type=str.lower,
+        choices=("auto", "slot", "indirect"),
+        default=None,
+        help="DynamicEmbStorage value row mapping (benchmark default: indirect).",
+    )
+    parser.addoption(
         "--sparse-key-range",
         action="store",
         type=int,
@@ -177,6 +184,11 @@ def ncu_kernel_regex(request):
 def num_tables(request):
     """Session-wide override for the table count (None = keep config default)."""
     return request.config.getoption("--num-tables")
+
+
+@pytest.fixture(scope="session")
+def value_row_mapping(request):
+    return request.config.getoption("--value-row-mapping")
 
 
 @pytest.fixture(scope="session")

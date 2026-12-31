@@ -15,8 +15,8 @@
 
 """Growing the key map and the value buffers of a state when a table fills up.
 
-A state is expanded before an insert when needed. Used in: the HBM-direct prefetch,
-the cache write-back, the generic forward path and ``HybridStorage.load``.
+A state grows before insertion during cache or direct HBM prefetch, generic
+forward, or checkpoint load.
 """
 
 import math
@@ -26,6 +26,7 @@ from typing import List, Optional, Tuple
 import torch
 from dynamicemb.dynamicemb_config import align_to_table_size
 from dynamicemb.scored_hashtable import ScoreArg, ScorePolicy, get_scored_table
+from dynamicemb.state.table_access import TableAccessGate
 from dynamicemb.state.table_state import (
     NO_EVICTION_LOAD_FACTOR,
     DynamicEmbTableState,
@@ -400,6 +401,48 @@ def _expand_if_need_no_eviction(
     rows_est.add_(unique_size_per_table)
 
 
+# External stores can implement either hook independently. They do not share
+# the local key map's refresh flag or its table-size event.
+def collect_external_table_sizes(storage, *, num_keys: int) -> None:
+    collect = getattr(storage, "collect_table_sizes", None)
+    if collect is not None:
+        collect(non_blocking=bool(num_keys))
+
+
+def expand_external_tables_if_needed(storage, unique_size_per_table: torch.Tensor) -> None:
+    expand = getattr(storage, "expand_if_need", None)
+    if expand is not None:
+        expand(unique_size_per_table)
+
+
+def prefetch_table_sizes(
+    storage, table_gate: TableAccessGate, *, num_keys: int
+) -> Optional[torch.cuda.Event]:
+    """Queue the size copy before the nonempty unique's existing CPU wait."""
+    if num_keys and storage.needs_size_refresh:
+        return table_gate.submit_table_size_read(storage.collect_table_sizes)
+    return None
+
+
+def expand_tables_if_needed(
+    storage,
+    unique_size_per_table: torch.Tensor,
+    table_gate: TableAccessGate,
+    *,
+    num_keys: int,
+    sizes_ready: Optional[torch.cuda.Event] = None,
+) -> None:
+    """Check capacity under the same gate as the batch's lookup and insertion."""
+    if not num_keys:
+        # Empty batches leave the pending refresh for the next nonempty batch.
+        return
+    if storage.needs_size_refresh:
+        # Generic forward has no early read. An erase during unique invalidates one.
+        if sizes_ready is None or not table_gate.is_table_size_read_current(sizes_ready):
+            storage.collect_table_sizes(non_blocking=False)
+    storage.expand_if_need(unique_size_per_table)
+
+
 def expand_if_need_impl(
     state: DynamicEmbTableState,
     unique_size_per_table: torch.Tensor,
@@ -420,6 +463,8 @@ def expand_if_need_impl(
         )
     if state.no_eviction:
         _expand_if_need_no_eviction(state, unique_size_per_table)
+        # The refreshed counts (including those read by load) have been consumed.
+        state.collect_table_sizes_flag = False
         return
     estimated_results, target_capacities = get_expand_info(
         state, state.estimated_table_sizes, unique_size_per_table

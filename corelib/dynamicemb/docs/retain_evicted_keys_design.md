@@ -8,6 +8,12 @@
 
 ---
 
+This document records the original last-tier insert design. For current
+behavior see [pop_evicted_keys](../DynamicEmb_APIs.md#pop_evicted_keys).
+[Local inclusive placement](inclusive_cache.md#admission-and-placement)
+records successful storage replacements even when the old key is still
+cached. A later cache writeback adds no record.
+
 ## 1. Background & Motivation
 
 DynamicEmb's key→slot hash table evicts a "victim key" by score when a bucket is
@@ -48,21 +54,17 @@ The confirmed decisions are recorded in §9.
 
 ## 3. End-to-end Data Flow
 
-**Collection trigger points (two "last-tier insert" paths)** — retain collection
-must hook every "last-tier, truly-drops-the-victim" insert. A code walk found
-**two** such places (the second was missed initially and added after the
-module-level test caught it):
+Last-tier replacements can be recorded during training or checkpoint load.
 
-- **(A) the `storage.insert` path** → `state.key_index_ops._insert_key_values`. Used
-  by: a direct `storage.insert` (`DynamicEmbStorage` / the host tier of
-  `HybridStorage`), the caching-mode cache-eviction write-back to backing
-  (`_prefetch_inclusive_cache_path`), and `_generic_forward_path`.
-- **(B) the forward HBM-direct path** →
-  `batched_dynamicemb_function._prefetch_hbm_direct_path`. Used by **non-caching
-  training forward** (single-tier HBM `DynamicEmbStorage`), which calls
-  `key_index_map.insert()` **directly** (bypassing `_insert_key_values`).
+- [Storage insertion](../dynamicemb/state/key_index_ops.py) uses
+  `_insert_storage_keys` for ordinary inserts and checkpoint loads. The
+  HBM-direct path also requests victims when retention is enabled.
+- [Local inclusive placement](../dynamicemb/lookup/key_placement.py) collects
+  victims during storage placement and appends successful replacements
+  after submission of the value work. A request that failed to claim a
+  victim has no key to report. Cache eviction, flush and reset add no records.
 
-Both share the same collection primitive:
+Ordinary insertion and HBM-direct use this collection primitive:
 
 ```
 state.key_index_map.insert(..., collect_evicted=True)          # LinearBucketTable
@@ -78,15 +80,13 @@ _append_evicted(state, ...): clone the first num_evicted entries and append to t
   state's evicted_key_chunks / evicted_tid_chunks (pure append, no dedup)
 ```
 
-**Ref-counter & training semantics**: in forward, prefetched keys are
-`counter++` (in use), so they cannot be evicted within the same step (this shows
-up as `Busy`, which is not `Evict` and is not collected); only after a
-cross-step backward decrements the counter back to 0 can a later step actually
-`Evict` and collect them. So during training, retain produces evictions at step
-boundaries — a bare forward (no backward) collects nothing.
+Direct HBM protects pinned storage keys. Local inclusive training pins
+cache slots, so storage can replace a key that still has a trained cache
+row. A later access can readmit it. Retention describes the replacement
+event even if the same key is present again by the time the caller pops.
 
 ```
-User call (any time)
+After the relevant producers have finished
   dynamicemb.pop_evicted_keys(model, table_names=None, pg=None)
     └─ walk collections → module.pop_evicted_keys → storage.pop_evicted_keys(tid)
          local keys = torch.unique(cat(chunks)[tid==table_id])   # dedup only on pop
