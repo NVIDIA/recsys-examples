@@ -6,13 +6,9 @@
 import pytest
 import torch
 from dynamicemb.scored_hashtable import ScoreArg, ScoreSpec, get_scored_table
-from dynamicemb_extensions import (
-    ScorePolicy,
-    storage_key_placement,
-)
-
+from dynamicemb_extensions import ScorePolicy, storage_key_placement
 from hash_helpers import keys_in_last_segment
-from placement_helpers import make_table, lookup_insert
+from placement_helpers import lookup_insert, make_table
 
 
 @pytest.fixture(params=["scalar", "cooperative"])
@@ -32,9 +28,13 @@ def probe_mode(request, monkeypatch):
         ScorePolicy.FLAG,
     ],
 )
-def test_frequency_counter_pending_insert_and_resident_bypass(probe_mode, counter_width, policy):
+def test_frequency_counter_pending_insert_and_resident_bypass(
+    probe_mode, counter_width, policy
+):
     frequency = policy in (ScorePolicy.ACCUMULATE, ScorePolicy.LRU_LFU)
-    table = make_table(torch.int64, policy=policy if frequency else ScorePolicy.ACCUMULATE)
+    table = make_table(
+        torch.int64, policy=policy if frequency else ScorePolicy.ACCUMULATE
+    )
     counters = make_table(torch.int64, rows=False, bucket_capacity=counter_width)
     keys = torch.arange(100, device="cuda")
     ids = torch.zeros_like(keys)
@@ -131,12 +131,18 @@ def test_pending_counter_insert_reuses_slot_freed_by_admission(four_lanes):
 
 @pytest.mark.parametrize("width", [48, 128, 1024])
 @pytest.mark.parametrize("extra_miss", [0, 1])
-def test_counter_reclaims_and_protects_hits_across_blocks(probe_mode, width, extra_miss):
+def test_counter_reclaims_and_protects_hits_across_blocks(
+    probe_mode, width, extra_miss
+):
     # Half the full bucket reaches the threshold. Even with one more miss
     # than released slots, no pending insert may evict a hit from this batch.
     specs = [ScoreSpec(name="count", policy=ScorePolicy.ACCUMULATE)]
-    counter = get_scored_table(capacity=[width], bucket_capacity=width, score_specs=specs)
-    table = get_scored_table(capacity=[max(128, 2 * width)], bucket_capacity=128, score_specs=specs)
+    counter = get_scored_table(
+        capacity=[width], bucket_capacity=width, score_specs=specs
+    )
+    table = get_scored_table(
+        capacity=[max(128, 2 * width)], bucket_capacity=128, score_specs=specs
+    )
     resident = torch.arange(width, device="cuda")
     fresh = torch.arange(width // 2 + extra_miss, device="cuda") + width
     keys = torch.cat((fresh, resident))
@@ -175,7 +181,9 @@ def test_wide_counter_reuses_released_slots(indirect, monkeypatch):
     counter = get_scored_table([1024], 1024, score_specs=specs)
     resident = torch.arange(1024, device="cuda")
     prior = torch.where(resident < 64, 2, 1)
-    counter.insert(resident, torch.zeros_like(resident), ScoreArg(name="count", value=prior))
+    counter.insert(
+        resident, torch.zeros_like(resident), ScoreArg(name="count", value=prior)
+    )
 
     # Force the large-batch dispatch. The 64 new keys need exactly the slots
     # released by the first 64 residents crossing the admission threshold.
@@ -213,10 +221,14 @@ def test_counter_minima_preserve_storage_victims(width, monkeypatch):
     counter = make_table(torch.int64, rows=False, bucket_capacity=width)
     resident = torch.arange(128, device="cuda")
     waiting = torch.arange(width, device="cuda") + 128
-    table.insert(resident, torch.zeros_like(resident), ScoreArg(name="count", value=resident + 1))
+    table.insert(
+        resident, torch.zeros_like(resident), ScoreArg(name="count", value=resident + 1)
+    )
     # Many equal minima, including a protected hit and higher-score neighbors.
     prior = torch.where(waiting % 2 == 0, 1, 2)
-    counter.insert(waiting, torch.zeros_like(waiting), ScoreArg(name="count", value=prior))
+    counter.insert(
+        waiting, torch.zeros_like(waiting), ScoreArg(name="count", value=prior)
+    )
 
     fresh = torch.arange(64, device="cuda") + 128 + width
     keys = torch.cat((fresh, waiting[:1]))
@@ -254,7 +266,9 @@ def test_counter_victims_by_bucket(width, four_lanes, monkeypatch):
     # Key zero is the lowest score but must survive as a hit in each table.
     requests = [3, width // 2, width + 7, 0]
     fresh = torch.cat([torch.arange(n, device="cuda") for n in requests]) + width
-    fresh_tids = torch.cat([torch.full((n,), t, device="cuda") for t, n in enumerate(requests)])
+    fresh_tids = torch.cat(
+        [torch.full((n,), t, device="cuda") for t, n in enumerate(requests)]
+    )
     keys = torch.cat((fresh, resident[:4]))
     ids = torch.cat((fresh_tids, tids[:4]))
     status, _, _ = lookup_insert(

@@ -77,11 +77,10 @@ from dynamicemb.shard.input_dist import (
 )
 from dynamicemb.types import MAX_BUCKET_CAPACITY
 from dynamicemb_extensions import ScorePolicy, block_bucketize_sparse_features
+from table_operation.hash_helpers import oracle_hash
 from torchrec.distributed.types import ShardingType
 from torchrec.modules.embedding_configs import EmbeddingConfig
 from torchrec.sparse.jagged_tensor import KeyedJaggedTensor
-
-from table_operation.hash_helpers import oracle_hash
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="requires a CUDA device"

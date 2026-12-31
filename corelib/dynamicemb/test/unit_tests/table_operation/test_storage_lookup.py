@@ -9,7 +9,9 @@ from dynamicemb_extensions import ScorePolicy, table_lookup
 
 @pytest.mark.parametrize("dtype", [torch.int64, torch.uint64])
 @pytest.mark.parametrize("fill,second", [(121, 122), (122, 122), (128, 13), (128, 128)])
-def test_storage_lookup_matches_scalar_across_load_threshold(dtype, fill, second, monkeypatch):
+def test_storage_lookup_matches_scalar_across_load_threshold(
+    dtype, fill, second, monkeypatch
+):
     from dynamicemb import scored_hashtable as ht
 
     launches = []
@@ -41,8 +43,14 @@ def test_storage_lookup_matches_scalar_across_load_threshold(dtype, fill, second
     q = torch.cat([q, q.new_tensor([-1])]).to(dtype)
     qt = torch.cat([qt, qt.new_tensor([0])])
     before, hits, slots = table_lookup(
-        table.table_storage_, table.table_bucket_offsets_, 128, q, qt, None,
-        ScorePolicy.CONST, table_global_capacities=table.table_global_capacities_,
+        table.table_storage_,
+        table.table_bucket_offsets_,
+        128,
+        q,
+        qt,
+        None,
+        ScorePolicy.CONST,
+        table_global_capacities=table.table_global_capacities_,
     )
     expected_rows = table._rows_of(slots, qt, False)
     table.lookup(q, qt, ScoreArg(name="score", policy=ScorePolicy.CONST))
@@ -62,7 +70,10 @@ def test_storage_lookup_matches_scalar_across_load_threshold(dtype, fill, second
 
 def test_storage_lookup_refreshes_load_factor_after_mutations():
     table = get_scored_table(
-        capacity=[128], bucket_capacity=128, use_rows=True, key_type=torch.int64,
+        capacity=[128],
+        bucket_capacity=128,
+        use_rows=True,
+        key_type=torch.int64,
         score_specs=[ScoreSpec(name="score", policy=ScorePolicy.ACCUMULATE)],
     )
     keys = torch.arange(128, device="cuda")
@@ -82,7 +93,9 @@ def test_storage_lookup_refreshes_load_factor_after_mutations():
     torch.cuda.synchronize()
     assert not table._prefer_four_lane_lookup()
     assert table.cached_load_factor() == 120 / 128
-    _, found, _ = table.lookup(keys, tids, ScoreArg(name="score", policy=ScorePolicy.CONST))
+    _, found, _ = table.lookup(
+        keys, tids, ScoreArg(name="score", policy=ScorePolicy.CONST)
+    )
     assert torch.equal(found, keys >= 8)
 
 
@@ -152,7 +165,10 @@ def test_load_factor_tracker_zero_capacity_and_reset():
     )
     assert empty.cached_load_factor() == 0.0 and not empty.has_pending_sample
     table = get_scored_table(
-        capacity=[128], bucket_capacity=128, use_rows=True, key_type=torch.int64,
+        capacity=[128],
+        bucket_capacity=128,
+        use_rows=True,
+        key_type=torch.int64,
         score_specs=[ScoreSpec(name="score", policy=ScorePolicy.ACCUMULATE)],
     )
     keys = torch.arange(64, device="cuda")
@@ -166,10 +182,16 @@ def test_load_factor_tracker_zero_capacity_and_reset():
     assert table.cached_load_factor() == 0.0
 
 
-PIPELINE_IMPLS = [f"pipeline{lanes}{suffix}" for lanes in (4, 8, 16) for suffix in ("", "_readonly_keys")]
+PIPELINE_IMPLS = [
+    f"pipeline{lanes}{suffix}"
+    for lanes in (4, 8, 16)
+    for suffix in ("", "_readonly_keys")
+]
 
 
-@pytest.mark.parametrize("impl", [None, "direct", "shared32_skip_zero", *PIPELINE_IMPLS])
+@pytest.mark.parametrize(
+    "impl", [None, "direct", "shared32_skip_zero", *PIPELINE_IMPLS]
+)
 def test_storage_probe_collisions_wrap_and_segment_priority(impl, monkeypatch):
     import numpy as np
     from dynamicemb.key_ownership import murmur3_fmix64, murmur3_hash_64bits
@@ -186,10 +208,21 @@ def test_storage_probe_collisions_wrap_and_segment_priority(impl, monkeypatch):
     key = int(collisions[(hashes[collisions] & 112) == 112][0])
     decoys = collisions[collisions != key][:128]
     cases = [(i, None) for i in range(128)]
-    cases.extend([
-        (None, None), (None, 127), (3, 0), (4, 3), (15, 12), (16, 15),
-        (30, 21), (31, 16), (32, 31), (127, 123), (127, 124),
-    ])
+    cases.extend(
+        [
+            (None, None),
+            (None, 127),
+            (3, 0),
+            (4, 3),
+            (15, 12),
+            (16, 15),
+            (30, 21),
+            (31, 16),
+            (32, 31),
+            (127, 123),
+            (127, 124),
+        ]
+    )
     table = get_scored_table(capacity=[128] * len(cases), bucket_capacity=128)
     contents = np.tile(decoys, (len(cases), 1))
     expected = []
@@ -205,45 +238,70 @@ def test_storage_probe_collisions_wrap_and_segment_priority(impl, monkeypatch):
     q = torch.full((len(cases),), key, device="cuda", dtype=torch.int64)
     tids = torch.arange(len(cases), device="cuda")
     ordered_slots = torch.tensor(expected, device="cuda")
-    for four_lane in ((False, True) if impl is None else (True,)):
+    for four_lane in (False, True) if impl is None else (True,):
         _, found, slots = table_lookup(
-            table.table_storage_, table.table_bucket_offsets_, 128, q, tids,
-            None, ScorePolicy.CONST, four_lane_lookup=four_lane,
+            table.table_storage_,
+            table.table_bucket_offsets_,
+            128,
+            q,
+            tids,
+            None,
+            ScorePolicy.CONST,
+            four_lane_lookup=four_lane,
             exclusive_unique=bool(impl and impl.endswith("_readonly_keys")),
         )
         torch.testing.assert_close(slots, ordered_slots.to(slots.dtype))
         torch.testing.assert_close(found, ordered_slots >= 0)
 
 
-@pytest.mark.parametrize("impl", ["pipeline4", "pipeline8", "pipeline16", "shared32_skip_zero_unlocked"])
+@pytest.mark.parametrize(
+    "impl", ["pipeline4", "pipeline8", "pipeline16", "shared32_skip_zero_unlocked"]
+)
 def test_pipeline_releases_locks_and_counts_successful_updates(impl, monkeypatch):
     monkeypatch.setenv("DYNAMICEMB_STORAGE_LOOKUP_IMPL", impl)
     table = get_scored_table(
-        capacity=[128], bucket_capacity=128, use_rows=True,
+        capacity=[128],
+        bucket_capacity=128,
+        use_rows=True,
         score_specs=[ScoreSpec(name="count", policy=ScorePolicy.ACCUMULATE)],
     )
     keys = torch.arange(13, device="cuda")
     tids = torch.zeros_like(keys)
-    table.insert(keys, tids, ScoreArg(name="count", value=torch.ones_like(keys).to(torch.uint64)))
+    table.insert(
+        keys, tids, ScoreArg(name="count", value=torch.ones_like(keys).to(torch.uint64))
+    )
     queries = torch.arange(4099, device="cuda") % len(keys)
     ids = torch.zeros_like(queries)
     increments = torch.ones_like(ids).to(torch.uint64)
     scores, found, _ = table_lookup(
-        table.table_storage_, table.table_bucket_offsets_, 128, queries, ids,
-        increments, ScorePolicy.ACCUMULATE, four_lane_lookup=True,
+        table.table_storage_,
+        table.table_bucket_offsets_,
+        128,
+        queries,
+        ids,
+        increments,
+        ScorePolicy.ACCUMULATE,
+        four_lane_lookup=True,
     )
     # Contending queries can miss. Each successful CAS adds once and the
     # final read finds every original key after the pipeline has drained.
     expected = torch.bincount(queries[found], minlength=len(keys)) + 1
     stored, present, _ = table_lookup(
-        table.table_storage_, table.table_bucket_offsets_, 128, keys, tids,
-        None, ScorePolicy.CONST,
+        table.table_storage_,
+        table.table_bucket_offsets_,
+        128,
+        keys,
+        tids,
+        None,
+        ScorePolicy.CONST,
     )
     assert present.all()
     torch.testing.assert_close(stored, expected)
     for key in range(len(keys)):
         updated = scores[found & (queries == key)].sort().values
-        torch.testing.assert_close(updated, torch.arange(2, 2 + len(updated), device="cuda"))
+        torch.testing.assert_close(
+            updated, torch.arange(2, 2 + len(updated), device="cuda")
+        )
 
 
 @pytest.mark.parametrize(
@@ -275,16 +333,36 @@ def test_pipeline_candidate_buffer_boundaries(impl, monkeypatch, exclusive):
     q = torch.full((len(counts),), key, device="cuda")
     ids = torch.arange(len(q), device="cuda")
     for policy in (ScorePolicy.CONST, ScorePolicy.ACCUMULATE):
-        values = torch.ones_like(ids, dtype=torch.uint64) if policy == ScorePolicy.ACCUMULATE else None
+        values = (
+            torch.ones_like(ids, dtype=torch.uint64)
+            if policy == ScorePolicy.ACCUMULATE
+            else None
+        )
         _, found, actual = table_lookup(
-            table.table_storage_, table.table_bucket_offsets_, 128, q, ids,
-            values, policy, four_lane_lookup=True, exclusive_unique=exclusive,
+            table.table_storage_,
+            table.table_bucket_offsets_,
+            128,
+            q,
+            ids,
+            values,
+            policy,
+            four_lane_lookup=True,
+            exclusive_unique=exclusive,
         )
         oracle = torch.tensor(expected, device="cuda", dtype=actual.dtype)
         torch.testing.assert_close(actual, oracle)
         torch.testing.assert_close(found, oracle >= 0)
 
-@pytest.mark.parametrize("impl", ["shared32", "shared32_skip_zero", "shared32_unlocked", "shared32_skip_zero_unlocked"])
+
+@pytest.mark.parametrize(
+    "impl",
+    [
+        "shared32",
+        "shared32_skip_zero",
+        "shared32_unlocked",
+        "shared32_skip_zero_unlocked",
+    ],
+)
 def test_storage_lookup_after_zero_windows(impl, monkeypatch):
     from dynamicemb.key_ownership import murmur3_hash_64bits
 
@@ -297,8 +375,11 @@ def test_storage_lookup_after_zero_windows(impl, monkeypatch):
     start = h & 112
     # Each tile in a warp can terminate on a different round, or miss every round.
     offsets = [0, 33, 68, 127, None] * 13
-    table = get_scored_table(capacity=[128] * len(offsets), bucket_capacity=128,
-                             score_specs=[ScoreSpec(name="count", policy=ScorePolicy.ACCUMULATE)])
+    table = get_scored_table(
+        capacity=[128] * len(offsets),
+        bucket_capacity=128,
+        score_specs=[ScoreSpec(name="count", policy=ScorePolicy.ACCUMULATE)],
+    )
     queries = torch.full((len(offsets),), key, device="cuda", dtype=torch.int64)
     ids = torch.arange(len(queries), device="cuda")
     table.digests_.fill_(filler)
@@ -307,12 +388,24 @@ def test_storage_lookup_after_zero_windows(impl, monkeypatch):
         if slot >= 0:
             table.digests_[row, slot] = digest
             table.keys_[row, slot] = key
+
     def lookup(policy, value=None):
-        return table_lookup(table.table_storage_, table.table_bucket_offsets_, 128,
-                            queries, ids, value, policy, four_lane_lookup=True,
-                            exclusive_unique=True)
+        return table_lookup(
+            table.table_storage_,
+            table.table_bucket_offsets_,
+            128,
+            queries,
+            ids,
+            value,
+            policy,
+            four_lane_lookup=True,
+            exclusive_unique=True,
+        )
+
     before, _, _ = lookup(ScorePolicy.CONST)
-    scores, found, actual = lookup(ScorePolicy.ACCUMULATE, torch.ones_like(ids, dtype=torch.uint64))
+    scores, found, actual = lookup(
+        ScorePolicy.ACCUMULATE, torch.ones_like(ids, dtype=torch.uint64)
+    )
     oracle = torch.tensor(slots, dtype=actual.dtype, device="cuda")
     torch.testing.assert_close(actual, oracle)
     torch.testing.assert_close(found, oracle >= 0)
@@ -342,19 +435,30 @@ def test_storage_insert_uses_first_empty_in_first_decisive_segment():
     keys = torch.full_like(tids, query)
     table = get_scored_table(capacity=[128] * len(contents), bucket_capacity=128)
     table.keys_.copy_(torch.from_numpy(contents))
-    table.digests_.copy_(torch.from_numpy((murmur3_fmix64(contents) >> 32).astype(np.uint8)))
+    table.digests_.copy_(
+        torch.from_numpy((murmur3_fmix64(contents) >> 32).astype(np.uint8))
+    )
     table.bucket_sizes.copy_(torch.from_numpy((contents >= 0).sum(axis=1)))
 
     def lookup(four_lane):
-        return table_lookup(table.table_storage_, table.table_bucket_offsets_, 128,
-                            keys, tids, None, ScorePolicy.CONST, four_lane_lookup=four_lane)[2].tolist()
+        return table_lookup(
+            table.table_storage_,
+            table.table_bucket_offsets_,
+            128,
+            keys,
+            tids,
+            None,
+            ScorePolicy.CONST,
+            four_lane_lookup=four_lane,
+        )[2].tolist()
 
     for four_lane in (False, True):
         assert lookup(four_lane) == [30, -1, -1, 35, -1]
     # The final row deliberately has an unreachable key; it only tests lookup.
     n = len(contents) - 1
-    _, slots = table.insert(keys[:n], tids[:n], ScoreArg(name="timestamp"),
-                            return_slots=True)
+    _, slots = table.insert(
+        keys[:n], tids[:n], ScoreArg(name="timestamp"), return_slots=True
+    )
     assert slots.tolist() == [30, 21, 2, 35]
     assert table.bucket_sizes.tolist()[:n] == [126, 127, 127, 127]
     for four_lane in (False, True):

@@ -45,21 +45,15 @@ def setup_device():
 
 
 def _reduction_cases():
-    yield pytest.param(
-        "frequency_count", "count", torch.int64, id="frequency_count"
-    )
-    yield pytest.param(
-        "custom_frequency", "sum", torch.int64, id="custom_frequency"
-    )
+    yield pytest.param("frequency_count", "count", torch.int64, id="frequency_count")
+    yield pytest.param("custom_frequency", "sum", torch.int64, id="custom_frequency")
     for case in ("random_small", "random_large"):
         for mode in ("sum", "min", "max"):
             yield pytest.param(case, mode, torch.int64, id=f"{case}-{mode}")
     for mode in ("count", "sum", "min", "max"):
         yield pytest.param("warp", mode, torch.int64, id=f"warp-{mode}")
         yield pytest.param("block", mode, torch.int64, id=f"block-int64-{mode}")
-        yield pytest.param(
-            "block", mode, torch.uint64, id=f"block-uint64-{mode}"
-        )
+        yield pytest.param("block", mode, torch.uint64, id=f"block-uint64-{mode}")
 
 
 def _reduction_inputs(case, device):
@@ -134,9 +128,7 @@ def _assert_segmented_reduction(keys, offsets, values, mode, result):
 
 
 @pytest.mark.parametrize("case, mode, dtype", list(_reduction_cases()))
-def test_segmented_unique_reduction(
-    setup_device, monkeypatch, case, mode, dtype
-):
+def test_segmented_unique_reduction(setup_device, monkeypatch, case, mode, dtype):
     monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
 
     keys, offsets, weights = _reduction_inputs(case, setup_device)

@@ -139,7 +139,9 @@ def _compile_score_function(fn, perm, cc):
 
 def make_eviction_policy(score_strategy=None, score_function=None, *, device=None):
     """Bind once per table. Only a custom callback needs Numba and the LTO image."""
-    with torch.cuda.device(device if device is not None else torch.cuda.current_device()):
+    with torch.cuda.device(
+        device if device is not None else torch.cuda.current_device()
+    ):
         if score_function is None:
             return EvictionPolicy(_read_fatbin(_LEX_FATBIN))
 

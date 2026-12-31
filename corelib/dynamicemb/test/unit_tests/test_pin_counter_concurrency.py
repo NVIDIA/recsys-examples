@@ -135,7 +135,9 @@ def test_eviction_preserves_slots_still_pinned_during_release(monkeypatch, path)
     monkeypatch.setenv("DYNAMICEMB_CACHE_LOOKUP_IMPL", impl)
     monkeypatch.setenv("DYNAMICEMB_CACHE_EVICT_IMPL", "scan")
     width = 1024
-    table = get_scored_table(capacity=[width], bucket_capacity=width, enable_overflow=True)
+    table = get_scored_table(
+        capacity=[width], bucket_capacity=width, enable_overflow=True
+    )
     overflow = path == "overflow"
     capacity = width + (table.overflow_bucket_capacity_ if overflow else 0)
     keys = torch.arange(capacity, device="cuda")

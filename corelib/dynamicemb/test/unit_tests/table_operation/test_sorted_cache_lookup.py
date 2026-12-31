@@ -23,7 +23,9 @@ IMPL = "DYNAMICEMB_CACHE_LOOKUP_IMPL"
     "buckets,fill", [(1, 1.0), (13, 1.0), (8, 0.5), (8, 2.0), (128, 0.5), (128, 2.0)]
 )
 @pytest.mark.parametrize("training", [False, True], ids=["eval", "train"])
-def test_sorted_lookup_matches_scalar_scores_and_slots(buckets, fill, training, monkeypatch):
+def test_sorted_lookup_matches_scalar_scores_and_slots(
+    buckets, fill, training, monkeypatch
+):
     cache = make_cache(buckets)
     device = torch.device("cuda")
     monkeypatch.setenv("DYNAMICEMB_CACHE_EVICT_IMPL", "scan")
@@ -37,7 +39,9 @@ def test_sorted_lookup_matches_scalar_scores_and_slots(buckets, fill, training, 
     table = cache.key_index_map
     generator = torch.Generator(device=device).manual_seed(0)
     count = inserted.numel() if fill == 1.0 else 4 * buckets * 16
-    sample = torch.randperm(inserted.numel(), device=device, generator=generator)[:count]
+    sample = torch.randperm(inserted.numel(), device=device, generator=generator)[
+        :count
+    ]
     known = inserted[sample]
     new = torch.arange(10**7, 10**7 + count, device=device)
     nothing = torch.full((count // 8,), EMPTY_KEY, device=device)
@@ -50,7 +54,9 @@ def test_sorted_lookup_matches_scalar_scores_and_slots(buckets, fill, training, 
 
     def probe(query, tids):
         monkeypatch.setenv(IMPL, "scalar")
-        read_only = get_find_score_arg(cache._state, query.numel(), device, const_lookup=True)
+        read_only = get_find_score_arg(
+            cache._state, query.numel(), device, const_lookup=True
+        )
         return table.lookup_with_overflow(query, tids, read_only)
 
     for size in (1, 31, 32, 33, 511, keys.numel()):

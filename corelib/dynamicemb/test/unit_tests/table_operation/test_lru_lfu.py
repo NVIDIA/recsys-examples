@@ -34,7 +34,6 @@ from dynamicemb.optimizer import OptimizerArgs, SGDDynamicEmbeddingOptimizer
 from dynamicemb.score.jit import make_eviction_policy
 from dynamicemb.scored_hashtable import ScoreArg, ScoreSpec, get_scored_table
 from dynamicemb_extensions import InsertResult, ScorePolicy
-
 from placement_helpers import (
     LRU_LFU_LFU_FIRST,
     evict_high_freq_first_lfu_first,
@@ -377,7 +376,9 @@ def test_lru_lfu_storage_rehash_preserves_frequency(
     monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
     # Start with a single bucket, leave room to grow.
     storage = _lru_lfu_storage(
-        dim=dim, max_capacity=8 * bc, init_capacity=bc,
+        dim=dim,
+        max_capacity=8 * bc,
+        init_capacity=bc,
         score_function=_evict_high_freq_first if custom else None,
     )
     bound = storage.key_index_map.eviction_policy_
@@ -758,7 +759,9 @@ def test_lru_lfu_default_evictor_timestamp_tiebreak(current_device):
     device = torch.cuda.current_device()
     bc = 128
     table = _lru_lfu_table(bc, bucket_capacity=bc)  # single bucket: all compete
-    assert not table.eviction_policy_.is_custom, "default path must use the built-in Lex evictor"
+    assert (
+        not table.eviction_policy_.is_custom
+    ), "default path must use the built-in Lex evictor"
 
     G, per = 10, 10
     n = G * per
@@ -817,7 +820,9 @@ def test_lru_lfu_default_evictor_timestamp_tiebreak(current_device):
     [(False, 10), (True, 1), (True, 10)],
     ids=["plain", "collect-one", "collect-many"],
 )
-def test_lru_lfu_plain_insert_evicts_via_cubin(current_device, collect_evicted, num_hot):
+def test_lru_lfu_plain_insert_evicts_via_cubin(
+    current_device, collect_evicted, num_hot
+):
     """The custom ranker evicts the hottest keys first on plain insert."""
     device = current_device
     bc = 128
@@ -834,7 +839,9 @@ def test_lru_lfu_plain_insert_evicts_via_cubin(current_device, collect_evicted, 
         hot,
         tids[:num_hot],
         ScoreArg(
-            name="frequency", value=torch.full_like(ones[:num_hot], 20), policy=ScorePolicy.LRU_LFU
+            name="frequency",
+            value=torch.full_like(ones[:num_hot], 20),
+            policy=ScorePolicy.LRU_LFU,
         ),
     )
     assert (table.gather_score_blocks(0, slots[:num_hot])[:, 1] == 21).all()

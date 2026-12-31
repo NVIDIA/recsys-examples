@@ -29,7 +29,9 @@ def make_cache(buckets):
             embedding_dtype=torch.float32,
             local_hbm_for_values=buckets * BUCKET * DIM * 4,
             caching=True,
-            initializer_args=DynamicEmbInitializerArgs(mode=DynamicEmbInitializerMode.DEBUG),
+            initializer_args=DynamicEmbInitializerArgs(
+                mode=DynamicEmbInitializerMode.DEBUG
+            ),
         )
     ]
     model = BatchedDynamicEmbeddingTablesV2(

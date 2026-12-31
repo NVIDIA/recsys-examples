@@ -117,7 +117,9 @@ def test_multitable_reference_protection(
 @pytest.mark.parametrize("impl", ["scalar", "sorted"])
 @pytest.mark.parametrize("policy", [ScorePolicy.CONST, ScorePolicy.GLOBAL_TIMER])
 @pytest.mark.parametrize("exclusive_unique", [False, True])
-def test_lookup_pins_main_and_overflow_once_per_hit(impl, policy, exclusive_unique, monkeypatch):
+def test_lookup_pins_main_and_overflow_once_per_hit(
+    impl, policy, exclusive_unique, monkeypatch
+):
     monkeypatch.setenv("DYNAMICEMB_CACHE_LOOKUP_IMPL", impl)
     cap = 1024
     device = torch.device("cuda")
@@ -142,7 +144,8 @@ def test_lookup_pins_main_and_overflow_once_per_hit(impl, policy, exclusive_uniq
     extra_tids = tids.new_tensor([0, 1])
     result = torch.empty_like(extra, dtype=table.result_type)
     ovf_slots, *_ = table.insert_and_evict_with_counter_and_overflow(
-        extra, extra_tids,
+        extra,
+        extra_tids,
         ScoreArg(name="score", value=torch.ones_like(extra, dtype=torch.uint64)),
         result,
     )
@@ -155,7 +158,9 @@ def test_lookup_pins_main_and_overflow_once_per_hit(impl, policy, exclusive_uniq
     torch.testing.assert_close(table._ref_counter, before)
     expected = before.clone()
     expected[qt[:2] * cap + slots[::cap]] += 1
-    expected[2 * cap + extra_tids * table.overflow_bucket_capacity_ + ovf_slots - cap] += 1
+    expected[
+        2 * cap + extra_tids * table.overflow_bucket_capacity_ + ovf_slots - cap
+    ] += 1
     pinned_scores, pinned_hits, pinned_slots = table.lookup_with_overflow(
         q, qt, score, pin=True, exclusive_unique=exclusive_unique
     )

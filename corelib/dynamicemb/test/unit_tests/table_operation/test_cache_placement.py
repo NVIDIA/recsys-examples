@@ -5,11 +5,9 @@
 
 import pytest
 import torch
+from cache_helpers import BUCKET
 from dynamicemb.scored_hashtable import ScoreArg, get_scored_table
 from dynamicemb_extensions import ScorePolicy, table_partition
-
-from cache_helpers import BUCKET
-
 from placement_helpers import lookup_insert, place_cache
 
 
@@ -64,16 +62,16 @@ def test_cache_placement_keeps_batch_hits_in_main_and_overflow(two_table_cache):
     assert hit[:-4].all() and not hit[-4:].any()
     assert (placed[-4:] < 1024).all()
     assert not torch.isin(victims[-4:], queries[:-4]).any()
-    _, present, assigned = table.lookup_with_overflow(
-        queries, ids, read_only
-    )
+    _, present, assigned = table.lookup_with_overflow(queries, ids, read_only)
     assert present.all()
     torch.testing.assert_close(assigned, placed)
 
 
 @pytest.mark.parametrize("extra", [0, 1], ids=["exact-fit", "one-too-many"])
 @pytest.mark.parametrize("readmit_hit", [False, True])
-def test_cache_placement_rolls_back_both_tables_on_refusal(two_table_cache, extra, readmit_hit):
+def test_cache_placement_rolls_back_both_tables_on_refusal(
+    two_table_cache, extra, readmit_hit
+):
     table = two_table_cache
     # An earlier batch pins key 0 in both tables.
     pinned_keys = torch.zeros(2, dtype=torch.long, device="cuda")
@@ -92,7 +90,9 @@ def test_cache_placement_rolls_back_both_tables_on_refusal(two_table_cache, extr
     storage = get_scored_table([2 * capacity, BUCKET], BUCKET)
     if not readmit_hit:
         lookup_insert(storage, pinned_keys, pinned_tids, None)
-    status, _, rows, counts = lookup_insert(storage, keys, tids, None, return_counts=True)
+    status, _, rows, counts = lookup_insert(
+        storage, keys, tids, None, return_counts=True
+    )
     assert status[1] == (2 if readmit_hit else 1)
 
     if extra:
@@ -103,8 +103,11 @@ def test_cache_placement_rolls_back_both_tables_on_refusal(two_table_cache, extr
             table.overflow_num_buckets_,
         )[0]
         state = (
-            table.keys_, overflow_keys, table.bucket_sizes,
-            table.overflow_bucket_sizes, table._ref_counter,
+            table.keys_,
+            overflow_keys,
+            table.bucket_sizes,
+            table.overflow_bucket_sizes,
+            table._ref_counter,
         )
         before = [tensor.clone() for tensor in state]
         slots, miss, victims, init, rejected, split, refused, _, _ = place_cache(
@@ -162,7 +165,9 @@ def test_fixed_cache_dispatch_skips_sampling(monkeypatch, width, impl):
 
     monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
     monkeypatch.setenv("DYNAMICEMB_CACHE_LOOKUP_IMPL", impl)
-    table = get_scored_table(capacity=[1024], bucket_capacity=width, enable_overflow=True)
+    table = get_scored_table(
+        capacity=[1024], bucket_capacity=width, enable_overflow=True
+    )
     keys = torch.arange(32, device="cuda")
     tids = torch.zeros_like(keys)
     placement = cache_key_placement(
@@ -183,7 +188,9 @@ def test_cache_rows_require_the_placement_wait_and_producer_stream(monkeypatch, 
 
     monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
     monkeypatch.delenv("DYNAMICEMB_CACHE_LOOKUP_IMPL", raising=False)
-    table = get_scored_table(capacity=[1024], bucket_capacity=1024, enable_overflow=True)
+    table = get_scored_table(
+        capacity=[1024], bucket_capacity=1024, enable_overflow=True
+    )
     keys = torch.arange(n, device="cuda")
     tids = torch.zeros_like(keys)
     status = torch.ones_like(keys, dtype=torch.uint8)
@@ -211,9 +218,15 @@ def test_cache_rows_require_the_placement_wait_and_producer_stream(monkeypatch, 
         status[1] = 1
     else:
         status[-2:].copy_(status[-2:].flip(0))
-    slots, (reads, _, _), _, _, rejected, (ready, pending), *_ = (
-        compact_placement_results(placement, True, True)
-    )
+    (
+        slots,
+        (reads, _, _),
+        _,
+        _,
+        rejected,
+        (ready, pending),
+        *_,
+    ) = compact_placement_results(placement, True, True)
     torch.testing.assert_close(reads, keys[:-1])
     assert rejected.tolist() == [n - 1]
     assert (ready == -1).all()
@@ -221,7 +234,9 @@ def test_cache_rows_require_the_placement_wait_and_producer_stream(monkeypatch, 
     table.decrement_counter(slots, tids)
 
 
-@pytest.mark.parametrize("n,sequence", [(0, True), (129, False), (33027, False), (33027, True)])
+@pytest.mark.parametrize(
+    "n,sequence", [(0, True), (129, False), (33027, False), (33027, True)]
+)
 def test_compacted_exchange_rows_stay_in_input_order(n, sequence, monkeypatch):
     monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
 
@@ -239,7 +254,11 @@ def test_compacted_exchange_rows_stay_in_input_order(n, sequence, monkeypatch):
 
     warm_keys = keys.view(torch.int64)[hit].view(torch.uint64)
     place_cache(
-        table, warm_keys, tids[hit], torch.ones_like(tids[hit], dtype=torch.uint8), rows[hit]
+        table,
+        warm_keys,
+        tids[hit],
+        torch.ones_like(tids[hit], dtype=torch.uint8),
+        rows[hit],
     )
     status = (indices % 6).byte()
     slots, miss, victims, init, rejected, split, *counts = place_cache(
@@ -256,7 +275,9 @@ def test_compacted_exchange_rows_stay_in_input_order(n, sequence, monkeypatch):
     torch.testing.assert_close(rejected, indices[~hit & (status == 0)])
     init_slots, init_keys, init_tids = init
     torch.testing.assert_close(init_slots, slots[fresh])
-    torch.testing.assert_close(init_keys.view(torch.int64), keys.view(torch.int64)[fresh])
+    torch.testing.assert_close(
+        init_keys.view(torch.int64), keys.view(torch.int64)[fresh]
+    )
     torch.testing.assert_close(init_tids, tids[fresh])
     if sequence and n:
         ready = hit | fresh
@@ -283,7 +304,9 @@ def test_compacted_victims_match_reused_slots_across_tables(monkeypatch):
     misses = incoming % 3 != 0
     incoming[misses] += 2 * width
     ids = tids[:12]
-    slots, _, victims, *_, refused, _, _ = place_cache(table, incoming, ids, status[:12], incoming)
+    slots, _, victims, *_, refused, _, _ = place_cache(
+        table, incoming, ids, status[:12], incoming
+    )
     assert refused == 0
     victim_keys, victim_slots, victim_tids = victims
     torch.testing.assert_close(victim_tids, ids[misses])

@@ -7,18 +7,14 @@ import pytest
 import torch
 from dynamicemb.key_ownership import murmur3_fmix64
 from dynamicemb.scored_hashtable import ScoreArg, ScoreSpec, get_scored_table
-from dynamicemb_extensions import (
-    ScorePolicy,
-    storage_key_placement,
-)
-
+from dynamicemb_extensions import ScorePolicy, storage_key_placement
 from hash_helpers import keys_in_last_segment, oracle_hash
 from placement_helpers import (
     LRU_LFU_LFU_FIRST,
-    evict_high_freq_first_lfu_first,
-    make_lru_lfu_table,
     assert_reused_rows,
+    evict_high_freq_first_lfu_first,
     lookup_insert,
+    make_lru_lfu_table,
     make_table,
     place_cache,
     sample_load_factor,
@@ -56,7 +52,9 @@ def test_protected_bucket_scores_and_unplaced_miss(width, four_lanes):
     assert slots[-2:].tolist() == [-(bucket + 1), -1]
     assert rows[-2:].tolist() == [-1, -1]
     assert (rows[:width] >= 0).all() and slots[:width].unique().numel() == width
-    torch.testing.assert_close(table.keys_.view(torch.long).flatten()[slots[:width]], existing)
+    torch.testing.assert_close(
+        table.keys_.view(torch.long).flatten()[slots[:width]], existing
+    )
     expected = original + delta[:width]
     scores, found, _ = table.lookup(
         existing, ids[:width], ScoreArg(name="count", policy=ScorePolicy.CONST)
@@ -88,7 +86,9 @@ def test_concurrent_warps_take_lowest_unprotected_scores(four_lanes):
     assert status.tolist() == [1] + [4] * 80
     assert slots.unique().numel() == 81 and (slots >= 0).all()
     assert (writes[1:] >= 0).all()
-    torch.testing.assert_close(before.view(torch.long).flatten()[slots[1:]], victim_keys[:80])
+    torch.testing.assert_close(
+        before.view(torch.long).flatten()[slots[1:]], victim_keys[:80]
+    )
     assert (victim_tids[:80] == 0).all()
     torch.testing.assert_close(victim_keys[:80].long().sort().values, residents[2:82])
     remaining_scores, found, _ = table.lookup(
@@ -133,7 +133,9 @@ def test_colliding_storage_misses_wrap_to_first_segment(four_lanes):
     evicted_tids = victim_tids[valid]
     torch.testing.assert_close(evicted_keys.sort().values, residents[4:].sort().values)
     assert (evicted_tids == 0).all()
-    _, found, rows = table.lookup(incoming, ids, ScoreArg(name="count", policy=ScorePolicy.CONST))
+    _, found, rows = table.lookup(
+        incoming, ids, ScoreArg(name="count", policy=ScorePolicy.CONST)
+    )
     # Direct inserts remain protected while the other inputs compete for the
     # eight original residents. Once every victim is reserved, misses stay -1.
     torch.testing.assert_close(found, writes >= 0)
@@ -198,7 +200,9 @@ def test_reclaimed_reservations_and_full_bucket(dtype, four_lanes, policy):
     reclaimed = status == 3
     full = status == 4
     assert (reclaimed | full).all()
-    torch.testing.assert_close(slots[reclaimed].sort().values, erased_slots.sort().values)
+    torch.testing.assert_close(
+        slots[reclaimed].sort().values, erased_slots.sort().values
+    )
     num_eviction_requests = int(full.sum())
     assert num_eviction_requests == len(incoming) - 3
     assert table.num_rows(0) == 128
@@ -343,9 +347,13 @@ def test_placement_and_lookup_share_cached_load_factor(prime_sample, monkeypatch
     assert storage.cached_load_factor() == 127 / 128
 
     # A newly readmitted cache hit grows storage with no cache miss or init.
-    status, _, rows, counts = lookup_insert(table, keys[:1], ids[:1], None, return_counts=True)
+    status, _, rows, counts = lookup_insert(
+        table, keys[:1], ids[:1], None, return_counts=True
+    )
     assert status.item() == 3
-    slots, miss, _, init, *_ = place_cache(cache, keys[:1], ids[:1], status, rows, counts)
+    slots, miss, _, init, *_ = place_cache(
+        cache, keys[:1], ids[:1], status, rows, counts
+    )
     assert not miss[0].numel() and not init[0].numel()
     cache.decrement_counter(slots, ids[:1])
     storage.cached_load_factor()
@@ -355,10 +363,14 @@ def test_placement_and_lookup_share_cached_load_factor(prime_sample, monkeypatch
 
 @pytest.mark.parametrize("vacancies", [0, 5, 16])
 @pytest.mark.parametrize("four_lanes", [False, True])
-def test_eviction_count_and_launch_for_full_mixed_and_reserved_batches(vacancies, four_lanes):
+def test_eviction_count_and_launch_for_full_mixed_and_reserved_batches(
+    vacancies, four_lanes
+):
     table = make_table(torch.int64)
     residents = torch.arange(128 - vacancies, device="cuda")
-    table.insert(residents, torch.zeros_like(residents), ScoreArg(name="count", value=residents))
+    table.insert(
+        residents, torch.zeros_like(residents), ScoreArg(name="count", value=residents)
+    )
     keys = torch.arange(200, 216, device="cuda")
     tids = torch.zeros_like(keys)
     retained = (torch.empty_like(tids), torch.empty_like(tids))
@@ -371,7 +383,17 @@ def test_eviction_count_and_launch_for_full_mixed_and_reserved_batches(vacancies
         retained=retained,
         return_counts=True,
     )
-    _, _, _, init, _, _, refused, num_eviction_requests, num_failed_evictions = place_cache(
+    (
+        _,
+        _,
+        _,
+        init,
+        _,
+        _,
+        refused,
+        num_eviction_requests,
+        num_failed_evictions,
+    ) = place_cache(
         get_scored_table([1024], 1024, enable_overflow=True),
         keys,
         tids,
@@ -396,7 +418,9 @@ def test_eviction_count_and_launch_for_full_mixed_and_reserved_batches(vacancies
     assert found.all()
     torch.testing.assert_close(actual_rows, writes)
     kept_scores, kept, _ = table.lookup(
-        residents, torch.zeros_like(residents), ScoreArg(name="count", policy=ScorePolicy.CONST)
+        residents,
+        torch.zeros_like(residents),
+        ScoreArg(name="count", policy=ScorePolicy.CONST),
     )
     assert int((~kept).sum()) == num_eviction_requests
     torch.testing.assert_close(kept_scores.long()[kept], residents[kept])
@@ -517,14 +541,18 @@ def test_storage_placement_reuses_rows_on_replay(four_lanes, monkeypatch):
 
 @pytest.mark.parametrize("num_tables", [128, 129])
 def test_block_row_allocator_table_limit(num_tables):
-    table = get_scored_table(capacity=[128] * num_tables, bucket_capacity=128, use_rows=True)
+    table = get_scored_table(
+        capacity=[128] * num_tables, bucket_capacity=128, use_rows=True
+    )
     # The final table exercises the last shared counter or the warp fallback.
     keys = torch.arange(97, device="cuda").repeat_interleave(2)
     tids = torch.tensor([0, num_tables - 1], device="cuda").repeat(97)
     _, slots, rows = lookup_insert(table, keys, tids, False)
     torch.testing.assert_close(rows, table.rows_[slots])
     for tid in (0, num_tables - 1):
-        torch.testing.assert_close(rows[tids == tid].sort().values, torch.arange(97, device="cuda"))
+        torch.testing.assert_close(
+            rows[tids == tid].sort().values, torch.arange(97, device="cuda")
+        )
     assert table.row_counters_.tolist() == [97] + [0] * (num_tables - 2) + [97]
 
 
@@ -542,7 +570,9 @@ def test_no_capacity_is_fatal_only_for_admitted_no_eviction_keys():
     table = get_scored_table(capacity=[128, 0], bucket_capacity=128, use_rows=True)
     key = torch.tensor([7], device="cuda")
     ids = torch.ones_like(key)
-    status, _, _ = lookup_insert(table, key, ids, False, mask=key < 0, allow_eviction=False)
+    status, _, _ = lookup_insert(
+        table, key, ids, False, mask=key < 0, allow_eviction=False
+    )
     assert status.item() == 0
     with pytest.raises(RuntimeError, match="NO_EVICTION"):
         lookup_insert(table, key, ids, False, allow_eviction=False)
@@ -676,7 +706,9 @@ def test_eviction_policy_is_bound_to_table_device(monkeypatch):
             _, slots, _ = place(keys, freq)
             before = table.table_storage_.clone()
             with monkeypatch.context() as patch:
-                patch.setattr(table, "eviction_policy_", tables[1 - device].eviction_policy_)
+                patch.setattr(
+                    table, "eviction_policy_", tables[1 - device].eviction_policy_
+                )
                 with pytest.raises(RuntimeError, match="another CUDA context"):
                     place(keys, freq)
             torch.testing.assert_close(table.table_storage_, before)

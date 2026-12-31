@@ -387,7 +387,9 @@ class LinearBucketTable(ScoredHashTable):
             else:
                 with torch.cuda.device(self.device):
                     if eviction_policy.device_index != torch.cuda.current_device():
-                        raise ValueError("EvictionPolicy belongs to another CUDA device")
+                        raise ValueError(
+                            "EvictionPolicy belongs to another CUDA device"
+                        )
         elif eviction_policy is not None:
             raise ValueError("EvictionPolicy requires a two-column LRU_LFU table")
         self.eviction_policy_ = eviction_policy
@@ -1191,7 +1193,8 @@ class LinearBucketTable(ScoredHashTable):
                 keys.numel() > 0
                 and self.bucket_capacity_ == 1024
                 and num_scores == 1
-                and os.getenv("DYNAMICEMB_CACHE_LOOKUP_IMPL") not in ("scalar", "sorted")
+                and os.getenv("DYNAMICEMB_CACHE_LOOKUP_IMPL")
+                not in ("scalar", "sorted")
                 and self.nearly_full()
             ),
             pin_counter=self._ref_counter if pin else None,

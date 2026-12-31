@@ -129,8 +129,8 @@ from dynamicemb.utils import (  # noqa: F401 (re-exported)
     encode_table_values,
 )
 from dynamicemb_extensions import (
-    KeyTable,
     EvictStrategy,
+    KeyTable,
     device_timestamp,
     flagged_compact,
     select_insert_failed_values,
@@ -195,7 +195,11 @@ class DynamicEmbCache:
             score_input,
         )
         result = state.key_index_map.lookup_with_overflow(
-            unique_keys, table_ids, score_arg, pin=pin, exclusive_unique=exclusive_unique
+            unique_keys,
+            table_ids,
+            score_arg,
+            pin=pin,
+            exclusive_unique=exclusive_unique,
         )
         if self._record_cache_metrics:
             self._cache_metrics[0] = unique_keys.size(0)
