@@ -47,11 +47,16 @@ class EvictionPolicy {
   void insert(EvictParams params, CUstream stream) const;
   void insert_and_evict(EvictParams params, bool overflow, CUstream stream) const;
   PlacementLaunch make_victim_launch(int64_t batch, int num_sms) const;
+  // The built-in deterministic comparator lives in the extension.
+  CUfunction ordered_victim_kernel() const;
 
  private:
   CUcontext context_;
   CUdevice device_;
   const EvictModule *module_;
 };
+
+void demb_launch_ordered_victims(CUfunction fn, OrderedPlacementVictims params,
+                                 int blocks, int threads, CUstream stream);
 
 } // namespace dyn_emb

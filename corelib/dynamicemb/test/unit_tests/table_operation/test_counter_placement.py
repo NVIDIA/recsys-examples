@@ -5,15 +5,20 @@
 
 import pytest
 import torch
+from dynamicemb.key_ownership import murmur3_fmix64
 from dynamicemb.scored_hashtable import ScoreArg, ScoreSpec, get_scored_table
 from dynamicemb_extensions import ScorePolicy, storage_key_placement
 from hash_helpers import keys_in_last_segment
 from placement_helpers import lookup_insert, make_table
 
 
-@pytest.fixture(params=["scalar", "cooperative"])
+@pytest.fixture(params=["scalar", "cooperative", "ordered"])
 def probe_mode(request, monkeypatch):
-    monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
+    # Ordered placement bypasses load-based kernel selection.
+    if request.param == "ordered":
+        monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
+    else:
+        monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
     return request.param
 
 
@@ -362,3 +367,157 @@ def test_key_table_rejects_incompatible_counter_before_mutation():
             None,
         )
     assert not table.bucket_sizes.any() and not counter.bucket_sizes.any()
+
+
+def test_ordered_counter_uses_its_own_table_offsets(monkeypatch):
+    monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
+    specs = [ScoreSpec(name="count", policy=ScorePolicy.ACCUMULATE)]
+    table = get_scored_table([128, 128, 128], 128, score_specs=specs, use_rows=True)
+    counter = get_scored_table([144, 0, 240], 48, score_specs=specs)
+    keys = torch.arange(32, device="cuda").repeat_interleave(3)
+    tids = torch.arange(3, device="cuda").repeat(32)
+    layout = (counter, 3)
+
+    def place(delta):
+        return lookup_insert(
+            table,
+            keys,
+            tids,
+            False,
+            policy=ScorePolicy.ACCUMULATE,
+            scores=delta,
+            counter=layout,
+        )[0]
+
+    # The middle table cannot remember counts, but can admit in one batch.
+    assert (place(torch.where(tids == 2, 2, 1)) == 0).all()
+    torch.testing.assert_close(counter.slots_of(keys, tids) >= 0, tids != 1)
+    torch.testing.assert_close(place(torch.ones_like(keys)) >= 2, tids == 2)
+    torch.testing.assert_close(counter.slots_of(keys, tids) >= 0, tids == 0)
+    status = place(torch.where(tids == 1, 3, 1))
+    torch.testing.assert_close(status == 1, tids == 2)
+    torch.testing.assert_close(status >= 2, tids != 2)
+    assert counter.bucket_sizes.sum().item() == 0
+    assert table.row_counters_.tolist() == [32, 32, 32]
+
+
+def test_ordered_counter_eviction_protects_late_hit_and_new_keys(monkeypatch):
+    monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
+    keys = torch.arange(128, device="cuda")
+    ids = torch.zeros_like(keys)
+    previous = None
+    for _ in range(3):
+        table = make_table(torch.int64)
+        counter = make_table(torch.int64, rows=False)
+        layout = (counter, 5)
+
+        def count(batch):
+            status, slots, rows = lookup_insert(
+                table, batch, ids[: len(batch)], False, counter=layout
+            )
+            assert (status == 0).all() and (slots == -1).all() and (rows == -1).all()
+            return counter.slots_of(batch, ids[: len(batch)])
+
+        # All scores tie except for one low-frequency victim. Its slot
+        # must be chosen ahead of the other eligible slots.
+        initial = count(keys)
+        assert initial.sort().values.tolist() == list(range(128))
+        by_slot = initial.argsort()
+        protected = by_slot[:1]
+        low = 100
+        count(keys[initial != low])
+        new = keys.flip(0) + 128
+        batch = torch.cat((new[:-1], protected))
+        slots = count(batch)
+        expected = [low] + [i for i in range(1, 128) if i != low] + [0]
+        assert slots.tolist() == expected
+        assert counter.bucket_sizes.item() == 128
+        assert (counter.slots_of(keys, ids) >= 0).sum().item() == 1
+        counts = counter.gather_score_blocks(0, slots).long().flatten()
+        assert counts.tolist() == [1] * 127 + [3]
+        if previous is not None:
+            torch.testing.assert_close((initial, slots), previous)
+        previous = (initial, slots)
+
+
+@pytest.mark.parametrize("policy", [ScorePolicy.ACCUMULATE, ScorePolicy.LRU_LFU])
+def test_ordered_counter_totals_survive_storage_eviction(policy, monkeypatch):
+    monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
+    table = make_table(torch.int64, policy=policy)
+    counter = make_table(torch.int64, rows=False)
+    keys = torch.arange(128, device="cuda")
+    ids = torch.zeros_like(keys)
+    layout = (counter, 5)
+
+    def place(batch, delta, **kwargs):
+        return lookup_insert(
+            table,
+            batch,
+            ids[: len(batch)],
+            False,
+            policy=policy,
+            scores=delta,
+            counter=layout,
+            **kwargs,
+        )
+
+    _, initial, _ = place(keys, torch.full_like(keys, 5))
+    new = keys[:8] + 128
+    assert (place(new, torch.full_like(new, 3))[0] == 0).all()
+    residents = keys[initial.argsort()]
+    batch = torch.cat((new, residents[:1]))
+    delta = torch.arange(2, 2 + len(batch), device="cuda")
+    retained = (torch.empty_like(batch), torch.empty_like(batch))
+    status, slots, _ = place(batch, delta, retained=retained)
+    assert status.tolist() == [4] * 8 + [1]
+    assert slots.tolist() == list(range(1, 9)) + [0]
+    torch.testing.assert_close(retained[0][:8], residents[1:9])
+    assert retained[1][:8].tolist() == [0] * 8
+    counts = table.gather_score_blocks(0, slots).long()[:, -1]
+    torch.testing.assert_close(counts, delta + torch.where(batch >= 128, 3, 5))
+    assert counter.bucket_sizes.item() == 0
+    assert (counter.slots_of(new, ids[:8]) == -1).all()
+
+
+@pytest.mark.parametrize("counter_width", [128, 1024])
+def test_ordered_lookup_digest_collisions_and_wraparound(counter_width, monkeypatch):
+    """Live keys may share the empty digest and span several probe segments."""
+    monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
+    table = make_table(torch.int64)
+    counter = make_table(torch.int64, rows=False, bucket_capacity=counter_width)
+    layout = (counter, 3)
+
+    # Start at the last segment of both tables. Select many matches for the
+    # same digest, including keys that share a lane but have different slots.
+    candidates = torch.arange(1 << 21)
+    hashes = murmur3_fmix64(candidates.numpy())
+    empty_digest = (int(murmur3_fmix64(-1)) >> 32) & 255
+    same_digest = ((hashes >> 32) & 255) == empty_digest
+    last = hashes % counter_width >= counter_width - 16
+    keys = candidates[torch.from_numpy(same_digest & last)][:96].cuda()
+    assert keys.numel() == 96
+
+    def place(batch, delta):
+        return lookup_insert(
+            table,
+            batch,
+            torch.zeros_like(batch),
+            False,
+            policy=ScorePolicy.ACCUMULATE,
+            scores=delta,
+            counter=layout,
+        )
+
+    # Storage hits, counter hits and a reserved key share a partial warp.
+    _, slots, _ = place(keys, torch.where(torch.arange(96, device="cuda") < 48, 3, 1))
+    table.erase(keys[:1], torch.zeros_like(keys[:1]))
+    counter.erase(keys[48:49], torch.zeros_like(keys[:1]))
+    query = torch.stack((keys[1:48], keys[49:]), dim=1).flatten()
+    query = torch.cat((query, query.new_tensor([-1])))
+    status, actual, _ = place(query, torch.full_like(query, 2))
+    torch.testing.assert_close(actual[:-1:2], slots[1:48])
+    assert (status[:-1:2] == 1).all() and (status[1::2] >= 2).all()
+    assert status[-1].item() == 0 and actual[-1].item() == -1
+    assert counter.bucket_sizes.sum().item() == 0
+    scores = table.gather_score_blocks(0, actual[1::2].contiguous())
+    assert (scores.long() == 3).all()

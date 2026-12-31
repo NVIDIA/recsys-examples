@@ -55,12 +55,18 @@ The three CUDA translation units register their Python bindings in
   temporarily subtracts the number of requests until the next snapshot
   accounts for missing keys. Reset, bulk erase and refusal invalidate the
   estimate and discard any pending correction.
+- The [storage](storage/deterministic.cuh) and [cache](cache/deterministic.cuh)
+  deterministic schedules share [ordered probing](ordered_probe.cuh). The
+  storage schedule groups storage and counter requests together. Its ordering
+  and row assignment stay in one implementation.
 - [Digest verification](digest.cuh) and [victim selection](victim_selection.cuh)
   also serve ordinary counter operations. Neither requires a deterministic
   schedule.
-- [Probe status and score comparator](types.cuh) and the storage eviction header are also used by
+- [Probe status and score comparator](types.cuh) and both storage eviction headers are also used by
   the [standalone eviction fatbins](../../jit/evict_lrulfu.cu). Keep those
   dependencies free of PyTorch and pybind11.
 - `dyn_emb::table` provides [key and bucket types](../types.cuh) and
-  [table views and validation](../table_view.cuh) to `dyn_emb::placement`.
-  The storage, counter and cache [views](views.cuh) belong to placement.
+  [table views and validation](../table_view.cuh) to both `dyn_emb::placement`
+  and [dyn_emb::rehash](../deterministic_rehash.cu). The storage, counter and
+  cache [views](views.cuh) belong to placement. Rehash can run independently
+  during table expansion.

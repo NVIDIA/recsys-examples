@@ -18,7 +18,7 @@ import enum
 import functools
 import os
 import warnings
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Tuple
 
 import numpy as np
 import torch
@@ -52,6 +52,7 @@ from dynamicemb_extensions import (
     table_lookup,
     table_partition,
     table_place_reclaimed_rows,
+    table_rehash_ordered,
     table_resolve_rows,
     table_restore_reclaimed_slots,
     table_scatter_keys_at_slots,
@@ -277,6 +278,23 @@ class ScoredHashTable(abc.ABC):
 
 def uint64_to_int64(x):
     return x if x < (1 << 63) else x - (1 << 64)
+
+
+class _WaveEvictions(NamedTuple):
+    count: torch.Tensor
+    keys: torch.Tensor
+    table_ids: torch.Tensor
+
+    def append(
+        self, count: torch.Tensor, keys: torch.Tensor, table_ids: torch.Tensor
+    ) -> None:
+        # Each wave reserves at most one victim per input. Copy its entire
+        # buffer, then advance only by the valid prefix. The next wave can
+        # overwrite the unused tail without reading the count on the host.
+        positions = torch.arange(keys.numel(), device=keys.device) + self.count
+        self.keys.view(torch.int64).index_copy_(0, positions, keys.view(torch.int64))
+        self.table_ids.index_copy_(0, positions, table_ids)
+        self.count.add_(count)
 
 
 def _changes_occupancy(method):
@@ -820,11 +838,15 @@ class LinearBucketTable(ScoredHashTable):
         score_out: Optional[torch.Tensor] = None,
         collect_evicted: bool = False,
         return_slots: bool = False,
+        *,
+        pin: bool = False,
     ):
         """
         Keys have to be unique.
         Args:
-            table_ids: int32 tensor of same length as keys, identifying which logical table each key belongs to.
+            table_ids: logical table for each key.
+            pin: hold each successful slot until the caller releases it, including
+                across deterministic waves. Failed inserts do not acquire pins.
         Returns:
             indices; or, when ``collect_evicted`` is True, the 4-tuple
             ``(indices, num_evicted, evicted_keys, evicted_table_ids)`` where the
@@ -834,20 +856,34 @@ class LinearBucketTable(ScoredHashTable):
         With ``return_slots`` the hash slots follow as the last element of what is
         returned (they are the indices unless the table stores rows).
         """
+        if pin:
+            self._check_has_ref_counter()
         score_value, policy = self._parse_score(score)
         num_scores = self.num_scores_
 
         if os.environ.get("DEMB_DETERMINISM_MODE") is not None:
+            if num_scores != 1 and policy != ScorePolicy.LRU_LFU:
+                raise RuntimeError("Deterministic two-column insert requires LRU_LFU")
+            victims = None
             if collect_evicted:
-                raise RuntimeError(
-                    "collect_evicted (evicted_item_mode=RETAIN_KEY) is not supported under "
-                    "DEMB_DETERMINISM_MODE."
+                victims = _WaveEvictions(
+                    table_ids.new_zeros(1),
+                    torch.empty_like(keys),
+                    torch.empty_like(table_ids),
                 )
-            assert (
-                num_scores == 1
-            ), "DEMB_DETERMINISM_MODE does not support auxiliary score columns yet."
-            slots = self._deterministic_insert(keys, table_ids, score_value, policy)
+            slots = self._deterministic_insert(
+                keys,
+                table_ids,
+                score_value,
+                policy,
+                score_out,
+                insert_results,
+                victims,
+                pin=pin,
+            )
             rows = self._rows_of(slots, table_ids, True)
+            if victims is not None:
+                return (rows, *victims, slots) if return_slots else (rows, *victims)
             return (rows, slots) if return_slots else rows
 
         insert = table_insert_collect_evicted if collect_evicted else table_insert
@@ -868,6 +904,8 @@ class LinearBucketTable(ScoredHashTable):
             table_global_capacities=self.table_global_capacities_,
         )
         slots = result[0] if collect_evicted else result
+        if pin:
+            self.increment_counter(slots, table_ids)
         rows = self._rows_of(slots, table_ids, True)
         if collect_evicted:
             return (rows, *result[1:], slots) if return_slots else (rows, *result[1:])
@@ -1030,6 +1068,51 @@ class LinearBucketTable(ScoredHashTable):
         assert self.use_rows_
         counter = self.row_counters_[table_id]
         self.row_counters_[table_id] = torch.clamp(counter, min=num_rows)
+
+    def _rehash_region(
+        self, table_id: int
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+        """Return the byte storage, row and optional pin slices of one table."""
+        start = int(self.table_bucket_offsets_cpu_[table_id]) * self.bucket_capacity_
+        end = start + self.per_table_capacity_[table_id]
+        stride = sum(self.fields_byte_)
+        return (
+            self.table_storage_[start * stride : end * stride],
+            self.rows_[start:end] if self.use_rows_ else None,
+            self._ref_counter[start:end] if self._ref_counter is not None else None,
+        )
+
+    @_changes_occupancy
+    def rehash_ordered_from(
+        self, other: "LinearBucketTable", table_id: int
+    ) -> Optional[torch.Tensor]:
+        """Migrate one table into a fresh map, returning a move plan only for SLOT."""
+        if (
+            self.enable_overflow_
+            or other.enable_overflow_
+            or self.use_rows_ != other.use_rows_
+            or self.bucket_capacity_ != other.bucket_capacity_
+            or self.num_scores_ != other.num_scores_
+        ):
+            raise ValueError("rehash requires matching storage layouts")
+        old_global = other.global_capacities_[table_id]
+        if old_global == self.per_table_capacity_[table_id]:
+            old_global = 0  # no folding when the new map spans the whole table
+        if old_global != self.global_capacities_[table_id]:
+            raise ValueError("rehash requires the same global bucket map")
+        start = int(self.table_bucket_offsets_cpu_[table_id])
+        end = start + self.per_table_num_buckets_[table_id]
+        dst_slot_by_src = table_rehash_ordered(
+            other._rehash_region(table_id),
+            self._rehash_region(table_id),
+            self.bucket_sizes[start:end],
+            self.bucket_capacity_,
+            self.num_scores_,
+            self.global_capacities_[table_id],
+        )
+        if self.use_rows_:
+            self.row_counters_[table_id].copy_(other.row_counters_[table_id])
+        return dst_slot_by_src
 
     def carry_rows_from(self, other: "LinearBucketTable", table_id: int) -> None:
         """Finish a rehash of ``table_id`` from ``other``, after its live keys
@@ -2149,13 +2232,16 @@ class LinearBucketTable(ScoredHashTable):
         keys: torch.Tensor,
         table_ids: torch.Tensor,
         score_value: Optional[torch.Tensor],
-    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        return_positions: bool = False,
+    ) -> Tuple[
+        torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]
+    ]:
         """Bucketize keys and pad into waves of non-conflicting inserts.
 
-        Returns ``(keys_t, tids_t, scores_t)`` each shaped
+        Returns ``(keys_t, tids_t, scores_t, positions_t)`` each shaped
         ``[max_bucket_len, num_buckets]``.  Each row ("wave") contains at most
         one key per bucket so that sequential per-wave inserts are
-        deterministic.  Padding uses -1 for keys and 0 for tids/scores.
+        deterministic. Padding uses -1 for keys and input positions and 0 for tids/scores.
         """
         bkt_keys, offsets, inverse = self.bucketize_keys(keys, table_ids)
         bkt_tids = table_ids[inverse]
@@ -2176,7 +2262,7 @@ class LinearBucketTable(ScoredHashTable):
             empty_t = torch.empty(
                 (0, num_buckets), dtype=torch.int64, device=keys.device
             )
-            return empty_k, empty_t, None
+            return empty_k, empty_t, None, empty_t if return_positions else None
 
         device = keys.device
         bucket_idx = torch.repeat_interleave(
@@ -2189,7 +2275,8 @@ class LinearBucketTable(ScoredHashTable):
             (num_buckets, max_len), -1, dtype=keys.dtype, device=device
         )
         pad_tids = torch.zeros((num_buckets, max_len), dtype=torch.int64, device=device)
-        pad_keys[bucket_idx, positions] = bkt_keys
+        # CUDA index_put does not support uint64. Preserve the key bits.
+        pad_keys.view(torch.int64)[bucket_idx, positions] = bkt_keys.view(torch.int64)
         pad_tids[bucket_idx, positions] = bkt_tids
 
         pad_scores = None
@@ -2204,7 +2291,11 @@ class LinearBucketTable(ScoredHashTable):
         scores_t = (
             pad_scores.transpose(0, 1).contiguous() if pad_scores is not None else None
         )
-        return keys_t, tids_t, scores_t
+        positions_t = None
+        if return_positions:
+            positions_t = torch.full_like(tids_t, -1)
+            positions_t[positions, bucket_idx] = inverse
+        return keys_t, tids_t, scores_t, positions_t
 
     def _deterministic_insert(
         self,
@@ -2212,25 +2303,42 @@ class LinearBucketTable(ScoredHashTable):
         table_ids: torch.Tensor,
         score_value: Optional[torch.Tensor],
         policy: ScorePolicy,
+        score_out: Optional[torch.Tensor] = None,
+        insert_results: Optional[torch.Tensor] = None,
+        victims: Optional[_WaveEvictions] = None,
+        *,
+        pin: bool = False,
     ) -> torch.Tensor:
         """Deterministic insert: bucketize, insert one wave at a time, then
         lookup to get final indices."""
         if keys.numel() == 0:
             return torch.empty(0, dtype=torch.int64, device=keys.device)
 
-        keys_t, tids_t, scores_t = self._bucketize_and_pad(keys, table_ids, score_value)
+        insert = table_insert_collect_evicted if victims is not None else table_insert
+        keys_t, tids_t, scores_t, positions_t = self._bucketize_and_pad(
+            keys,
+            table_ids,
+            score_value,
+            return_positions=score_out is not None or insert_results is not None,
+        )
         for i in range(keys_t.size(0)):
-            valid = keys_t[i] != -1
+            valid = positions_t[i] >= 0 if positions_t is not None else keys_t[i] != -1
             if not valid.any():
                 continue
-            vk = keys_t[i][valid].contiguous()
+            vk = keys_t[i].view(torch.int64)[valid].view(keys.dtype)
             vt = tids_t[i][valid].contiguous()
             vs = (
                 scores_t[i][valid].contiguous().to(torch.uint64)
                 if scores_t is not None
                 else None
             )
-            table_insert(
+            wave_scores = torch.empty_like(vt) if score_out is not None else None
+            wave_results = (
+                insert_results.new_empty(vt.shape)
+                if insert_results is not None
+                else None
+            )
+            result = insert(
                 self.table_storage_,
                 self.table_bucket_offsets_,
                 self.bucket_capacity_,
@@ -2240,20 +2348,25 @@ class LinearBucketTable(ScoredHashTable):
                 vs,
                 policy,
                 self._ref_counter,
+                insert_results=wave_results,
+                score_output=wave_scores,
+                num_scores=self.num_scores_,
+                eviction_policy=self.eviction_policy_,
                 table_global_capacities=self.table_global_capacities_,
             )
+            if pin:
+                # A later wave may otherwise evict a low-frequency key from this batch.
+                wave_slots = result[0] if victims is not None else result
+                self.increment_counter(wave_slots, vt)
+            if victims is not None:
+                victims.append(*result[1:])
+            if insert_results is not None:
+                insert_results[positions_t[i][valid]] = wave_results
+            if score_out is not None:
+                # A later wave can evict this key. Preserve its score at insertion.
+                score_out.view(torch.int64)[positions_t[i][valid]] = wave_scores
 
-        _, _, indices = table_lookup(
-            self.table_storage_,
-            self.table_bucket_offsets_,
-            self.bucket_capacity_,
-            keys,
-            table_ids,
-            None,
-            ScorePolicy.CONST,
-            table_global_capacities=self.table_global_capacities_,
-        )
-        return indices
+        return self.slots_of(keys, table_ids)
 
     def _deterministic_insert_and_evict(
         self,
@@ -2280,7 +2393,9 @@ class LinearBucketTable(ScoredHashTable):
         evicted_tids_buf = torch.empty(n, dtype=torch.int64, device=device)
         num_evicted_accum = 0
 
-        keys_t, tids_t, scores_t = self._bucketize_and_pad(keys, table_ids, score_value)
+        keys_t, tids_t, scores_t, _ = self._bucketize_and_pad(
+            keys, table_ids, score_value
+        )
         for i in range(keys_t.size(0)):
             valid = keys_t[i] != -1
             if not valid.any():
@@ -2348,11 +2463,7 @@ class LinearBucketTable(ScoredHashTable):
         policy: ScorePolicy,
         report_refused: bool = False,
     ) -> Tuple:
-        """Like ``_deterministic_insert_and_evict`` but passes overflow
-        parameters to ``table_insert_and_evict`` and uses
-        ``lookup_with_overflow``-style lookup for final indices. With
-        ``report_refused``, the keys the waves could not place follow, as in
-        ``insert_and_evict_with_counter_and_overflow``."""
+        """Protect the batch across waves and return slots in input order."""
         n = keys.numel()
         device = keys.device
         if n == 0:
@@ -2371,68 +2482,69 @@ class LinearBucketTable(ScoredHashTable):
         evicted_tids_buf = torch.empty(n, dtype=torch.int64, device=device)
         num_evicted_accum = 0
 
-        keys_t, tids_t, scores_t = self._bucketize_and_pad(keys, table_ids, score_value)
-        for i in range(keys_t.size(0)):
-            valid = keys_t[i] != -1
-            if not valid.any():
-                continue
-            vk = keys_t[i][valid].contiguous()
-            vt = tids_t[i][valid].contiguous()
-            vs = (
-                scores_t[i][valid].contiguous().to(torch.uint64)
-                if scores_t is not None
-                else None
-            )
-            (
-                _wave_idx,
-                num_ev,
-                ev_keys,
-                ev_indices,
-                ev_scores,
-                ev_tids,
-            ) = table_insert_and_evict(
-                self.table_storage_,
-                self.table_bucket_offsets_,
-                self.bucket_capacity_,
-                self.bucket_sizes,
-                vk,
-                vt,
-                vs,
-                policy,
-                self._ref_counter,
-                ovf_storage=self.overflow_table_storage_,
-                ovf_bucket_capacity=self.overflow_bucket_capacity_,
-                ovf_bucket_sizes=self.overflow_bucket_sizes,
-                ovf_counter=self._ovf_counter,
-                ovf_output_offsets=self.overflow_output_offsets_,
-                refused=refused,
-                table_global_capacities=self.table_global_capacities_,
-            )
-            h_num_ev = num_ev.cpu().item()
-            if h_num_ev > 0:
-                s = num_evicted_accum
-                e = s + h_num_ev
-                evicted_keys_buf[s:e].copy_(ev_keys[:h_num_ev], non_blocking=True)
-                evicted_indices_buf[s:e].copy_(ev_indices[:h_num_ev], non_blocking=True)
-                evicted_scores_buf[s:e].copy_(ev_scores[:h_num_ev], non_blocking=True)
-                evicted_tids_buf[s:e].copy_(ev_tids[:h_num_ev], non_blocking=True)
-                num_evicted_accum = e
-
-        _, _, indices = table_lookup(
-            self.table_storage_,
-            self.table_bucket_offsets_,
-            self.bucket_capacity_,
-            keys,
-            table_ids,
-            None,
-            ScorePolicy.CONST,
-            ovf_storage=self.overflow_table_storage_,
-            ovf_bucket_capacity=self.overflow_bucket_capacity_,
-            ovf_output_offsets=self.overflow_output_offsets_,
-            table_global_capacities=self.table_global_capacities_,
+        keys_t, tids_t, scores_t, positions_t = self._bucketize_and_pad(
+            keys, table_ids, score_value, return_positions=True
         )
+        # Each wave unlocks its slots before the next wave starts. Keep one
+        # temporary reference per placement so later waves cannot evict it.
+        # Refused and unprocessed inputs stay at -1, which both updates skip.
+        slots = torch.full((n,), -1, dtype=torch.int64, device=device)
+        try:
+            for i in range(keys_t.size(0)):
+                columns = torch.nonzero(positions_t[i] >= 0, as_tuple=True)[0]
+                positions = positions_t[i][columns]
+                wave_keys = keys_t[i].view(torch.int64)[columns].view(keys.dtype)
+                wave_tids = tids_t[i][columns]
+                wave_scores = (
+                    scores_t[i][columns].view(torch.uint64)
+                    if scores_t is not None
+                    else None
+                )
+                (
+                    wave_slots,
+                    num_ev,
+                    ev_keys,
+                    ev_indices,
+                    ev_scores,
+                    ev_tids,
+                ) = table_insert_and_evict(
+                    self.table_storage_,
+                    self.table_bucket_offsets_,
+                    self.bucket_capacity_,
+                    self.bucket_sizes,
+                    wave_keys,
+                    wave_tids,
+                    wave_scores,
+                    policy,
+                    self._ref_counter,
+                    ovf_storage=self.overflow_table_storage_,
+                    ovf_bucket_capacity=self.overflow_bucket_capacity_,
+                    ovf_bucket_sizes=self.overflow_bucket_sizes,
+                    ovf_counter=self._ovf_counter,
+                    ovf_output_offsets=self.overflow_output_offsets_,
+                    refused=refused,
+                    table_global_capacities=self.table_global_capacities_,
+                )
+                slots.index_copy_(0, positions, wave_slots)
+                self.increment_counter(wave_slots, wave_tids)
+                h_num_ev = num_ev.cpu().item()
+                if h_num_ev > 0:
+                    s = num_evicted_accum
+                    e = s + h_num_ev
+                    evicted_keys_buf[s:e].copy_(ev_keys[:h_num_ev], non_blocking=True)
+                    evicted_indices_buf[s:e].copy_(
+                        ev_indices[:h_num_ev], non_blocking=True
+                    )
+                    evicted_scores_buf[s:e].copy_(
+                        ev_scores[:h_num_ev], non_blocking=True
+                    )
+                    evicted_tids_buf[s:e].copy_(ev_tids[:h_num_ev], non_blocking=True)
+                    num_evicted_accum = e
+        finally:
+            self.decrement_counter(slots, table_ids)
+
         result = (
-            indices,
+            slots,
             num_evicted_accum,
             evicted_keys_buf[:num_evicted_accum],
             evicted_indices_buf[:num_evicted_accum],

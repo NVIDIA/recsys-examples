@@ -269,9 +269,9 @@ def insert(self, keys, table_ids, score, insert_results=None, score_out=None,
     indices = table_insert(...)   # as before
     return indices
 ```
-> The `_deterministic_insert` path (`DEMB_DETERMINISM_MODE`) **does not support**
-> collection: `collect_evicted=True` there raises a clear `RuntimeError` (no
-> silent fallback). [Decision 3]
+> [Ordered insertion](../dynamicemb/scored_hashtable.py) accepts
+> `collect_evicted=True`. Each wave appends actual victims at the offset
+> given by the running device count.
 
 ### 5.3 `dynamicemb/key_value_table.py` and `dynamicemb/state/` (core)
 
@@ -395,7 +395,7 @@ All retain tests live under `test/unit_tests/retain_evicted_keys/`.
   eviction oracle checks the (evicted_keys, evicted_table_ids) collected by
   `insert(collect_evicted=True)` — **one each for the LruLfu cubin and the AoT
   path**, table_id routing across logical tables sharing storage, empty on no
-  eviction, and the `DEMB_DETERMINISM_MODE` raise.
+  eviction, and deterministic collection across waves.
 - **Storage level** (same file, 3 cases): `DynamicEmbStorage` end-to-end (collect
   → pop unique → evicted keys are gone from the table → second pop empty /
   incremental), `retain=False` always empty, and a buffer-logic unit test
@@ -422,8 +422,7 @@ All retain tests live under `test/unit_tests/retain_evicted_keys/`.
 1. **Collection scope**: collect only `InsertResult::Evict`; **not `Busy`**.
 2. **No mid-flight compaction**: no compaction while appending; dedup only on
    `pop` via `torch.unique`.
-3. **Determinism mode**: `DEMB_DETERMINISM_MODE` does not support collection;
-   `collect_evicted=True` there raises a `RuntimeError`.
+3. **Determinism mode** supports collection across insertion waves.
 4. **Disabled tables**: omitted from the `pop` result (no empty tensor).
 5. **API location**: `pop_evicted_keys` lives in `dynamicemb/incremental_dump.py`.
 6. **No `clear=False`**: keep only the read-and-clear semantics; no read-only

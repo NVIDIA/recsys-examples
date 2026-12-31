@@ -334,23 +334,30 @@ struct NodeFrequencies {
 
 // The implicit min and max are always one. All other modes start at
 // their reduction identity, including signed minimum and maximum scores.
+template <bool Stable>
 __global__ void segmented_unique_prepare(
     int *head, int *next_arr, NodeFrequencies freq, int64_t identity,
     size_t num_buckets, size_t num_keys, int64_t *table_counters,
-    int64_t num_tables) {
+    int64_t num_tables, int *groups, int *flags) {
   const size_t stride = blockDim.x * gridDim.x;
   const size_t gtid = blockIdx.x * blockDim.x + threadIdx.x;
   for (size_t i = gtid; i < num_buckets; i += stride)
     head[i] = -1;
   for (size_t i = gtid; i < num_keys; i += stride) {
     next_arr[i] = -1;
+    if constexpr (Stable) {
+      groups[i] = static_cast<int>(i);
+      flags[i] = 1;
+    }
     if (freq.counts)
       freq.counts[i] = static_cast<int>(identity);
     if (freq.values)
       freq.values[i] = identity;
   }
-  for (size_t i = gtid; i < static_cast<size_t>(num_tables); i += stride)
-    table_counters[i] = 0;
+  if constexpr (!Stable) {
+    for (size_t i = gtid; i < static_cast<size_t>(num_tables); i += stride)
+      table_counters[i] = 0;
+  }
 }
 
 template <typename Key, typename Hasher>
@@ -361,6 +368,61 @@ __device__ __forceinline__ ChainEntry find_or_claim(
   const size_t bucket = 4ull * segment[0] + Hasher::hash(key) % buckets;
   return chain_insert(head, next, bucket, i,
                       [&](int node) { return keys[node] == key; });
+}
+
+// The chain owner is schedule-dependent. Use it only for grouping and
+// reduction, and number the groups by their first input position instead.
+template <typename Key>
+__global__ void stable_unique_group(const Key *keys, int n, const int64_t *ranges,
+                                    int num_tables, int *head, int *next, int *groups,
+                                    int *first_flags, const int64_t *weights,
+                                    NodeFrequencies freq, FreqReduceOp op) {
+  for (int64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n;
+       i += blockDim.x * gridDim.x) {
+    const int t = binary_search_upper_bound(ranges, num_tables + 1, i);
+    const auto entry = find_or_claim<Key, MurmurHash3_32<Key>>(
+        keys, i, ranges + t, head, next);
+    const int owner = entry.node;
+    // An owner stores its group's earliest position (initially itself).
+    // Only duplicates store a negative link, so a plain store and atomicMin
+    // never target the same element. Later duplicates need no atomic.
+    if (!entry.claimed) {
+      groups[i] = -owner - 1;
+      // The loser is either this duplicate or the previous minimum.
+      // Each non-minimum loses exactly once, regardless of arrival order.
+      const int idx = static_cast<int>(i);
+      const int previous_first = idx < owner ? atomicMin(groups + owner, idx) : owner;
+      first_flags[max(idx, previous_first)] = 0;
+    }
+    freq.merge(owner, i, weights, op);
+  }
+}
+
+template <typename Key>
+__global__ void stable_unique_finalize(
+    const Key *keys, int n, const int *groups, const int *prefix,
+    NodeFrequencies freq, const int64_t *ranges, int num_tables, Key *out,
+    int64_t *reverse, int64_t *offsets, int64_t *output_freq) {
+  const int64_t thread_idx = blockIdx.x * blockDim.x + threadIdx.x;
+  const int64_t stride = blockDim.x * gridDim.x;
+  // The input is grouped by table. Sampling one global inclusive scan at
+  // table boundaries also handles repeated offsets for empty tables.
+  for (int64_t t = thread_idx; t <= num_tables; t += stride) {
+    const int64_t end = ranges[t];
+    offsets[t] = end ? prefix[end - 1] : 0;
+  }
+  for (int64_t i = thread_idx; i < n; i += stride) {
+    const int group_entry = groups[i];
+    const int owner = group_entry < 0 ? -group_entry - 1 : static_cast<int>(i);
+    const int first_pos = group_entry < 0 ? groups[owner] : group_entry;
+    const int unique_index = prefix[first_pos] - 1;
+    reverse[i] = unique_index;
+    if (i == first_pos) {
+      out[unique_index] = keys[i];
+      if (output_freq)
+        output_freq[unique_index] = freq.read(owner);
+    }
+  }
 }
 
 // Core dedup kernel (chaining hash, per-table bucket space).  One pass over the
@@ -724,6 +786,53 @@ segmented_unique_cuda(at::Tensor keys, at::Tensor segmented_range,
       has_input_freq ? input_frequencies.data_ptr<int64_t>() : nullptr;
   const auto *ranges = segmented_range.data_ptr<int64_t>();
 
+  if (std::getenv("DEMB_DETERMINISM_MODE")) {
+    auto *groups = rep_local.data_ptr<int>();
+    // The reverse mapping is written only after scanning these int32 flags.
+    auto flags = output_indices.view(at::kInt);
+    segmented_unique_prepare<true><<<grid_size, BLOCK_SIZE, 0, stream>>>(
+        head.data_ptr<int>(), next_arr.data_ptr<int>(), freq,
+        identity, num_buckets, num_keys, nullptr, 0, groups,
+        flags.data_ptr<int>());
+    DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+    dispatch_key_type(key_dtype, [&]<typename Key>() {
+      stable_unique_group<<<grid_size, BLOCK_SIZE, 0, stream>>>(
+          keys.data_ptr<Key>(), num_keys, ranges, num_tables,
+          head.data_ptr<int>(), next_arr.data_ptr<int>(), groups,
+          flags.data_ptr<int>(), weights, freq, freq_op);
+      DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+    });
+
+    // The chain links are dead after grouping. Reuse them for the ranks.
+    auto *prefix = next_arr.data_ptr<int>();
+    size_t bytes = 0;
+    auto scan = [&](void *temp) {
+      C10_CUDA_CHECK(cub::DeviceScan::InclusiveSum(
+          temp, bytes, flags.data_ptr<int>(), prefix, static_cast<int>(num_keys),
+          stream));
+    };
+    scan(nullptr);
+    // Bucket heads are no longer read. Fall back to a separate allocation
+    // when the scan workspace exceeds their size (e.g. very small inputs).
+    auto scratch = bytes <= head.nbytes()
+                       ? head
+                       : at::empty({static_cast<int64_t>(bytes)},
+                                   i32.dtype(at::kByte));
+    scan(scratch.data_ptr());
+
+    dispatch_key_type(key_dtype, [&]<typename Key>() {
+      stable_unique_finalize<<<grid_size, BLOCK_SIZE, 0, stream>>>(
+          keys.data_ptr<Key>(), num_keys, groups, prefix, freq, ranges,
+          num_tables, unique_keys.data_ptr<Key>(),
+          output_indices.data_ptr<int64_t>(), unique_table_offsets.data_ptr<int64_t>(),
+          enable_freq_counting ? output_freq_counters.data_ptr<int64_t>() : nullptr);
+      DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+    });
+    return std::make_tuple(
+        unique_table_offsets.slice(0, num_tables, num_tables + 1), unique_keys,
+        output_indices, unique_table_offsets, output_freq_counters);
+  }
+
   at::Tensor table_counters = at::empty({num_tables}, i64);
   // Grid for the flush-on-fill shared kernel: each block owns a contiguous
   // chunk of keys.  Cap at SHARED_BLOCKS_PER_SM blocks/SM (the 96KB persistent
@@ -742,10 +851,10 @@ segmented_unique_cuda(at::Tensor keys, at::Tensor segmented_range,
   const int shared_grid = static_cast<int>(shared_grid64);
 
   // Initialize the chaining structures + counters (not key-type dependent).
-  segmented_unique_prepare<<<grid_size, BLOCK_SIZE, 0, stream>>>(
+  segmented_unique_prepare<false><<<grid_size, BLOCK_SIZE, 0, stream>>>(
       head.data_ptr<int>(), next_arr.data_ptr<int>(), freq,
       identity, num_buckets, num_keys,
-      table_counters.data_ptr<int64_t>(), num_tables);
+      table_counters.data_ptr<int64_t>(), num_tables, nullptr, nullptr);
   DEMB_CUDA_KERNEL_LAUNCH_CHECK();
 
   dispatch_key_type(key_dtype, [&]<typename KeyType>() {
@@ -943,7 +1052,8 @@ Segmented unique: deduplicate keys per table using GPU hash table.
 
 Keys must be pre-sorted by table: keys[segmented_range[t]:segmented_range[t+1]]
 all belong to table t. Keys are deduplicated within each table independently.
-The same key can appear in different tables.
+The same key can appear in different tables. When DEMB_DETERMINISM_MODE
+is set, keys within each table are emitted in first-occurrence order.
 
 NOTE: This function is fully asynchronous with no GPU-CPU synchronization.
 

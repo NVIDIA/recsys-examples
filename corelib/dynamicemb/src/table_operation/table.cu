@@ -88,6 +88,7 @@ std::vector<at::Tensor> tensor_partition(at::Tensor input,
 
 namespace py = pybind11;
 
+void bind_deterministic_rehash(py::module &m);
 
 static void bind_key_table(py::module &m) {
   using namespace dyn_emb::table;
@@ -143,6 +144,7 @@ void bind_table_operation(py::module &m) {
   dyn_emb::placement::bind_storage_key_placement(m);
   dyn_emb::placement::bind_cache_key_placement(m);
   dyn_emb::placement::bind_compact_placement_results(m);
+  bind_deterministic_rehash(m);
 
   m.def("tensor_partition", &dyn_emb::tensor_partition,
         "split the tensor into several sub-partitions.", py::arg("input"),

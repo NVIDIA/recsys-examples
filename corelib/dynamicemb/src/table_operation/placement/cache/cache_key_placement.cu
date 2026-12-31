@@ -6,6 +6,7 @@
 #include "reservation.cuh"
 #include "publish.cuh"
 #include "../cache_placement.h"
+#include "deterministic.cuh"
 #include <c10/cuda/CUDAGuard.h>
 #include <cstdlib>
 
@@ -26,8 +27,6 @@ auto place_cache_keys(const KeyTable &table, const Tensor &keys,
                       const Tensor &tids, const Tensor &status,
                       std::optional<bool> prefer_sorted,
                       const Tensor &refused, uint64_t *block_counts) {
-  TORCH_CHECK(std::getenv("DEMB_DETERMINISM_MODE") == nullptr,
-              "Key placement does not yet support DEMB_DETERMINISM_MODE");
   const auto *keys_ptr = checked_key_ptr(keys);
   auto dev = keys.device();
   c10::cuda::CUDAGuard guard(dev);
@@ -49,8 +48,16 @@ auto place_cache_keys(const KeyTable &table, const Tensor &keys,
     auto slots_ptr = slots.data_ptr<int64_t>();
     auto previous_keys_ptr = reinterpret_cast<Key *>(previous_keys.data_ptr());
     auto refusal_count = refused.data_ptr<int64_t>();
+    Tensor timestamp;
+    ScoreType *batch_time = nullptr;
     bucket_sorted_evict::SortedBatch batch;
-    if (bucket_sorted_lookup::use_sorted_lookup(cache.map.table, n, [&] {
+    if (std::getenv("DEMB_DETERMINISM_MODE") != nullptr) {
+      timestamp = at::empty({1}, tids.options().dtype(at::kUInt64));
+      batch_time = timestamp.data_ptr<ScoreType>();
+      ordered::cache::reserve_slots(
+          cache, bucket_sizes, tids, keys_ptr, storage_status,
+          {hits_ptr, slots_ptr, previous_keys_ptr, refusal_count}, batch_time);
+    } else if (bucket_sorted_lookup::use_sorted_lookup(cache.map.table, n, [&] {
                  return prefer_sorted ? *prefer_sorted : table.nearly_full();
                }) &&
                bucket_sorted_evict::sort_batch_by_bucket(
@@ -95,7 +102,7 @@ auto place_cache_keys(const KeyTable &table, const Tensor &keys,
                                : finalize_cache_placement<false>;
     finish<<<blocks, kBlock, 0, stream>>>(
         cache, bucket_sizes, overflow_sizes, tids_ptr, n, hits_ptr, slots_ptr, keys_ptr,
-        previous_keys_ptr, refusal_count, storage_status, block_counts, nullptr);
+        previous_keys_ptr, refusal_count, storage_status, block_counts, batch_time);
     DEMB_CUDA_KERNEL_LAUNCH_CHECK();
   }
   return std::make_tuple(hits, slots, previous_keys, refused);

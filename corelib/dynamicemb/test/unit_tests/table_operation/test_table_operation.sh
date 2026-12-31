@@ -5,6 +5,8 @@ pytest test/unit_tests/table_operation/test_table_operation.py -s
 pytest test/unit_tests/table_operation/test_storage_placement.py -s
 pytest test/unit_tests/table_operation/test_counter_placement.py -s
 pytest test/unit_tests/table_operation/test_cache_placement.py -s
+pytest test/unit_tests/table_operation/test_ordered_cache_placement.py -s
+pytest test/unit_tests/table_operation/test_ordered_rehash.py -s
 pytest test/unit_tests/table_operation/test_storage_lookup.py -s
 pytest test/unit_tests/table_operation/test_ranked_cache_victims.py -s
 pytest test/unit_tests/table_operation/test_sorted_cache_lookup.py -s

@@ -38,7 +38,7 @@ struct EvictModule {
   CUfunction insert = nullptr;
   CUfunction insert_collect = nullptr;
   CUfunction placement = nullptr;
-  bool custom = false;
+  CUfunction ordered_victims = nullptr;
   int placement_blocks_per_sm = 0;
 };
 
@@ -56,7 +56,6 @@ void cu_check(CUresult r, const char *what) {
 
 EvictModule load_from_image(const void *image, bool custom) {
   EvictModule m;
-  m.custom = custom;
   cu_check(cuModuleLoadData(&m.module, image), "cuModuleLoadData(eviction)");
   // If any entry is missing (e.g. a stale/mismatched image), unload the module
   // we just loaded before propagating -- otherwise it leaks. The entry points
@@ -83,6 +82,10 @@ EvictModule load_from_image(const void *image, bool custom) {
     cu_check(cuOccupancyMaxActiveBlocksPerMultiprocessor(
                  &m.placement_blocks_per_sm, m.placement, kPlacementThreads, 0),
              "cuOccupancyMaxActiveBlocksPerMultiprocessor(placement victims)");
+    if (custom)
+      cu_check(cuModuleGetFunction(&m.ordered_victims, m.module,
+                                   DYN_EMB_EVICT_NAME("dyn_emb_ordered_victims")),
+               "cuModuleGetFunction(ordered victims)");
   } catch (const std::exception &e) {
     cuModuleUnload(m.module);
     throw std::runtime_error(
@@ -186,7 +189,7 @@ EvictionPolicy::EvictionPolicy(const std::string &fatbin,
 }
 
 bool EvictionPolicy::is_custom() const {
-  return module_->custom;
+  return module_->ordered_victims != nullptr;
 }
 
 void EvictionPolicy::check_context() const {
@@ -212,6 +215,18 @@ PlacementLaunch EvictionPolicy::make_victim_launch(int64_t batch,
   const int resident = module_->placement_blocks_per_sm * num_sms;
   return {module_->placement, static_cast<int>(std::min<int64_t>(
                                   resident, (batch + warps - 1) / warps))};
+}
+
+CUfunction EvictionPolicy::ordered_victim_kernel() const {
+  return module_->ordered_victims;
+}
+
+void demb_launch_ordered_victims(CUfunction fn, OrderedPlacementVictims params,
+                                 int blocks, int threads, CUstream stream) {
+  void *args[] = {&params};
+  cu_check(cuLaunchKernel(fn, blocks, 1, 1, threads, 1, 1, 0, stream, args,
+                          nullptr),
+           "cuLaunchKernel(ordered victims)");
 }
 
 void PlacementLaunch::launch(PlacementVictims params, CUstream stream) const {

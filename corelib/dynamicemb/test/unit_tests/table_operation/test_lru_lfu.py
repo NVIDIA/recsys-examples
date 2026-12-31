@@ -363,9 +363,10 @@ def test_lru_lfu_storage_dump_load_roundtrip(current_device, tmp_path, score_str
     torch.testing.assert_close(_read_score_blocks(dst, keys, tids), expected)
 
 
+@pytest.mark.parametrize("ordered", [False, True])
 @pytest.mark.parametrize("custom", [False, True])
 def test_lru_lfu_storage_rehash_preserves_frequency(
-    current_device, monkeypatch, custom
+    current_device, monkeypatch, ordered, custom
 ):
     """Growing the table (_expand_tables_impl re-hashes keys into more buckets)
     must preserve both LruLfu score words -- a single-value re-insert would reset
@@ -393,6 +394,8 @@ def test_lru_lfu_storage_rehash_preserves_frequency(
     before = _read_score_blocks(storage, keys, tids)
     assert torch.all(before[:, 1] == freq_ref)
 
+    if ordered:
+        monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
     original_slots = storage.key_index_map.slots_of(keys, tids)
     original_rows = storage.key_index_map.rows_[original_slots].clone()
     # Exercise both a split and a resize where several old buckets feed one.

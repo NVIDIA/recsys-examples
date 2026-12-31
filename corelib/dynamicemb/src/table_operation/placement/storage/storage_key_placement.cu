@@ -5,6 +5,7 @@
 #include "dispatch.cuh"
 #include "../cache_placement.h"
 #include "../counter/insert.cuh"
+#include "deterministic.cuh"
 #include "eviction.cuh"
 #include <c10/cuda/CUDAGuard.h>
 #include <cstdlib>
@@ -82,8 +83,7 @@ auto storage_key_placement(
     const std::optional<std::pair<Tensor, Tensor>> &retained,
     bool allow_eviction) {
   // Match segmented_unique: presence enables the mode, even for "0".
-  TORCH_CHECK(std::getenv("DEMB_DETERMINISM_MODE") == nullptr,
-              "Key placement does not yet support DEMB_DETERMINISM_MODE");
+  const bool deterministic = std::getenv("DEMB_DETERMINISM_MODE") != nullptr;
   TORCH_CHECK(storage_table, "missing storage key table");
   auto &table = *storage_table;
   const auto *keys_ptr = checked_key_ptr(keys);
@@ -164,11 +164,21 @@ auto storage_key_placement(
     counter.threshold = threshold;
     counter_slots = at::empty_like(tids);
     counter.slots = counter_slots.data_ptr<int64_t>();
-    pending_counter_positions = at::empty_like(tids);
-    counter.pending = {pending_counter_positions.data_ptr<int64_t>(),
-                       counts + kCounterCount};
+    if (!deterministic) {
+      pending_counter_positions = at::empty_like(tids);
+      counter.pending = {pending_counter_positions.data_ptr<int64_t>(),
+                         counts + kCounterCount};
+    }
   }
-  if (n) {
+  if (deterministic) {
+    if (n)
+      ordered::place_storage_keys(
+          storage, tids, keys_ptr, scores_ptr, policy, admission_mask_ptr, counter,
+          increments_ptr, num_tables, insert, full_inputs.data_ptr<int64_t>(),
+          counts + kUnplacedCount, victim_tids,
+          retained ? counts + kCountWords : nullptr, allow_eviction,
+          counts + kCounterCount, eviction_policy);
+  } else if (n) {
     const auto strategy = select_probe_strategy(n, table, frequency_admission);
     const bool four_lanes = strategy == ProbeStrategy::CooperativeBoth;
     const int blocks = (n + kBlock - 1) / kBlock;
@@ -322,7 +332,7 @@ void bind_storage_key_placement(pybind11::module &m) {
         return counts.values[kRetryCount].clone();
       });
   m.def("storage_key_placement", &storage_key_placement,
-        "Look up storage keys, apply admission and place admitted misses.",
+        "Use ordered storage placement when DEMB_DETERMINISM_MODE is set.",
         arg("table"), arg("keys"), arg("tids"), arg("scores"),
         arg("policy"), arg("frequency_admission"), arg("increments"),
         arg("admission_mask"), pybind11::kw_only(),

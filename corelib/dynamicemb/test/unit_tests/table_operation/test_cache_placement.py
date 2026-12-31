@@ -157,13 +157,21 @@ def test_read_rows_only_for_storage_hits():
 
 
 @pytest.mark.parametrize(
-    "width,impl",
-    [(128, ""), (1024, "scalar"), (1024, "sorted")],
+    "width,ordered,impl",
+    [
+        (128, False, ""),
+        (1024, True, ""),
+        (1024, False, "scalar"),
+        (1024, False, "sorted"),
+    ],
 )
-def test_fixed_cache_dispatch_skips_sampling(monkeypatch, width, impl):
+def test_fixed_cache_dispatch_skips_sampling(monkeypatch, width, ordered, impl):
     from dynamicemb_extensions import cache_key_placement
 
-    monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
+    if ordered:
+        monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
+    else:
+        monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
     monkeypatch.setenv("DYNAMICEMB_CACHE_LOOKUP_IMPL", impl)
     table = get_scored_table(
         capacity=[1024], bucket_capacity=width, enable_overflow=True
@@ -237,8 +245,12 @@ def test_cache_rows_require_the_placement_wait_and_producer_stream(monkeypatch, 
 @pytest.mark.parametrize(
     "n,sequence", [(0, True), (129, False), (33027, False), (33027, True)]
 )
-def test_compacted_exchange_rows_stay_in_input_order(n, sequence, monkeypatch):
-    monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
+@pytest.mark.parametrize("ordered", [False, True])
+def test_compacted_exchange_rows_stay_in_input_order(n, sequence, ordered, monkeypatch):
+    if ordered:
+        monkeypatch.setenv("DEMB_DETERMINISM_MODE", "")
+    else:
+        monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
 
     table = get_scored_table(
         capacity=[65536, 65536],
@@ -287,8 +299,12 @@ def test_compacted_exchange_rows_stay_in_input_order(n, sequence, monkeypatch):
         assert split[0].numel() == split[1].numel() == 0
 
 
-def test_compacted_victims_match_reused_slots_across_tables(monkeypatch):
-    monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
+@pytest.mark.parametrize("ordered", [False, True])
+def test_compacted_victims_match_reused_slots_across_tables(ordered, monkeypatch):
+    if ordered:
+        monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
+    else:
+        monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
     width = 128
     table = get_scored_table([width, width], width, enable_overflow=True)
     keys = torch.arange(2 * width, device="cuda")
