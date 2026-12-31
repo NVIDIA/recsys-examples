@@ -128,6 +128,8 @@ def train(optimizer, mapping, placement_case, pipeline):
             with torch.cuda.stream(producer):
                 for args in pair:
                     model.prefetch(*args, forward_stream=forward)
+            refill_stream = model.runtime.prefetch_streams.refill_stream
+            assert model.runtime.table_gate._last_refill_stream is refill_stream
         outputs = []
         for args in pair:
             result = model(*args)
@@ -169,6 +171,7 @@ def train(optimizer, mapping, placement_case, pipeline):
 @pytest.mark.parametrize("pipeline", [False, True])
 def test_ordered_training(monkeypatch, optimizer, mapping, placement_case, pipeline):
     monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
+    monkeypatch.setenv("DYNAMICEMB_PREFETCH_REFILL_STREAM", "1")
     calls = 0
     native = key_placement.storage_key_placement
 
@@ -191,6 +194,7 @@ def test_queued_rejections_share_rng_order_with_later_fresh_rows(monkeypatch):
     from dynamicemb.lookup import prefetch_executor
 
     monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
+    monkeypatch.setenv("DYNAMICEMB_PREFETCH_REFILL_STREAM", "1")
     initialize = prefetch_executor.create_initialized_rows
 
     def run(delay):

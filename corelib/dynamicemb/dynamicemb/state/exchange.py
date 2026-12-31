@@ -3,7 +3,7 @@
 
 """Row transfers between cache and backing storage."""
 
-from typing import NamedTuple, Optional
+from typing import Callable, NamedTuple, Optional, Tuple
 
 import torch
 from dynamicemb.state.mixed_dim_buffers import MixedDimBuffers
@@ -31,6 +31,16 @@ class ExchangePlan(NamedTuple):
     refill: CacheRefill
     writeback: CacheWriteback
 
+    def record_stream(self, stream: torch.cuda.Stream) -> None:
+        rows, slots, tids, _ = self.refill
+        for tensor in (rows, slots, tids, *self.writeback):
+            tensor.record_stream(stream)
+
+
+# The native launcher consumes the four gather tensors positionally.
+_GatherArgs = Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], torch.Tensor]
+
+
 class RowExchange:
     """Exchange rows on the current stream."""
 
@@ -46,6 +56,9 @@ class RowExchange:
         self,
         plan: ExchangePlan,
         *,
+        gather: Optional[_GatherArgs] = None,
+        pdl: bool = False,
+        prepare_gather: Optional[Callable[[], None]] = None,
         region_bytes: Optional[int] = None,
     ) -> None:
         storage, cache = self.storage, self.cache
@@ -60,5 +73,8 @@ class RowExchange:
             storage.row_indices_on_device(write_rows),
             write_tids,
             write_values,
+            *(gather or ()),
+            pdl_sequence=pdl,
+            **({"prepare_sequence": prepare_gather} if prepare_gather is not None else {}),
             **({"region_bytes": region_bytes} if region_bytes is not None else {}),
         )

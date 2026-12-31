@@ -29,15 +29,19 @@ flowchart TD
     B --> C[Pin cache hits and place new keys]
     C --> D[Wait for counts and compact work lists]
     D --> E[Save victim rows and resolve writeback destinations]
-    E --> F[Refill cache and write surviving victims to backing]
-    F --> G[Initialize fresh cache rows]
-    G --> J[Forward gathers output]
+    E --> F[Refill cache from backing]
+    E --> G[Initialize fresh cache rows]
+    E --> H[Write surviving victims to backing]
+    G --> I[Optional early gather of hits and fresh rows]
+    I --> J[Forward completes output]
+    F --> J
+    H --> K[Next dependent backing access]
     J --> L[Release pins after backward or no-grad read]
 ```
 
 The arrows show dependencies for a mixed batch. Empty work lists skip their
-steps. The producer records the batch event after initialization. Forward
-waits for that event before reading the cache.
+steps. An explicit prefetch skips early gather and leaves all output reads to
+forward.
 
 ### Admission and placement
 
@@ -122,12 +126,21 @@ copies resident data back for keys that still exist in storage.
 
 [RowExchange](../dynamicemb/state/exchange.py) moves rows between tiers.
 [PrefetchExecutor](../dynamicemb/lookup/prefetch_executor.py) schedules the
-GPU transfer followed by [initialization](../dynamicemb/lookup/initialization.py)
-on the current stream. The transfer skips negative source rows. Fresh keys
-receive a new embedding and reset optimizer state in their reserved slots.
-Forward reads pinned rows and initializes rejected keys in the output path.
-The table gate orders these initializations with any queued fresh rows
-that consume the same random number generator.
+exchange, [initialization](../dynamicemb/lookup/initialization.py) and gather.
+Initialization produces padded rows and writes them to slots disjoint from
+the refill destinations.
+
+| Caller | Work that can overlap exchange | What forward still does |
+|---|---|---|
+| Forward calls prefetch | An auxiliary stream initializes fresh rows, then gathers ready rows. Optional programmatic dependent launch (PDL) submits gather on the exchange stream once fresh values are safe. | Gather pending refills and finish any pooling or conversion. |
+| Explicit prefetch | Initialization can overlap exchange. With a separate ordered refill stream, later batches can place keys while values move. | Wait for this batch and read its current cache values, including earlier optimizer updates. |
+
+Early gather uses exactly one [destination](../dynamicemb/lookup/output.py).
+An eligible sequence can write directly to the final output. Pooling, dtype
+conversion or rejected keys require unique embeddings first. Rejected
+positions receive their initializer output separately. A direct sequence
+with a communication allocator reserves its output in forward. Batches with
+no cache insertions or with every row pending also gather in forward.
 
 ## Training and exclusive access
 
@@ -144,8 +157,7 @@ At the table level, run the [storage](../test/unit_tests/table_operation/test_st
 [ordered cache](../test/unit_tests/table_operation/test_ordered_cache_placement.py)
 placement tests. The training entry point has separate tests for
 [placement](../test/unit_tests/lookup/test_prefetch_placement.py),
-[outputs](../test/unit_tests/lookup/test_prefetch_output.py),
-[ordered training](../test/unit_tests/lookup/test_ordered_inclusive_training.py)
+[output and refill](../test/unit_tests/lookup/test_prefetch_output.py)
 and [refusal](../test/unit_tests/lookup/test_cache_refused_insert.py).
 For changes to ordering, also exercise [row exchange](../test/unit_tests/test_exchange.py),
 [async erase](../test/unit_tests/erase_async/) and

@@ -15,6 +15,7 @@ All rights reserved. # SPDX-License-Identifier: Apache-2.0
 # limitations under the License.
 ******************************************************************************/
 
+#include <pybind11/functional.h>
 #include <pybind11/pybind11.h>
 #include <torch/extension.h>
 
@@ -449,7 +450,7 @@ reduce_grads(at::Tensor inverse_index, at::Tensor grads, int64_t num_unique,
 // (entry i when entry_of_row is nullptr), and lies at row out_row[i] of output
 // (row i when out_row is nullptr). A partial gather must preserve rows
 // already written by another pass. A complete gather can zero missing rows.
-template <int NumRegions, typename IndexT, typename ValueT, bool ZeroMissing>
+template <int NumRegions, typename IndexT, typename ValueT, bool PDL, bool ZeroMissing>
 __global__ void load_from_flat_table_kernel_vec4(
     int64_t batch, int64_t output_dim, int64_t output_stride,
     ValueT *__restrict__ output, IndexT const *__restrict__ indices,
@@ -518,9 +519,14 @@ __global__ void load_from_flat_table_kernel_vec4(
       }
     }
   }
+#if CUDART_VERSION >= 12000 && __CUDA_ARCH__ >= 900
+  // Gather reads only ready slots disjoint from the exchange destinations.
+  if constexpr (PDL)
+    cudaGridDependencySynchronize();
+#endif
 }
 
-template <int NumRegions, typename IndexT, typename ValueT, bool ZeroMissing>
+template <int NumRegions, typename IndexT, typename ValueT, bool PDL, bool ZeroMissing>
 __global__ void load_from_flat_table_kernel(
     int64_t batch, int64_t output_dim, int64_t output_stride,
     ValueT *__restrict__ output, IndexT const *__restrict__ indices,
@@ -573,6 +579,11 @@ __global__ void load_from_flat_table_kernel(
       }
     }
   }
+#if CUDART_VERSION >= 12000 && __CUDA_ARCH__ >= 900
+  // Gather reads only ready slots disjoint from the exchange destinations.
+  if constexpr (PDL)
+    cudaGridDependencySynchronize();
+#endif
 }
 
 template <int NumRegions, typename IndexT, typename ValueT>
@@ -672,7 +683,7 @@ __global__ void store_to_flat_table_kernel(
   }
 }
 
-template <int NumRegions, bool ZeroMissing = false>
+template <int NumRegions, bool PDL = false, bool ZeroMissing = false>
 void load_from_flat_table_impl(
     const FlatTablesView &view, at::Tensor indices,
     int64_t const *table_ids_ptr, int64_t scalar_table_id, at::Tensor output,
@@ -725,6 +736,23 @@ void load_from_flat_table_impl(
   DISPATCH_VALUE_DATATYPE_FUNCTION(val_type, ValueType, [&] {
     DISPATCH_OFFSET_INT_TYPE(index_type, IndexType, [&] {
       auto launch = [&](auto kernel, int grid, int block) {
+#if CUDART_VERSION >= 12000
+        if constexpr (PDL) {
+          cudaLaunchAttribute attr{};
+          attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+          attr.val.programmaticStreamSerializationAllowed = 1;
+          cudaLaunchConfig_t config{};
+          config.gridDim = dim3(grid);
+          config.blockDim = dim3(block);
+          config.stream = stream;
+          config.attrs = &attr;
+          config.numAttrs = 1;
+          C10_CUDA_CHECK(cudaLaunchKernelEx(&config, kernel, num_total, output_dim,
+              output_stride, get_pointer<ValueType>(output), get_pointer<IndexType>(indices),
+              table_ids_ptr, params, scalar_table_id, entry_of_row_ptr, out_row_ptr));
+          return;
+        }
+#endif
         kernel<<<grid, block, 0, stream>>>(num_total, output_dim, output_stride,
             get_pointer<ValueType>(output), get_pointer<IndexType>(indices),
             table_ids_ptr, params, scalar_table_id, entry_of_row_ptr, out_row_ptr);
@@ -741,7 +769,7 @@ void load_from_flat_table_impl(
         } else {
           grid_size = max_grid_size;
         }
-        launch(load_from_flat_table_kernel_vec4<NumRegions, IndexType, ValueType, ZeroMissing>,
+        launch(load_from_flat_table_kernel_vec4<NumRegions, IndexType, ValueType, PDL, ZeroMissing>,
                grid_size, BLOCK_SIZE_VEC);
       } else {
         int block_size = output_dim < device_prop.max_thread_per_block
@@ -749,7 +777,7 @@ void load_from_flat_table_impl(
                              : device_prop.max_thread_per_block;
         if (block_size < 1)
           block_size = 1;
-        launch(load_from_flat_table_kernel<NumRegions, IndexType, ValueType, ZeroMissing>,
+        launch(load_from_flat_table_kernel<NumRegions, IndexType, ValueType, PDL, ZeroMissing>,
                max_blocks ? std::min<int64_t>(num_total, max_blocks) : num_total,
                block_size);
       }
@@ -772,7 +800,7 @@ void load_from_flat_table_emb(const FlatTablesView &view, at::Tensor indices,
   TORCH_CHECK(max_blocks >= 0, "max_blocks must be nonnegative");
   auto *tids = get_pointer<int64_t>(table_ids);
   if (zero_missing) {
-    load_from_flat_table_impl<1, true>(view, indices, tids, 0, output,
+    load_from_flat_table_impl<1, false, true>(view, indices, tids, 0, output,
                                              entry_of_row, out_row, max_blocks);
   } else {
     load_from_flat_table_impl<1>(view, indices, tids, 0, output, entry_of_row,
@@ -932,7 +960,7 @@ __global__ void build_exchange_addresses_and_sort_keys(
 constexpr int kRowsInFlight = 4;
 constexpr int kMaxStripes = 4;  // a row of up to 4 * 128 elements stays in registers
 
-template <typename ValueT>
+template <typename ValueT, bool PDL>
 __global__ void exchange_flat_rows_kernel(int64_t total, int64_t num_read_entries,
                                           uint64_t const *__restrict__ sort_keys,
                                           uint64_t const *__restrict__ src_addr,
@@ -940,6 +968,10 @@ __global__ void exchange_flat_rows_kernel(int64_t total, int64_t num_read_entrie
                                           int64_t const *__restrict__ read_tids,
                                           int64_t const *__restrict__ write_tids,
                                           FlatTablesParams storage, bool vec4) {
+#if CUDART_VERSION >= 12000 && __CUDA_ARCH__ >= 900
+  if constexpr (PDL)
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
   constexpr int kWarpSize = 32;
   const int lane = threadIdx.x % kWarpSize;
   const int warp = threadIdx.x / kWarpSize;
@@ -1042,12 +1074,16 @@ void exchange_flat_table_rows(
     const FlatTablesView &storage_view, const FlatTablesView &cache_view,
     at::Tensor read_rows, at::Tensor read_tids, at::Tensor read_dst_rows,
     at::Tensor write_rows, at::Tensor write_tids, at::Tensor write_values,
-    int64_t region_bytes) {
+    c10::optional<at::Tensor> seq_slots, c10::optional<at::Tensor> seq_tids,
+    c10::optional<at::Tensor> seq_reverse, c10::optional<at::Tensor> seq_out,
+    int64_t region_bytes, bool pdl_sequence, std::function<void()> prepare_sequence) {
   int64_t num_read_entries = read_rows.size(0);
   int64_t num_write_entries = write_rows.size(0);
   TORCH_CHECK(region_bytes > 0 && (region_bytes & (region_bytes - 1)) == 0,
               "exchange region_bytes must be a positive power of two");
   const int region_bits = __builtin_ctzll(static_cast<uint64_t>(region_bytes));
+  if (num_read_entries == 0 && num_write_entries == 0 && !seq_out.has_value())
+    return;
   for (const at::Tensor *t : {&read_rows, &read_tids, &read_dst_rows,
                               &write_rows, &write_tids}) {
     TORCH_CHECK(t->device() == read_rows.device() && t->is_cuda() &&
@@ -1078,6 +1114,32 @@ void exchange_flat_table_rows(
   auto producer = at::cuda::getCurrentCUDAStream();
   auto stream = producer.stream();
   const int num_sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+  constexpr int kPdlGatherBlocks = 264;
+  bool pdl = false;
+#if CUDART_VERSION >= 12000
+  pdl = pdl_sequence && seq_out && seq_out->numel() &&
+        at::cuda::getCurrentDeviceProperties()->major >= 9;
+#endif
+  if (seq_out) {
+    // Without a reverse map, gather one padded embedding per unique key.
+    TORCH_CHECK(seq_slots && seq_tids &&
+                    seq_out->scalar_type() == write_values.scalar_type() &&
+                    seq_out->dim() == 2 && seq_out->stride(1) == 1,
+                "invalid gather arguments");
+    TORCH_CHECK(seq_slots->device() == read_rows.device() &&
+                    seq_tids->device() == read_rows.device() &&
+                    seq_out->device() == read_rows.device() &&
+                    (!seq_reverse || seq_reverse->device() == read_rows.device()),
+                "gather tensors must be on the exchange device");
+    TORCH_CHECK(seq_slots->is_contiguous() && seq_tids->is_contiguous() &&
+                    seq_slots->numel() == seq_tids->numel(),
+                "gather slots and table IDs must have matching lengths");
+    if (!pdl || (num_read_entries == 0 && num_write_entries == 0)) {
+      if (prepare_sequence) prepare_sequence();
+      load_from_flat_table_emb(cache_view, *seq_slots, *seq_tids, *seq_out,
+                               seq_reverse, c10::nullopt, pdl ? kPdlGatherBlocks : 2 * num_sms);
+    }
+  }
   if (num_read_entries == 0 && num_write_entries == 0)
     return;
   // A slice can have an aligned row stride but start at an unaligned element.
@@ -1129,7 +1191,8 @@ void exchange_flat_table_rows(
     const int grid_limit = num_sms / 2;
     int grid = static_cast<int>(std::max<int64_t>(
         1, std::min<int64_t>((total + 15) / 16, grid_limit)));
-    auto exchange = exchange_flat_rows_kernel<ValueType>;
+    auto exchange = pdl ? exchange_flat_rows_kernel<ValueType, true>
+                        : exchange_flat_rows_kernel<ValueType, false>;
     exchange<<<grid, 128, 0, stream>>>(
         total, num_read_entries, sorted_keys_ptr,
         reinterpret_cast<uint64_t const *>(src_addr.data_ptr()),
@@ -1138,6 +1201,11 @@ void exchange_flat_table_rows(
         storage_view.params(), vec4);
   });
   DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+  if (pdl) {
+    if (prepare_sequence) prepare_sequence();
+    load_from_flat_table_impl<1, true>(cache_view, *seq_slots, seq_tids->data_ptr<int64_t>(),
+                                       0, *seq_out, seq_reverse, c10::nullopt, kPdlGatherBlocks);
+  }
 }
 
 template <typename IndexT, typename ValueT>
@@ -1371,7 +1439,11 @@ void bind_dyn_emb_op(py::module &m) {
         py::arg("storage_view"), py::arg("cache_view"), py::arg("read_rows"),
         py::arg("read_tids"), py::arg("read_dst_rows"), py::arg("write_rows"),
         py::arg("write_tids"), py::arg("write_values"),
-        py::arg("region_bytes") = kDefaultExchangeRegionBytes);
+        py::arg("seq_slots") = py::none(), py::arg("seq_tids") = py::none(),
+        py::arg("seq_reverse") = py::none(), py::arg("seq_out") = py::none(),
+        py::arg("region_bytes") = kDefaultExchangeRegionBytes,
+        py::arg("pdl_sequence") = false,
+        py::arg("prepare_sequence") = py::none());
 
   m.def("select_insert_failed_values", &select_insert_failed_values,
         "select_insert_failed_values", py::arg("indices"),

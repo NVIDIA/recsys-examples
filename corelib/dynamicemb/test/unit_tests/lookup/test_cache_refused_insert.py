@@ -46,6 +46,7 @@ def test_a_batch_that_fits_is_not_refused():
     state = prefetch(model, keys)
     torch.cuda.synchronize()
     assert state.placement.slots is state.placement.value_rows
+    assert state.prefetched_embs is None
     assert bool((state.placement.slots >= 0).all())
     counter = model._cache._state.key_index_map._ref_counter
     assert counter.sum().item() == keys.numel()

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Initialize admitted rows and non-admitted embeddings."""
 
-from typing import NamedTuple
+from typing import NamedTuple, Optional
 
 import torch
 from dynamicemb.initializer import MultiTableInitializer
@@ -48,6 +48,8 @@ def initialize_non_admitted(
     positions: torch.Tensor,
     initializer,
     admitter,
+    *,
+    stream: Optional[torch.cuda.Stream] = None,
 ) -> None:
     """Initialize each rejected unique key once, without a cache or optimizer row."""
     rejected_initializer = (
@@ -55,4 +57,16 @@ def initialize_non_admitted(
     )
     initialize = rejected_initializer or initializer
     with torch.cuda.nvtx.range("op:initializer"):
-        initialize(unique_embs, unique_batch.keys, unique_batch.tids, positions)
+        if stream is None:
+            initialize(unique_embs, unique_batch.keys, unique_batch.tids, positions)
+            return
+
+        # A later queued batch can still be consuming this initializer's
+        # cuRAND state. Issue both initializations on the cache's same stream.
+        consumer = torch.cuda.current_stream(unique_embs.device)
+        stream.wait_stream(consumer)
+        try:
+            with torch.cuda.stream(stream):
+                initialize(unique_embs, unique_batch.keys, unique_batch.tids, positions)
+        finally:
+            consumer.wait_stream(stream)

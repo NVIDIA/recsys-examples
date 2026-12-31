@@ -141,12 +141,18 @@ def test_default_no_eviction_cannot_replace_a_resident_for_backfill():
     assert model.cache._state.key_index_map._ref_counter.count_nonzero() == 0
 
 
+@pytest.mark.parametrize("separate_refill", [False, True])
 @pytest.mark.parametrize("erase_during_unique", [False, True])
 @torch.no_grad()
-def test_size_refresh_is_ordered_across_streams(monkeypatch, erase_during_unique):
+def test_size_refresh_is_ordered_across_streams(monkeypatch, separate_refill, erase_during_unique):
     from dynamicemb.lookup import prefetch
 
+    monkeypatch.setenv("DYNAMICEMB_PREFETCH_REFILL_STREAM", str(int(separate_refill)))
     model = make_model(cache=True)
+    # This table keeps its construction-time policy across batches.
+    monkeypatch.setenv(
+        "DYNAMICEMB_PREFETCH_REFILL_STREAM", "0" if separate_refill else "1"
+    )
     storage = model.tables
     state = storage._state
     forward = torch.cuda.current_stream()
@@ -186,6 +192,8 @@ def test_size_refresh_is_ordered_across_streams(monkeypatch, erase_during_unique
         model.prefetch(*inputs, forward_stream=forward)
     assert order == ["async", "unique"] + (["blocking"] if erase_during_unique else [])
     assert state.estimated_table_sizes.tolist() == [2 if erase_during_unique else 3]
+    expected = model.runtime.prefetch_streams.refill_stream if separate_refill else None
+    assert model.runtime.table_gate._last_refill_stream is expected
     model(*inputs)
     with model.exclusive_access():
         assert model.runtime.num_queued_batches == 0

@@ -43,6 +43,7 @@ from dynamicemb.batched_dynamicemb_function import (
 from dynamicemb.lookup.embedding_batch import EmbeddingBatch
 from dynamicemb.lookup.output import OutputAlloc, OutputSpec
 from dynamicemb.lookup.prefetch import dynamicemb_prefetch
+from dynamicemb.lookup.prefetch_executor import PrefetchConfig, PrefetchStreams
 from dynamicemb.checkpoint.files import (  # noqa: F401 - preserve checkpoint helper exports
     encode_checkpoint_file_path,
     encode_counter_checkpoint_file_path,
@@ -639,9 +640,15 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         )
         self._storage_externel = table_option.external_storage is not None
         self._create_cache_storage()
+        prefetch_config = prefetch_streams = None
+        if self._storage_layout.local_inclusive:
+            prefetch_config = PrefetchConfig.from_env()
+            prefetch_streams = PrefetchStreams(self._cache._state.device)
         self._runtime = TableRuntime(
             self._storage_layout,
             self.device_id,
+            prefetch_config=prefetch_config,
+            prefetch_streams=prefetch_streams,
         )
         self._create_initializers()
         self._create_admitter()
@@ -1210,7 +1217,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         with runtime.guard_submission():
             if not self._caching or self._cache is None:
                 return
-            with runtime.table_access():
+            with runtime.table_access(include_cache_backward=True):
                 self._flush_cache()
 
     def reset_cache_states(self) -> None:
@@ -1380,7 +1387,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             if offsets.dtype != torch.int64:
                 offsets = offsets.long()
             frequency_counters = self._counters_for_group(frequency_counters)
-            with self._runtime.table_access():
+            with self._runtime.table_access(include_cache_backward=True):
                 return dynamicemb_eval_forward(
                     indices,
                     offsets,
@@ -1414,11 +1421,14 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             ):
                 raise ValueError("Forward input sizes do not match the prefetched batch.")
         else:
+            # Only a forward preparing its own batch may read hits early.
+            # A queued prefetch can precede an earlier batch's backward.
             self._prefetch(
                 indices,
                 offsets,
                 frequencies=frequency_counters,
                 customized_scores=scores,
+                output_spec=output_spec,
             )
         with runtime.consume_prefetch(indices.device) as prefetch_state:
             output_embs = DynamicEmbeddingFunction.apply(
@@ -1516,6 +1526,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         *,
         frequencies: Optional[Tensor] = None,
         customized_scores: Optional[Tensor] = None,
+        output_spec: Optional[OutputSpec] = None,
         forward_stream: Optional[torch.cuda.Stream] = None,
     ) -> None:
         """Prefetch keys into the cache/storage on the current CUDA stream.
@@ -1525,6 +1536,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             offsets: 1-D jagged offsets tensor, normalized to ``torch.int64``.
             frequencies: Per-key occurrence counts for LFU or frequency admission.
             customized_scores: Per-key int64 scores for ``PRECISE_CUSTOMIZED`` tables.
+            output_spec: Only forward supplies this to allow early gathering.
             forward_stream: Consumer stream for cross-stream prefetch, if any.
         """
         if not self.training:
@@ -1564,6 +1576,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                 input_batch,
                 offsets,
                 self.feature_offsets,
+                output_spec=output_spec,
                 storage_layout=self._storage_layout,
                 cache=self._cache,
                 storage=self._storage,
@@ -1574,6 +1587,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                 evict_strategy=self._evict_strategy,
                 table_score=table_score,
                 runtime=runtime,
+                forward_stream=forward_stream,
             )
             runtime.enqueue_prefetch(state)
             self._update_score()

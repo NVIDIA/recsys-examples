@@ -109,7 +109,7 @@ update if its key has been erased.
 The erase worker shares [TableAccessGate](../dynamicemb/state/table_access.py)
 with placement through `module.runtime.table_gate`. Each chunk enters
 `with gate():`. The following shows the ordinary access case without a
-pending table size read.
+pending table size read or a separate refill stream.
 
 ```python
 with self._lock:                                   # host: one section at a time
@@ -121,16 +121,18 @@ with self._lock:                                   # host: one section at a time
         yield access_done
     finally:                                       # also after a failure
         self._producer_done = stream.record_event(access_done)
+        self._access_done = access_done
 ```
 
 The runtime owns the gate. Its lock orders submissions across threads.
 CUDA events order their work across streams. An erase chunk waits for the
-preceding table access.
+preceding table access, including outstanding refills. Consecutive placements
+that share an ordered refill stream can overlap earlier value work.
 
 On the host-only path, forward takes the gate for growth, lookup and
 insertion. Backward takes it for writeback. Direct HBM uses the gate again to refresh
 slots after rehash before unpinning. Local inclusive backward updates pinned
-cache rows under the same table gate. See
+cache rows under the separate cache backward gate. See
 [TableRuntime](table_runtime.md#streams-and-ownership).
 
 **Who takes it.**
@@ -138,6 +140,8 @@ cache rows under the same table gate. See
 - For direct HBM and caching, [prefetch](../dynamicemb/lookup/prefetch.py)
   deduplicates the batch before entering `runtime.table_access`. The
   section covers expansion, placement and submission of value work.
+  A separate refill stream can overlap later placement. Erase waits for
+  refill before touching the table.
 - **Erase** takes a section per chunk of its scan (§4.8, `_erase_state_by_score`). Inside
   it the key map and the table's bucket range are read **again** each time: between two
   chunks training may have expanded the table and freed the old key map, so a plan made

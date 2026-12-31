@@ -91,6 +91,8 @@ def make_cache_model(pooling_mode=Pooling.NONE):
 def make_executor(model):
     return PrefetchExecutor.for_inclusive(
         model.cache, model.tables, model._initializer, model.optimizer,
+        runtime=model.runtime,
+        explicit_prefetch=False,
     )
 
 

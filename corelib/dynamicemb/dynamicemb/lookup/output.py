@@ -3,7 +3,7 @@
 """Allocate and gather sequence or pooled outputs from a placed batch."""
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, NamedTuple, Optional, Tuple
 
 import torch
 from dynamicemb.lookup.embedding_layout import EmbeddingLayout
@@ -13,6 +13,7 @@ from dynamicemb_extensions import gather_embedding, gather_embedding_pooled
 
 if TYPE_CHECKING:
     from dynamicemb.lookup.prefetch import PrefetchState
+    from dynamicemb.state.mixed_dim_buffers import MixedDimBuffers
 
 
 # Hierarchical lookup returns a slice of its communication buffer and an
@@ -49,6 +50,49 @@ class OutputSpec:
             if allocated is not None:
                 return allocated
         return torch.empty(shape, dtype=self.dtype, device=device), None
+
+
+class PrefetchedEmbeddings(NamedTuple):
+    """Exactly one destination is populated. None for pending_slots means complete."""
+
+    output_embs: Optional[torch.Tensor] = None
+    unique_embs: Optional[torch.Tensor] = None
+    pending_slots: Optional[torch.Tensor] = None
+
+    @property
+    def destination(self) -> torch.Tensor:
+        if self.output_embs is not None:
+            return self.output_embs
+        assert self.unique_embs is not None
+        return self.unique_embs
+
+    @classmethod
+    def allocate(
+        cls,
+        output_spec: OutputSpec,
+        buffers: "MixedDimBuffers",
+        non_admitted_positions: Optional[torch.Tensor],
+        refill_slots: torch.Tensor,
+        num_reads: int,
+    ) -> Optional["PrefetchedEmbeddings"]:
+        """Choose a destination after placement knows the actual rejected keys."""
+        num_unique = refill_slots.numel()
+        if num_reads == num_unique:
+            return None
+        pending_slots = refill_slots if num_reads else None
+        if output_spec.can_gather_directly(buffers.dtype, non_admitted_positions):
+            # The hierarchical allocator advances a communication window in forward.
+            if output_spec.allocator is not None:
+                return None
+            output_embs, _ = output_spec.allocate_sequence(refill_slots.device)
+            return cls(output_embs=output_embs, pending_slots=pending_slots)
+
+        unique_embs = torch.empty(
+            (num_unique, buffers.max_emb_dim),
+            dtype=buffers.dtype,
+            device=refill_slots.device,
+        )
+        return cls(unique_embs=unique_embs, pending_slots=pending_slots)
 
 
 def gather_output_from_unique_embs(
@@ -94,8 +138,10 @@ def gather_output_from_placement(
     output_spec: OutputSpec,
     initializer,
     admitter,
+    *,
+    initialization_stream: Optional[torch.cuda.Stream] = None,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-    """Gather current table rows on the forward stream."""
+    """Read the current table rows when no embeddings were gathered early."""
     placement = prefetch_state.placement
     assert placement is not None
     buffers = placement.slot_owner._state.buffers
@@ -131,6 +177,7 @@ def gather_output_from_placement(
             rejected,
             initializer,
             admitter,
+            stream=initialization_stream,
         )
     return gather_output_from_unique_embs(
         unique_embs, prefetch_state, pooling_weights, output_spec

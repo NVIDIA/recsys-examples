@@ -505,6 +505,7 @@ def test_placement_probability_and_pins(monkeypatch, lookup_impl, probability):
                 table_score=1,
             )
     slots, rejected = result.cache_slots, result.non_admitted_positions
+    assert result.prefetched_embs is None
     # Storage consults admission even for the two cache-only keys. Cache
     # hits stay pinned for forward regardless of the admission decision.
     resident = (keys > 2) & (keys <= 1032)

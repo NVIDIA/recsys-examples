@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Output gathering and initialization after key placement."""
+"""Inline and queued output, initialization and refill ordering."""
 
 import pytest
 import torch
@@ -14,12 +14,16 @@ from dynamicemb import (
     RowMapping,
 )
 
+from dynamicemb.types import CopyMode
+
 from prefetch_helpers import (
+    CAPACITY,
     DIM,
     Pooling,
     Score,
     make_model,
     make_cache_model,
+    make_executor,
     batch,
     lookup,
 )
@@ -121,15 +125,166 @@ def test_custom_initializer_keeps_placement_and_uses_padded_rows(monkeypatch):
     )
     submit = placement.PrefetchExecutor.submit
 
-    def observe(self, *, exchange, initialization):
+    def observe(self, *, exchange, initialization, gather, initialize_rejected):
+        assert initialize_rejected is None
         assert initialization is not None and exchange.refill.num_reads == 0
+        assert gather is not None
         calls.append("padded")
-        return submit(self, exchange=exchange, initialization=initialization)
+        return submit(self, exchange=exchange, initialization=initialization, gather=gather)
 
     monkeypatch.setattr(placement.PrefetchExecutor, "submit", observe)
     keys = torch.tensor([8, 9, 8], device="cuda")
     torch.testing.assert_close(model(*batch(keys)), keys.float()[:, None].expand(-1, DIM))
     assert calls == ["padded", 2]
+
+
+@pytest.mark.parametrize("pdl", ["0", "1"])
+@torch.no_grad()
+def test_initialized_rows_can_be_gathered_without_exchange(monkeypatch, pdl):
+    from dynamicemb.lookup.prefetch_executor import (
+        InitializationPlan,
+        GatherPlan,
+    )
+    from dynamicemb.state import exchange
+
+    def unexpected_exchange(*args, **kwargs):
+        pytest.fail("no transfer was requested")
+
+    monkeypatch.setenv("DYNAMICEMB_SEQUENCE_PDL", pdl)
+    monkeypatch.setattr(exchange.RowExchange, "submit", unexpected_exchange)
+    model = make_model(cache=True)
+    executor = make_executor(model)
+    keys = torch.tensor([17, 41], device="cuda")
+    tids = torch.zeros_like(keys)
+    slots = torch.tensor([3, 1], device="cuda")
+    reverse = torch.tensor([1, 0, 1], device="cuda")
+    output = torch.empty((3, DIM), device="cuda")
+    executor.submit(
+        initialization=InitializationPlan(keys, tids, slots),
+        gather=GatherPlan(slots, tids, reverse, output),
+    )
+    torch.testing.assert_close(output, keys[reverse, None].float().expand_as(output))
+
+
+@pytest.mark.parametrize("pdl", ["0", "1"])
+@pytest.mark.parametrize("mode", ["sequence", "convert", "mean", "weighted", "unpooled"])
+def test_inline_unique_gather_with_partial_admission(monkeypatch, pdl, mode):
+    from dynamicemb import FrequencyAdmissionStrategy, KVCounter
+    from dynamicemb import batched_dynamicemb_function as ops
+
+    monkeypatch.setenv("DYNAMICEMB_SEQUENCE_PDL", pdl)
+    pooling = {"mean": Pooling.MEAN, "weighted": Pooling.SUM, "unpooled": Pooling.SUM}
+    dtype = torch.float16 if mode == "convert" else torch.float32
+    model = make_model(
+        cache=True,
+        pooling=pooling.get(mode, Pooling.NONE),
+        score=Score.LFU,
+        output_dtype=dtype,
+        admission=FrequencyAdmissionStrategy(
+            threshold=3,
+            counter=KVCounter(capacity=CAPACITY),
+            initializer_args=DynamicEmbInitializerArgs(
+                mode=DynamicEmbInitializerMode.CONSTANT, value=-7.0
+            ),
+        ),
+    )
+    with torch.no_grad():
+        model(*batch(torch.tensor([11, 11, 11], device="cuda")))
+    backing = torch.tensor([31], device="cuda")
+    model.tables.insert(
+        backing, torch.zeros_like(backing), torch.full((1, DIM), -31.0, device="cuda")
+    )
+    # Hit, backing refill, fresh and two occurrences of one rejected unique key.
+    keys = torch.tensor([11, 31, 5, 5, 5, 9, 9], device="cuda")
+    offsets = keys.new_tensor([0, 3, 7])
+    expected = torch.tensor([11, -31, 5, 5, 5, -7, -7], device="cuda", dtype=dtype)
+    weights = None
+    allocations = []
+    if mode == "mean":
+        expected = torch.stack([expected[:3].mean(), expected[3:].mean()])
+    elif mode == "weighted":
+        weights = torch.arange(1, 8, device="cuda", dtype=torch.float32)
+        weighted = expected * weights
+        expected = torch.stack([weighted[:3].sum(), weighted[3:].sum()])
+    elif mode == "unpooled":
+        weights = torch.zeros_like(expected)
+        output_rows = torch.arange(6, -1, -1, device="cuda", dtype=torch.int32)
+
+        def allocate(n, d, dtype):
+            allocations.append(torch.empty((n, d), device="cuda", dtype=dtype))
+            return allocations[-1], output_rows
+
+        model.output_alloc = allocate
+        expected = expected.flip(0)
+
+    finish = ops.forward_inclusive_cache_path
+    observed = []
+
+    def inspect(state, *args, streams):
+        assert streams is model.runtime.prefetch_streams
+        assert not allocations
+        early = state.prefetched_embs
+        assert early.output_embs is None and early.unique_embs.shape == (4, DIM)
+        assert early.unique_embs.dtype == torch.float32
+        unique_keys = state.unique_batch.keys
+        torch.testing.assert_close(early.pending_slots >= 0, unique_keys == 31)
+        ready = unique_keys != 31
+        values = torch.where(unique_keys == 9, -7, unique_keys).float()
+        torch.testing.assert_close(early.unique_embs[ready], values[ready, None].expand(-1, DIM))
+        observed.append(True)
+        return finish(state, *args, streams=streams)
+
+    monkeypatch.setattr(ops, "forward_inclusive_cache_path", inspect)
+    output = model(keys, offsets, pooling_weights=weights, unpooled=mode == "unpooled")
+    assert observed == [True]
+    if mode == "unpooled":
+        assert len(allocations) == 1 and output.data_ptr() == allocations[0].data_ptr()
+        assert output.grad_fn.output_row_indices is output_rows
+    torch.testing.assert_close(output, expected[:, None].expand(-1, DIM))
+    output.sum().backward()
+    assert not lookup(model, keys[-1:])[5].any()
+    assert not model.cache._state.key_index_map._ref_counter.any()
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_inline_all_admitted_skips_pending_gather(monkeypatch, dtype):
+    from dynamicemb import batched_dynamicemb_function as ops
+
+    model = make_model(
+        cache=True,
+        admission=ProbabilisticAdmissionStrategy(probability=1.0),
+        output_dtype=dtype,
+    )
+    keys = torch.tensor([8, 12, 8], device="cuda")
+    finish = ops.forward_inclusive_cache_path
+
+    def inspect(state, *args, streams):
+        assert streams is model.runtime.prefetch_streams
+        early = state.prefetched_embs
+        assert early.pending_slots is None
+        assert (early.output_embs is not None) == (dtype == torch.float32)
+        assert (early.unique_embs is not None) == (dtype == torch.float16)
+        return finish(state, *args, streams=streams)
+
+    monkeypatch.setattr(ops, "forward_inclusive_cache_path", inspect)
+    output = model(*batch(keys))
+    torch.testing.assert_close(output, keys.to(dtype)[:, None].expand(-1, DIM))
+    output.sum().backward()
+
+
+@torch.no_grad()
+def test_all_cache_hits_leave_the_full_gather_to_forward(monkeypatch):
+    from dynamicemb.lookup.prefetch_executor import PrefetchExecutor
+
+    model = make_model(cache=True)
+    keys = torch.tensor([17, 41, 17], device="cuda")
+    expected = model(*batch(keys))
+
+    def unexpected_submit(*args, **kwargs):
+        pytest.fail("all cache hits should skip value tasks")
+
+    monkeypatch.setattr(PrefetchExecutor, "submit", unexpected_submit)
+    torch.testing.assert_close(model(*batch(keys)), expected)
 
 
 @pytest.mark.parametrize("score", [Score.LFU, Score.PRECISE_CUSTOMIZED])
@@ -140,6 +295,7 @@ def test_backward_keeps_locations_without_retaining_forward_inputs(score):
     model.prefetch(*batch(keys), scores=scores)
     state = model.runtime.peek_prefetch()
     assert state.placement.slot_owner is model.cache
+    assert state.prefetched_embs is None
     if score == Score.LFU:
         assert state.unique_batch.frequencies is not None
     else:
@@ -158,8 +314,10 @@ def test_backward_keeps_locations_without_retaining_forward_inputs(score):
 
 
 @pytest.mark.usefixtures("nan_for_unwritten_memory")
+@pytest.mark.parametrize("pdl", ["0", "1"])
 @pytest.mark.parametrize("supply_buffer", [False, True])
-def test_queued_prefetch_reads_hits_after_previous_backward(supply_buffer):
+def test_queued_prefetch_reads_hits_after_previous_backward(monkeypatch, pdl, supply_buffer):
+    monkeypatch.setenv("DYNAMICEMB_SEQUENCE_PDL", pdl)
     model = make_cache_model()
     device = torch.device("cuda", torch.cuda.current_device())
     a = torch.tensor([37], device=device)
@@ -223,13 +381,101 @@ def test_queued_pooling_reuses_normalized_offsets_across_streams():
 
 
 @pytest.mark.usefixtures("nan_for_unwritten_memory")
-def test_queued_pooled_gather_observes_previous_backward():
+@pytest.mark.parametrize("pdl", ["0", "1"])
+def test_queued_pooled_gather_observes_previous_backward(monkeypatch, pdl):
+    monkeypatch.setenv("DYNAMICEMB_SEQUENCE_PDL", pdl)
     model = make_cache_model(DynamicEmbPoolingMode.SUM)
     keys = torch.tensor([37, 53, 37], device="cuda")
     offsets = keys.new_tensor([0, 3])
     previous = model(keys[:1], keys.new_tensor([0, 1]))
     model.prefetch(keys, offsets)
+    assert model.runtime.peek_prefetch().prefetched_embs is None
     previous.sum().backward()
     with torch.no_grad():
         result = model(keys, offsets)
     torch.testing.assert_close(result, torch.full_like(result, 2 * 36.75 + 53))
+
+
+@pytest.mark.usefixtures("nan_for_unwritten_memory")
+@pytest.mark.parametrize("pdl", ["0", "1"])
+def test_inline_sequence_reads_fresh_rows_after_initialization(monkeypatch, pdl):
+    from dynamicemb.lookup import prefetch_executor
+
+    monkeypatch.setenv("DYNAMICEMB_SEQUENCE_PDL", pdl)
+    model = make_cache_model()
+    known = torch.tensor([11], device="cuda")
+    offsets = torch.arange(6, device="cuda")
+    model(known, offsets[:2]).sum().backward()
+    backing = torch.tensor([31], device="cuda")
+    model._storage.insert(
+        backing, torch.zeros_like(backing), torch.full((1, DIM), -31.0, device="cuda")
+    )
+    initialize = prefetch_executor.create_initialized_rows
+    producer = torch.cuda.current_stream()
+
+    def delayed_initialize(*args):
+        assert torch.cuda.current_stream() != producer
+        torch.cuda._sleep(20_000_000)
+        return initialize(*args)
+
+    monkeypatch.setattr(prefetch_executor, "create_initialized_rows", delayed_initialize)
+    buffers = model._cache._state.buffers
+    gather = buffers.gather_emb_by_entry
+    pending = []
+
+    def finish(rows, tids, reverse, output, out_rows=None, *, max_blocks=0):
+        if max_blocks:
+            return gather(rows, tids, reverse, output, out_rows, max_blocks=max_blocks)
+        pending.append((rows[reverse] >= 0).tolist())
+        # Inspect prefilled rows before forward handles the backing read.
+        expected = torch.tensor([47.0, 10.75, 47.0], device="cuda")
+        torch.testing.assert_close(output[[0, 1, 3]], expected[:, None].expand(-1, DIM))
+        gather(rows, tids, reverse, output, out_rows)
+
+    monkeypatch.setattr(buffers, "gather_emb_by_entry", finish)
+    keys = torch.tensor([47, 11, 31, 47, 31], device="cuda")
+    with torch.no_grad():
+        output = model(keys, offsets)
+    assert pending == [[False, False, True, False, True]]
+    expected = torch.tensor([47.0, 10.75, -31.0, 47.0, -31.0], device="cuda")
+    torch.testing.assert_close(output, expected[:, None].expand(-1, DIM))
+
+
+@pytest.mark.usefixtures("nan_for_unwritten_memory")
+@pytest.mark.parametrize("separate_producer", [True, False])
+def test_explicit_refill_waits_at_forward_and_flush(monkeypatch, separate_producer):
+    from dynamicemb.state.exchange import RowExchange
+
+    monkeypatch.delenv("DYNAMICEMB_PREFETCH_REFILL_STREAM", raising=False)
+    model = make_cache_model()
+    keys = torch.tensor([17, 41], device="cuda")
+    tids = torch.zeros_like(keys)
+    offsets = torch.arange(3, device="cuda")
+    expected = torch.full((2, DIM), 13.0, device="cuda")
+    model._storage.insert(keys, tids, expected)
+    forward = torch.cuda.current_stream()
+    producer = torch.cuda.Stream() if separate_producer else forward
+    producer.wait_stream(forward)
+    exchange = RowExchange.submit
+
+    def delayed(*args, **kwargs):
+        assert torch.cuda.current_stream() == model.runtime.prefetch_streams.refill_stream
+        assert torch.cuda.current_stream() not in (forward, producer)
+        torch.cuda._sleep(5_000_000)
+        return exchange(*args, **kwargs)
+
+    monkeypatch.setattr(RowExchange, "submit", delayed)
+    with torch.cuda.stream(producer):
+        model.prefetch(keys, offsets, forward_stream=forward if separate_producer else None)
+        model.prefetch(keys, offsets, forward_stream=forward if separate_producer else None)
+        assert model.runtime.num_queued_batches == 2
+        assert model.runtime.peek_prefetch().batch_ready is not None
+    first = model(keys, offsets)
+    assert model.runtime.peek_prefetch().batch_ready is not None
+    torch.testing.assert_close(first, expected, atol=0, rtol=0)
+    first.sum().backward()
+    with torch.no_grad():
+        torch.testing.assert_close(model(keys, offsets), expected - 0.25, atol=0, rtol=0)
+    model.flush()
+    found = model._storage.find(keys, tids, copy_mode=CopyMode.VALUE)
+    torch.testing.assert_close(found[7].values, expected - 0.25, atol=0, rtol=0)

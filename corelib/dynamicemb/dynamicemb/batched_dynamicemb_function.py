@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from contextlib import nullcontext
 from typing import Optional, Tuple
 
 import torch
@@ -41,6 +40,7 @@ from dynamicemb.lookup.output import (
     gather_output_from_placement,
     gather_output_from_unique_embs,
 )
+from dynamicemb.lookup.inclusive_cache_path import forward_inclusive_cache_path
 from dynamicemb.lookup.embedding_layout import EmbeddingLayout
 from dynamicemb.lookup.initialization import create_initialized_rows
 from dynamicemb.lookup.prefetch import (
@@ -955,14 +955,15 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
             unique_batch = prefetch_state.unique_batch
             placement = prefetch_state.placement
             unique_values = persisted_unique_indices = None
-            if placement is not None:
-                # Rejected rows may share the initializer's RNG with fresh rows
-                # in a later batch already queued on the producer stream.
-                initialize_rejected = placement.non_admitted_positions is not None
-                with runtime.table_access() if initialize_rejected else nullcontext():
-                    output_embs, output_row_indices = gather_output_from_placement(
-                        prefetch_state, pooling_weights, output_spec, initializer, admitter
-                    )
+            if prefetch_state.storage_layout.local_inclusive:
+                output_embs, output_row_indices = forward_inclusive_cache_path(
+                    prefetch_state, pooling_weights, output_spec, initializer, admitter,
+                    streams=runtime.prefetch_streams,
+                )
+            elif placement is not None:
+                output_embs, output_row_indices = gather_output_from_placement(
+                    prefetch_state, pooling_weights, output_spec, initializer, admitter
+                )
             else:
                 assert not prefetch_state.storage_layout.caching
                 evict_strat = (
@@ -1073,7 +1074,7 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
                     state = ctx.placement.slot_owner._state
                     with torch.cuda.nvtx.range(
                         "op:optimizer_update_fused"
-                    ), ctx.runtime.table_access():
+                    ), ctx.runtime.cache_backward_gate():
                         optimizer.fused_update_for_flat_table(
                             state.buffers.flat_tables_view(),
                             unique_grads.to(

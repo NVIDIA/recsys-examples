@@ -16,6 +16,7 @@ All rights reserved. # SPDX-License-Identifier: Apache-2.0
 ******************************************************************************/
 
 #include <pybind11/pybind11.h>
+#include "state/private_stream.h"
 
 namespace py = pybind11;
 
@@ -46,6 +47,11 @@ PYBIND11_MODULE(dynamicemb_extensions, m) {
   bind_initializer_op(m);
   bind_utils(m);
   bind_table_operation(m);
+  pybind11::class_<dyn_emb::PrivateStream>(m, "_PrivateStream")
+      .def(pybind11::init<c10::DeviceIndex>())
+      .def_property_readonly("ptr", [](const dyn_emb::PrivateStream &stream) {
+        return reinterpret_cast<uintptr_t>(stream.get().stream());
+      });
   bind_vmm_op(m);
 #ifndef DEMB_NO_HIER_OUTPUT_DIST
   bind_hier_output_dist(m);
