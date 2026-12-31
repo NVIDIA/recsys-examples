@@ -111,16 +111,24 @@ auto cache_lookup_insert_evict(const KeyTable &table, const Tensor &keys,
 CachePlacement cache_key_placement(const std::shared_ptr<KeyTable> &table,
                                    const Tensor &keys, const Tensor &tids,
                                    const Tensor &status, const Tensor &rows,
-                                   const Tensor &work_counts) {
+                                   StoragePlacementCounts *storage_counts) {
   TORCH_CHECK(table, "missing cache key table");
   const auto dev = keys.device();
   c10::cuda::CUDAGuard guard(dev);
   const int64_t n = keys.numel(), blocks = (n + kBlock - 1) / kBlock;
   check_tensor_vector(rows, dev, at::kLong, n, "storage rows");
-  check_tensor_vector(work_counts, dev, at::kLong, -1, "placement counts");
-  const bool retain = work_counts.numel() == kCountWords + 1;
-  TORCH_CHECK(work_counts.numel() == kCountWords + retain,
-              "invalid placement counts");
+  auto stream = at::cuda::getCurrentCUDAStream();
+  Tensor work_counts;
+  if (storage_counts) {
+    TORCH_CHECK(storage_counts->stream == stream,
+                "cache placement must use the storage placement stream");
+    work_counts = storage_counts->values;
+    if (storage_counts->cache_started)
+      work_counts.narrow(0, kRefusedCount, 1).zero_();
+    storage_counts->cache_started = true;
+  } else {
+    work_counts = at::zeros({kCountWords}, tids.options().dtype(at::kLong).device(dev));
+  }
   auto longs = [&](int64_t count) {
     return at::empty({count}, tids.options());
   };
@@ -129,7 +137,6 @@ CachePlacement cache_key_placement(const std::shared_ptr<KeyTable> &table,
   auto [hits, slots, previous_keys, refused] = place_cache_keys(
       *table, keys, tids, status, std::nullopt,
       work_counts.narrow(0, kRefusedCount, 1), packed_ptr);
-  auto stream = at::cuda::getCurrentCUDAStream();
   auto offsets = longs(kLists * blocks);
   scan_placement_counts<<<kLists, kScanThreads, 0, stream.stream()>>>(
       packed_ptr, blocks, offsets.data_ptr<int64_t>(),
@@ -168,7 +175,9 @@ void bind_cache_key_placement(pybind11::module &m) {
   pybind11::class_<CachePlacement>(m, "CachePlacement")
       .def("synchronize", &CachePlacement::synchronize,
            "Wait for this batch's placement counts, not later stream work.");
-  m.def("cache_key_placement", &cache_key_placement);
+  using pybind11::arg;
+  m.def("cache_key_placement", &cache_key_placement, arg("table"), arg("keys"),
+        arg("tids"), arg("status"), arg("rows"), arg("storage_counts") = nullptr);
   m.def("cache_lookup_insert_evict",
         &cache_lookup_insert_evict,
         "Publish and pin placements, or release the batch's reservations on refusal. "

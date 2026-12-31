@@ -3,6 +3,7 @@
 #ifdef DEMB_USE_PYBIND11
 #include "table_operation/placement/bindings.h"
 #include "dispatch.cuh"
+#include "../cache_placement.h"
 #include "../counter/insert.cuh"
 #include "eviction.cuh"
 #include <c10/cuda/CUDAGuard.h>
@@ -77,7 +78,6 @@ auto storage_key_placement(
     const OptionalTensor &scores, ScorePolicyType policy,
     const std::optional<PlacementCounter> &frequency_admission,
     const OptionalTensor &increments, const OptionalTensor &admission_mask,
-    const Tensor &work_counts,
     const OptionalTensor &retry_offsets,
     const std::optional<std::pair<Tensor, Tensor>> &retained,
     bool allow_eviction) {
@@ -118,10 +118,9 @@ auto storage_key_placement(
           : nullptr;
   TORCH_CHECK(!frequency_admission || !admission_mask_ptr, "ambiguous admission");
   auto output_rows = at::empty_like(tids);
-  auto counts = check_tensor_vector(work_counts, dev, at::kLong,
-                                    kCountWords + retained.has_value(),
-                                    "placement counts")
-                    .data_ptr<int64_t>();
+  // Queue indices belong to the newly allocated buffers, never a prior batch.
+  auto work_counts = at::zeros({kCountWords + retained.has_value()}, tids.options());
+  auto *counts = work_counts.data_ptr<int64_t>();
   // The retain path provides the queue storage; eviction overwrites each
   // consumed input offset with its victim key and writes a matching table ID.
   auto full_inputs = retained
@@ -305,25 +304,25 @@ auto storage_key_placement(
     TORCH_CHECK(missing == 0, "NO_EVICTION storage could not place ", missing,
                 " admitted keys after expansion. A target bucket has no space.");
   }
-  return std::make_tuple(status, slot_indices, output_rows);
+  return std::make_tuple(
+      status, slot_indices, output_rows,
+      StoragePlacementCounts{work_counts, at::cuda::getCurrentCUDAStream()});
 }
 } // namespace
 
 void bind_storage_key_placement(pybind11::module &m) {
   using pybind11::arg;
+  pybind11::class_<StoragePlacementCounts>(m, "StoragePlacementCounts")
+      .def_property_readonly("retry_count", [](const StoragePlacementCounts &counts) {
+        return counts.values[kRetryCount].clone();
+      });
   m.def("storage_key_placement", &storage_key_placement,
         "Look up storage keys, apply admission and place admitted misses.",
         arg("table"), arg("keys"), arg("tids"), arg("scores"),
         arg("policy"), arg("frequency_admission"), arg("increments"),
-        arg("admission_mask"), arg("work_counts"),
+        arg("admission_mask"), pybind11::kw_only(),
         arg("retry_offsets") = std::nullopt, arg("retained") = std::nullopt,
         arg("allow_eviction") = true);
-  m.def(
-      "new_placement_counts",
-      [](const Tensor &tids, bool retain) {
-        return at::zeros({kCountWords + retain}, tids.options());
-      },
-      arg("tids"), arg("retain") = false);
 }
 } // namespace dyn_emb::placement
 #endif

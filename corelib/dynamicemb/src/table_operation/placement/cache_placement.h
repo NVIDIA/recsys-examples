@@ -11,6 +11,14 @@ struct KeyTable;
 }
 
 namespace dyn_emb::placement {
+// Only storage creates queue lengths. Cache retries on the producer stream
+// reuse the eviction statistics but must start with zero refusals.
+struct StoragePlacementCounts {
+  at::Tensor values;
+  c10::cuda::CUDAStream stream;
+  bool cache_started = false;
+};
+
 // Keep the exact lengths with the offsets that produced them. Mixing counts
 // from a different batch could underallocate the compacted outputs.
 struct CachePlacement {

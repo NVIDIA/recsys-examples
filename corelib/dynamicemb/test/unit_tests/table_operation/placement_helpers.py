@@ -8,7 +8,6 @@ from dynamicemb.score.jit import make_eviction_policy
 from dynamicemb.scored_hashtable import ScoreSpec, get_scored_table
 from dynamicemb_extensions import (
     ScorePolicy,
-    new_placement_counts,
     storage_key_placement,
 )
 
@@ -86,7 +85,7 @@ def lookup_insert(
     counter_load_factor=0.0,
     increments=None,
     mask=None,
-    counts=None,
+    return_counts=False,
     retained=None,
     allow_eviction=True,
 ):
@@ -94,7 +93,7 @@ def lookup_insert(
     if counter is not None:
         counter_table, threshold = counter
         counter = placement_table(counter_table, counter_load_factor), threshold
-    return storage_key_placement(
+    result = storage_key_placement(
         storage,
         keys,
         ids,
@@ -103,18 +102,16 @@ def lookup_insert(
         counter,
         increments,
         mask,
-        new_placement_counts(ids, retained is not None) if counts is None else counts,
         retained=retained,
         allow_eviction=allow_eviction,
     )
+    return result if return_counts else result[:3]
 
 
 def place_cache(table, keys, tids, status, rows, counts=None, *, early_gather=False):
     """Exercise the training entry points, including the host count wait."""
     from dynamicemb_extensions import cache_key_placement, compact_placement_results
 
-    if counts is None:
-        counts = new_placement_counts(tids)
     placement = cache_key_placement(table.key_table, keys, tids, status, rows, counts)
     placement.synchronize()
     return compact_placement_results(placement, True, early_gather)

@@ -8,7 +8,6 @@ import torch
 from dynamicemb.scored_hashtable import ScoreArg, ScoreSpec, get_scored_table
 from dynamicemb_extensions import (
     ScorePolicy,
-    new_placement_counts,
     storage_key_placement,
 )
 
@@ -91,10 +90,15 @@ def test_counter_reservations_count_once_across_retries(width, four_lanes, monke
     # 272 also leaves one last segment after the 256th digest.
     keys = keys_in_last_segment(width, width)
     ids = torch.zeros_like(keys)
-    for start, end in [(0, width - 1), (width - 1, width)]:
-        lookup_insert(table, keys[start:end], ids[start:end], four_lanes, counter=(counter, 3))
+    for start, end in [(0, 1), (1, 2), (2, width - 1), (width - 1, width)]:
+        status, _, _ = lookup_insert(
+            table, keys[start:end], ids[start:end], four_lanes, counter=(counter, 3)
+        )
+        assert not status.any()
         assert counter.bucket_sizes.item() == end
-        assert (counter.slots_of(keys[:end], ids[:end]) >= 0).all()
+        slots = counter.slots_of(keys[:end], ids[:end])
+        assert (slots >= 0).all()
+        assert (counter.gather_score_blocks(0, slots).long() == 1).all()
 
 
 @pytest.mark.parametrize("four_lanes", [False, True])
@@ -342,6 +346,5 @@ def test_key_table_rejects_incompatible_counter_before_mutation():
             (counter.key_table, 3),
             None,
             None,
-            new_placement_counts(tids),
         )
     assert not table.bucket_sizes.any() and not counter.bucket_sizes.any()

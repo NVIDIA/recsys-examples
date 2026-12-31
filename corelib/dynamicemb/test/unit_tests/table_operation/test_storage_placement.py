@@ -9,7 +9,6 @@ from dynamicemb.key_ownership import murmur3_fmix64
 from dynamicemb.scored_hashtable import ScoreArg, ScoreSpec, get_scored_table
 from dynamicemb_extensions import (
     ScorePolicy,
-    new_placement_counts,
     storage_key_placement,
 )
 
@@ -77,13 +76,11 @@ def test_concurrent_warps_take_lowest_unprotected_scores(four_lanes):
     before = table.keys_.clone()
     keys = torch.cat((residents[:1], residents[:80] + 128))
     retained = (torch.empty_like(keys), torch.empty_like(keys))
-    counts = new_placement_counts(ids, True)
     result = lookup_insert(
         table,
         keys,
         ids[: len(keys)],
         four_lanes,
-        counts=counts,
         retained=retained,
     )
     status, slots, writes = result
@@ -111,9 +108,8 @@ def test_colliding_storage_misses_wrap_to_first_segment(four_lanes):
     table.erase(residents[:4], ids[:4])
 
     retained = (torch.empty_like(ids), torch.empty_like(ids))
-    counts = new_placement_counts(ids, True)
-    status, slots, writes = lookup_insert(
-        table, incoming, ids, four_lanes, counts=counts, retained=retained
+    status, slots, writes, counts = lookup_insert(
+        table, incoming, ids, four_lanes, return_counts=True, retained=retained
     )
     placed = (status == 2) | (status == 3)
     assert placed.sum().item() == 120
@@ -188,7 +184,6 @@ def test_reclaimed_reservations_and_full_bucket(dtype, four_lanes, policy):
 
     scores = torch.full_like(ids, 10)
 
-    counts = new_placement_counts(ids, True)
     retained = (torch.empty_like(ids), torch.empty_like(ids))
     status, slots, writes = lookup_insert(
         table,
@@ -197,7 +192,6 @@ def test_reclaimed_reservations_and_full_bucket(dtype, four_lanes, policy):
         four_lanes,
         policy=policy,
         scores=scores,
-        counts=counts,
         retained=retained,
     )
     victims, victim_tids = retained
@@ -290,7 +284,7 @@ def test_key_table_owns_tensors_without_retaining_python_table():
     keys = torch.arange(8, device="cuda")
     tids = torch.zeros_like(keys)
     for expected_hit in (False, True):
-        status, slots, rows = storage_key_placement(
+        status, slots, rows, _ = storage_key_placement(
             native,
             keys,
             tids,
@@ -299,7 +293,6 @@ def test_key_table_owns_tensors_without_retaining_python_table():
             None,
             None,
             None,
-            new_placement_counts(tids),
         )
         assert (slots >= 0).all() and (rows >= 0).all()
         assert ((status == 1) == expected_hit).all()
@@ -331,16 +324,15 @@ def test_eviction_count_and_launch_for_full_mixed_and_reserved_batches(vacancies
     table.insert(residents, torch.zeros_like(residents), ScoreArg(name="count", value=residents))
     keys = torch.arange(200, 216, device="cuda")
     tids = torch.zeros_like(keys)
-    counts = new_placement_counts(tids, True)
     retained = (torch.empty_like(tids), torch.empty_like(tids))
     previous_counts = table.row_counters_.clone()
-    status, slots, writes = lookup_insert(
+    status, slots, writes, counts = lookup_insert(
         table,
         keys,
         tids,
         four_lanes,
-        counts=counts,
         retained=retained,
+        return_counts=True,
     )
     _, _, _, init, _, _, _, refused, num_eviction_requests, num_failed_evictions = place_cache(
         get_scored_table([1024], 1024, enable_overflow=True),
