@@ -6,18 +6,24 @@
 import pytest
 import torch
 from dynamicemb.scored_hashtable import ScoreArg, get_scored_table
-from dynamicemb_extensions import ScorePolicy, new_placement_counts
+from dynamicemb_extensions import ScorePolicy, new_placement_counts, table_partition
 
+from cache_helpers import BUCKET
 
 from placement_helpers import lookup_insert, place_cache
 
 
-@pytest.mark.parametrize("impl", ["sorted", "scalar"])
-def test_cache_placement_keeps_batch_hits_in_main_and_overflow(impl, monkeypatch):
+@pytest.fixture(params=["sorted", "scalar"])
+def two_table_cache(request, monkeypatch):
+    monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
+    monkeypatch.setenv("DYNAMICEMB_CACHE_LOOKUP_IMPL", request.param)
+    return get_scored_table([BUCKET, BUCKET], BUCKET, enable_overflow=True)
+
+
+def test_cache_placement_keeps_batch_hits_in_main_and_overflow(two_table_cache):
     from dynamicemb_extensions import cache_lookup_insert_evict
 
-    monkeypatch.setenv("DYNAMICEMB_CACHE_LOOKUP_IMPL", impl)
-    table = get_scored_table(capacity=[1024, 1024], bucket_capacity=1024, enable_overflow=True)
+    table = two_table_cache
 
     def place(keys, ids, stored, admitted):
         status = stored.to(torch.uint8) + 2 * admitted.to(torch.uint8)
@@ -57,6 +63,61 @@ def test_cache_placement_keeps_batch_hits_in_main_and_overflow(impl, monkeypatch
     )
     assert present.all()
     torch.testing.assert_close(assigned, placed)
+
+
+@pytest.mark.parametrize("extra", [0, 1], ids=["exact-fit", "one-too-many"])
+def test_cache_placement_rolls_back_both_tables_on_refusal(two_table_cache, extra):
+    table = two_table_cache
+    # An earlier batch pins key 0 in both tables.
+    pinned_keys = torch.zeros(2, dtype=torch.long, device="cuda")
+    pinned_tids = torch.arange(2, device="cuda")
+    pinned_slots, *_, refused, _, _ = place_cache(
+        table, pinned_keys, pinned_tids, pinned_keys.byte() + 1, pinned_keys
+    )
+    assert refused == 0 and table._ref_counter.sum() == 2
+
+    # Reserve a new key in table 1. Table 0 has room for its hit and 4095 misses.
+    capacity = BUCKET + table.overflow_bucket_capacity_
+    keys = torch.arange(capacity + extra, device="cuda")
+    keys = torch.cat((keys.new_tensor([1]), keys))
+    tids = torch.zeros_like(keys)
+    tids[0] = 1
+    status = torch.full_like(keys, 2, dtype=torch.uint8)
+    status[1] = 1
+
+    if extra:
+        overflow_keys = table_partition(
+            table.overflow_table_storage_,
+            table.fileds_type_,
+            table.overflow_bucket_capacity_,
+            table.overflow_num_buckets_,
+        )[0]
+        state = (
+            table.keys_, overflow_keys, table.bucket_sizes,
+            table.overflow_bucket_sizes, table._ref_counter,
+        )
+        before = [tensor.clone() for tensor in state]
+        slots, miss, victims, init, rejected, split, backfill, refused, _, _ = place_cache(
+            table, keys, tids, status, keys, early_gather=True
+        )
+        assert refused == 1
+        assert slots[0] >= 0  # Table 1 had a reservation to release.
+        assert not backfill
+        assert all(x.numel() == 0 for x in (*miss, *victims, *init, rejected, *split))
+        for actual, expected in zip(state, before):
+            torch.testing.assert_close(actual, expected)
+        keys, tids, status = keys[:-1], tids[:-1], status[:-1]
+
+    # The same exact-fit batch must succeed with or without a prior refusal.
+    slots, *_, refused, _, _ = place_cache(table, keys, tids, status, keys)
+    assert refused == 0 and (slots >= 0).all()
+    assert slots[1] == pinned_slots[0]
+    assert slots[1:].unique().numel() == capacity
+    assert table.bucket_sizes.tolist() == [BUCKET, 2]
+    assert table.overflow_bucket_sizes.tolist() == [capacity - BUCKET, 0]
+    table.decrement_counter(slots, tids)
+    table.decrement_counter(pinned_slots, pinned_tids)
+    assert (table._ref_counter == 0).all()
 
 
 def test_read_rows_only_for_storage_hits():
