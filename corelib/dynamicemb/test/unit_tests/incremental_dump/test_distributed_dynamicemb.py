@@ -663,6 +663,15 @@ def test_exclusive_access_votes_before_touching_checkpoint(backend_session, tmp_
             if rank == owner:
                 model.reset_cache_states()
 
+    def fail():
+        raise RuntimeError("last writer failed")
+
+    if rank == owner:
+        model._storage._state.buffers.host_writeback.submit(fail)
+    with pytest.raises(RuntimeError, match="last writer" if rank == owner else "another rank"):
+        with DynamicEmbExclusiveAccess(model, pg=dist.group.WORLD):
+            pytest.fail("entry must propagate the writer failure")
+
 
 @pytest.mark.parametrize("standalone", [False, True])
 @torch.no_grad()

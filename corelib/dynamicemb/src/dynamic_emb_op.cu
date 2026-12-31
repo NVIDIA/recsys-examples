@@ -28,6 +28,7 @@ All rights reserved. # SPDX-License-Identifier: Apache-2.0
 #include "lookup_kernel.cuh"
 #include "pooled_layout.cuh"
 #include "state/mixed_dim_view.h"
+#include "state/host_writeback.h"
 #include "torch_utils.h"
 #include "utils.h"
 #include <c10/cuda/CUDAGuard.h>
@@ -1070,20 +1071,21 @@ __global__ void exchange_flat_rows_kernel(int64_t total, int64_t num_read_entrie
   }
 }
 
-void exchange_flat_table_rows(
+std::function<void()> exchange_flat_table_rows(
     const FlatTablesView &storage_view, const FlatTablesView &cache_view,
     at::Tensor read_rows, at::Tensor read_tids, at::Tensor read_dst_rows,
     at::Tensor write_rows, at::Tensor write_tids, at::Tensor write_values,
     c10::optional<at::Tensor> seq_slots, c10::optional<at::Tensor> seq_tids,
     c10::optional<at::Tensor> seq_reverse, c10::optional<at::Tensor> seq_out,
-    int64_t region_bytes, bool pdl_sequence, std::function<void()> prepare_sequence) {
+    const std::vector<at::Tensor> &host_tables, int64_t region_bytes,
+    bool defer_host_writeback, bool pdl_sequence, std::function<void()> prepare_sequence) {
   int64_t num_read_entries = read_rows.size(0);
   int64_t num_write_entries = write_rows.size(0);
   TORCH_CHECK(region_bytes > 0 && (region_bytes & (region_bytes - 1)) == 0,
               "exchange region_bytes must be a positive power of two");
   const int region_bits = __builtin_ctzll(static_cast<uint64_t>(region_bytes));
   if (num_read_entries == 0 && num_write_entries == 0 && !seq_out.has_value())
-    return;
+    return {};
   for (const at::Tensor *t : {&read_rows, &read_tids, &read_dst_rows,
                               &write_rows, &write_tids}) {
     TORCH_CHECK(t->device() == read_rows.device() && t->is_cuda() &&
@@ -1141,19 +1143,50 @@ void exchange_flat_table_rows(
     }
   }
   if (num_read_entries == 0 && num_write_entries == 0)
-    return;
+    return {};
+  const auto destinations = writeback_destinations(host_tables, write_values,
+      storage_view.num_tables(), storage_view.max_value_dim(), producer);
+  const int64_t num_gpu_writes = destinations.empty() ? num_write_entries : 0;
   // A slice can have an aligned row stride but start at an unaligned element.
   const bool aligned_write_values =
-      num_write_entries == 0 ||
+      num_gpu_writes == 0 ||
       (write_values.stride(0) % 4 == 0 &&
        reinterpret_cast<uintptr_t>(write_values.data_ptr()) %
                (4 * write_values.element_size()) == 0);
   const bool vec4 = storage_view.all_dims_vec4() && cache_view.all_dims_vec4() &&
                     aligned_write_values;
   TORCH_CHECK(num_read_entries <= (int64_t{1} << kExchangeIndexBits) &&
-                  num_write_entries <= (int64_t{1} << kExchangeIndexBits),
+                  num_gpu_writes <= (int64_t{1} << kExchangeIndexBits),
               "exchange input index exceeds the sort key's 34-bit field");
-  const int64_t total = num_read_entries + num_write_entries;
+  const int64_t total = num_read_entries + num_gpu_writes;
+  at::cuda::CUDAEvent victims_ready;
+  auto finish_writeback = [&]() -> std::function<void()> {
+    if (destinations.empty())
+      return {};
+    if (!defer_host_writeback) {
+      writeback_host_rows(destinations, write_rows, write_tids, write_values,
+                          victims_ready);
+      return {};
+    }
+    // Preserve mapped tables as well as GPU source tensors until scatter finishes.
+    return [destinations, host_tables, write_rows, write_tids, write_values,
+            event = std::make_shared<at::cuda::CUDAEvent>(std::move(victims_ready))] {
+      py::gil_scoped_release release;
+      const c10::cuda::CUDAGuard guard(write_values.device());
+      writeback_host_rows(destinations, write_rows, write_tids, write_values, *event);
+    };
+  };
+  if (!destinations.empty()) {
+    victims_ready.record(producer); // victim values and indices precede the D2H copies
+    if (total == 0) {
+      if (pdl) {
+        if (prepare_sequence) prepare_sequence();
+        load_from_flat_table_emb(cache_view, *seq_slots, *seq_tids, *seq_out,
+                                 seq_reverse, c10::nullopt, kPdlGatherBlocks);
+      }
+      return finish_writeback();
+    }
+  }
   auto val_type = get_data_type(write_values);
   auto u64 = at::TensorOptions().dtype(at::kUInt64).device(read_rows.device());
   at::Tensor sort_keys = at::empty({total}, u64);
@@ -1168,7 +1201,7 @@ void exchange_flat_table_rows(
     build_exchange_addresses_and_sort_keys<ValueType><<<key_grid, 256, 0, stream>>>(
         region_bits, num_read_entries, get_pointer<int64_t>(read_rows),
         get_pointer<int64_t>(read_tids), get_pointer<int64_t>(read_dst_rows),
-        num_write_entries, get_pointer<int64_t>(write_rows),
+        num_gpu_writes, get_pointer<int64_t>(write_rows),
         get_pointer<int64_t>(write_tids), get_pointer<ValueType>(write_values),
         write_values.stride(0), storage_view.params(), cache_view.params(),
         sort_keys_ptr, reinterpret_cast<uint64_t *>(src_addr.data_ptr()),
@@ -1188,7 +1221,7 @@ void exchange_flat_table_rows(
     // they touch no longer stay translated; fewer and the link is not kept busy
     // (measured on 132 SMs: 33 blocks 8.2 ms, 66 blocks 7.4, 132 blocks 7.7, 264
     // blocks 8.0).
-    const int grid_limit = num_sms / 2;
+    const int grid_limit = destinations.empty() ? num_sms / 2 : std::min(48, num_sms / 2);
     int grid = static_cast<int>(std::max<int64_t>(
         1, std::min<int64_t>((total + 15) / 16, grid_limit)));
     auto exchange = pdl ? exchange_flat_rows_kernel<ValueType, true>
@@ -1206,6 +1239,7 @@ void exchange_flat_table_rows(
     load_from_flat_table_impl<1, true>(cache_view, *seq_slots, seq_tids->data_ptr<int64_t>(),
                                        0, *seq_out, seq_reverse, c10::nullopt, kPdlGatherBlocks);
   }
+  return finish_writeback();
 }
 
 template <typename IndexT, typename ValueT>
@@ -1441,8 +1475,9 @@ void bind_dyn_emb_op(py::module &m) {
         py::arg("write_tids"), py::arg("write_values"),
         py::arg("seq_slots") = py::none(), py::arg("seq_tids") = py::none(),
         py::arg("seq_reverse") = py::none(), py::arg("seq_out") = py::none(),
+        py::arg("host_tables") = std::vector<at::Tensor>{},
         py::arg("region_bytes") = kDefaultExchangeRegionBytes,
-        py::arg("pdl_sequence") = false,
+        py::arg("defer_host_writeback") = false, py::arg("pdl_sequence") = false,
         py::arg("prepare_sequence") = py::none());
 
   m.def("select_insert_failed_values", &select_insert_failed_values,

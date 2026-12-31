@@ -459,7 +459,7 @@ def test_explicit_refill_waits_at_forward_and_flush(monkeypatch, separate_produc
     exchange = RowExchange.submit
 
     def delayed(*args, **kwargs):
-        assert torch.cuda.current_stream() == model.runtime.prefetch_streams.refill_stream
+        assert args[0].explicit_prefetch
         assert torch.cuda.current_stream() not in (forward, producer)
         torch.cuda._sleep(5_000_000)
         return exchange(*args, **kwargs)
@@ -479,3 +479,41 @@ def test_explicit_refill_waits_at_forward_and_flush(monkeypatch, separate_produc
     model.flush()
     found = model._storage.find(keys, tids, copy_mode=CopyMode.VALUE)
     torch.testing.assert_close(found[7].values, expected - 0.25, atol=0, rtol=0)
+
+
+@pytest.mark.usefixtures("nan_for_unwritten_memory")
+def test_cpu_refill_compacts_only_storage_hits(monkeypatch):
+    import os
+
+    from dynamicemb.state import host_row_io
+    from dynamicemb.state.exchange import RowExchange
+
+    monkeypatch.setenv("DYNAMICEMB_HOST_READ", "cpu")
+    monkeypatch.setenv("DYNAMICEMB_SEQUENCE_PDL", "0")
+    monkeypatch.setattr(host_row_io, "gather_cores", lambda device: [min(os.sched_getaffinity(0))])
+    model = make_cache_model()
+    known = torch.tensor([11], device="cuda")
+    model._storage.insert(
+        known, torch.zeros_like(known), torch.full((1, DIM), -11.0, device="cuda")
+    )
+    choose_reader = RowExchange._select_host_reader
+    exchange = RowExchange.submit
+    transferred = []
+
+    def small_batch(self, count):
+        assert count == 1
+        return choose_reader(self, 1 << 20)
+
+    def check_transfer(self, plan, **kwargs):
+        assert kwargs["host_reader"] is not None
+        transferred.append(plan.refill.storage_rows.numel())
+        return exchange(self, plan, **kwargs)
+
+    monkeypatch.setattr(RowExchange, "_select_host_reader", small_batch)
+    monkeypatch.setattr(RowExchange, "submit", check_transfer)
+    keys = torch.tensor([11, 29, 11], device="cuda")
+    with torch.no_grad():
+        actual = model(keys, torch.arange(4, device="cuda"))
+    expected = torch.tensor([-11.0, 29.0, -11.0], device="cuda")
+    torch.testing.assert_close(actual, expected[:, None].expand_as(actual), rtol=0, atol=0)
+    assert transferred == [1]

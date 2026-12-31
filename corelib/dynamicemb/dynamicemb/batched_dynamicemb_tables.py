@@ -640,6 +640,13 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         )
         self._storage_externel = table_option.external_storage is not None
         self._create_cache_storage()
+        # Growth replaces allocations inside each buffer. Its wait method
+        # always joins the latest writer, even after a resize.
+        writeback_waits = ()
+        if isinstance(self._storage, (DynamicEmbStorage, HybridStorage)):
+            writeback_waits = tuple(
+                tier.buffers.wait_for_writeback for tier in self._storage.tables
+            )
         prefetch_config = prefetch_streams = None
         if self._storage_layout.local_inclusive:
             prefetch_config = PrefetchConfig.from_env()
@@ -647,6 +654,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         self._runtime = TableRuntime(
             self._storage_layout,
             self.device_id,
+            writeback_waits,
             prefetch_config=prefetch_config,
             prefetch_streams=prefetch_streams,
         )

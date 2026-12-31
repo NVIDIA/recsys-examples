@@ -32,8 +32,8 @@ Only inline prefetch can gather output early.
 | Forward B under `torch.no_grad()` | 0 | 0 |
 
 The counters are available as `tables.runtime.num_queued_batches` and
-`tables.runtime.num_active_batches`. Both can reach zero while the GPU
-is still busy. Keep each batch's keys and bag boundaries
+`tables.runtime.num_active_batches`. Both can reach zero while the GPU or
+a background writer is still busy. Keep each batch's keys and bag boundaries
 consistent with prefetch order and its offsets unchanged until the last use.
 
 A training forward owns one [table backward](../dynamicemb/batched_dynamicemb_function.py).
@@ -93,12 +93,12 @@ both the previous access and any subsequent size read.
 For local inclusive caching, the runtime holds an immutable `PrefetchConfig`
 and a set of `PrefetchStreams` bound to the cache device. Configuration is
 read once at construction. Each CUDA stream is created on first use and
-reused across batches. Refill and auxiliary work use separate nonblocking
-streams outside the PyTorch stream pool. The executor checks CUDA graph
-capture before choosing a separate refill stream. Set
-`DYNAMICEMB_SEQUENCE_PDL=1` to request programmatic dependent launch for
-eligible inline gathers. `DYNAMICEMB_PDL_COMBINED_WAIT` accepts `host`
-(the default), `event` or `before` when PDL is enabled.
+reused across batches. Refill scheduling, initialization, CPU gather,
+H2D copies and victim writeback use separate nonblocking streams outside
+the PyTorch stream pool. This keeps a background writer from taking the
+training or prefetch stream when the pool wraps around. The executor
+checks refill eligibility on each call,
+including whether CUDA graph capture is active.
 
 A separate cache backward gate orders optimizer updates to pinned cache
 rows, allowing later placement to proceed. See the
@@ -123,7 +123,7 @@ output dependencies.
 2. Call a single maintenance operation directly. For multiple operations or
    an external save that must wait for tables, use
    [DynamicEmbExclusiveAccess](../DynamicEmb_APIs.md#dynamicembexclusiveaccess).
-   Entry waits for erase outside the gates, synchronizes
+   Entry waits for erase and host writeback outside the gates, synchronizes
    once per affected device and reserves the tables. It leaves cache contents
    in place. Explicitly flush if the next reader needs backing values.
 3. With an explicit process group, every rank enters in the same order,

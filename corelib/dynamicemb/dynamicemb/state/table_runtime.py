@@ -35,11 +35,13 @@ class TableRuntime:
         self,
         storage_layout: StorageLayout,
         device_id: int,
+        writeback_waits: Iterable[Callable[[], None]] = (),
         *,
         prefetch_config: Optional["PrefetchConfig"],
         prefetch_streams: Optional["PrefetchStreams"],
     ):
         self.device_id = device_id
+        self._writeback_waits = tuple(writeback_waits)
         self.prefetch_config = prefetch_config
         self.prefetch_streams = prefetch_streams
         self._prefetch_queue: Deque["PrefetchState"] = deque()
@@ -184,6 +186,12 @@ class TableRuntime:
         for handle in handles:
             try:
                 handle.wait()
+            except Exception as error:
+                self.record_failure(error)
+
+        for wait in self._writeback_waits:
+            try:
+                wait()
             except Exception as error:
                 self.record_failure(error)
 

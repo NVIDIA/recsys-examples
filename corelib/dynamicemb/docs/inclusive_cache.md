@@ -41,7 +41,7 @@ flowchart TD
 
 The arrows show dependencies for a mixed batch. Empty work lists skip their
 steps. An explicit prefetch skips early gather and leaves all output reads to
-forward.
+forward. A background writeback can finish after forward starts.
 
 ### Admission and placement
 
@@ -147,7 +147,8 @@ no cache insertions or with every row pending also gather in forward.
 [TableRuntime](table_runtime.md) manages queued batches, cache pins,
 background work and failure reporting. See the [two-stream example](table_runtime.md#streams-and-ownership)
 for explicit prefetch, [exclusive access](../DynamicEmb_APIs.md#dynamicembexclusiveaccess)
-for checkpoint boundaries.
+for checkpoint boundaries and [performance measurements](inclusive_cache_performance.md)
+for transfer settings and profiling.
 
 ## Regression coverage
 

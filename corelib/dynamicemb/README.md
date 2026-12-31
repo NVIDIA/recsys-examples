@@ -172,6 +172,8 @@ the tables to disable it.
 
 - [Batch dependencies and value ownership](docs/inclusive_cache.md) covers
   admission, placement, initialization, gather and backward.
+- [Transfer options and H100 measurements](docs/inclusive_cache_performance.md)
+  explains when CPU reads or background writeback can help.
 - [Training batches and table access](docs/table_runtime.md) explains the
   prefetch queue, CUDA events, backward lifetime and error recovery.
 - [Exclusive access](DynamicEmb_APIs.md#dynamicembexclusiveaccess) describes
