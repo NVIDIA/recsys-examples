@@ -23,10 +23,12 @@ from typing import Optional
 class CachePolicy(Enum):
     """How a caching table's cache relates to what is below it.
 
-    INCLUSIVE: the cache is a subset of a ``DynamicEmbStorage``, which owns every
-    key's score (the cache ranks by timestamp only) and may have an external
-    store below it that receives what it evicts. Chosen whenever our storage is
-    used: no ``external_storage``, or one with a ``global_ddr_for_values`` budget.
+    INCLUSIVE: the cache ranks by timestamp and sits above DynamicEmbStorage,
+    which owns the table scores. Without an external store, storage eviction
+    can leave a key only in cache. Flush updates existing storage rows and
+    cannot make a cache-only key durable. With an external store and a
+    global_ddr_for_values budget, the store sits below DynamicEmbStorage
+    and receives evicted rows.
 
     NINE (non-inclusive, non-exclusive): the cache sits directly on the external
     store, which is opaque -- a key may be in both, the store cannot be asked
@@ -77,6 +79,18 @@ class StorageLayout:
         return self.cache_policy is not None
 
     @property
+    def local_inclusive(self) -> bool:
+        return (
+            self.cache_policy == CachePolicy.INCLUSIVE
+            and StorageTier.EXTERNAL not in self.tiers
+        )
+
+    @property
+    def storage_is_external(self) -> bool:
+        """A PS is the immediate storage only for external-only and NINE tables."""
+        return self.tiers == StorageTier.EXTERNAL or self.cache_policy == CachePolicy.NINE
+
+    @property
     def erasable(self) -> bool:
         """Whether an erase by score can scan this layout's keys.
 
@@ -87,16 +101,18 @@ class StorageLayout:
         """
         if self.cache_policy is None:
             return self.tiers in (StorageTier.HBM, StorageTier.DDR)
-        return (
-            self.cache_policy == CachePolicy.INCLUSIVE
-            and StorageTier.EXTERNAL not in self.tiers
-        )
+        return self.local_inclusive
 
     @property
     def hbm_direct(self) -> bool:
         """Whether the values are read and written in place in GPU memory: one
         tier, HBM, no cache."""
         return self.cache_policy is None and self.tiers == StorageTier.HBM
+
+    @property
+    def placement_in_forward(self) -> bool:
+        """Whether forward handles key lookup and insertion for this layout."""
+        return not self.caching and not self.hbm_direct
 
     def __str__(self) -> str:
         names = "+".join(tier.name for tier in StorageTier if tier in self.tiers)

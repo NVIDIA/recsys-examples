@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""What a find or an insert is given for the score: the input it comes from, and the ``ScoreArg``."""
+"""Build score arguments for table lookups, inserts and placement."""
 
 from __future__ import annotations
 
@@ -66,34 +66,16 @@ def get_find_score_arg(
     device: torch.device,
     score_input: Optional[torch.Tensor] = None,
     *,
-    const_lookup: bool = False,
+    update_scores: bool,
+    table_score: Optional[int] = None,
 ) -> ScoreArg:
-    """Build a ScoreArg for find/lookup operations.
+    """Read scores unchanged unless this lookup accounts for a training batch.
 
-    When ``state.training`` is False (eval), returns CONST policy so that
-    existing scores in the hash table are never modified.
-
-    When *const_lookup* is True (e.g. flush-time verification), always use the
-    same read-only CONST policy regardless of ``state.training``.
-
-    When ``state.training`` is True:
-      - LFU: ACCUMULATE with provided or default (ones) frequency.
-      - LRU (GLOBAL_TIMER): no explicit value needed.
-      - CUSTOMIZED / STEP: ASSIGN with ``state.score``; a CUSTOMIZED table that
-        takes a score per key is given those scores instead, one per key, and
-        assigns each key its own.
-
-    ``score_input`` is what :func:`score_source` chose for the table -- the
-    frequency of an LFU table, the scores of the input for a CUSTOMIZED one --
-    so this takes one tensor, whichever it is.
+    LFU accumulates frequencies, LRU reads the device timer, and CUSTOMIZED
+    assigns per-key scores or the batch's table score (including STEP).
+    Standalone table calls can use the default configured by set_score().
     """
-    # A table that keeps no score (NO_EVICTION alone) has nothing to update.
-    if state.score_policy.policy == ScorePolicy.FLAG:
-        return ScoreArg(
-            name=state.score_policy.name, value=None, policy=ScorePolicy.CONST
-        )
-
-    if const_lookup or not state.training:
+    if not update_scores or state.score_policy.policy == ScorePolicy.FLAG:
         return ScoreArg(
             name=state.score_policy.name, value=None, policy=ScorePolicy.CONST
         )
@@ -111,7 +93,7 @@ def get_find_score_arg(
             scores = score_input.contiguous()
         else:
             scores = torch.empty(num_keys, device=device, dtype=torch.long)
-            scores.fill_(state.score)
+            scores.fill_(state.default_score if table_score is None else table_score)
     else:
         scores = None
 
@@ -128,6 +110,8 @@ def get_insert_score_arg(
     device: torch.device,
     scores: Optional[torch.Tensor] = None,
     preserve_existing: bool = False,
+    *,
+    table_score: Optional[int] = None,
 ) -> ScoreArg:
     """Build a ScoreArg for insert operations (new keys).
 
@@ -139,7 +123,7 @@ def get_insert_score_arg(
     When *preserve_existing* is False (the common case for genuinely new keys):
       - LRU: GLOBAL_TIMER (no explicit value).
       - LFU / CUSTOMIZED / STEP: ASSIGN with provided *scores* or
-        ``state.score`` as default.
+        the batch's table score or the standalone table default.
       - ACCUMULATE policy is converted to ASSIGN for inserts.
     """
     if preserve_existing:
@@ -157,7 +141,7 @@ def get_insert_score_arg(
     is_lru = state.evict_strategy == EvictStrategy.KLru
     if not is_lru and scores is None:
         scores = torch.empty(num_keys, device=device, dtype=torch.uint64)
-        scores.fill_(state.score)
+        scores.fill_(state.default_score if table_score is None else table_score)
 
     policy = state.score_policy.policy
     if policy == ScorePolicy.ACCUMULATE:
@@ -166,3 +150,28 @@ def get_insert_score_arg(
         policy = ScorePolicy.ASSIGN
 
     return ScoreArg(name=state.score_policy.name, value=scores, policy=policy)
+
+
+def get_placement_score_arg(
+    state: DynamicEmbTableState,
+    num_keys: int,
+    device: torch.device,
+    *,
+    effective_frequencies: Optional[torch.Tensor],
+    customized_scores: Optional[torch.Tensor],
+    table_score: int,
+) -> ScoreArg:
+    """Select hit updates and initial scores for a combined lookup and insert.
+
+    Placement assigns the initial score even for ACCUMULATE. New LFU keys
+    start with the admission total when available, otherwise their batch
+    frequency. FLAG preserves hits and sets new slots to one.
+    """
+    if state.score_policy.policy == ScorePolicy.FLAG:
+        return ScoreArg(name=state.score_policy.name, policy=ScorePolicy.FLAG)
+    score_input = score_source(
+        state.evict_strategy, effective_frequencies, customized_scores
+    )
+    return get_find_score_arg(
+        state, num_keys, device, score_input, update_scores=True, table_score=table_score
+    )

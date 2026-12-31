@@ -31,9 +31,14 @@ from dynamicemb.dynamicemb_config import (
 )
 from dynamicemb.key_value_table import DynamicEmbStorage, _expand_tables_impl
 from dynamicemb.optimizer import OptimizerArgs, SGDDynamicEmbeddingOptimizer
-from dynamicemb.score.jit import register_score_function
+from dynamicemb.score.jit import make_eviction_policy
 from dynamicemb.scored_hashtable import ScoreArg, ScoreSpec, get_scored_table
 from dynamicemb_extensions import InsertResult, ScorePolicy
+from placement_helpers import (
+    LRU_LFU_LFU_FIRST,
+    evict_high_freq_first_lfu_first,
+    make_lru_lfu_table,
+)
 
 
 @pytest.fixture
@@ -241,7 +246,6 @@ def test_lru_lfu_copy_score_blocks_roundtrip(current_device):
 # The compound score in both column orders. The two are equivalent at runtime
 # (identical physical LruLfu layout); they differ only in checkpoint column order.
 LRU_LFU_TS_FIRST = (DynamicEmbScoreStrategy.TIMESTAMP, DynamicEmbScoreStrategy.LFU)
-LRU_LFU_LFU_FIRST = (DynamicEmbScoreStrategy.LFU, DynamicEmbScoreStrategy.TIMESTAMP)
 
 
 def _lru_lfu_storage(
@@ -359,15 +363,27 @@ def test_lru_lfu_storage_dump_load_roundtrip(current_device, tmp_path, score_str
     torch.testing.assert_close(_read_score_blocks(dst, keys, tids), expected)
 
 
-def test_lru_lfu_storage_rehash_preserves_frequency(current_device):
+@pytest.mark.parametrize("ordered", [False, True])
+@pytest.mark.parametrize("custom", [False, True])
+def test_lru_lfu_storage_rehash_preserves_frequency(
+    current_device, monkeypatch, ordered, custom
+):
     """Growing the table (_expand_tables_impl re-hashes keys into more buckets)
     must preserve both LruLfu score words -- a single-value re-insert would reset
     the frequency to 0."""
     device = torch.cuda.current_device()
     dim = 8
     bc = 128
+    monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
     # Start with a single bucket, leave room to grow.
-    storage = _lru_lfu_storage(dim=dim, max_capacity=8 * bc, init_capacity=bc)
+    storage = _lru_lfu_storage(
+        dim=dim,
+        max_capacity=8 * bc,
+        init_capacity=bc,
+        score_function=_evict_high_freq_first if custom else None,
+    )
+    bound = storage.key_index_map.eviction_policy_
+    assert bound.is_custom == custom
     n = 80
     keys = torch.arange(1, 1 + n, dtype=torch.int64, device=device)
     tids = torch.zeros(n, dtype=torch.int64, device=device)
@@ -378,14 +394,18 @@ def test_lru_lfu_storage_rehash_preserves_frequency(current_device):
     before = _read_score_blocks(storage, keys, tids)
     assert torch.all(before[:, 1] == freq_ref)
 
-    # Rehash: grow the single logical table to 8 buckets; keys re-hash and are
-    # re-inserted, and copy_score_blocks must carry both words across.
-    _expand_tables_impl(storage._state, [True], [8 * bc])
-
-    after = _read_score_blocks(storage, keys, tids)
-    assert torch.equal(
-        after, before
-    ), "rehash must preserve both score words (timestamp + frequency)"
+    if ordered:
+        monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
+    original_slots = storage.key_index_map.slots_of(keys, tids)
+    original_rows = storage.key_index_map.rows_[original_slots].clone()
+    # Exercise both a split and a resize where several old buckets feed one.
+    for count in (4, 7, 8):
+        _expand_tables_impl(storage._state, [True], [count * bc])
+        assert storage.key_index_map.eviction_policy_ is bound
+        after = _read_score_blocks(storage, keys, tids)
+        assert torch.equal(after, before)
+        slots = storage.key_index_map.slots_of(keys, tids)
+        assert torch.equal(storage.key_index_map.rows_[slots], original_rows)
 
 
 # ---------------------------------------------------------------------------
@@ -394,7 +414,7 @@ def test_lru_lfu_storage_rehash_preserves_frequency(current_device):
 # score.jit; the functions below use the (TIMESTAMP, LFU) order (scores[0]=ts,
 # scores[1]=freq), which matches the physical layout, plus one written for the
 # (LFU, TIMESTAMP) order to exercise the remap. float(...) keeps the module
-# import numba-free (only register_score_function pulls numba in).
+# import numba-free (only make_eviction_policy pulls numba in).
 # ---------------------------------------------------------------------------
 
 
@@ -402,13 +422,6 @@ def _evict_high_freq_first(scores, cur_timestamp):
     # (TIMESTAMP, LFU): scores[1] = frequency. Eviction removes the LOWEST score,
     # so -frequency evicts the HIGHEST-frequency key -- opposite of default LFU.
     return -float(scores[1])
-
-
-def _evict_high_freq_first_lfu_first(scores, cur_timestamp):
-    # (LFU, TIMESTAMP): scores[0] = frequency. After the logical->physical remap
-    # this reads the SAME physical frequency word as _evict_high_freq_first, so
-    # the two evict identically despite the opposite tuple order.
-    return -float(scores[0])
 
 
 def _evict_oldest(scores, cur_timestamp):
@@ -422,20 +435,6 @@ def _lfu_decay(scores, cur_timestamp):
     # formula through numba+nvJitLink (both words, gamma, math.log/max, the safe
     # cur_timestamp - scores[0] subtraction).
     return math.log(max(scores[1], 1)) + (cur_timestamp - scores[0]) * math.log(0.9)
-
-
-def _custom_table(score_fn, score_strategy, bc=128):
-    cc = torch.cuda.get_device_capability(torch.cuda.current_device())
-    key = register_score_function(score_fn, score_strategy, cc[0], cc[1])
-    return get_scored_table(
-        capacity=[bc],
-        bucket_capacity=bc,
-        key_type=torch.int64,
-        score_specs=[
-            ScoreSpec(name="frequency", policy=ScorePolicy.LRU_LFU, is_reduction=True)
-        ],
-        score_fn_key=key,
-    )
 
 
 @pytest.mark.parametrize(
@@ -453,7 +452,7 @@ def test_lru_lfu_custom_score_function_ranks_by_its_dimension(
     evicts the highest-frequency probe, -age evicts the oldest probe -- different
     keys from the same table, proving the JIT'd function actually drives ranking."""
     device = torch.cuda.current_device()
-    table = _custom_table(score_fn, LRU_LFU_TS_FIRST)
+    table = make_lru_lfu_table(score_fn, LRU_LFU_TS_FIRST)
 
     n = 120
     keys = torch.arange(1, 1 + n, dtype=torch.int64, device=device)
@@ -516,7 +515,7 @@ def test_lru_lfu_decay_matches_python_oracle(current_device):
     device = torch.cuda.current_device()
     gamma = 0.9
     bc = 128
-    table = _custom_table(_lfu_decay, LRU_LFU_TS_FIRST, bc=bc)
+    table = make_lru_lfu_table(_lfu_decay, LRU_LFU_TS_FIRST, bucket_capacity=bc)
 
     n = 90
     keys = torch.arange(1, 1 + n, dtype=torch.int64, device=device)
@@ -572,12 +571,12 @@ def test_lru_lfu_score_function_logical_order_remap(current_device):
     """A score_function is written in the table's LOGICAL (tuple) order; the
     logical->physical remap makes eviction identical regardless of order.
     _evict_high_freq_first (freq=scores[1], for TIMESTAMP-first) and
-    _evict_high_freq_first_lfu_first (freq=scores[0], for LFU-first) both rank by
+    evict_high_freq_first_lfu_first (freq=scores[0], for LFU-first) both rank by
     physical frequency, so on identical tables they evict the SAME keys."""
     device = torch.cuda.current_device()
 
     def _run(fn, strat):  # codespell:ignore strat
-        table = _custom_table(fn, strat)  # codespell:ignore strat
+        table = make_lru_lfu_table(fn, strat)  # codespell:ignore strat
         n = 100
         keys = torch.arange(1, 1 + n, dtype=torch.int64, device=device)
         tids = torch.zeros(n, dtype=torch.int64, device=device)
@@ -604,7 +603,7 @@ def test_lru_lfu_score_function_logical_order_remap(current_device):
         return set(int(k) for k in evk.tolist())
 
     evicted_ts = _run(_evict_high_freq_first, LRU_LFU_TS_FIRST)
-    evicted_lfu = _run(_evict_high_freq_first_lfu_first, LRU_LFU_LFU_FIRST)
+    evicted_lfu = _run(evict_high_freq_first_lfu_first, LRU_LFU_LFU_FIRST)
     assert len(evicted_ts) > 0 and evicted_ts == evicted_lfu, (
         "logical->physical remap must make (TIMESTAMP,LFU) and (LFU,TIMESTAMP) "
         "score_functions of the same physical meaning evict identically"
@@ -612,19 +611,16 @@ def test_lru_lfu_score_function_logical_order_remap(current_device):
 
 
 def test_lru_lfu_custom_score_function_via_create_table_state(current_device):
-    """Production path: score_strategy=(TIMESTAMP, LFU) + score_function through
-    create_table_state auto-registers the function (numba+nvJitLink) and threads a
-    nonzero score_fn_key to the table; without it the table uses the default
-    evictor (key 0)."""
+    """Table construction binds the configured or built-in eviction policy."""
     default = _lru_lfu_storage(score_strategy=LRU_LFU_TS_FIRST)
     assert default.key_index_map.num_scores_ == 2
-    assert default.key_index_map.score_fn_key_ == 0, "no score_function => key 0"
+    assert not default.key_index_map.eviction_policy_.is_custom
 
     custom = _lru_lfu_storage(
         score_strategy=LRU_LFU_TS_FIRST, score_function=_evict_high_freq_first
     )
     assert custom.key_index_map.num_scores_ == 2
-    assert custom.key_index_map.score_fn_key_ != 0, "score_function must register a key"
+    assert custom.key_index_map.eviction_policy_.is_custom
 
 
 def test_score_function_requires_compound(current_device):
@@ -651,15 +647,13 @@ def _bad_oob(scores, cur_timestamp):
 
 
 def test_score_function_nonconstant_subscript_rejected(current_device):
-    cc = torch.cuda.get_device_capability(torch.cuda.current_device())
     with pytest.raises(ValueError):
-        register_score_function(_bad_nonconst, LRU_LFU_TS_FIRST, cc[0], cc[1])
+        make_eviction_policy(LRU_LFU_TS_FIRST, _bad_nonconst)
 
 
 def test_score_function_out_of_bounds_subscript_rejected(current_device):
-    cc = torch.cuda.get_device_capability(torch.cuda.current_device())
     with pytest.raises(IndexError):
-        register_score_function(_bad_oob, LRU_LFU_LFU_FIRST, cc[0], cc[1])
+        make_eviction_policy(LRU_LFU_LFU_FIRST, _bad_oob)
 
 
 def _lfu_decay_lfu_first(scores, cur_timestamp):
@@ -675,7 +669,7 @@ def test_lru_lfu_custom_score_function_batched_v2(current_device):
     """End-to-end through BatchedDynamicEmbeddingTablesV2 with the compound
     (LFU, TIMESTAMP) strategy (logical order != physical) + a custom score_function
     that indexes BOTH logical words. Covers: the batched _create_score ->
-    create_table_state -> register_score_function wiring, and the logical->physical
+    create_table_state -> make_eviction_policy wiring, and the logical->physical
     remap of BOTH score indices under LFU-first. A whole-set oracle then verifies
     the kernel evicts exactly the decayed-LFU-predicted set."""
     from dynamicemb.batched_dynamicemb_tables import BatchedDynamicEmbeddingTablesV2
@@ -702,9 +696,7 @@ def test_lru_lfu_custom_score_function_batched_v2(current_device):
     )
     table = bdebt._storage.key_index_map
     assert table.num_scores_ == 2
-    assert (
-        table.score_fn_key_ != 0
-    ), "batched (LFU,TIMESTAMP)+score_function must auto-register a nonzero key"
+    assert table.eviction_policy_.is_custom
     sname = table.score_names_[0]
 
     def _sa(value, policy=ScorePolicy.LRU_LFU):
@@ -763,14 +755,16 @@ def test_lru_lfu_custom_score_function_batched_v2(current_device):
 def test_lru_lfu_default_evictor_timestamp_tiebreak(current_device):
     """Default (Lex) evictor ranks by frequency, then breaks ties by timestamp:
     among equal-frequency keys the OLDER timestamp is evicted first. No custom
-    score_function (score_fn_key == 0), so the built-in LexFreqTsComparator cubin
+    score_function, so the built-in LexFreqTsComparator cubin
     runs. All keys share frequency 1, so only the timestamp tiebreak decides;
     inserting in sync-separated groups gives strictly increasing timestamp tiers,
     and a whole-set oracle asserts the exact evicted set = the oldest keys."""
     device = torch.cuda.current_device()
     bc = 128
     table = _lru_lfu_table(bc, bucket_capacity=bc)  # single bucket: all compete
-    assert table.score_fn_key_ == 0, "default path must use the built-in Lex evictor"
+    assert (
+        not table.eviction_policy_.is_custom
+    ), "default path must use the built-in Lex evictor"
 
     G, per = 10, 10
     n = G * per
@@ -824,60 +818,57 @@ def test_lru_lfu_default_evictor_timestamp_tiebreak(current_device):
     ), "default Lex evictor must break equal-frequency ties by evicting oldest timestamps"
 
 
-def test_lru_lfu_plain_insert_evicts_via_cubin(current_device):
-    """Plain table.insert() (NOT insert_and_evict) on a full LruLfu bucket must
-    evict via the ranked comparator / custom score_function through the cubin, not
-    the single-score DefaultEvictor reduce() (which cannot even read the 2-word
-    layout). Uses _evict_high_freq_first (evict HIGHEST frequency): the default
-    min-frequency reduce() would KEEP the hot keys, so the hot keys being gone
-    proves the plain-insert path drove eviction through the custom cubin."""
-    device = torch.cuda.current_device()
+@pytest.mark.parametrize(
+    "collect_evicted,num_hot",
+    [(False, 10), (True, 1), (True, 10)],
+    ids=["plain", "collect-one", "collect-many"],
+)
+def test_lru_lfu_plain_insert_evicts_via_cubin(
+    current_device, collect_evicted, num_hot
+):
+    """The custom ranker evicts the hottest keys first on plain insert."""
+    device = current_device
     bc = 128
-    table = _custom_table(_evict_high_freq_first, LRU_LFU_TS_FIRST, bc=bc)
-    assert table.score_fn_key_ != 0
+    table = make_lru_lfu_table(_evict_high_freq_first, LRU_LFU_TS_FIRST)
+    assert table.eviction_policy_.is_custom
 
-    # Fill the single bucket exactly with frequency-1 keys (no eviction yet).
-    n = bc
-    keys = torch.arange(1, 1 + n, dtype=torch.int64, device=device)
-    tids = torch.zeros(n, dtype=torch.int64, device=device)
-    ones = torch.ones(n, dtype=torch.uint64, device=device)
-    idx, _ = _insert(table, keys, tids, ones)  # _insert uses plain table.insert()
+    keys = torch.arange(1, bc + 1, device=device)
+    tids = torch.zeros_like(keys)
+    ones = torch.ones_like(keys, dtype=torch.uint64)
+    slots, _ = _insert(table, keys, tids, ones)
 
-    # Boost a small hot subset to high frequency.
-    n_hot = 10
-    hot = keys[:n_hot]
-    hot_tids = tids[:n_hot]
-    hot_ones = ones[:n_hot]
-    for _ in range(20):
-        table.lookup(
-            hot,
-            hot_tids,
-            ScoreArg(name="frequency", value=hot_ones, policy=ScorePolicy.LRU_LFU),
-        )
-    torch.cuda.synchronize()
-    assert torch.all(
-        table.gather_score_blocks(0, idx[:n_hot])[:, 1] == 21
-    ), "hot keys should be at frequency 1 + 20"
-
-    # Plain insert new keys: the bucket is full, so each insertion evicts a victim.
-    # With _evict_high_freq_first the highest-frequency (hot) keys go first.
-    n_new = 40
-    new_keys = torch.arange(100000, 100000 + n_new, dtype=torch.int64, device=device)
-    new_tids = torch.zeros(n_new, dtype=torch.int64, device=device)
-    new_ones = torch.ones(n_new, dtype=torch.uint64, device=device)
-    table.insert(
-        new_keys,
-        new_tids,
-        ScoreArg(name="frequency", value=new_ones, policy=ScorePolicy.LRU_LFU),
+    hot = keys[:num_hot]
+    table.lookup(
+        hot,
+        tids[:num_hot],
+        ScoreArg(
+            name="frequency",
+            value=torch.full_like(ones[:num_hot], 20),
+            policy=ScorePolicy.LRU_LFU,
+        ),
     )
-    torch.cuda.synchronize()
+    assert (table.gather_score_blocks(0, slots[:num_hot])[:, 1] == 21).all()
 
-    _, founds, _ = table.lookup(
-        hot, hot_tids, ScoreArg(name="frequency", value=None, policy=ScorePolicy.CONST)
+    # Keep the larger plain insert. Exactly num_hot replacements give collection
+    # a unique victim set even when the hot keys tie.
+    num_new = num_hot if collect_evicted else 40
+    result = table.insert(
+        keys[:num_new] + bc,
+        tids[:num_new],
+        ScoreArg(name="frequency", value=ones[:num_new], policy=ScorePolicy.LRU_LFU),
+        collect_evicted=collect_evicted,
     )
-    assert not bool(
-        founds.any()
-    ), "plain insert must evict the high-freq keys via the custom cubin (DefaultEvictor would have kept them)"
+    if collect_evicted:
+        _, count, victims, victim_tids = result
+        assert count.item() == num_hot
+        torch.testing.assert_close(victims[:num_hot].sort().values, hot)
+        torch.testing.assert_close(victim_tids[:num_hot], tids[:num_hot])
+
+    _, found, _ = table.lookup(
+        keys, tids, ScoreArg(name="frequency", policy=ScorePolicy.CONST)
+    )
+    assert not found[:num_hot].any()
+    assert found.sum().item() == bc - num_new
 
 
 def test_lru_lfu_insert_after_erase_no_phantom_frequency(current_device):
@@ -1052,7 +1043,7 @@ def test_lru_lfu_load_overflow_honors_custom_score_function(current_device, tmp_
     dst = _lru_lfu_storage(
         max_capacity=bc, init_capacity=bc, score_function=_evict_high_freq_first
     )
-    assert dst.key_index_map.score_fn_key_ != 0
+    assert dst.key_index_map.eviction_policy_.is_custom
     dst.load(0, *first, include_optim=False)
     dst.load(0, *second, include_optim=False)
     torch.cuda.synchronize()

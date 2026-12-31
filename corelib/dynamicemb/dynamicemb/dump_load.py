@@ -17,11 +17,19 @@ import logging
 import os
 import warnings
 from collections import deque
-from typing import Dict, List, Optional, Set, Tuple
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import List, Mapping, Optional, Set, Tuple
 
 import torch
 import torch.distributed as dist
 from dynamicemb.batched_dynamicemb_tables import BatchedDynamicEmbeddingTablesV2
+from dynamicemb.state.table_runtime import (
+    exclusive_table_access,
+    guard_checkpoint_load,
+    propagate_rank_errors,
+)
+from dynamicemb_extensions import device_timestamp
 from torch import nn
 from torchrec.distributed.embedding import ShardedEmbeddingCollection
 from torchrec.distributed.embeddingbag import ShardedEmbeddingBagCollection
@@ -94,6 +102,73 @@ def get_dynamic_emb_module(model: nn.Module) -> List[nn.Module]:
     return dynamic_emb_module_list
 
 
+def _select_checkpoint_tables(
+    path: str, model: nn.Module, table_names: Optional[Mapping[str, List[str]]]
+):
+    """Return selected collection paths and this rank's checkpoint work."""
+    collections = find_sharded_modules(model, "")
+    if table_names is not None:
+        if not isinstance(table_names, Mapping):
+            raise TypeError("table_names must map collection paths to lists of table names")
+        paths = {name for name, _, _ in collections}
+        for name, names in table_names.items():
+            if name not in paths:
+                raise ValueError(
+                    f"Unknown checkpoint collection {name!r}. Available paths: {sorted(paths)}"
+                )
+            if not isinstance(names, list) or not all(isinstance(t, str) for t in names):
+                raise TypeError(f"table_names[{name!r}] must be a list of table names")
+
+    selected_paths = []
+    local_tables = []
+    for name, _, collection in collections:
+        if table_names is not None and (name not in table_names or not table_names[name]):
+            continue
+        # All ranks select the same collection, even when only some own its tables.
+        selected_paths.append(name)
+        directory = os.path.join(path, name)
+        requested = set(table_names[name]) if table_names is not None else None
+        for module in get_dynamic_emb_module(collection):
+            selected = None
+            if requested is not None:
+                selected = [t for t in module.table_names if t in requested]
+                if not selected:
+                    continue
+            local_tables.append((module, directory, selected))
+    return sorted(selected_paths), local_tables
+
+
+# Match model scopes even on ranks that own no local tables. Deciding whether
+# to vote from the local table list would desynchronize the process group.
+_active_model_access = ContextVar("dynamicemb_model_access", default=None)
+
+
+@contextmanager
+def DynamicEmbExclusiveAccess(model: nn.Module, pg: Optional[dist.ProcessGroup] = None):
+    """Finish submitted table work and reserve the model's tables until exit.
+
+    Finish the training pipeline first. All ranks in an explicit group must
+    enter, including those without tables. Without a group entry is local.
+    Keep the model structure, submitting thread and CUDA stream unchanged.
+    """
+    active = _active_model_access.get()
+    if active is not None and active[0] is model and active[1] is pg:
+        yield
+        return
+
+    def model_runtimes():
+        # Discovery errors must also reach ranks without local tables.
+        for module in get_dynamic_emb_module(model):
+            yield module.runtime
+
+    with exclusive_table_access(model_runtimes(), pg):
+        token = _active_model_access.set((model, pg))
+        try:
+            yield
+        finally:
+            _active_model_access.reset(token)
+
+
 # TODO: Now only support Row-Wise sharding, will support TW/TWRW in future.
 # TODO: Currently, the dump and load functions enforce dumping and loading of all parameters of the optimizer.
 #      This mechanism prevents users from controlling certain parameters of the optimizer.
@@ -103,7 +178,7 @@ def get_dynamic_emb_module(model: nn.Module) -> List[nn.Module]:
 def DynamicEmbDump(
     path: str,
     model: nn.Module,
-    table_names: Optional[Dict[str, List[str]]] = None,
+    table_names: Optional[Mapping[str, List[str]]] = None,
     optim: Optional[bool] = False,
     counter: Optional[bool] = False,
     pg: dist.ProcessGroup = dist.group.WORLD,
@@ -130,9 +205,10 @@ def DynamicEmbDump(
         The main folder for weight files.
     model : nn.Module
         The model containing dynamic embedding tables.
-    table_names : Optional[Dict[str, List[str]]], optional
-        A dictionary specifying which embedding collection and which table to dump. The key is the name of the embedding collection,
-        and the value is a list of dynamic embedding table names within that collection. Defaults to None.
+    table_names : Optional[Mapping[str, List[str]]], optional
+        Map full collection paths to lists of table names, e.g.
+        ``{"model.embeddings": ["items"]}``. None selects all tables. An empty
+        mapping selects none. Unknown collection paths raise ValueError.
     optim : Optional[bool], optional
         Whether to dump the optimizer states. Defaults to False.
     counter : Optional[bool], optional
@@ -151,27 +227,70 @@ def DynamicEmbDump(
     None
     """
 
+    if pg is None:
+        pg = dist.group.WORLD
+    with DynamicEmbExclusiveAccess(model, pg):
+        _dump_model(path, model, table_names, optim, counter, pg, allow_overwrite)
+
+
+def _dump_model(path, model, table_names, optim, counter, pg, allow_overwrite):
     if isinstance(model, DMPCollection):
         mesh = model.device_mesh
-        if dist.get_rank(mesh.get_group("replicate")) == 0:
-            DynamicEmbDump(
-                path,
-                get_unwrapped_module(model),
-                table_names=table_names,
-                optim=optim,
-                counter=counter,
-                pg=mesh.get_group("shard"),
-                allow_overwrite=allow_overwrite,
-            )
-        dist.barrier(group=pg, device_ids=[torch.cuda.current_device()])
+        # Writers finish their shard-group votes before rejoining the parent.
+        with propagate_rank_errors(pg, "replica dump"):
+            if dist.get_rank(mesh.get_group("replicate")) == 0:
+                DynamicEmbDump(
+                    path,
+                    get_unwrapped_module(model),
+                    table_names=table_names,
+                    optim=optim,
+                    counter=counter,
+                    pg=mesh.get_group("shard"),
+                    allow_overwrite=allow_overwrite,
+                )
         return
 
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
-    # create path
-    created_dirs = []
+    # A discovery error must reach the peers before they exchange paths.
+    with propagate_rank_errors(pg, "dump collection discovery"):
+        paths, local_dumps = _select_checkpoint_tables(path, model, table_names)
+    # Collection paths must agree. The tables owned locally can differ.
+    all_paths = [None] * dist.get_world_size(pg)
+    dist.all_gather_object(all_paths, paths, group=pg)
+    if any(peer != paths for peer in all_paths):
+        raise RuntimeError("DynamicEmb dump collection paths differ across ranks")
+    if not paths:
+        if table_names is None:
+            warnings.warn("No sharded embedding collections to dump.", UserWarning)
+        return
+
+    # Finish checking the root on all ranks before anyone creates subdirectories.
+    with propagate_rank_errors(pg, "dump directory preparation"):
+        _prepare_dump_directory(path, allow_overwrite)
+    with propagate_rank_errors(pg, "dump collection preparation"):
+        for collection_path in paths:
+            os.makedirs(os.path.join(path, collection_path), exist_ok=True)
+
+    # Sample each rank's own clock once, just after the preparation vote.
+    # Sampling between writes would skew later tables' ages by rank-local I/O
+    # time. Keep collectives outside the loop so a failed writer can still vote.
+    with propagate_rank_errors(pg, "checkpoint write"):
+        if not local_dumps:
+            return
+        dump_timestamp = device_timestamp()
+        for module, collection_dir, selected_tables in local_dumps:
+            module._dump_local(
+                collection_dir,
+                optim=optim,
+                counter=counter,
+                table_names=selected_tables,
+                dump_timestamp=dump_timestamp,
+            )
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+
+
+def _prepare_dump_directory(path, allow_overwrite):
     if not os.path.exists(path):
-        created_dirs.append(path)
         try:
             os.makedirs(path, exist_ok=True)
         except Exception as e:
@@ -189,45 +308,6 @@ def DynamicEmbDump(
                 logging.warning(f"DynamicEmb Overwriting existing files in {path}")
         else:
             raise Exception(f"The path '{path}' exists and is not a directory.")
-    dist.barrier(group=pg, device_ids=[torch.cuda.current_device()])
-
-    # find embedding collections
-    collections_list: List[Tuple[str, str, nn.Module]] = find_sharded_modules(model, "")
-    if len(collections_list) == 0:
-        warnings.warn(
-            "Input model don't have any TorchREC ShardedEmbeddingCollection or ShardedEmbeddingBagCollection module, will not dump any embedding tables to filesystem!",
-            UserWarning,
-        )
-        return
-
-    for collection_path, _, _ in collections_list:
-        full_collection_path = os.path.join(path, collection_path)
-        if not os.path.exists(full_collection_path):
-            os.makedirs(full_collection_path, exist_ok=True)
-    dist.barrier(group=pg, device_ids=[torch.cuda.current_device()])
-
-    for collection_path, _, current_collection_module in collections_list:
-        full_collection_path = os.path.join(path, collection_path)
-        current_dynamic_emb_module_list = get_dynamic_emb_module(
-            current_collection_module
-        )
-        table_names_to_dump = (
-            table_names.get(collection_path, None) if table_names else None
-        )
-        for dynamic_emb_module in current_dynamic_emb_module_list:
-            dynamic_emb_module.dump(
-                full_collection_path,
-                optim=optim,
-                counter=counter,
-                table_names=table_names_to_dump,
-                pg=pg,
-            )
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
-
-    dist.barrier(group=pg, device_ids=[torch.cuda.current_device()])
-
-    return
 
 
 # TODO: Now only support Row-Wise sharding, will support TW/TWRW in future.
@@ -239,7 +319,7 @@ def DynamicEmbDump(
 def DynamicEmbLoad(
     path: str,
     model: nn.Module,
-    table_names: Optional[List[str]] = None,
+    table_names: Optional[Mapping[str, List[str]]] = None,
     optim: bool = False,
     counter: bool = False,
     pg: dist.ProcessGroup = dist.group.WORLD,
@@ -263,9 +343,10 @@ def DynamicEmbLoad(
         The main folder for weight files.
     model : nn.Module
         The model containing dynamic embedding tables.
-    table_names : Optional[Dict[str, List[str]]], optional
-        A dictionary specifying which embedding collection and which table to load. The key is the name of the embedding collection,
-        and the value is a list of dynamic embedding table names within that collection. Defaults to None.
+    table_names : Optional[Mapping[str, List[str]]], optional
+        Map full collection paths to lists of table names, e.g.
+        ``{"model.embeddings": ["items"]}``. None selects all tables. An empty
+        mapping selects none. Unknown collection paths raise ValueError.
     optim : bool, optional
         Whether to load the optimizer states. Defaults to False.
     counter : bool, optional
@@ -282,45 +363,25 @@ def DynamicEmbLoad(
     None
     """
 
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
+    if pg is None:
+        pg = dist.group.WORLD
+    with DynamicEmbExclusiveAccess(model, pg):
+        _load_model(path, model, table_names, optim, counter, pg)
 
-    if not os.path.exists(path):
-        raise Exception("can't find path to load, path:", path)
 
-    collections_list: List[Tuple[str, str, nn.Module]] = find_sharded_modules(model, "")
-    if len(collections_list) == 0:
-        warnings.warn(
-            "Input model don't have any TorchREC ShardedEmbeddingCollection or ShardedEmbeddingBagCollection module, can't load any embedding tables from filesystem!",
-            UserWarning,
-        )
-        return
+def _load_model(path, model, table_names, optim, counter, pg):
+    # Complete discovery on every rank before any table can be modified.
+    with propagate_rank_errors(pg, "load preparation"):
+        paths, local_loads = _select_checkpoint_tables(path, model, table_names)
+        if (paths or table_names is None) and not os.path.exists(path):
+            raise Exception("can't find path to load, path:", path)
+        if not paths and table_names is None:
+            warnings.warn("No sharded embedding collections to load.", UserWarning)
 
-    for _, current_collection in enumerate(collections_list):
-        (
-            collection_path,
-            _,
-            current_collection_module,
-        ) = current_collection
-        full_collection_path = os.path.join(path, collection_path)
-        current_dynamic_emb_module_list = get_dynamic_emb_module(
-            current_collection_module
-        )
-
-        for dynamic_emb_module in current_dynamic_emb_module_list:
-            table_names_to_load = (
-                table_names.get(collection_path, None) if table_names else None
-            )
-
-            dynamic_emb_module.load(
-                full_collection_path,
-                optim=optim,
-                counter=counter,
-                table_names=table_names_to_load,
-                pg=pg,
-            )
-
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
-
-    return
+    # Local table counts and shard groups can differ. Only the model group
+    # votes, after all local file reads, counter loads and device work.
+    with guard_checkpoint_load((module.runtime for module, _, _ in local_loads), pg):
+        for module, collection_dir, selected_tables in local_loads:
+            module._load_local(collection_dir, optim, counter, selected_tables)
+        if local_loads and torch.cuda.is_available():
+            torch.cuda.synchronize()

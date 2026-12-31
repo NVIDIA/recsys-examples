@@ -94,3 +94,105 @@ def test_pins_and_releases_on_two_streams_add_up(base):
 
     lost = torch.count_nonzero(counter != start).item()
     assert lost == 0, f"{lost} slots lost a pin or a release"
+
+
+def test_unlocked_cache_lookup_pins_during_backward_release(monkeypatch):
+    monkeypatch.setenv("DYNAMICEMB_CACHE_LOOKUP_IMPL", "sorted")
+    cache = make_cache()
+    keys = torch.arange(4096, device="cuda")
+    tids = torch.zeros_like(keys)
+    cache.insert_and_evict(keys, tids)
+    _, hits, slots = cache.lookup(
+        keys, tids, update_scores=True, pin=True, exclusive_unique=True
+    )
+    assert hits.all()
+
+    rounds = 32
+    for _ in range(rounds - 1):
+        cache.increment_counter(slots, tids)
+    counter = cache._state.key_index_map._ref_counter
+    before = counter.clone()
+    pin_stream, release_stream = torch.cuda.Stream(), torch.cuda.Stream()
+    for stream in (pin_stream, release_stream):
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            torch.cuda._sleep(STALL_CYCLES)
+    for _ in range(rounds):
+        with torch.cuda.stream(pin_stream):
+            cache.lookup(
+                keys, tids, update_scores=True, pin=True, exclusive_unique=True
+            )
+        with torch.cuda.stream(release_stream):
+            cache.decrement_counter(slots, tids)
+    torch.cuda.current_stream().wait_stream(pin_stream)
+    torch.cuda.current_stream().wait_stream(release_stream)
+    torch.testing.assert_close(counter, before)
+
+
+@pytest.mark.parametrize("path", ["sorted", "scalar", "overflow"])
+def test_eviction_preserves_slots_still_pinned_during_release(monkeypatch, path):
+    from dynamicemb.scored_hashtable import ScoreArg, get_scored_table
+    from dynamicemb_extensions import ScorePolicy, cache_lookup_insert_evict
+
+    monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
+    impl = "sorted" if path == "sorted" else "scalar"
+    monkeypatch.setenv("DYNAMICEMB_CACHE_LOOKUP_IMPL", impl)
+    monkeypatch.setenv("DYNAMICEMB_CACHE_EVICT_IMPL", "scan")
+    width = 1024
+    table = get_scored_table(
+        capacity=[width], bucket_capacity=width, enable_overflow=True
+    )
+    overflow = path == "overflow"
+    capacity = width + (table.overflow_bucket_capacity_ if overflow else 0)
+    keys = torch.arange(capacity, device="cuda")
+    tids = torch.zeros_like(keys)
+    status = torch.ones_like(keys, dtype=torch.uint8)
+    _, slots, _, refused = cache_lookup_insert_evict(
+        table.key_table, keys, tids, status, True
+    )
+    assert refused.item() == 0
+
+    # Keep one pin on alternate slots, and on the entire main bucket when
+    # testing overflow. The choice of victim must be safe in either stream order.
+    protected = slots % 2 == 0
+    if overflow:
+        protected |= slots < width
+    table.decrement_counter(slots[~protected], tids[~protected])
+    pinned_slots, pinned_tids = slots[protected], tids[protected]
+    expected = table._ref_counter.clone()
+    # The scalar lookup scans the full bucket before it starts evicting.
+    rounds = 512 if path == "scalar" else 64
+    for _ in range(rounds):
+        table.increment_counter(pinned_slots, pinned_tids)
+
+    incoming = keys[:128] + capacity
+    ids = tids[: len(incoming)]
+    score = ScoreArg(name="timestamp", policy=ScorePolicy.GLOBAL_TIMER)
+    # Queue both streams behind one start event.
+    release = torch.cuda.Stream()
+    torch.cuda._sleep(STALL_CYCLES)
+    release.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(release):
+        for _ in range(rounds):
+            table.decrement_counter(pinned_slots, pinned_tids)
+
+    if overflow:
+        # The legacy insertion kernel has a separate overflow scan.
+        placed, num_evicted, *_ = table.insert_and_evict_with_counter_and_overflow(
+            incoming, ids, score
+        )
+        assert num_evicted == len(incoming)
+        assert (placed >= width).all()
+    else:
+        _, placed, _, refused = cache_lookup_insert_evict(
+            table.key_table, incoming, ids, status[: len(incoming)], True
+        )
+        assert refused.item() == 0
+        assert (placed < width).all()
+        table.decrement_counter(placed, ids)
+    torch.cuda.current_stream().wait_stream(release)
+    assert (placed >= 0).all() and (placed % 2 == 1).all()
+    torch.testing.assert_close(table._ref_counter, expected)
+    _, hits, current = table.lookup_with_overflow(keys[protected], pinned_tids, score)
+    assert hits.all()
+    torch.testing.assert_close(current, pinned_slots)

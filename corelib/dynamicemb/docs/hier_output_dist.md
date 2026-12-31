@@ -1087,7 +1087,7 @@ goes once its kernel is queued, and autograd keeps the backward's
   An autograd function runs the forward kernel with the forward's plan
   (`op.output_dist_fwd()`), and keeps the backward's plan as saved tensors
   (the list, and its counts beside them), so they live as long as autograd
-  keeps the graph. A second backward (`retain_graph`) works, and they go
+  keeps the graph. A second **output distribution** backward (`retain_graph`) works, and the plans go
   after the last backward. Its backward runs the backward kernel with them
   (`op.output_dist_bwd()`), which returns `lookup_grad`, the gradient of
   the lookup output, a view of `lookup_rows` valid until the next lookup. A
@@ -3024,7 +3024,9 @@ Under skewed keys its hot owner's buffers grow with
 | `EvalPipelineSparseDist` | supported, tested: eval forwards take TorchRec's dists |
 | the repo's `JaggedMegatronTrainPipelineSparseDist` and its prefetch variant | supported, tested end to end with the HSTU ranking model (`examples/hstu/test/test_hierarchical_dist.py`) |
 | `TrainPipelineSemiSync` | runs; tested against itself (its outputs are not the plain loop's), without rehashes |
-| several forwards, then their backwards; `retain_graph`; forwards without grad | supported, tested |
+| several HBM forwards, then their backwards, or forwards without grad | supported, tested |
+| repeated backward through the output distribution with `retain_graph` | supported with a detached lookup output |
+| repeated backward through one DynamicEmb table forward | rejected before a second fused update |
 | a call that does not fit the capacities, under the plain loop and each train pipeline above | tested: it raises `RuntimeError` on every rank (section 5.4) |
 | a different call order on different ranks | not supported: it hangs until the timeout |
 

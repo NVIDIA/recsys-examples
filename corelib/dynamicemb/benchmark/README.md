@@ -53,6 +53,13 @@ wrapped by a thin shell launcher (`benchmark_batched_dynamicemb_tables.sh`).
 All extra flags after the shell script are forwarded to pytest, so you can
 use pytest's `-k`, `-x`, `--co`, etc. to select / inspect tests.
 
+### Value row mapping
+
+The benchmark requests `--value-row-mapping indirect` by default. Use
+`slot` for fixed-size storage with values addressed by hash slot, or
+`auto` to follow the library default. Results record the requested and
+resolved mappings. The historical measurements below predate this change.
+
 ### Test suites
 
 Four suites parametrize over `(batch_size, num_tables, optimizer, pooling_mode)`

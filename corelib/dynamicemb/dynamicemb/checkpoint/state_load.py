@@ -31,6 +31,7 @@ from dynamicemb.checkpoint.files import load_from_json, resolve_checkpoint_value
 from dynamicemb.dynamicemb_config import DynamicEmbTableOptions
 from dynamicemb.key_ownership import OwnershipRule
 from dynamicemb.score.args import ScoreArg
+from dynamicemb.state.key_index_ops import _insert_storage_keys
 from dynamicemb.types import (
     EMBEDDING_TYPE,
     KEY_TYPE,
@@ -180,7 +181,7 @@ def _validate_load_meta(
     include_optim: bool,
     routing_options: Optional[DynamicEmbTableOptions] = None,
 ) -> _LoadParams:
-    """Shared validation for checkpoint loading.
+    """Validate a checkpoint shard without changing the table or optimizer.
 
     Reads meta JSON, validates opt_type / evict_strategy / dist_type, resolves
     the value files' precision and row width, resolves include_optim, and checks
@@ -261,9 +262,6 @@ def _validate_load_meta(
     if runtime_optstate_dim == 0:
         include_optim = False
 
-    if include_optim:
-        state.optimizer.set_opt_args(meta_data)
-
     num_keys = os.path.getsize(emb_key_path) // KEY_TYPE.itemsize
     emb_dtype, opt_state_dtype, ckpt_emb_dim = resolve_checkpoint_value_layout(
         meta_data, embedding_file_path, num_keys, dim
@@ -339,7 +337,7 @@ def _load_key_values(
     scores: Optional[torch.Tensor] = None,
     opt_states: Optional[torch.Tensor] = None,
     table_id: int = 0,
-) -> None:
+) -> torch.Tensor:
     dim = embeddings.size(1)
     emb_dim_cfg = state.buffers.emb_dims_list[table_id]
     runtime_optstate_dim = state.optimizer.get_state_dim(emb_dim_cfg)
@@ -418,7 +416,7 @@ def _load_key_values(
             value=torch.zeros(keys.numel(), dtype=SCORE_TYPE, device=keys.device),
             policy=state.score_policy.policy,
         )
-        indices = state.key_index_map.insert(keys, tid_tensor, place_arg)
+        indices = _insert_storage_keys(state, keys, tid_tensor, place_arg)
         # The score blocks are keyed by slot, the values by row (the same thing
         # unless the table stores rows).
         state.key_index_map.scatter_score_blocks(
@@ -427,7 +425,7 @@ def _load_key_values(
             scores.to(SCORE_TYPE).contiguous(),
         )
         state.buffers.store(table_id, indices, values)
-        return
+        return values
 
     policy = ScorePolicy.ASSIGN
     tid_tensor = torch.full(
@@ -452,5 +450,6 @@ def _load_key_values(
         policy=policy,
     )
 
-    indices = state.key_index_map.insert(keys, tid_tensor, score_arg_insert)
+    indices = _insert_storage_keys(state, keys, tid_tensor, score_arg_insert)
     state.buffers.store(table_id, indices, values)
+    return values

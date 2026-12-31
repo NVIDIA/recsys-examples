@@ -18,7 +18,8 @@
 from typing import Optional, Tuple
 
 import torch
-from dynamicemb.batched_dynamicemb_function import _bool_item, _initialize_rows
+from dynamicemb.lookup.initialization import create_initialized_rows
+from dynamicemb.lookup.unique import _bool_item
 from dynamicemb.initializer import MultiTableInitializer
 from dynamicemb.key_value_table import (
     DynamicEmbCache,
@@ -26,9 +27,10 @@ from dynamicemb.key_value_table import (
     _select,
     score_source,
 )
+from dynamicemb.optimizer import BaseDynamicEmbeddingOptimizer
 from dynamicemb.state.mixed_dim_buffers import padded_values
 from dynamicemb.types import CopyMode, MultiTableAdmitter
-from dynamicemb_extensions import EvictStrategy, PaddedBufferView, flagged_compact
+from dynamicemb_extensions import EvictStrategy, flagged_compact
 
 
 def prefetch_nine_cache_path(
@@ -36,13 +38,14 @@ def prefetch_nine_cache_path(
     storage: Storage,
     unique_keys: torch.Tensor,
     unique_table_ids: torch.Tensor,
-    padded_view: PaddedBufferView,
-    emb_dtype: torch.dtype,
     initializer: MultiTableInitializer,
+    optimizer: BaseDynamicEmbeddingOptimizer,
     evict_strategy: Optional[EvictStrategy],
     accumulated_frequency: Optional[torch.Tensor],
     admitter: Optional[MultiTableAdmitter],
     key_scores: Optional[torch.Tensor] = None,
+    *,
+    table_score: int,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Cache prefetch with counter protection and overflow buffer (CachePolicy.NINE).
 
@@ -73,14 +76,17 @@ def prefetch_nine_cache_path(
             state.evict_strategy, accumulated_frequency, key_scores
         )
 
-        # 1. Lookup with overflow fallback; pin what is found (the counter kernel
-        # skips the misses' slots, -1).
+        # 1. Lookup and pin hits in the main or overflow table.
         with torch.cuda.nvtx.range("op:cache_lookup"):
             _, founds, cache_indices = cache.lookup(
-                unique_keys, unique_table_ids, score_input
+                unique_keys,
+                unique_table_ids,
+                score_input,
+                update_scores=True,
+                table_score=table_score,
+                pin=True,
             )
         slot_indices = cache_indices.clone()
-        cache.increment_counter(cache_indices, unique_table_ids)
 
         # 2. The misses. ``score_input`` is what the cache's score is made from;
         # the frequency is kept for admission, which counts by it.
@@ -154,13 +160,8 @@ def prefetch_nine_cache_path(
                 admitted, [miss_keys, miss_tids]
             )
         if num_adm > 0:
-            values[adm_rows] = _initialize_rows(
-                state,
-                initializer,
-                adm_keys,
-                adm_tids,
-                padded_view,
-                emb_dtype,
+            values[adm_rows] = create_initialized_rows(
+                state.buffers, initializer, optimizer, adm_keys, adm_tids
             ).values
 
         # 6. The score a key enters the cache with. An LFU key the store has comes
@@ -192,7 +193,11 @@ def prefetch_nine_cache_path(
                 evicted_tids,
                 num_refused,
             ) = cache.insert_and_evict(
-                cache_keys, cache_tids, insert_scores, report_refused=True
+                cache_keys,
+                cache_tids,
+                insert_scores,
+                report_refused=True,
+                table_score=table_score,
             )
         if num_refused > 0:
             raise RuntimeError(

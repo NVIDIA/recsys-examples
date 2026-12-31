@@ -15,6 +15,7 @@ import torch
 from dynamicemb.key_ownership import murmur3_hash_64bits
 from dynamicemb.scored_hashtable import ScoreArg, ScoreSpec, get_scored_table
 from dynamicemb_extensions import ScorePolicy
+from table_operation.placement_helpers import assert_reused_rows
 
 BUCKET = 16
 EMPTY_KEY = (1 << 64) - 1
@@ -87,9 +88,11 @@ def test_eviction_reuses_the_victims_row():
 
     newcomers = _keys(100, 100 + BUCKET // 2)
     tids, score = _args(table, newcomers, score=10)
+    rows_before = table.rows_.clone()
     rows, num_evicted, _, ev_rows, _, _ = table.insert_and_evict(newcomers, tids, score)
     assert num_evicted == newcomers.numel()
     assert table.num_rows(0) == BUCKET, "eviction must not allocate"
+    assert_reused_rows(table, rows_before, table.slots_of(newcomers, tids), rows)
     # The victims held exactly the rows the newcomers now hold.
     assert sorted(rows.tolist()) == sorted(ev_rows.tolist())
 
@@ -105,6 +108,7 @@ def test_erased_slot_keeps_its_row_for_the_next_key():
 
     gone = keys[:4]
     gone_tids, _ = _args(table, gone)
+    rows_before = table.rows_.clone()
     present = table.erase(gone, gone_tids, return_indices=True)
     assert bool((present >= 0).all())
     assert table.num_rows(0) == BUCKET, "erase does not hand rows back"
@@ -117,7 +121,8 @@ def test_erased_slot_keeps_its_row_for_the_next_key():
 
     fresh = _keys(100, 104)
     tids, score = _args(table, fresh)
-    fresh_rows = table.insert(fresh, tids, score)
+    fresh_rows, fresh_slots = table.insert(fresh, tids, score, return_slots=True)
+    assert_reused_rows(table, rows_before, fresh_slots, fresh_rows)
     assert sorted(fresh_rows.tolist()) == sorted(rows[:4].tolist())
     assert table.num_rows(0) == BUCKET, "reclaimed rows are reused, not re-allocated"
 

@@ -49,6 +49,17 @@ replica_sync.mark_synced()
 
 ## 4. The sync
 
+The training loop stops prefetching, finishes all queued forwards and backwards,
+then calls the two syncs on every rank. It may resume prefetching after both
+return. Prefetch records the access timestamp, while backward writes the value
+and optimizer state. Advancing the threshold between them can hide the update
+from the next sync.
+
+Before scanning timestamps, DynamicEmb checks local completion and propagates
+preflight errors across the shard and replica groups. A pending batch leaves the
+threshold unchanged on every rank. The caller can finish that batch and retry.
+After a common checkpoint load, `mark_synced()` checks local completion only.
+
 Each call to `DynamicEmbReplicaSync.sync()` passes every local DynamicEmb table
 to one Torch operator, `torch.ops.dyn_emb.replica_sync_batch_`. Tables can
 belong to different kernels and have different widths, dtypes, initializers and
