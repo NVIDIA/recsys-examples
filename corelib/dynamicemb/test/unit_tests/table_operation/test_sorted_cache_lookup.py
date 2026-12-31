@@ -13,22 +13,17 @@ key at all (the empty key), over a cache half full and one that has evicted.
 import pytest
 import torch
 from cache_helpers import BUCKET, make_cache
+from dynamicemb.score.args import get_find_score_arg
 
 EMPTY_KEY = -1  # the empty key, as an int64: not a key a table may hold
 IMPL = "DYNAMICEMB_CACHE_LOOKUP_IMPL"
 
 
-def lookup(cache, keys, impl, monkeypatch):
-    # impl: "scalar" or "sorted" force a kernel, "" leaves it to the table.
-    monkeypatch.setenv(IMPL, impl)
-    _, founds, slots = cache.lookup(keys, torch.zeros_like(keys))
-    torch.cuda.synchronize()
-    return founds.clone(), slots.clone()
-
-
-@pytest.mark.parametrize("buckets", [8, 128])
-@pytest.mark.parametrize("fill", [0.5, 2.0])
-def test_sorted_lookup_answers_as_the_plain_one(buckets, fill, monkeypatch):
+@pytest.mark.parametrize(
+    "buckets,fill", [(1, 1.0), (13, 1.0), (8, 0.5), (8, 2.0), (128, 0.5), (128, 2.0)]
+)
+@pytest.mark.parametrize("training", [False, True], ids=["eval", "train"])
+def test_sorted_lookup_matches_scalar_scores_and_slots(buckets, fill, training, monkeypatch):
     cache = make_cache(buckets)
     device = torch.device("cuda")
     monkeypatch.setenv("DYNAMICEMB_CACHE_EVICT_IMPL", "scan")
@@ -38,30 +33,54 @@ def test_sorted_lookup_answers_as_the_plain_one(buckets, fill, monkeypatch):
     for chunk in inserted.split(1 << 12):
         cache.insert_and_evict(chunk, torch.zeros_like(chunk))
 
+    cache.training = training
+    table = cache.key_index_map
     generator = torch.Generator(device=device).manual_seed(0)
-    count = 4 * buckets * 16
-    known = inserted[torch.randperm(inserted.numel(), device=device, generator=generator)[:count]]
-    new = torch.arange(10**7, 10**7 + count, dtype=torch.int64, device=device)
-    nothing = torch.full((count // 8,), EMPTY_KEY, dtype=torch.int64, device=device)
-    keys = torch.cat([known, new, nothing])
-    keys = keys[torch.randperm(keys.numel(), device=device, generator=generator)]
+    count = inserted.numel() if fill == 1.0 else 4 * buckets * 16
+    sample = torch.randperm(inserted.numel(), device=device, generator=generator)[:count]
+    known = inserted[sample]
+    new = torch.arange(10**7, 10**7 + count, device=device)
+    nothing = torch.full((count // 8,), EMPTY_KEY, device=device)
 
-    plain_found, plain_slots = lookup(cache, keys, "scalar", monkeypatch)
-    sorted_found, sorted_slots = lookup(cache, keys, "sorted", monkeypatch)
-    assert bool(plain_found.any()) and not bool(plain_found.all())
-    assert torch.equal(plain_found, sorted_found)
-    assert torch.equal(plain_slots, sorted_slots)
+    # Start each prefix with a resident even after the fill evicted some keys.
+    resident = known[table.slots_of(known, torch.zeros_like(known)) >= 0][0]
+    rest = torch.cat([known[known != resident], new, nothing])
+    order = torch.randperm(rest.numel(), device=device, generator=generator)
+    keys = torch.cat([resident.view(1), rest[order]])
 
-    # Left to the table, the lookup answers the same whichever kernel it takes:
-    # the sorted one for the cache that has evicted, the plain one for the half
-    # full cache.
-    assert not cache.key_table.has_pending_sample  # both kernels were forced
-    assert not cache.key_table.nearly_full()  # unknown, schedule the first count
+    def probe(query, tids):
+        monkeypatch.setenv(IMPL, "scalar")
+        read_only = get_find_score_arg(cache._state, query.numel(), device, const_lookup=True)
+        return table.lookup_with_overflow(query, tids, read_only)
+
+    for size in (1, 31, 32, 33, 511, keys.numel()):
+        query = keys[:size]
+        tids = torch.zeros_like(query)
+        before, expected_hits, expected_slots = probe(query, tids)
+        assert expected_hits[0]
+        for impl in ("scalar", "sorted"):
+            monkeypatch.setenv(IMPL, impl)
+            scores, hits, slots = cache.lookup(query, tids)
+            torch.testing.assert_close(hits, expected_hits)
+            torch.testing.assert_close(slots, expected_slots)
+            after, _, _ = probe(query, tids)
+            torch.testing.assert_close(scores[hits], after[hits])
+            if training:
+                assert (after[hits] > before[hits]).all()
+            else:
+                torch.testing.assert_close(after[hits], before[hits])
+            before = after
+
+    # Forced lookups bypass sampling. Check automatic dispatch on the full batch.
+    assert not expected_hits.all()
+    assert not cache.key_table.has_pending_sample
+    assert not cache.key_table.nearly_full()
     torch.cuda.synchronize()
     assert cache.key_table.nearly_full() == (fill >= 1.0)
-    auto_found, auto_slots = lookup(cache, keys, "", monkeypatch)
-    assert torch.equal(plain_found, auto_found)
-    assert torch.equal(plain_slots, auto_slots)
+    monkeypatch.delenv(IMPL, raising=False)
+    _, hits, slots = cache.lookup(keys, torch.zeros_like(keys))
+    torch.testing.assert_close(hits, expected_hits)
+    torch.testing.assert_close(slots, expected_slots)
 
 
 def test_the_table_follows_how_full_it_is(monkeypatch):
@@ -91,37 +110,6 @@ def test_the_table_follows_how_full_it_is(monkeypatch):
     table.reset()
     assert table.key_table.estimated_size is None
     assert not table.nearly_full()
-
-
-@pytest.mark.parametrize("buckets", [1, 13])
-def test_sorted_training_lookup_matches_slots_and_stored_scores(buckets, monkeypatch):
-    from dynamicemb.score.args import get_find_score_arg
-
-    cache = make_cache(buckets)
-    table = cache._state.key_index_map
-    device = torch.device("cuda")
-    keys = torch.arange(1, 1 + buckets * BUCKET, device=device)
-    for batch in keys.split(512):
-        cache.insert_and_evict(batch, torch.zeros_like(batch))
-    queries = torch.cat([keys, keys + 10**7, keys.new_tensor([EMPTY_KEY])])
-    generator = torch.Generator(device=device).manual_seed(47)
-    queries = queries[torch.randperm(len(queries), generator=generator, device=device)]
-    for size in (1, 31, 32, 33, 511, queries.numel()):
-        query = queries[:size]
-        tids = torch.zeros_like(query)
-        read_only = get_find_score_arg(cache._state, size, device, const_lookup=True)
-        monkeypatch.setenv(IMPL, "scalar")
-        _, expected_hits, expected_slots = table.lookup_with_overflow(query, tids, read_only)
-        monkeypatch.setenv(IMPL, "sorted")
-        score, hits, slots = cache.lookup(query, tids)
-        torch.testing.assert_close(hits, expected_hits)
-        torch.testing.assert_close(slots, expected_slots)
-
-        # The global timer changes on each training lookup. Verify the returned
-        # scores against a read-only lookup of the values actually stored.
-        monkeypatch.setenv(IMPL, "scalar")
-        stored_score = table.lookup_with_overflow(query, tids, read_only)[0]
-        torch.testing.assert_close(score[hits], stored_score[hits])
 
 
 def test_cache_confirmation_keeps_inserts_after_snapshot():
