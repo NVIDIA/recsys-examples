@@ -214,12 +214,9 @@ extern "C" __global__ void dyn_emb_insert_collect_entry(EvictParams p) {
 - On load, `cuModuleGetFunction(&m.insert_collect, m.module,
   "dyn_emb_insert_collect_entry")` (inside the existing "unload if any entry is
   missing" guard).
-- New getter:
-  ```cpp
-  CUfunction demb_get_insert_collect_fn(int64_t key);  // same key space / module
-  ```
-- Launch reuses the existing `demb_launch_evict(fn, EvictParams, batch, stream)`
-  — no new launcher.
+- The table's `EvictionPolicy` binds the collection entry when loading its
+  module. Its `insert` method selects this entry when `evicted_counter`
+  is present.
 
 ### 4.4 `src/table_operation/insert.cu`
 
@@ -227,7 +224,7 @@ extern "C" __global__ void dyn_emb_insert_collect_entry(EvictParams p) {
   isomorphic to `launch_table_insert_kernel` but:
   - LruLfu branch: fill `EvictParams`'s
     `evicted_keys/evicted_table_ids/evicted_counter` and call
-    `demb_get_insert_collect_fn(score_fn_key)`;
+    `eviction_policy->insert(p, stream)`.
   - AoT branch: call `table_insert_collect_kernel`.
   - followed by the same `table_unlock_kernel`.
 - New host entry (**without changing the existing `table_insert` signature**):
@@ -268,7 +265,7 @@ def insert(self, keys, table_ids, score, insert_results=None, score_out=None,
     ...
     if collect_evicted:
         return table_insert_collect_evicted(
-            ..., score_fn_key=self.score_fn_key_)  # (indices, num_evicted, ev_keys, ev_tids)
+            ..., eviction_policy=self.eviction_policy_)  # (indices, num_evicted, ev_keys, ev_tids)
     indices = table_insert(...)   # as before
     return indices
 ```
@@ -440,7 +437,7 @@ All retain tests live under `test/unit_tests/retain_evicted_keys/`.
 |---|---|
 | `src/table_operation/kernels.cuh` | `insert_body` sink template + compaction; new `table_insert_collect_kernel` |
 | `src/jit/evict_lrulfu.cu` | new `dyn_emb_insert_collect_entry` |
-| `src/jit/jit_link.h` / `.cpp` | cache the new entry + `demb_get_insert_collect_fn` |
+| `src/jit/jit_link.h` / `.cpp` | bind the collection entry to `EvictionPolicy` |
 | `src/table_operation/insert.cu` | `launch_table_insert_collect_kernel` + host `table_insert_collect_evicted` |
 | `src/table_operation/table.cu` | bind `table_insert_collect_evicted` |
 | `dynamicemb/dynamicemb_config.py` | `evicted_item_mode` option |

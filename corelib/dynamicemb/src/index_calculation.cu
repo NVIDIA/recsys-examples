@@ -22,6 +22,7 @@ All rights reserved. # SPDX-License-Identifier: Apache-2.0
 #include <torch/extension.h>
 #endif
 #include <thrust/iterator/transform_iterator.h>
+#include <tuple>
 
 namespace dyn_emb {
 

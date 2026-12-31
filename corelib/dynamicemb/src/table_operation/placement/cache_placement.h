@@ -1,0 +1,25 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <ATen/core/Tensor.h>
+#include <ATen/cuda/CUDAEvent.h>
+#include <memory>
+
+namespace dyn_emb::table {
+struct KeyTable;
+}
+
+namespace dyn_emb::placement {
+// Keep the exact lengths with the offsets that produced them. Mixing counts
+// from a different batch could underallocate the compacted outputs.
+struct CachePlacement {
+  at::Tensor keys, tids, status, rows, hits, slots, previous_keys, offsets, host_counts;
+  c10::cuda::CUDAStream stream;
+  std::shared_ptr<table::KeyTable> cache;
+  at::cuda::CUDAEvent counts_ready;
+  bool synchronized = false;
+
+  void synchronize();
+};
+} // namespace dyn_emb::placement
