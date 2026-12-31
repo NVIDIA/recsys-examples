@@ -14,6 +14,9 @@ from dynamicemb_extensions import (
 )
 
 from placement_helpers import (
+    LRU_LFU_LFU_FIRST,
+    evict_high_freq_first_lfu_first,
+    make_lru_lfu_table,
     assert_reused_rows,
     lookup_insert,
     make_table,
@@ -523,11 +526,6 @@ def test_no_capacity_is_fatal_only_for_admitted_no_eviction_keys():
         lookup_insert(table, key, ids, False, allow_eviction=False)
 
 
-def _prefer_frequent_victim(scores, cur_timestamp):
-    # Logical order is LFU first, the physical order is timestamp first.
-    return -float(scores[0])
-
-
 def _ordered_rank(scores, cur_timestamp):
     # Use both logical columns. Passing a dummy timestamp reverses the ranking.
     freq = float(scores[0])
@@ -535,32 +533,21 @@ def _ordered_rank(scores, cur_timestamp):
 
 
 def _custom_eviction_policy():
-    from dynamicemb import DynamicEmbScoreStrategy as Score
     from dynamicemb.score.jit import make_eviction_policy
 
-    return make_eviction_policy((Score.LFU, Score.TIMESTAMP), _ordered_rank)
+    return make_eviction_policy(LRU_LFU_LFU_FIRST, _ordered_rank)
 
 
 @pytest.mark.parametrize("width,four_lanes", [(48, False), (128, False), (128, True)])
 @pytest.mark.parametrize("indirect", [False, True])
 @pytest.mark.parametrize("custom", [False, True])
 def test_dual_score_placement_victims(width, four_lanes, indirect, custom):
-    eviction_policy = None
-    if custom:
-        from dynamicemb import DynamicEmbScoreStrategy as Score
-        from dynamicemb.score.jit import make_eviction_policy
-
-        eviction_policy = make_eviction_policy(
-            (Score.LFU, Score.TIMESTAMP), _prefer_frequent_victim
-        )
     policy = ScorePolicy.LRU_LFU
-    table = get_scored_table(
-        capacity=[width],
+    table = make_lru_lfu_table(
+        evict_high_freq_first_lfu_first if custom else None,
+        LRU_LFU_LFU_FIRST,
         bucket_capacity=width,
         use_rows=indirect,
-        key_type=torch.int64,
-        score_specs=[ScoreSpec(name="count", policy=policy)],
-        eviction_policy=eviction_policy,
     )
     residents = torch.arange(width, device="cuda")
     ids = torch.zeros_like(residents)

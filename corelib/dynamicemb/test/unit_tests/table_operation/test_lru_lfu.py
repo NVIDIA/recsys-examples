@@ -35,6 +35,12 @@ from dynamicemb.score.jit import make_eviction_policy
 from dynamicemb.scored_hashtable import ScoreArg, ScoreSpec, get_scored_table
 from dynamicemb_extensions import InsertResult, ScorePolicy
 
+from placement_helpers import (
+    LRU_LFU_LFU_FIRST,
+    evict_high_freq_first_lfu_first,
+    make_lru_lfu_table,
+)
+
 
 @pytest.fixture
 def current_device():
@@ -241,7 +247,6 @@ def test_lru_lfu_copy_score_blocks_roundtrip(current_device):
 # The compound score in both column orders. The two are equivalent at runtime
 # (identical physical LruLfu layout); they differ only in checkpoint column order.
 LRU_LFU_TS_FIRST = (DynamicEmbScoreStrategy.TIMESTAMP, DynamicEmbScoreStrategy.LFU)
-LRU_LFU_LFU_FIRST = (DynamicEmbScoreStrategy.LFU, DynamicEmbScoreStrategy.TIMESTAMP)
 
 
 def _lru_lfu_storage(
@@ -415,13 +420,6 @@ def _evict_high_freq_first(scores, cur_timestamp):
     return -float(scores[1])
 
 
-def _evict_high_freq_first_lfu_first(scores, cur_timestamp):
-    # (LFU, TIMESTAMP): scores[0] = frequency. After the logical->physical remap
-    # this reads the SAME physical frequency word as _evict_high_freq_first, so
-    # the two evict identically despite the opposite tuple order.
-    return -float(scores[0])
-
-
 def _evict_oldest(scores, cur_timestamp):
     # Pure LRU by recency. age = cur_timestamp - scores[0] (non-negative uint64;
     # scores[0] - cur_timestamp would underflow). -age evicts the OLDEST key.
@@ -433,18 +431,6 @@ def _lfu_decay(scores, cur_timestamp):
     # formula through numba+nvJitLink (both words, gamma, math.log/max, the safe
     # cur_timestamp - scores[0] subtraction).
     return math.log(max(scores[1], 1)) + (cur_timestamp - scores[0]) * math.log(0.9)
-
-
-def _custom_table(score_fn, score_strategy, bc=128):
-    return get_scored_table(
-        capacity=[bc],
-        bucket_capacity=bc,
-        key_type=torch.int64,
-        score_specs=[
-            ScoreSpec(name="frequency", policy=ScorePolicy.LRU_LFU, is_reduction=True)
-        ],
-        eviction_policy=make_eviction_policy(score_strategy, score_fn),
-    )
 
 
 @pytest.mark.parametrize(
@@ -462,7 +448,7 @@ def test_lru_lfu_custom_score_function_ranks_by_its_dimension(
     evicts the highest-frequency probe, -age evicts the oldest probe -- different
     keys from the same table, proving the JIT'd function actually drives ranking."""
     device = torch.cuda.current_device()
-    table = _custom_table(score_fn, LRU_LFU_TS_FIRST)
+    table = make_lru_lfu_table(score_fn, LRU_LFU_TS_FIRST)
 
     n = 120
     keys = torch.arange(1, 1 + n, dtype=torch.int64, device=device)
@@ -525,7 +511,7 @@ def test_lru_lfu_decay_matches_python_oracle(current_device):
     device = torch.cuda.current_device()
     gamma = 0.9
     bc = 128
-    table = _custom_table(_lfu_decay, LRU_LFU_TS_FIRST, bc=bc)
+    table = make_lru_lfu_table(_lfu_decay, LRU_LFU_TS_FIRST, bucket_capacity=bc)
 
     n = 90
     keys = torch.arange(1, 1 + n, dtype=torch.int64, device=device)
@@ -581,12 +567,12 @@ def test_lru_lfu_score_function_logical_order_remap(current_device):
     """A score_function is written in the table's LOGICAL (tuple) order; the
     logical->physical remap makes eviction identical regardless of order.
     _evict_high_freq_first (freq=scores[1], for TIMESTAMP-first) and
-    _evict_high_freq_first_lfu_first (freq=scores[0], for LFU-first) both rank by
+    evict_high_freq_first_lfu_first (freq=scores[0], for LFU-first) both rank by
     physical frequency, so on identical tables they evict the SAME keys."""
     device = torch.cuda.current_device()
 
     def _run(fn, strat):  # codespell:ignore strat
-        table = _custom_table(fn, strat)  # codespell:ignore strat
+        table = make_lru_lfu_table(fn, strat)  # codespell:ignore strat
         n = 100
         keys = torch.arange(1, 1 + n, dtype=torch.int64, device=device)
         tids = torch.zeros(n, dtype=torch.int64, device=device)
@@ -613,7 +599,7 @@ def test_lru_lfu_score_function_logical_order_remap(current_device):
         return set(int(k) for k in evk.tolist())
 
     evicted_ts = _run(_evict_high_freq_first, LRU_LFU_TS_FIRST)
-    evicted_lfu = _run(_evict_high_freq_first_lfu_first, LRU_LFU_LFU_FIRST)
+    evicted_lfu = _run(evict_high_freq_first_lfu_first, LRU_LFU_LFU_FIRST)
     assert len(evicted_ts) > 0 and evicted_ts == evicted_lfu, (
         "logical->physical remap must make (TIMESTAMP,LFU) and (LFU,TIMESTAMP) "
         "score_functions of the same physical meaning evict identically"
@@ -835,7 +821,7 @@ def test_lru_lfu_plain_insert_evicts_via_cubin(current_device):
     proves the plain-insert path drove eviction through the custom cubin."""
     device = torch.cuda.current_device()
     bc = 128
-    table = _custom_table(_evict_high_freq_first, LRU_LFU_TS_FIRST, bc=bc)
+    table = make_lru_lfu_table(_evict_high_freq_first, LRU_LFU_TS_FIRST, bucket_capacity=bc)
     assert table.eviction_policy_.is_custom
 
     # Fill the single bucket exactly with frequency-1 keys (no eviction yet).
@@ -1361,7 +1347,7 @@ def test_lru_lfu_erase_reclaimed_slot_is_reused_before_evicting_live_keys(
 
 
 def test_custom_eviction_policy_collects_plain_insert_victim(current_device):
-    table = _custom_table(_evict_high_freq_first, LRU_LFU_TS_FIRST)
+    table = make_lru_lfu_table(_evict_high_freq_first, LRU_LFU_TS_FIRST)
     keys = torch.arange(128, device="cuda")
     ids = torch.zeros_like(keys)
     _insert(table, keys, ids, keys + 1)

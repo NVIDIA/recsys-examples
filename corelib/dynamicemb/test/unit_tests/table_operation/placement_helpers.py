@@ -3,12 +3,35 @@
 import math
 
 import torch
+from dynamicemb import DynamicEmbScoreStrategy
+from dynamicemb.score.jit import make_eviction_policy
 from dynamicemb.scored_hashtable import ScoreSpec, get_scored_table
 from dynamicemb_extensions import (
     ScorePolicy,
     new_placement_counts,
     storage_key_placement,
 )
+
+
+LRU_LFU_LFU_FIRST = (DynamicEmbScoreStrategy.LFU, DynamicEmbScoreStrategy.TIMESTAMP)
+
+
+def evict_high_freq_first_lfu_first(scores, cur_timestamp):
+    # Logical LFU-first order maps scores[0] to the physical frequency column.
+    return -float(scores[0])
+
+
+def make_lru_lfu_table(score_fn, score_strategy, bucket_capacity=128, *, use_rows=False):
+    return get_scored_table(
+        capacity=[bucket_capacity],
+        bucket_capacity=bucket_capacity,
+        use_rows=use_rows,
+        key_type=torch.int64,
+        score_specs=[
+            ScoreSpec(name="frequency", policy=ScorePolicy.LRU_LFU, is_reduction=True)
+        ],
+        eviction_policy=make_eviction_policy(score_strategy, score_fn),
+    )
 
 
 def make_table(dtype, rows=True, bucket_capacity=128, policy=ScorePolicy.ACCUMULATE):
