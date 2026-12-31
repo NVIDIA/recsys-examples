@@ -8,6 +8,10 @@ The three CUDA translation units register their Python bindings in
    selects the probe strategy. The [storage probe](storage/probe.cuh) can run
    the [admission counter probe](counter/probe.cuh) inside the same kernel.
    Storage owns the launch order, including the separate wide-counter path.
+   The fourth result owns this batch's zeroed queue counters. Pass it to cache
+   placement on the same stream to include storage eviction statistics in the
+   count readback. Standalone cache calls allocate their own counters. A retry
+   clears refusals but preserves storage statistics.
 2. [cache_key_placement](cache/cache_key_placement.cu) pins hits and reserves
    slots before replacing victims. [Publication](cache/publish.cuh) commits
    the batch or releases its reservations on refusal. The op enqueues a
@@ -36,7 +40,9 @@ The three CUDA translation units register their Python bindings in
   and counter dispatch poll the latest completed main-bucket count only when
   it affects kernel selection. One reduction and pinned host copy can be
   outstanding per table. Mutations during a copy request another sample.
-  CUDA graph capture defers sampling.
+  Storage placement requests a refresh even without a cache. The paired
+  cache wait cancels that request only if no storage slot was added and no
+  other mutation needs a refresh. CUDA graph capture defers sampling.
 - Cache placement chooses sorted lookup at an estimated 95% occupancy.
   Automatic dispatch requests an asynchronous main-bucket count when the
   estimate is unknown, crosses the threshold or follows a keyed erase.

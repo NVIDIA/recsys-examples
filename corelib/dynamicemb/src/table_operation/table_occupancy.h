@@ -14,6 +14,20 @@ namespace dyn_emb::table {
 // orders mutations and probes. Neither estimate decides whether a key fits.
 class TableOccupancy {
  public:
+  // Standalone placement has no host result. Request a sample immediately,
+  // but let the paired cache wait cancel this request if storage did not grow.
+  // Never cancel a refresh requested by an earlier or later mutation.
+  uint64_t record_storage_placement() {
+    const bool already_dirty = dirty_;
+    mark_dirty();
+    return already_dirty ? 0 : mutation_;
+  }
+
+  void confirm_size_unchanged(uint64_t mutation) {
+    if (mutation && mutation == mutation_)
+      dirty_ = false;
+  }
+
   void invalidate() {
     estimated_size_.reset();
     // Keep the outstanding copy alive. Its result can still serve as a stale
@@ -21,7 +35,7 @@ class TableOccupancy {
     sample_delta_.reset();
     recount_after_erase_ = false;
     full_checked_ = false;
-    dirty_ = true;
+    mark_dirty();
   }
 
   // A keyed erase can remove at most one entry per request. Charge that
@@ -29,7 +43,7 @@ class TableOccupancy {
   void record_key_erase(int64_t num_keys) {
     if (!num_keys)
       return;
-    dirty_ = true;
+    mark_dirty();
     recount_after_erase_ = true;
     if (estimated_size_)
       estimated_size_ = std::max<int64_t>(0, *estimated_size_ - num_keys);
@@ -44,7 +58,7 @@ class TableOccupancy {
   }
 
   void record_cache_insert(int64_t inserted, int64_t evicted, int64_t capacity) {
-    dirty_ = true;
+    mark_dirty();
     const int64_t delta = inserted - evicted;
     if (estimated_size_)
       estimated_size_ = std::min(capacity, *estimated_size_ + delta);
@@ -113,6 +127,12 @@ class TableOccupancy {
     dirty_ = false;
   }
 
+  void mark_dirty() {
+    ++mutation_;
+    dirty_ = true;
+  }
+
+  uint64_t mutation_ = 0;
   double load_factor_ = 0.0;
   bool dirty_ = true;
   at::Tensor host_count_;

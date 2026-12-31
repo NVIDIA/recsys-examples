@@ -71,6 +71,10 @@ __global__ void finalize_cache_placement(
       const auto action = classify_cache_key(hits[i], status[i]);
       reinterpret_cast<uint8_t *>(hits)[i] = static_cast<uint8_t>(action);
       flags = pack_worklist_flags(action, previous_keys[i]);
+      // Storage has already committed, including readmitted cache hits and
+      // batches rejected by cache. Replacing a victim does not grow storage.
+      const bool grew = status[i] == ProbeStatus::Empty || status[i] == ProbeStatus::Reclaimed;
+      flags |= uint64_t(grew) << worklist_bit_offset(WorkList::StorageGrowth);
     }
     const auto counts = Reduce(scratch).Sum(flags);
     if (threadIdx.x == 0)

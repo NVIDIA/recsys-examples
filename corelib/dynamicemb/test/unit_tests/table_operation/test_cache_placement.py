@@ -72,7 +72,8 @@ def test_cache_placement_keeps_batch_hits_in_main_and_overflow(two_table_cache):
 
 
 @pytest.mark.parametrize("extra", [0, 1], ids=["exact-fit", "one-too-many"])
-def test_cache_placement_rolls_back_both_tables_on_refusal(two_table_cache, extra):
+@pytest.mark.parametrize("readmit_hit", [False, True])
+def test_cache_placement_rolls_back_both_tables_on_refusal(two_table_cache, extra, readmit_hit):
     table = two_table_cache
     # An earlier batch pins key 0 in both tables.
     pinned_keys = torch.zeros(2, dtype=torch.long, device="cuda")
@@ -89,9 +90,10 @@ def test_cache_placement_rolls_back_both_tables_on_refusal(two_table_cache, extr
     tids = torch.zeros_like(keys)
     tids[0] = 1
     storage = get_scored_table([2 * capacity, BUCKET], BUCKET)
-    lookup_insert(storage, pinned_keys, pinned_tids, None)
+    if not readmit_hit:
+        lookup_insert(storage, pinned_keys, pinned_tids, None)
     status, _, rows, counts = lookup_insert(storage, keys, tids, None, return_counts=True)
-    assert status[1] == 1
+    assert status[1] == (2 if readmit_hit else 1)
 
     if extra:
         overflow_keys = table_partition(
@@ -105,12 +107,11 @@ def test_cache_placement_rolls_back_both_tables_on_refusal(two_table_cache, extr
             table.overflow_bucket_sizes, table._ref_counter,
         )
         before = [tensor.clone() for tensor in state]
-        slots, miss, victims, init, rejected, split, backfill, refused, _, _ = place_cache(
+        slots, miss, victims, init, rejected, split, refused, _, _ = place_cache(
             table, keys, tids, status, rows, counts, early_gather=True
         )
         assert refused == 1
         assert slots[0] >= 0  # Table 1 had a reservation to release.
-        assert not backfill
         assert all(x.numel() == 0 for x in (*miss, *victims, *init, rejected, *split))
         for actual, expected in zip(state, before):
             torch.testing.assert_close(actual, expected)
@@ -140,11 +141,10 @@ def test_read_rows_only_for_storage_hits():
     assert (rows[:2] >= 0).all() and rows[2:].tolist() == [-1, -1]
 
     cache = get_scored_table([128, 128], 128, enable_overflow=True)
-    cache_slots, miss, _, init, rejected, _, backfill, *counts = place_cache(
+    cache_slots, miss, _, init, rejected, _, *counts = place_cache(
         cache, keys, tids, status, rows
     )
     assert counts == [0, 0, 0]
-    assert not backfill
     read_rows, destinations, tables = miss
     torch.testing.assert_close(destinations, cache_slots[:3])
     assert tables.tolist() == [0, 0, 1]
@@ -242,11 +242,10 @@ def test_compacted_exchange_rows_stay_in_input_order(n, sequence, monkeypatch):
         table, warm_keys, tids[hit], torch.ones_like(tids[hit], dtype=torch.uint8), rows[hit]
     )
     status = (indices % 6).byte()
-    slots, miss, victims, init, rejected, split, backfill, *counts = place_cache(
+    slots, miss, victims, init, rejected, split, *counts = place_cache(
         table, keys, tids, status, rows, early_gather=sequence
     )
     assert counts == [0, 0, 0]
-    assert backfill == bool((hit & (status >= 2)).any())
     assert all(x.numel() == 0 for x in victims)
     missing, fresh = ~hit & (status != 0), ~hit & (status >= 2)
     for actual, expected in zip(

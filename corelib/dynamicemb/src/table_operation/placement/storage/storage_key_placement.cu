@@ -74,7 +74,7 @@ publish_storage_and_counter(Table table, int64_t n, const int64_t *slots,
 }
 
 auto storage_key_placement(
-    const KeyTable &table, const Tensor &keys, const Tensor &tids,
+    const std::shared_ptr<KeyTable> &storage_table, const Tensor &keys, const Tensor &tids,
     const OptionalTensor &scores, ScorePolicyType policy,
     const std::optional<PlacementCounter> &frequency_admission,
     const OptionalTensor &increments, const OptionalTensor &admission_mask,
@@ -84,6 +84,8 @@ auto storage_key_placement(
   // Match segmented_unique: presence enables the mode, even for "0".
   TORCH_CHECK(std::getenv("DEMB_DETERMINISM_MODE") == nullptr,
               "Key placement does not yet support DEMB_DETERMINISM_MODE");
+  TORCH_CHECK(storage_table, "missing storage key table");
+  auto &table = *storage_table;
   const auto *keys_ptr = checked_key_ptr(keys);
   c10::cuda::CUDAGuard guard(keys.device());
   const auto *eviction_policy = table.eviction_policy.get();
@@ -295,6 +297,8 @@ auto storage_key_placement(
         status.data_ptr<uint8_t>(), tids_ptr, counter_evictions);
     DEMB_CUDA_KERNEL_LAUNCH_CHECK();
   }
+  // Even a failed NO_EVICTION batch may have filled some vacant slots.
+  const auto mutation = n ? table.occupancy.record_storage_placement() : 0;
   if (n && frequency_admission)
     frequency_admission->first->invalidate_occupancy();
   if (n && !allow_eviction) {
@@ -306,7 +310,8 @@ auto storage_key_placement(
   }
   return std::make_tuple(
       status, slot_indices, output_rows,
-      StoragePlacementCounts{work_counts, at::cuda::getCurrentCUDAStream()});
+      StoragePlacementCounts{work_counts, at::cuda::getCurrentCUDAStream(),
+                             storage_table, mutation});
 }
 } // namespace
 

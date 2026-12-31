@@ -16,6 +16,8 @@ namespace dyn_emb::placement {
 struct StoragePlacementCounts {
   at::Tensor values;
   c10::cuda::CUDAStream stream;
+  std::shared_ptr<table::KeyTable> storage;
+  uint64_t storage_mutation;
   bool cache_started = false;
 };
 
@@ -25,6 +27,8 @@ struct CachePlacement {
   at::Tensor keys, tids, rows, actions, slots, previous_keys, offsets, host_counts;
   c10::cuda::CUDAStream stream;
   std::shared_ptr<table::KeyTable> cache;
+  std::shared_ptr<table::KeyTable> storage;
+  uint64_t storage_mutation = 0;
   at::cuda::CUDAEvent counts_ready;
   bool synchronized = false;
 

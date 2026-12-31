@@ -119,6 +119,7 @@ CachePlacement cache_key_placement(const std::shared_ptr<KeyTable> &table,
   check_tensor_vector(rows, dev, at::kLong, n, "storage rows");
   auto stream = at::cuda::getCurrentCUDAStream();
   Tensor work_counts;
+  const bool first_attempt = storage_counts && !storage_counts->cache_started;
   if (storage_counts) {
     TORCH_CHECK(storage_counts->stream == stream,
                 "cache placement must use the storage placement stream");
@@ -150,6 +151,10 @@ CachePlacement cache_key_placement(const std::shared_ptr<KeyTable> &table,
   // finalize_cache_placement changed each hit byte into a CacheAction.
   CachePlacement placement{keys,  tids,          rows,    hits.view(at::kByte),
                            slots, previous_keys, offsets, host_counts, stream, table};
+  if (first_attempt) {
+    placement.storage = storage_counts->storage;
+    placement.storage_mutation = storage_counts->storage_mutation;
+  }
   placement.counts_ready.record(stream);
   return placement;
 }
@@ -164,6 +169,8 @@ void CachePlacement::synchronize() {
     return;
   // Reuse the counts already copied for compaction, including on repeated waits.
   const auto *counts = host_counts.data_ptr<int64_t>();
+  if (storage && !counts[int(WorkList::StorageGrowth)])
+    storage->occupancy.confirm_size_unchanged(storage_mutation);
   if (counts[kRefusedCount])
     cache->invalidate_occupancy();
   else

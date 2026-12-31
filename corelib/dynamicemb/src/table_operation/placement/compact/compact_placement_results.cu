@@ -73,7 +73,7 @@ auto compact_placement_results(const CachePlacement &placement, bool can_reject,
       placement.slots, std::make_tuple(miss_read_rows, miss_slots, miss_tids),
       std::make_tuple(victim_keys, victim_slots, victim_tids),
       std::make_tuple(init_slots, init_keys, init_tids), non_admitted_positions,
-      std::make_tuple(ready_slots, pending_slots), counts[int(WorkList::Backfill)] != 0,
+      std::make_tuple(ready_slots, pending_slots),
       counts[kRefusedCount], counts[kUnplacedCount],
       retain ? counts[kCountWords] : int64_t(0));
 }

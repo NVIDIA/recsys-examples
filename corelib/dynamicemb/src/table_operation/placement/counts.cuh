@@ -8,7 +8,7 @@ namespace dyn_emb::placement {
 // The cache publisher and result compaction must use identical block boundaries.
 constexpr int kBlock = 128;
 
-enum class WorkList { Miss, Initialize, Backfill, Rejected, Victim, Count };
+enum class WorkList { Miss, Initialize, StorageGrowth, Rejected, Victim, Count };
 constexpr int kLists = static_cast<int>(WorkList::Count);
 enum CountIndex {
   kRefusedCount = kLists,
@@ -19,11 +19,11 @@ enum CountIndex {
 };
 
 // Publication owns the classification used for both counting and compaction.
-enum class CacheAction : uint8_t { Hit, Readmitted, Read, Initialize, Reject };
+enum class CacheAction : uint8_t { Hit, Read, Initialize, Reject };
 
 __device__ inline CacheAction classify_cache_key(bool hit, uint8_t status) {
   if (hit)
-    return is_admitted(status) ? CacheAction::Readmitted : CacheAction::Hit;
+    return CacheAction::Hit;
   if (status == ProbeStatus::Skipped)
     return CacheAction::Reject;
   return status == ProbeStatus::Hit ? CacheAction::Read : CacheAction::Initialize;
@@ -42,7 +42,6 @@ __device__ constexpr int worklist_bit_offset(WorkList list) {
 __device__ inline uint64_t pack_worklist_flags(CacheAction action, Key previous_key) {
   return (uint64_t(needs_cache_slot(action)) << worklist_bit_offset(WorkList::Miss)) |
          (uint64_t(action == CacheAction::Initialize) << worklist_bit_offset(WorkList::Initialize)) |
-         (uint64_t(action == CacheAction::Readmitted) << worklist_bit_offset(WorkList::Backfill)) |
          (uint64_t(action == CacheAction::Reject) << worklist_bit_offset(WorkList::Rejected)) |
          (uint64_t(Bucket::is_valid(previous_key)) << worklist_bit_offset(WorkList::Victim));
 }

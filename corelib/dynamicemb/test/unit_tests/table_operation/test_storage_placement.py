@@ -298,21 +298,58 @@ def test_key_table_owns_tensors_without_retaining_python_table():
         assert ((status == 1) == expected_hit).all()
 
 
-def test_placement_and_lookup_share_cached_load_factor():
+@pytest.mark.parametrize("prime_sample", [False, True])
+def test_placement_and_lookup_share_cached_load_factor(prime_sample, monkeypatch):
+    monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
     table = make_table(torch.int64)
+    storage = table.key_table
     keys = torch.arange(128, device="cuda")
     ids = torch.zeros_like(keys)
-    score = torch.ones_like(keys)
-    table.insert(keys[:-1], ids[:-1], ScoreArg(name="count", value=score[:-1]))
-    storage = table.key_table
+    stream = torch.cuda.current_stream()
+    if prime_sample:
+        assert storage.cached_load_factor() == 0
+        stream.synchronize()
+        assert storage.cached_load_factor() == 0
+        assert not storage.has_pending_sample
+
+    status, slots, _ = lookup_insert(table, keys, ids, None)
+    assert (status == 2).all() and slots.unique().numel() == 128
+    assert table.bucket_sizes.item() == 128
+    assert storage is table.key_table
+    # Consume any pre-insert sample and enqueue the post-insert sample.
     assert storage.cached_load_factor() == 0
-    torch.cuda.synchronize()
+    stream.synchronize()
+    assert storage.cached_load_factor() == 1.0
     assert table._prefer_four_lane_lookup()
+
+    # The paired path can prove no growth even when every cache lookup misses.
+    cache = get_scored_table([1024], 1024, enable_overflow=True)
+    status, _, rows, counts = lookup_insert(table, keys, ids, None, return_counts=True)
+    assert (status == 1).all()
+    slots, *_, refused, _, _ = place_cache(cache, keys, ids, status, rows, counts)
+    assert refused == 0
+    assert storage.cached_load_factor() == 1.0
+    assert not storage.has_pending_sample
+    cache.decrement_counter(slots, ids)
+
+    # A delayed wait must not cancel a newer mutation's refresh.
+    status, _, rows, counts = lookup_insert(table, keys, ids, None, return_counts=True)
+    table.erase(keys[:1], ids[:1])
+    slots, *_, refused, _, _ = place_cache(cache, keys, ids, status, rows, counts)
+    assert refused == 0
+    cache.decrement_counter(slots, ids)
+    storage.cached_load_factor()
+    stream.synchronize()
     assert storage.cached_load_factor() == 127 / 128
 
-    table.insert(keys[-1:], ids[-1:], ScoreArg(name="count", value=score[-1:]))
-    assert storage.cached_load_factor() == 127 / 128
-    torch.cuda.synchronize()
+    # A newly readmitted cache hit grows storage with no cache miss or init.
+    status, _, rows, counts = lookup_insert(table, keys[:1], ids[:1], None, return_counts=True)
+    assert status.item() == 3
+    slots, miss, _, init, *_ = place_cache(cache, keys[:1], ids[:1], status, rows, counts)
+    assert not miss[0].numel() and not init[0].numel()
+    cache.decrement_counter(slots, ids[:1])
+    storage.cached_load_factor()
+    stream.synchronize()
     assert storage.cached_load_factor() == 1.0
 
 
@@ -334,7 +371,7 @@ def test_eviction_count_and_launch_for_full_mixed_and_reserved_batches(vacancies
         retained=retained,
         return_counts=True,
     )
-    _, _, _, init, _, _, _, refused, num_eviction_requests, num_failed_evictions = place_cache(
+    _, _, _, init, _, _, refused, num_eviction_requests, num_failed_evictions = place_cache(
         get_scored_table([1024], 1024, enable_overflow=True),
         keys,
         tids,
