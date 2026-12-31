@@ -1,25 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""A big insert into a full cache evicts, in every bucket, the oldest keys first.
-
-An insert whose batch is large against the cache ranks the victims of each bucket
-once (src/table_operation/ranked_victims.cuh) instead of letting every key scan
-the bucket for its own. There are three implementations of it, and every test
-here runs on each of them (DYNAMICEMB_CACHE_EVICT_IMPL): ``ranked`` ranks the
-buckets of the cache itself, ``sorted`` sorts the batch by bucket, ranks the
-victims for as many keys as a bucket has, and gives a warp to each chunk of keys,
-and ``sorted_thread`` the same with a thread for each key. Left to the table, the
-choice follows how full the cache is, so a test that does not name one runs
-whichever that picks. It has to evict what the scan would: the k keys that find
-a bucket full take the k oldest keys the bucket held when the insert started
-(ties go either way, and the scores of keys inserted by one launch tie), and no
-key may be refused. Which victims a bucket has to give are checked against the
-age of every key it held; the batches here are the sizes where the ranked path
-runs (4096 keys, at most one bucket per 4 of them), with a bucket that takes
-more inserts than its short list holds (the rest fall back to the scan) and
-buckets that take fewer.
-"""
+"""Exercise per-bucket and sorted eviction, including the ranked scan fallback."""
 
 import pytest
 import torch
@@ -35,11 +17,7 @@ FILL_CHUNKS = [256, 16]
 BATCH = 4096  # keys of the insert under test: where the ranked path starts
 
 
-@pytest.fixture(params=["ranked", "sorted", "sorted_thread"], autouse=True)
-def evict_impl(request, monkeypatch):
-    """Every test runs on each implementation of the ranked eviction."""
-    monkeypatch.setenv("DYNAMICEMB_CACHE_EVICT_IMPL", request.param)
-    return request.param
+EVICTION_IMPLS = ["ranked", "sorted", "sorted_thread"]
 
 
 def residents(cache, keys):
@@ -49,9 +27,13 @@ def residents(cache, keys):
     return founds, torch.div(slots, BUCKET, rounding_mode="floor")
 
 
+@pytest.mark.parametrize("impl", EVICTION_IMPLS)
 @pytest.mark.parametrize("fill_chunk", FILL_CHUNKS)
 @pytest.mark.parametrize("buckets", [8, 128])
-def test_big_insert_evicts_the_oldest_keys_of_every_bucket(buckets, fill_chunk):
+def test_big_insert_evicts_the_oldest_keys_of_every_bucket(
+    buckets, fill_chunk, impl, monkeypatch
+):
+    monkeypatch.setenv("DYNAMICEMB_CACHE_EVICT_IMPL", impl)
     cache = make_cache(buckets)
     device = torch.device("cuda")
 
@@ -91,94 +73,57 @@ def test_big_insert_evicts_the_oldest_keys_of_every_bucket(buckets, fill_chunk):
             assert int(evicted_ages.max()) <= int(kept_ages.min()), bucket
 
 
+@pytest.mark.parametrize("fill", ["full", "half"])
 @pytest.mark.parametrize("buckets", [8, 128])
-def test_batch_of_resident_and_new_keys_into_full_cache(buckets):
-    """Keys already in a full cache keep one slot and are not duplicated; new keys evict.
-
-    The keys of the batch that are in the cache are assigned (their score is
-    refreshed), the others take a victim's slot. A resident key can also be picked
-    as a victim by a new key before its own insert reaches it, and then it is
-    inserted again, in another slot: so the slots of the resident keys are not
-    checked, but every key of the batch ends up in the cache once, every key that
-    left the cache was reported evicted, and the cache stays full.
-    """
+@pytest.mark.parametrize(
+    "impl,batch_size",
+    [(impl, BATCH) for impl in EVICTION_IMPLS]
+    + [pytest.param("ranked", BATCH - 1, id="ranked-scan-fallback")],
+)
+def test_mixed_batch_of_resident_and_new_keys(
+    fill, buckets, impl, batch_size, monkeypatch
+):
+    monkeypatch.setenv("DYNAMICEMB_CACHE_EVICT_IMPL", impl)
     cache = make_cache(buckets)
     device = torch.device("cuda")
-    old = torch.arange(1, 1 + 2 * buckets * BUCKET, dtype=torch.int64, device=device)
+    capacity = buckets * BUCKET
+    num_old = 2 * capacity if fill == "full" else capacity // 2
+    old = torch.arange(1, 1 + num_old, device=device)
     for chunk in old.split(FILL_CHUNKS[0]):
         cache.insert_and_evict(chunk, torch.zeros_like(chunk))
     held_before, _ = residents(cache, old)
-    assert int(held_before.sum()) == buckets * BUCKET
+    assert int(held_before.sum()) == min(num_old, capacity)
 
+    # Even the smallest half-full cache has enough hits for a 4096-key batch.
     generator = torch.Generator(device=device).manual_seed(0)
     resident = old[held_before]
-    resident = resident[
-        torch.randperm(resident.numel(), device=device, generator=generator)[
-            : BATCH // 2
-        ]
-    ]
-    new = torch.arange(10**7, 10**7 + BATCH // 2, dtype=torch.int64, device=device)
+    order = torch.randperm(resident.numel(), device=device, generator=generator)
+    resident = resident[order[: batch_size // 2]]
+    num_new = batch_size - batch_size // 2
+    new = torch.arange(10**7, 10**7 + num_new, device=device)
     batch = torch.cat([resident, new])
-    batch = batch[torch.randperm(batch.numel(), device=device, generator=generator)]
+    assert batch.numel() == batch_size
+    batch = batch[torch.randperm(batch_size, device=device, generator=generator)]
 
-    _, num_evicted, evicted_keys, _, _, _ = cache.insert_and_evict(
+    _, num_evicted, evicted_keys, evicted_slots, _, _ = cache.insert_and_evict(
         batch, torch.zeros_like(batch)
     )
     num_evicted = int(num_evicted)
-    evicted_keys = evicted_keys[:num_evicted]
-    torch.cuda.synchronize()
+    assert (evicted_slots[:num_evicted] >= 0).all()
 
-    # Every key of the batch is in the cache, once.
-    held_batch, _ = residents(cache, batch)
-    assert bool(held_batch.all())
-    _, _, slots = cache.lookup(batch, torch.zeros_like(batch))
-    assert slots.unique().numel() == batch.numel()
-
-    # The keys that left the cache were reported evicted; the cache is still full.
-    known = torch.cat([old, new])
-    held_after, _ = residents(cache, known)
-    assert int(held_after.sum()) == buckets * BUCKET
-    left = known[
-        ~held_after & torch.cat([held_before, torch.zeros_like(new, dtype=torch.bool)])
-    ]
-    assert bool(torch.isin(left, evicted_keys).all())
-    assert left.numel() <= num_evicted
-
-
-@pytest.mark.parametrize("buckets", [8, 128])
-def test_batch_of_resident_and_new_keys_into_half_full_cache(buckets):
-    """A cache with room takes the whole batch without evicting anything.
-
-    The buckets hold about 512 keys of 1024 and the batch brings about 256 more to
-    each, so no bucket fills up: every key of the batch is in the cache once, no key
-    that was in it is gone, and nothing is reported evicted.
-    """
-    cache = make_cache(buckets)
-    device = torch.device("cuda")
-    old = torch.arange(1, 1 + buckets * BUCKET // 2, dtype=torch.int64, device=device)
-    for chunk in old.split(FILL_CHUNKS[0]):
-        cache.insert_and_evict(chunk, torch.zeros_like(chunk))
-    held_before, _ = residents(cache, old)
-    assert bool(held_before.all())  # no bucket is full yet
-
-    generator = torch.Generator(device=device).manual_seed(1)
-    resident = old[
-        torch.randperm(old.numel(), device=device, generator=generator)[
-            : old.numel() // 4
-        ]
-    ]
-    new = torch.arange(
-        10**7, 10**7 + buckets * BUCKET // 4, dtype=torch.int64, device=device
-    )
-    batch = torch.cat([resident, new])
-    batch = batch[torch.randperm(batch.numel(), device=device, generator=generator)]
-
-    _, num_evicted, _, _, _, _ = cache.insert_and_evict(batch, torch.zeros_like(batch))
-    torch.cuda.synchronize()
-    assert int(num_evicted) == 0
+    # A resident can be evicted and reinserted during this batch.
+    _, found, slots = cache.lookup(batch, torch.zeros_like(batch))
+    assert found.all()
+    assert slots.unique().numel() == batch_size
 
     known = torch.cat([old, new])
-    held_after, _ = residents(cache, known)
-    assert bool(held_after.all())
-    _, _, slots = cache.lookup(known, torch.zeros_like(known))
-    assert slots.unique().numel() == known.numel()
+    _, held_after, slots = cache.lookup(known, torch.zeros_like(known))
+    if fill == "half":
+        assert num_evicted == 0
+        assert held_after.all()
+        assert slots.unique().numel() == known.numel()
+    else:
+        assert int(held_after.sum()) == capacity
+        left = old[held_before & ~held_after[:num_old]]
+        assert left.numel() == num_new
+        assert torch.isin(left, evicted_keys[:num_evicted]).all()
