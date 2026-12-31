@@ -15,6 +15,8 @@ All rights reserved. # SPDX-License-Identifier: Apache-2.0
 # limitations under the License.
 ******************************************************************************/
 
+#pragma once
+
 #include "../check.h"
 #include "torch_utils.h"
 #include "types.cuh"
@@ -65,6 +67,7 @@ All rights reserved. # SPDX-License-Identifier: Apache-2.0
   }
 
 namespace dyn_emb {
+class EvictionPolicy;
 
 // Validates the optional per-logical-table global capacities (int64 CUDA
 // tensor, one entry per table, 0 == "own capacity") and returns its device
@@ -95,7 +98,12 @@ table_lookup(at::Tensor table_storage, at::Tensor table_bucket_offsets,
              int64_t ovf_bucket_capacity = 0,
              std::optional<at::Tensor> ovf_output_offsets = std::nullopt,
              int64_t num_scores = 1,
-             std::optional<at::Tensor> table_global_capacities = std::nullopt);
+             std::optional<at::Tensor> table_global_capacities = std::nullopt,
+             // Look the batch up sorted by bucket (a table that is nearly full;
+             // see bucket_sorted_lookup.cuh).
+             bool sorted_lookup = false,
+             std::optional<at::Tensor> pin_counter = std::nullopt,
+             bool four_lane_lookup = false, bool exclusive_unique = false);
 
 at::Tensor table_insert(at::Tensor table_storage,
                         at::Tensor table_bucket_offsets,
@@ -105,7 +113,7 @@ at::Tensor table_insert(at::Tensor table_storage,
                         ScorePolicyType policy_type, std::optional<at::Tensor> counter,
                         std::optional<at::Tensor> insert_results = std::nullopt,
                         std::optional<at::Tensor> score_output = std::nullopt,
-                        int64_t num_scores = 1, int64_t score_fn_key = 0,
+                        int64_t num_scores = 1, const EvictionPolicy *eviction_policy = nullptr,
     std::optional<at::Tensor> table_global_capacities = std::nullopt);
 
 // Plain insert that also retains each evicted victim's (key, table_id). Returns
@@ -119,7 +127,7 @@ table_insert_collect_evicted(
     ScorePolicyType policy_type, std::optional<at::Tensor> counter,
     std::optional<at::Tensor> insert_results = std::nullopt,
     std::optional<at::Tensor> score_output = std::nullopt,
-    int64_t num_scores = 1, int64_t score_fn_key = 0,
+    int64_t num_scores = 1, const EvictionPolicy *eviction_policy = nullptr,
     std::optional<at::Tensor> table_global_capacities = std::nullopt);
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor,
@@ -136,9 +144,12 @@ table_insert_and_evict(
     std::optional<at::Tensor> ovf_bucket_sizes = std::nullopt,
     std::optional<at::Tensor> ovf_counter = std::nullopt,
     std::optional<at::Tensor> ovf_output_offsets = std::nullopt,
-    int64_t num_scores = 1, int64_t score_fn_key = 0,
+    int64_t num_scores = 1, const EvictionPolicy *eviction_policy = nullptr,
     std::optional<at::Tensor> refused = std::nullopt,
-    std::optional<at::Tensor> table_global_capacities = std::nullopt);
+    std::optional<at::Tensor> table_global_capacities = std::nullopt,
+    // The cache is nearly full (true), or has room (false): how the victims
+    // are taken. Not said: as before. Only for the insert with overflow.
+    std::optional<bool> sorted_insert = std::nullopt);
 
 void table_erase_by_score(at::Tensor table_storage, torch::Dtype key_dtype,
                           int64_t bucket_capacity, at::Tensor bucket_sizes,

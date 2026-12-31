@@ -54,9 +54,8 @@ struct Buckets {
     const auto h = hash_key(id);
     const auto capacity = (bounds[table + 1] - bounds[table]) * width;
     const auto base = bounds[table] * width + (h % capacity / width) * width;
-    // CUDA probes 16 digests at a time, checking each four-slot word for
-    // matches before empties. Fill from that aligned start, so an earlier
-    // empty word cannot hide a key from the CUDA reader.
+    // Fill from the same aligned start as CUDA. An earlier 16-slot segment
+    // on a resident key's probe path must contain no empty slot.
     const auto start = (h % width / 16) * 16;
     const auto* keys = reinterpret_cast<const int64_t*>(data + (base / width) * 17 * width);
     int64_t empty = -1;
