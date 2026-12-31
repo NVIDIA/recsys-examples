@@ -13,7 +13,13 @@ from dynamicemb_extensions import (
     storage_key_placement,
 )
 
-from placement_helpers import make_table, sample_load_factor, lookup_insert, place_cache
+from placement_helpers import (
+    assert_reused_rows,
+    lookup_insert,
+    make_table,
+    place_cache,
+    sample_load_factor,
+)
 
 
 @pytest.mark.parametrize("width,four_lanes", [(64, False), (128, False), (128, True)])
@@ -174,7 +180,8 @@ def test_reclaimed_reservations_and_full_bucket(dtype, four_lanes, policy):
     tids = torch.zeros_like(keys, dtype=torch.long)
     ones = torch.ones_like(tids)
     table.insert(keys, tids, ScoreArg(name="count", value=ones))
-    table.erase(keys[:3], tids[:3])
+    rows_before = table.rows_.clone()
+    erased_slots = table.erase(keys[:3], tids[:3], return_indices=True)
     incoming = torch.arange(200, 220, device="cuda").to(dtype)
     ids = tids[: len(incoming)]
 
@@ -182,7 +189,6 @@ def test_reclaimed_reservations_and_full_bucket(dtype, four_lanes, policy):
 
     counts = new_placement_counts(ids, True)
     retained = (torch.empty_like(ids), torch.empty_like(ids))
-    rows_before = table.row_counters_.clone()
     status, slots, writes = lookup_insert(
         table,
         incoming,
@@ -194,17 +200,19 @@ def test_reclaimed_reservations_and_full_bucket(dtype, four_lanes, policy):
         retained=retained,
     )
     victims, victim_tids = retained
-    assert (status >= 2).all()
-    assert slots[status == 3].unique().numel() == 3
-    num_eviction_requests = int((status == 4).sum())
+    reclaimed = status == 3
+    full = status == 4
+    assert (reclaimed | full).all()
+    torch.testing.assert_close(slots[reclaimed].sort().values, erased_slots.sort().values)
+    num_eviction_requests = int(full.sum())
     assert num_eviction_requests == len(incoming) - 3
-    torch.testing.assert_close(table.row_counters_, rows_before)
-    assert (slots[status == 4] >= 0).all()
+    assert table.num_rows(0) == 128
+    assert_reused_rows(table, rows_before, slots, writes)
     assert (victim_tids[:num_eviction_requests] == 0).all()
     assert writes.unique().numel() == len(incoming)
     assert table.bucket_sizes.item() == 128
     assert set(victims[:num_eviction_requests].tolist()).issubset(set(range(3, 128)))
-    result, found, _, actual = table.lookup(
+    result, found, _, lookup_slots = table.lookup(
         incoming,
         ids,
         ScoreArg(name="count", policy=ScorePolicy.CONST),
@@ -212,7 +220,7 @@ def test_reclaimed_reservations_and_full_bucket(dtype, four_lanes, policy):
     )
     assert found.all()
     torch.testing.assert_close(result.long(), scores)
-    torch.testing.assert_close(table._rows_of(actual, ids, False), writes)
+    torch.testing.assert_close(lookup_slots, slots)
 
 
 @pytest.mark.parametrize("four_lanes", [False, True])

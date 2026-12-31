@@ -21,6 +21,13 @@ def make_table(dtype, rows=True, bucket_capacity=128, policy=ScorePolicy.ACCUMUL
     )
 
 
+def assert_reused_rows(table, rows_before, slots, rows):
+    """Each occupied slot keeps its original row through erase or eviction."""
+    assert (slots >= 0).all()
+    torch.testing.assert_close(rows, rows_before[slots])
+    torch.testing.assert_close(table.rows_, rows_before)
+
+
 def sample_load_factor(table, native, fraction):
     # Exercise the real sampler without changing the bucket counts seen by
     # placement. The count, restore and next probe share the table's stream.
