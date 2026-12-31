@@ -5,6 +5,10 @@
 > tests cover and §9 what is still open. User-facing description: `erase_by_score_async`
 > in `DynamicEmb_APIs.md`.
 >
+> For the current placement and refill ordering, see
+> [training and exclusive access](inclusive_cache.md#training-and-exclusive-access).
+> The original design below predates the local inclusive placement path.
+>
 > Where a number is *measured* it says so; where it is *inferred* it says that. A number
 > from an earlier draft that a later measurement overturned is kept and marked, in §4.8.
 
@@ -26,9 +30,9 @@
 | --- | --- | --- |
 | `HBM_DIRECT` (`DynamicEmbStorage`, values in HBM) | yes | in-flight keys are pinned by the storage's own ref counter |
 | `CACHE` (`DynamicEmbCache` over a `DynamicEmbStorage`) | yes | only the backing storage is erased, the cache is left alone; see §5 |
-| `DEFAULT` with a `DynamicEmbStorage` (host-only, tier `DDR`) | yes | no ref counter: forward's find/insert and backward's write-back take the gate, and the write-back updates only the keys still there, so a key erased between forward and backward loses that batch's update instead of coming back with a score of 0. Not handled: a later forward inserts the key again before that backward; the backward then writes the erased row's updated embedding and optimizer state over the new row, with no error, until the later batch's backward writes it |
+| `DEFAULT` with a `DynamicEmbStorage` (host-only DDR) | yes | No pins. Forward and backward take the table gate separately. An erase between them drops that key's update. The runtime requires backward before the next training forward. |
 | `HybridStorage` | **no** | two tiers, no ref counter in use |
-| `CACHE` with an `external_storage` (an `EXTERNAL` tier under a cache), or the PS alone | **no** | erase drops data that is no longer used, so it has nothing to do with a PS; the table is rejected rather than left with a stale copy there (§5, consequence 2) |
+| `CACHE` with an `external_storage` or the PS alone | **no** | A storage scan cannot remove a stale external copy. |
 
 An unsupported layout is rejected at call time (an error, not a silent skip), but only
 when a table of the module would be scanned: a module with no table that qualifies
@@ -76,19 +80,13 @@ returns a handle at once.
 both itself. Two Python threads now touch the same storage, so CUDA ordering alone is
 not enough: a **CPU lock** is needed as well (§4.4).
 
-### 4.2 Consistency target: "best effort, spare what is in use"
+### 4.2 Which slots are protected
 
-A key a batch is using should not have a score below the threshold; if one does, it is
-**spared**, not erased. So erase honours the ref counter but need not wait for in-flight
-batches. For `HBM_DIRECT` and `CACHE`, forward and backward are covered by the counters
-once prefetch has incremented them, so erase only has to be mutually exclusive with
-**prefetch**, not with their forward/backward. (Checked: there, forward and backward only
-write values and `decrement_counter`.) The `DEFAULT` path on a host-only
-`DynamicEmbStorage` is the exception: it pins nothing, and its forward (find and insert
-of the missing keys) and its backward (write-back) touch the key map, so they take the
-gate too (§4.4). A key an erase takes between that forward and backward is not spared
-(nothing pinned it); the backward's write-back drops that batch's update to it rather
-than inserting it again with a score of 0.
+The scan spares pinned slots in the table it scans. Direct HBM pins its
+own slots. A local inclusive cache pins a different index, so the backing
+entry remains eligible for erase. The cached value stays available to
+forward and backward. Host-only storage pins nothing and drops a pending
+update if its key has been erased.
 
 ### 4.3 The windows that need mutual exclusion
 
@@ -108,44 +106,45 @@ than inserting it again with a score of 0.
 
 ### 4.4 The gate
 
-`TableAccessGate` (`async_erase.py`), one per `BatchedDynamicEmbeddingTablesV2`
-(`module._table_gate`). A section is one `with gate():`.
+The erase worker shares [TableAccessGate](../dynamicemb/state/table_access.py)
+with placement through `module.runtime.table_gate`. Each chunk enters
+`with gate():`. The following shows the ordinary access case without a
+pending table size read or a separate refill stream.
 
 ```python
 with self._lock:                                   # host: one section at a time
     stream = torch.cuda.current_stream()
-    if self._last_access is not None:
-        stream.wait_event(self._last_access)       # device: after the section before
+    if self._producer_done is not None:
+        stream.wait_event(self._producer_done)
+    access_done = torch.cuda.Event()
     try:
-        yield
+        yield access_done
     finally:                                       # also after a failure
-        event = torch.cuda.Event(); event.record(stream)
-        self._last_access = event
+        self._producer_done = stream.record_event(access_done)
+        self._access_done = access_done
 ```
 
-A lock orders *launches*, not GPU execution: two threads that launch on two streams in
-lock order may still run out of that order on the device. So the holder, on leaving,
-records an event on the stream it launched on, and the next holder's stream waits for it
-before anything it launches. The kernels of the sections are then one chain on the
-device, in the order of the lock. Who enters: prefetch (from the expansion through the
-find and the counter increment), and, on the `DEFAULT` path (host-only), forward's find
-and insert and backward's write-back, with the gate carried in `PrefetchState.table_gate`.
-The forward and backward of `HBM_DIRECT` and `CACHE` never enter, so their streams are
-not part of the chain. The lock is held while *launching*, never while waiting for the
-device. Waiting on an event recorded on the same stream is a no-op, so the gate also
-works when both sides use one stream (without overlap). A copy or pickle of a gate or a
-worker is a new one (a lock and an event belong to one process and device).
+The runtime owns the gate. Its lock orders submissions across threads.
+CUDA events order their work across streams. An erase chunk waits for the
+preceding table access, including outstanding refills. Consecutive placements
+that share an ordered refill stream can overlap earlier value work.
+
+On the host-only path, forward takes the gate for growth, lookup and
+insertion. Backward takes it for writeback. Direct HBM uses the gate again to refresh
+slots after rehash before unpinning. Local inclusive backward updates pinned
+cache rows under the separate cache backward gate. See
+[TableRuntime](table_runtime.md#streams-and-ownership).
 
 **Who takes it.**
 
-- **Prefetch** (`dynamicemb_prefetch(..., table_gate=...)`) takes a section from
-  `expand_if_need` through the find and the `increment_counter`, for both storage
-  modes. Two things were moved to before the section, because they do not read the
-  tables: `expand_table_ids_cuda` and the choice of the path (cache, HBM-direct, generic). The rest of
-  `dynamicemb_prefetch` is unchanged apart from indentation.
+- For direct HBM and caching, [prefetch](../dynamicemb/lookup/prefetch.py)
+  deduplicates the batch before entering `runtime.table_access`. The
+  section covers expansion, placement and submission of value work.
+  A separate refill stream can overlap later placement. Erase waits for
+  refill before touching the table.
 - **Erase** takes a section per chunk of its scan (§4.8, `_erase_state_by_score`). Inside
   it the key map and the table's bucket range are read **again** each time: between two
-  chunks a prefetch may have expanded the table and freed the old key map, so a plan made
+  chunks training may have expanded the table and freed the old key map, so a plan made
   earlier would address a buffer that no longer exists.
 
 `key_map_generation` (a counter on `DynamicEmbTableState`, bumped by
@@ -332,68 +331,23 @@ table, and always of the key map that is current:
 
 ## 5. The cache case: erase only the backing storage
 
-With a cache, the keys to erase are the **storage's** keys, and the erase **does not
-touch or consult the cache.** A cached copy of an erased key is left alone; it goes away
-the way a cached copy of any key storage has evicted does.
+The scan compares the score in storage. It never consults the cache index.
+Prefetch pins cache slots, so a pinned cache hit does not protect the backing
+entry. A scan of the backing table reports zero spared slots. Direct HBM
+instead checks the pin count under the slot lock.
 
-Why that is safe (checked, not assumed):
+After an erase the key may still be resident in cache. At the next
+[local inclusive placement](inclusive_cache.md#admission-and-placement)
+a storage miss goes through admission even on a cache hit. A new storage
+entry can reuse the trained cache row. If admission rejects the key, it
+can still serve hits until displaced from cache. A writeback updates only
+an existing backing row. If the key is still absent, its cache value is
+discarded when the slot is reused.
 
-- **Scores live only in storage.** The cache ranks by timestamp, and prefetch
-  `_find_keys` every key in storage, hits included (step 2 of `_prefetch_inclusive_cache_path`).
-  "Score below the threshold" is decided on storage.
-- **"In storage but not in cache" and "in cache but not in storage" are both already
-  legal states.** `_write_back_evicted` looks each key the cache evicts up in storage: one
-  still there only has its value updated (`preserve_existing=True`); one storage has since
-  evicted goes to `external_storage` if there is one, otherwise it is dropped, and
-  recorded as an evicted key when the storage retains evictions. A storage eviction
-  already produces that state without asking the cache; an erase is one more way to reach
-  it.
-- **The storage under a cache has no ref counter.** A cache-mode prefetch pins *cache*
-  slots; the storage's counter was never touched, so it is no longer allocated. The erase
-  kernel therefore takes the counter as an optional pointer: null (cache mode) skips the
-  check, non-null (`HBM_DIRECT`) re-reads `counter[slot]` after `try_lock` and spares a
-  pinned slot (the evict-kernel pattern). In cache mode `spared` is always 0.
-
-Accepted consequences (cache mode):
-
-1. Until the cache evicts it, an erased key can still be hit, served, and trained; its
-   updates are then **lost** at write-back (the key is no longer in storage), or sent to
-   the PS / recorded as an evicted key if those exist.
-2. Tables with an `external_storage` are **not supported** (§2), so there is no PS for a
-   cached copy to be written back to and nothing to go stale there. For the record, the
-   argument that settled it: a lookup asks the cache first and the PS only for keys both
-   the cache and the storage lack (`_lookup_next_tier`), and the cache's eviction writes
-   the key back over whatever older copy the PS held (`_write_back_evicted`), so a cached
-   key never reads a stale PS value. What it did not cover is a key that is not cached
-   when it is erased but has an older copy in the PS (nothing deletes from the PS when a
-   key is promoted from it); that key would reappear with the older value. Rejecting the
-   layout avoids both.
-3. With `RETAIN_KEY` (not part of this work, §5.1), such a key would show up in
-   `pop_evicted_keys`, not in `pop_erased_keys`.
-
-What still needs exclusion with prefetch:
-
-- `HBM_DIRECT`: the find → `increment_counter` window (§4.3).
-- Both modes: table **expansion**, which swaps `state.key_index_map` of the storage (a
-  cache never rehashes).
-- Checked: the **find does take the slot lock** when it updates a score
-  (`table_lookup_kernel`, the non-`Const` policies: `bucket.try_lock(iter, key)` around
-  `ScorePolicy::update`). The lock is a CAS on the slot's key from `key` to a locked
-  marker, so it only succeeds while the slot still holds that key. Against
-  `table_erase_by_score_kernel`, which takes the same lock before clearing the score
-  block and marking the slot reclaimed:
-  - erase first: the find's `try_lock` fails (the slot is locked, or holds
-    `reclaimed_key`), the find reports the key **not found** and writes nothing. No stale
-    score reaches a reclaimed slot.
-  - find first: erase's `try_lock` fails and that key is **not erased this round**. A
-    later erase retries it.
-  Residual, both benign: (a) `Const` finds (`const_lookup`, eval) read the score without a
-  lock, so they can report a key that is being erased as found; `_write_back_evicted` uses
-  one, then `storage.insert(preserve_existing=True)`, so a key erased in that window can
-  come back with a default score. (b) The `HBM_DIRECT` find → `increment_counter` window
-  of §4.3 is still real, because the lock is released when the find returns, before the
-  slot is pinned; the gate closes it. Not examined: the insert / insert-and-evict kernels'
-  handling of a key that is erased under them.
+Score-based erase produces no retained keys. Cache replacement produces
+no storage eviction record either. A scan that removes a key marks that
+table's deltas as incomplete for [replay](replay_increment_design.md).
+Layouts with external storage reject the scan.
 
 ### 5.1 Retain option and the erased-key buffer — **not implemented**
 
@@ -422,7 +376,7 @@ reader from seeing a half-filled buffer.
 ## 6. Decided
 
 - Module-level entry `erase_by_score_async(model, score_strategy, threshold, stream=None,
-  chunk_slots=2**22, max_in_flight=2)`; finds `BatchedDynamicEmbeddingTablesV2` in the
+  chunk_slots=2**22, max_in_flight=2, table_names=None, strict=True)` finds `BatchedDynamicEmbeddingTablesV2` in the
   model the way `DynamicEmbDump` does (`get_dynamic_emb_module`), and starts one erase per
   module that has a table to scan. The same call is a method of the module. The function
   lives in `async_erase.py` (importing `dump_load` inside the function, because `dump_load`
@@ -439,11 +393,11 @@ reader from seeing a half-filled buffer.
 - Only `HBM_DIRECT`, `CACHE` and `DEFAULT` on host-only storage (a `DynamicEmbStorage`);
   `HybridStorage` and any layout with a PS are rejected at call time, when a table of the
   module would be scanned.
-- Consistency: best effort, in-flight keys are spared and counted.
+- Direct HBM spares pinned slots. Cache and host-only storage have no backing pins.
 - A background thread per module, serial; the call returns an `EraseHandle`.
-- Async erase overlaps **training only** (forward, backward, prefetch); concurrent dump /
-  load / incremental dump / replay / `pop_*` / evaluation are not supported (the caller
-  `wait()`s first). Documented, not enforced.
+- Training can overlap the scan. Dump, load, export, reset, incremental dump
+  and replay join outstanding erases on entry. Before standalone evaluation
+  or reading removal records, call `handle.wait()`.
 - **Handle.** `EraseHandle` wraps a `Future` (the launch is finished; carries the
   worker's exception) and a `torch.cuda.Event` recorded on the erase stream after the last
   chunk. `done()` (finished on the device, does not block), `wait()` (blocks until it has),
@@ -508,9 +462,10 @@ reader from seeing a half-filled buffer.
 | A reclaimed slot has a digest of its own (`reclaimed_digest`, apart from the empty one), written by every place that makes one: erase, erase by score, rehash placement, replay restore | `types.cuh`, `table_rows.cu`, `kernels.cuh` (`4ec7d48`) |
 | Python wrapper of the kernel over a slot range `[begin, end)` of one table | `scored_hashtable.py`: `LinearBucketTable.erase_by_score` |
 | Chunks, `key_map_generation`, the in-flight limit | `state/erase.py`: `next_erase_chunk_end`, `_erase_state_by_score`, `ERASE_CHUNK_SLOTS`, `ERASE_MAX_CHUNKS_IN_FLIGHT`; `key_value_table.py`: `DynamicEmbStorage.erase_by_score` |
-| `FairLock`, `TableAccessGate`, `AsyncEraser`, `EraseHandle`, `EraseHandleGroup`, `check_erase_arguments`, `erase_by_score_async` | `async_erase.py` |
-| Prefetch's section | `batched_dynamicemb_function.py`: `dynamicemb_prefetch(table_gate=...)` |
-| The module's gate and worker, `erasable_table_ids`, the method | `batched_dynamicemb_tables.py` |
+| `FairLock` and `TableAccessGate` | [state/table_access.py](../dynamicemb/state/table_access.py) |
+| Worker, handles and argument checks | [async_erase.py](../dynamicemb/async_erase.py) |
+| Prefetch section and table ordering | [lookup/prefetch.py](../dynamicemb/lookup/prefetch.py) and [TableRuntime](../dynamicemb/state/table_runtime.py) |
+| Module API and `erasable_table_ids` | [batched_dynamicemb_tables.py](../dynamicemb/batched_dynamicemb_tables.py) |
 | No ref counter where nothing pins; `NO_EVICTION` reuse and the `FLAG` policy | `7efc056`, `731f58b` |
 
 ## 8. Tests and what they do not cover
@@ -562,13 +517,13 @@ ranks). 127 pytest items and one distributed script, passing on an H100 node.
   defaults are chosen on read-only scans.
 - Two parameters are exposed so a user can move the trade: `chunk_slots` and
   `max_in_flight`.
-- **Not enforced:** that nothing exports while an erase is outstanding.
 - Keys erased by score are **not recorded** (`pop_erased_keys`, `replay_increment`) (§5.1). A table the scan removed a
   key from is therefore marked `erase_untracked` (sticky), like one erased by `erase_keys` without `RETAIN_KEY`, and
   `replay_increment` refuses its deltas: without the mark a delta looked complete and a replica kept the deleted
   keys and their rows. A scan that removes nothing does not mark.
-- A **cache** may write an erased key back to the storage when it evicts it, with the
-  value it holds (§5); not tested.
+- A backing erase leaves resident cache rows visible until replacement.
+  Readmission can restore storage membership before then. See the
+  [readmission tests](../test/unit_tests/lookup/test_storage_eviction_under_cache.py).
 - **Multi-table modules and the evict kernels:** the way the evict kernels indexed the ref counter
   (§10) was wrong for tables after the first; it is fixed upstream in #514, which this branch is
   rebased onto. This work did not depend on it: the erase kernel always used the global slot.

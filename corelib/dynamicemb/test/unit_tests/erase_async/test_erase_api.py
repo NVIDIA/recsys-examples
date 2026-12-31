@@ -288,6 +288,15 @@ def test_nothing_is_started_when_any_module_is_refused(device):
 # ---------------------------------------------------------------------------
 
 
+def test_exclusive_table_blocks_model_erase_before_any_scan(device):
+    first, second = [build_de_table(device.index, S.CUSTOMIZED) for _ in range(2)]
+    model = nn.ModuleList([first, second])
+    with second.exclusive_access():
+        with pytest.raises(RuntimeError, match="exclusive table access"):
+            erase_by_score_async(model, S.CUSTOMIZED, 10)
+    assert first._eraser._executor is None
+
+
 def test_the_model_call_erases_from_every_module_that_has_the_strategy(device):
     """Found in the model like a dump finds them; a table with no score is left alone;
     the handle sums what the modules erased."""

@@ -64,7 +64,7 @@ as `nt` changes.
 | Suite           | gpu_ratio | caching | Notes                              |
 | --------------- | --------- | ------- | ---------------------------------- |
 | `TestGpu`       | 1.0       | False   | Full table in HBM                  |
-| `TestCaching`   | 0.1       | True    | 10% HBM as LRU cache               |
+| `TestCaching`   | Recomputed | True    | LRU cache sized from the [measured footprint](#cache-footprint-sizing-testcaching) |
 | `TestNoCaching` | 0.1       | False   | 10% HBM in HybridStorage           |
 | `TestNoHbm`     | 0.0       | False   | Pure UVM                           |
 
@@ -78,8 +78,9 @@ Adam (or SGD) with `learning_rate=0.1`, `eps=1e-8`.
 bash ./benchmark/benchmark_batched_dynamicemb_tables.sh
 ```
 
-Output goes to stdout and a per-config JSON entry is appended to
-`benchmark_results.json` (override via `BENCHMARK_RESULTS_FILE=...`).
+The launcher writes `benchmark_results.json` in the current directory.
+Set `BENCHMARK_RESULTS_FILE=benchmark/benchmark_results.json` to update the
+checked-in results when launching from `corelib/dynamicemb`.
 
 ### Run a subset
 
@@ -99,11 +100,39 @@ bash ./benchmark/benchmark_batched_dynamicemb_tables.sh -k "TestCaching and adam
 bash ./benchmark/benchmark_batched_dynamicemb_tables.sh --co
 ```
 
-Config labels look like
-`T10_totalB1048570_D128_adam_caching_pool=none_cap=25M_cfr=1.0`
-(`T<num_tables>_totalB<total_batch>_..._cap=<per-table>M`; uniform
-per-table caps collapse to a single `cap=<N>M` token); you can match
-any substring of that with `-k`.
+Pytest case IDs look like
+`T10_totalB1048570_D128_adam_caching_pool=none_cap=26843545_cfr=1.0`.
+Use `-k "TestCaching and adam and 0.8"` to select a workload.
+The row mapping override leaves these IDs unchanged.
+
+See the [H100 TestCaching comparison](../docs/inclusive_cache_performance.md#testcaching-comparison)
+for embedding-only timings. The [continuous training experiments](../docs/inclusive_cache_performance.md#continuous-training-with-dense-compute)
+also include dense layers and pipeline drain.
+
+### Value row mapping
+
+The benchmark requests `INDIRECT` by default. Each DynamicEmbStorage slot
+stores a separate value row ID. The library default remains `AUTO`.
+Override the benchmark with `--value-row-mapping SLOT` for direct slot
+addressing or `--value-row-mapping AUTO` to use the library policy.
+Values are case-insensitive. These fixed-capacity caching cases resolve
+`AUTO` to `SLOT`.
+
+```bash
+for mapping in INDIRECT SLOT AUTO; do
+    BENCHMARK_RESULTS_FILE="caching-${mapping}.json" \
+        bash ./benchmark/benchmark_batched_dynamicemb_tables.sh \
+        -k "TestCaching and 0.8" --value-row-mapping "$mapping" --no-torchrec
+done
+```
+
+The launcher starts a new results file on each invocation. Result labels
+and NVTX configuration ranges include the requested mapping. Timing JSON
+records both `value_row_mapping` and `resolved_value_row_mapping`.
+For `TestNoCaching`, HybridStorage manages the two tiers independently
+and the resolved field is `null`. See the
+[table options](../DynamicEmb_APIs.md#dynamicembtableoptions) for growth and
+checkpoint compatibility.
 
 ### Correctness mode
 
@@ -140,38 +169,18 @@ wraps the actual sampled iterations in a `cudaProfilerStart` /
 ranges; the actual capture happens externally via `nsys profile`.
 
 `benchmark_with_nsys` emits **one Start/Stop window per config**.  We
-always use `--capture-range-end=repeat-shutdown:N` (with `N >=` the
-number of configs) so nsys records every window it sees -- with `-k
-<label>` that's a single window, without filter it's the full suite.
-Setup / reporting-loop warmup / between-config gaps stay out of the
-recording in both modes.
+recommend one invocation per config with `--capture-range-end=stop`
+for per-op analysis. To capture multiple configurations in one process,
+use `--capture-range-end=repeat-shutdown:N` with an explicit count (10
+for the full suite). Check the number of captured windows before averaging.
 
-**Note on the `:N`.** Older nsys releases (including the one on the
-cluster's `distributed-recommender` container) reject bare
-`repeat-shutdown` and require an explicit cycle count.  Bare `repeat`
-is accepted, but its default behavior is a *sampled* capture -- in
-practice it keeps only a few cycles when many fire in sequence, so
-some configs silently end up missing from the trace.  Always pass an
-explicit `:N` and size it to the number of `cudaProfilerStart` calls
-your script will issue (10 for the full benchmark suite; use a larger
-N like 20 if unsure).
-
-**Single config** -- pick one config with `-k <label>`:
+**Single config**
 
 ```bash
-nsys profile \
-    --output=trace_dyn \
-    --force-overwrite=true \
-    --sample=none \
-    --cpuctxsw=none \
-    --trace=cuda,nvtx,osrt,mpi,ucx \
-    --cuda-graph-trace=node \
-    --cuda-flush-interval=100 \
-    --capture-range=cudaProfilerApi \
-    --capture-range-end=repeat-shutdown:10 \
-    --target-processes=all \
+nsys profile --output=trace_dyn --sample=none --cpuctxsw=none \
+    --trace=cuda,nvtx --capture-range=cudaProfilerApi --capture-range-end=stop \
     bash ./benchmark/benchmark_batched_dynamicemb_tables.sh \
-        --profile nsys -k "TestGpu and adam"
+        --profile nsys --no-torchrec -k "TestCaching and sgd and 0.8"
 ```
 
 **Multi config** -- whole suite into one trace:
@@ -226,74 +235,88 @@ nsys stats --report cuda_gpu_kern_sum trace_all.nsys-rep | head -30
 nsys stats --report cuda_gpu_kern_gb_sum trace_all.nsys-rep | head -30
 ```
 
-#### Per-op breakdown pipeline (`.nsys-rep` → sunburst PNG)
+#### Per-op breakdown and kernel overlap
 
-End-to-end pipeline that reduces each config's nsys trace into a CSV of
-per-op GPU time and renders it as a sunburst chart.  Tools:
-`nsys_breakdown.py` (trace → CSV) and `nsys_sunburst.py` (CSV → PNG).
+Two tools read the same Nsight Systems trace. `nsys_breakdown.py` exports
+per-operation kernel sums to CSV. `plot_nsys_breakdown.py` uses the original
+GPU timestamps and stream IDs to show overlap in a sunburst and a timeline.
+The aggregated CSV does not preserve those intervals.
 
-**Op attribution.**  `batched_dynamicemb_function.py` wraps the
-embedding-side hot path in `torch.cuda.nvtx.range("op:<name>")` markers
-(13 ops: `cache_lookup`, `storage_find`, `gather_embedding`,
-`reduce_grads`, `optimizer_update_fused`, ...).  Each launch falls into
-the innermost `op:*` range active on the CPU side at launch time
-(CUPTI_ACTIVITY_KIND_RUNTIME — *not* GPU exec time, which would miss
-async backward kernels).  Launches with no `op:*` parent above them
-are kept individually under their kernel name so they remain visible
-in the chart.
+**Op attribution.** The extractor matches the CPU launch timestamp to the
+innermost `op:*` range on the launching thread. Autograd workers inherit
+the current benchmark iteration and phase from the same process while
+executing `DynamicEmbeddingFunction.backward`. Kernels can execute after
+the CPU leaves that range. Unwrapped launches keep their kernel names.
+For local inclusive training, look under `dynamicemb_prefetch` for two stages.
 
-**Step 1 — capture one `.nsys-rep` per config.**  The recommended
-approach is one `nsys profile` invocation per config (one
-`--capture-range-end=stop` window per process).  This sidesteps a
-buffer-rotation bug in older nsys releases that silently drops cycles
-when many `repeat`/`repeat-shutdown:N` windows fire back-to-back in a
-single process.  On the cluster, drive it from a loop like:
+| NVTX range | Chart stage | Work submitted |
+| --- | --- | --- |
+| `inclusive_key_placement` | placement | Admission and scores, storage and cache placement, count readback and compaction |
+| `inclusive_value_exchange` | exchange | Victim gathering and writeback, refill, initialization and early output gathering when requested |
+
+The exchange range is absent when no refill is needed. Deduplication
+precedes placement. The charts group it under **Input & unique**.
+
+**Step 1.** Capture one trace per config from `corelib/dynamicemb`.
+Use a fresh directory for each experiment.
 
 ```bash
-# pseudocode — see run_nsys_loop.sbatch for the working version
-for TEST_ID in $(pytest --collect-only -q ...); do
-    LABEL=$(echo "$TEST_ID" | sed -E 's/.*\[(.+)\]$/\1/')
-    nsys profile \
-        --output=nsys_run/trace_${LABEL} \
-        --sample=none --cpuctxsw=none \
-        --trace=cuda,nvtx,osrt --cuda-graph-trace=node \
-        --capture-range=cudaProfilerApi \
-        --capture-range-end=stop \
-        torchrun --nnodes 1 --nproc_per_node 1 \
-            -m pytest -svv --profile nsys "$TEST_ID"
+mkdir -p local/nsys_run
+for opt in sgd adam; do
+    for ratio in 0.8 1.0; do
+        nsys profile --output="local/nsys_run/$opt-$ratio" \
+            --sample=none --cpuctxsw=none --trace=cuda,nvtx \
+            --capture-range=cudaProfilerApi --capture-range-end=stop \
+            torchrun --standalone --nproc-per-node=1 -m pytest -qs \
+            benchmark/benchmark_batched_dynamicemb_tables.py \
+            --profile nsys --no-torchrec -k "TestCaching and $opt and $ratio"
+    done
 done
 ```
 
-After the loop you have one `trace_<NN>_<cfg-label>.nsys-rep` per
-config.
-
-**Step 2 — `nsys_breakdown.py`: trace → per-config CSV.**  Exports
-each `.nsys-rep` to a sqlite via `nsys export`, then joins
-`CUPTI_ACTIVITY_KIND_RUNTIME` (CPU launch times) with
-`CUPTI_ACTIVITY_KIND_KERNEL` (GPU exec times) and `NVTX_EVENTS` to
-attribute every kernel to the innermost `op:*` range live at launch:
+**Step 2.** Extract one CSV per configuration. Inputs can also be exported
+`.sqlite` files. Pass each trace once. Repeated runs of the same label
+are averaged together.
 
 ```bash
-python nsys_breakdown.py nsys_run/*.nsys-rep --out-dir nsys_run/
-# -> nsys_run/opcalls__<cfg-label>.csv  (one CSV per .nsys-rep)
+python benchmark/nsys_breakdown.py local/nsys_run/*.nsys-rep \
+    --inclusive-stages --out-dir local/nsys_run/
 ```
 
-Each CSV row is one op (or one bare kernel) with columns:
-`phase,parent_stages,op,calls_per_iter,avg_ms_per_iter,total_ms,num_iters,kernel_names,fallback_category`.
+Each row counts kernel launches and sums GPU kernel durations for a
+`(phase, parent_stages, op)` group. Both `calls_per_iter` and
+`avg_ms_per_iter` use all observed DynamicEmb iterations for that config.
+An iteration that skips an operation contributes zero.
 
-**Step 3 — `nsys_sunburst.py`: CSV → PNG.**  Renders a 3-ring
-sunburst per CSV (phase / stage / op) with a legend table listing
-letter codes, op names, and percentage of total iteration time:
+`--inclusive-stages` also prints milliseconds per iteration for the two
+inclusive ranges. `kernel_sum` adds individual kernel durations.
+`kernel_active` and `copy_active` each merge overlapping GPU intervals
+of that type. `gpu_active` merges both types together, counting overlap
+once and excluding idle gaps. For example, the time with a kernel and
+a copy running simultaneously is `kernel_active + copy_active - gpu_active`.
+These metrics cover kernels and CUDA memcpy operations matched to runtime
+launches. They exclude host scatter, CPU waits and memory sets.
+
+**Step 3.** Render a chart directly from each report or exported
+`.sqlite` file. This step requires Matplotlib and can run independently of
+step 2. The script writes one PNG per trace and configuration next to the
+input by default. Use `--out-dir` to choose another directory.
 
 ```bash
-python nsys_sunburst.py nsys_run/opcalls__*.csv
-# -> nsys_run/opcalls__<cfg-label>.sunburst.png  (next to each CSV)
+python benchmark/plot_nsys_breakdown.py local/nsys_run/*.nsys-rep
 ```
 
-The PNG drops next to its CSV by default; pass paths individually to
-control output location.  Example outputs live under
-[`plots/breakdown_sgd_gpu.png`](./plots/breakdown_sgd_gpu.png) and
-[`plots/breakdown_adam_caching_cfr1.0.png`](./plots/breakdown_adam_caching_cfr1.0.png).
+The inner ring groups forward, backward and gaps. The outer ring splits
+each iteration at every kernel start and end. Concurrent kernels share
+one segment. The center shows the mean span from the first DynamicEmb
+kernel start to the last kernel finish. Percentages use the combined span
+of all measured steps. The timeline shows the middle iteration by default.
+Use `--iteration 50` to select a specific `nsys_iter_50` range.
+
+Only GPU kernel intervals contribute to the colored operation segments.
+Gaps can include copy-engine transfers or CPU work. Two concurrent kernel
+intervals may include time spent waiting inside either kernel. Use the
+timed benchmark for end-to-end latency.
 
 Working artifacts (`.nsys-rep`, `.sqlite`, intermediate CSV/PNG) are
 expected to land under `local/` (gitignored).  Only the curated
@@ -338,9 +361,9 @@ ncu -f --target-processes all \
     --set full \
     --import-source=yes \
     --csv --page raw \
-    -o ncu_T10_totalB1048570_D128_adam_gpu_pool=none_cap=1M \
+    -o ncu_T10_totalB1048570_D128_adam_gpu_pool=none_cap=1677721_value_row_mapping=indirect \
     bash ./benchmark/benchmark_batched_dynamicemb_tables.sh \
-        --profile ncu -k 'T10_totalB1048570_D128_adam_gpu_pool=none_cap=1M'
+        --profile ncu --value-row-mapping indirect -k "TestGpu and adam"
 ```
 
 To profile **all** TestGpu configs (currently `adam` + `sgd`) into one report,
@@ -435,15 +458,19 @@ Other profile modes:
 
 ### Cache footprint sizing (TestCaching)
 
-`TestCaching` is parametrized by `cache_footprint_ratio` (currently
-`[0.8, 1.0]`).  At runtime the harness:
+`TestCaching` generates all batches before building the tables. It counts
+each distinct key once per table across the entire workload. This count
+is the table's **key footprint**.
 
-1. Generates the full sparse-feature stream before any table is built.
-2. Counts distinct keys touched per table across all iterations -- the
-   workload's true HBM footprint.
-3. Resizes the cache so it holds
-   `footprint × cache_footprint_ratio` rows per table
-   (DynamicEmb `local_hbm_for_values`, FBGEMM `cache_load_factor`).
+The **cache budget** (`cache_footprint_ratio`) sets the target number of
+cache rows as a fraction of that count. The default cases use 80% and
+100%. For example, if a table has 10 million rows and the batches touch
+one million distinct keys, the 80% case targets 800,000 cache rows.
+The hit rate depends on access order and eviction.
+
+DynamicEmb converts each table's target to bytes for embeddings and
+optimizer state. FBGEMM pools the row targets across tables and divides
+by total table capacity to set `cache_load_factor`.
 
 This means TestCaching emits one config per ratio in the suite, with
 labels like `..._caching_..._cfr=0.8` / `..._cfr=1.0`.  The other three
@@ -467,13 +494,16 @@ side-by-side in the same image (the figure width scales with column
 count).
 
 ```bash
-# Main figure into ./plots/benchmark_bdet_plot.png
+# From corelib/dynamicemb/benchmark, using the checked-in results
 python plot_benchmark_results.py
 
 # Different output directory / results file
 python plot_benchmark_results.py \
     --results /path/to/results.json \
     --out-dir /tmp/bdet_plots
+
+# Select one mapping from a combined file, also works with --no-torchrec data
+python plot_benchmark_results.py --results /path/to/combined.json --value-row-mapping SLOT
 
 # Log y-axis (one suite dominates the range)
 python plot_benchmark_results.py --log
@@ -487,7 +517,7 @@ dict:
 
 ```
 NVIDIA H100 80GB HBM3  ·  D=128  ·  batch=1,048,570
-pow-law(α=1.05)  ·  hotness=10  ·  pool=none
+pow-law(α=1.05)  ·  hotness=10  ·  pool=none  ·  requested mapping=indirect
 ```
 
 `cache_footprint_ratio` is intentionally not in the subtitle — it shows
@@ -495,7 +525,7 @@ up in the per-panel headers on the top secondary x-axis instead
 (`Caching cfr=0.8`, `Caching cfr=1.0`).
 Fields populated by `run_single_benchmark`: `gpu_name`, `embedding_dim`,
 `batch_size`/`num_tables`, `feature_distribution`, `alpha`, `max_hotness`,
-`pooling_mode`, `cache_footprint_ratio`.  Any field missing from a legacy
+`pooling_mode`, `value_row_mapping`, `cache_footprint_ratio`.  Any field missing from a legacy
 JSON is silently skipped.
 
 Layout: one row per optimizer; within each row, every panel (`GPU`,
@@ -509,8 +539,11 @@ scale — pass `--log` to expand the low end.
 
 ### Test Results
 
-The figures below were collected on **NVIDIA H100 80GB HBM3** (single GPU)
-with `pow-law(alpha=1.05)` index distribution.
+Each case used a fresh single-GPU process with eight CPU threads bound to
+the local NUMA node. The timed pass replays 100 batches after one warmup
+pass. Seed 42 and a power-law exponent of 1.05 give an average of 433,723
+unique keys per batch in the caching runs. Forward calls prefetch on demand.
+Training times include the embedding forward and backward passes.
 
 Run configuration:
 - hardware: NVIDIA H100 80GB HBM3 (single GPU)
@@ -518,37 +551,219 @@ Run configuration:
 - embedding_dim: 128
 - num_tables: 10 (per-table batch = total / 10 = 104,857; total batch = 1,048,570)
 - cache_algorithm: lru
-- gpu_ratio: 1.0 (`TestGpu`) / footprint × `cache_footprint_ratio`
+- gpu_ratio: 1.0 (`TestGpu`) / [computed from the cache budget](#cache-footprint-sizing-testcaching)
   (`TestCaching`) / 0.1 (`TestNoCaching`) / 0.0 (`TestNoHbm`)
-- per-table capacity: 1.6M (`TestGpu`, `_GPU_TOTAL_CAP // nt` = 16M / 10, sized so DynamicEmb + TorchRec TBE both fit in 80 GB), 25.6M otherwise (`_CACHE_TOTAL_CAP // nt` = 256M / 10)
+- per-table capacity: 1,677,721 rows for `TestGpu` and 26,843,545 rows for the other suites
 - optimizers: adam (`eps=1e-8`) and sgd
 - num_iterations: 100
+- value_row_mapping: `INDIRECT` for DynamicEmbStorage. HybridStorage has its own tier layout.
 
-Latency by suite (DynamicEmb vs TorchRec TBE, lower is better):
+The [timing results](benchmark_results.json) include both DynamicEmb and
+TorchRec TBE. Each bar shows milliseconds per step. Lower is better.
+
+The following rows show `TestCaching` at revision `d6276da5`. Forward,
+backward and evaluation times are in ms per step. Training speedup divides
+TorchRec training time by DynamicEmb training time. Each row reports one
+100-step run. Small differences can vary across runs.
+
+| Optimizer | Cache ratio | Forward | Backward | Train | TorchRec train | Eval | TorchRec eval | Train speedup |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| SGD | 0.8 | 4.077 | 0.686 | 4.763 | 4.781 | 2.041 | 4.027 | 1.00× |
+| SGD | 1.0 | 2.582 | 0.695 | 3.277 | 4.146 | 1.562 | 3.381 | 1.27× |
+| Adam | 0.8 | 9.746 | 0.991 | 10.737 | 14.981 | 2.126 | 4.027 | 1.40× |
+| Adam | 1.0 | 4.604 | 0.993 | 5.597 | 14.359 | 1.596 | 3.394 | 2.57× |
+
+Adam at 0.8 showed substantial run-to-run variation. With no other
+benchmark on the node, consecutive runs of the same TorchRec comparison
+measured 9.381 ms for `90ba4453` and 9.357 ms for `d6276da5`. Both used
+a 66-block gather limit. The table, JSON and plot retain the initial
+10.737 ms measurement. The isolated runs did not reproduce the slowdown.
 
 ![benchmark of BatchedDynamicEmbeddingTables vs TorchRec TBE](./plots/benchmark_bdet_plot.png)
 
+#### Cached training across GPU platforms
+
+With `caching=True`, training was **1.40× to 4.17× faster than NVIDIA main**
+across 16 configurations. Each comparison uses the same GPU and host
+for both revisions. Main (`1c4bbadb`) used `SLOT` and this PR (`64f4767f`)
+used `INDIRECT`, so the speedups include the effect of row mapping.
+The [row mapping comparison](#row-mapping-comparison) below measures
+that effect separately on H100.
+
+**Cache budget** is the target number of cache rows divided by the
+number of distinct keys observed over all 100 batches. For a table with
+one million distinct keys, 80% targets 800,000 rows and 100% targets one
+million. The measured hit rate can be lower even at 100%.
+
+![Training time for TorchRec static tables, DynamicEmb main and this PR on H100, B200, B300 and GB300 with SGD and Adam at 80% and 100% cache budgets](./plots/caching-platforms.png)
+
+Each bar shows forward plus backward time in ms per step. Lower is faster.
+The ratios below the GPU names divide main time by PR time using unrounded
+measurements. The orange bars show separate TorchRec static table runs
+using FBGEMM TBE. The PR recorded lower times than TBE in all eight
+Adam cases and four of the eight SGD cases. The Blackwell TBE runs used
+different hosts, so only the two DynamicEmb revisions enter the speedup
+calculation.
+
+**Evaluation took longer on this PR than on main on all four platforms
+at the 100% cache budget.**
+
+<details>
+<summary>Training and evaluation times in ms per step, with benchmark conditions</summary>
+
+| GPU | Optimizer | Cache budget | Runs per revision | TorchRec train | main train | PR train | PR vs main | TorchRec eval | main eval | PR eval |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| H100 | SGD | 80% | 1 | 4.781 | 19.709 | 4.722 | **4.17×** | 4.027 | 3.117 | 1.976 |
+| H100 | SGD | 100% | 1 | 4.146 | 10.073 | 3.184 | **3.16×** | 3.381 | 1.081 | 1.504 |
+| H100 | Adam | 80% | 1 | 14.981 | 23.040 | 9.173 | **2.51×** | 4.027 | 3.249 | 2.072 |
+| H100 | Adam | 100% | 1 | 14.359 | 11.596 | 5.388 | **2.15×** | 3.394 | 1.089 | 1.512 |
+| B200 | SGD | 80% | 3 | 5.051 | 11.745 | 7.456 | **1.58×** | 3.668 | 1.531 | 1.910 |
+| B200 | SGD | 100% | 2 | 3.621 | 6.321 | 4.527 | **1.40×** | 2.916 | 0.612 | 1.561 |
+| B200 | Adam | 80% | 1 | 14.715 | 15.079 | 8.201 | **1.84×** | 3.718 | 1.607 | 1.906 |
+| B200 | Adam | 100% | 1 | 14.404 | 7.956 | 4.403 | **1.81×** | 2.918 | 0.617 | 1.513 |
+| B300 | SGD | 80% | 1 | 4.401 | 11.399 | 4.734 | **2.41×** | 3.761 | 1.488 | 2.331 |
+| B300 | SGD | 100% | 1 | 3.619 | 6.332 | 3.277 | **1.93×** | 2.916 | 0.635 | 1.839 |
+| B300 | Adam | 80% | 1 | 15.719 | 15.338 | 8.442 | **1.82×** | 3.694 | 1.604 | 2.013 |
+| B300 | Adam | 100% | 1 | 14.934 | 8.057 | 4.472 | **1.80×** | 2.897 | 0.640 | 1.626 |
+| GB300 | SGD | 80% | 3 | 2.968 | 12.986 | 3.857 | **3.37×** | 2.364 | 1.719 | 1.433 |
+| GB300 | SGD | 100% | 3 | 2.789 | 6.933 | 2.612 | **2.65×** | 2.191 | 0.653 | 1.350 |
+| GB300 | Adam | 80% | 3 | 6.349 | 15.820 | 5.413 | **2.92×** | 2.363 | 1.972 | 1.765 |
+| GB300 | Adam | 100% | 3 | 6.178 | 8.170 | 3.447 | **2.37×** | 2.201 | 0.668 | 1.474 |
+
+The run counts apply to each DynamicEmb revision. Each process ran
+`TestCaching` with `--no-torchrec`, eight PyTorch CPU threads and on-demand
+prefetch. It replayed 100 batches after one warmup pass. The workload used
+ten unpooled FP32 tables of dimension 128, 1,048,570 input positions per
+batch and LRU eviction. Each column reports the median of the per-run
+means when a case ran more than once. On B200, SGD at 80% varied from
+7.419 to 8.877 ms on this PR.
+
+Each TorchRec bar shows one 100-step run. The H100 values come from
+[the original comparison](benchmark_results.json) above. On Blackwell,
+we ran FBGEMM TBE alone on separate hosts. We verified that the input
+keys matched the corresponding DynamicEmb runs by SHA-256 and checked
+precomputed offsets against CPU FBGEMM before warmup.
+
+The static runs used PyTorch 2.14 with FBGEMM 1.9 on B200 and B300, and
+PyTorch 2.12 dev with FBGEMM 2026.5.21 on GB300. The B300 host used a
+Xeon Platinum 8570 for TBE and a Xeon 6776P for DynamicEmb. Software
+versions and host hardware can affect the timings.
+
+On B200 and B300 the DynamicEmb container lacked a working FBGEMM CUDA
+offsets operation. Both revisions used offsets computed before warmup
+and checked against CPU FBGEMM for each batch. The H100 and GB300
+DynamicEmb runs used native offsets.
+
+</details>
+
+#### H100 prefetch and MLP overlap
+
+We compared main (`1c4bbadb`) and this PR on the same H100 node with
+PyTorch 2.13, an 80% cache budget and a BF16 MLP (1280 → 1024 → 128).
+Main used GPU row transfers. This PR used the default CPU gather and
+background writeback for explicit prefetch. Both ran the MLP on the GPU.
+
+| Optimizer | Depth | main (ms/step) | This PR (ms/step) | vs main | main overlap | PR overlap |
+|---|---:|---:|---:|---:|---:|---:|
+| SGD | 0 | 23.77 | 9.15 | **2.60×** | 0.0% | 0.0% |
+| SGD | 2 | 22.26 | 6.25 | **3.56×** | 63.6% | 70.9% |
+| Adam | 0 | 26.87 | 14.55 | **1.85×** | 0.0% | 0.0% |
+| Adam | 2 | 25.34 | 8.95 | **2.83×** | 64.0% | 99.7% |
+
+Each 100-step Nsight Systems window contains 99 intervals between embedding
+forward starts. We dropped six intervals at each end and averaged the
+remaining 87. Speedups use unrounded means and include profiling overhead.
+Overlap is the fraction of active MLP forward and backward kernel time
+that coincides with later batches’ prefetch kernels, copies or CPU gather
+callbacks. Concurrent work counts once.
+
+**Depth 0 uses explicit prefetch.** After training batch B, the application
+calls `prefetch()` for B+1 immediately before its forward. Once placement
+has identified the victims and their values are saved, refill and writeback
+can overlap. Forward waits for the cache fill. The next dependent backing
+access waits for CPU scatter.
+
+![Depth 0 with SGD. Placement precedes cache refill and victim writeback. Forward waits for cache fill.](./plots/mlp-prefetch-stages.png)
+
+**Depth 2 queues two batches ahead of the first forward.** While the GPU
+trains B, it can refill B+1 and place keys for B+2. Each row follows one
+stream. Brackets label batches. The colored bars show activity in one
+representative step.
+
+![SGD on H100 by batch and CUDA stream. Speedup over main is 2.60× at depth 0 and 3.56× at depth 2.](./plots/mlp-prefetch-sgd.png)
+
+In both PR traces, S7 runs training and S13 runs prefetch preparation.
+S144 orders CPU gather callbacks, S145 transfers rows to the GPU and fills
+the cache, and S143 copies victims to the host. These IDs are specific to
+the captures. Green bands show MLP overlap. Gray marks the gap from the
+dense update to the next embedding forward.
+
+![Adam on H100 by batch and CUDA stream. Speedup over main is 1.85× at depth 0 and 2.83× at depth 2.](./plots/mlp-prefetch-adam.png)
+
+The [three-step view](../docs/inclusive_cache_performance.md#prefetch-and-mlp-overlap-on-h100)
+links each highlighted cache fill to its forward. CPU scatter time was
+not measured separately.
+
+![Three steps at depth 2. Refill finishes 3.66 ms before SGD batch 57 and 2.50 ms before Adam batch 56.](./plots/mlp-prefetch-cpu.png)
+
+#### Row mapping comparison
+
+These [TestCaching runs](#value-row-mapping) use a cache footprint ratio
+of 0.8 and `--no-torchrec`. Each row is a separate 100-step measurement
+on the same GPU, in milliseconds per step. Compare mappings within this
+table, since the suite above also builds and runs TorchRec.
+
+| Optimizer | Requested | Resolved | Forward | Backward | Train | Eval |
+|---|---|---|---:|---:|---:|---:|
+| SGD | INDIRECT | INDIRECT | 4.030 | 0.712 | 4.741 | 1.968 |
+| SGD | SLOT | SLOT | 6.395 | 0.680 | 7.074 | 2.946 |
+| SGD | AUTO | SLOT | 6.403 | 0.683 | 7.087 | 2.960 |
+| Adam | INDIRECT | INDIRECT | 8.211 | 0.994 | 9.204 | 2.051 |
+| Adam | SLOT | SLOT | 12.242 | 0.990 | 13.232 | 3.081 |
+| Adam | AUTO | SLOT | 12.234 | 0.991 | 13.225 | 3.084 |
+
+Compared with `SLOT`, `INDIRECT` reduced training time by 33.0% for SGD
+and 30.4% for Adam in these runs. Most of the savings came from forward.
+`AUTO` selected `SLOT` in both cases. The two rows for slot addressing
+show run-to-run variation.
+
 #### Per-op breakdown (DynamicEmb side)
 
-Two representative configs profiled via `nsys` and reduced with
-`nsys_breakdown.py` + `nsys_sunburst.py` (see [nsys profiling](#nsight-systems-nsys-profiling)).
-The sunburst rings are: phase (forward / backward) → stage
-(prefetch / forward / backward) → op (NVTX `op:*` range, or kernel name
-when no wrapper is present).  Percentages are share of the full
-iteration time; letter codes index the legend table below each chart.
+Each [Nsight Systems capture](#nsight-systems-nsys-profiling) covers
+100 iterations with `INDIRECT` and `--no-torchrec`. Both inclusive ranges
+appeared in every caching iteration. The table reports milliseconds per
+iteration from `--inclusive-stages`. Kernel sums count concurrent work
+separately. GPU active time counts each interval with a kernel or copy
+in flight once. The exchange copy column is part of exchange GPU active
+time.
 
-`sgd + GPU (full HBM)` — 1.59 ms/iter; cost dominated by
-`segmented_unique` (~24%), `gather_embedding` (~19%), and
-`optimizer_update_fused` (~12%):
+| Optimizer | Cache ratio | Placement kernel sum | Placement GPU active | Exchange kernel sum | Exchange copy active | Exchange GPU active |
+|---|---:|---:|---:|---:|---:|---:|
+| SGD | 0.8 | 0.917 | 0.919 | 3.343 | 2.000 | 2.535 |
+| SGD | 1.0 | 0.774 | 0.777 | 2.211 | 0.855 | 1.254 |
+| Adam | 0.8 | 0.917 | 0.920 | 12.565 | 0.000 | 6.976 |
+| Adam | 1.0 | 0.777 | 0.779 | 4.396 | 0.000 | 3.102 |
 
-![sgd gpu per-op breakdown](./plots/breakdown_sgd_gpu.png)
+Exchange took more GPU active time than placement at both cache ratios.
+Early gathering ran on another stream during exchange. SGD also used
+copy-engine writeback. Adam moved victim rows in the GPU kernel, so its
+exchange copy column is zero even though it transferred data.
 
-`adam + Caching cfr=1.0` — 11.63 ms/iter; cache traffic dominates:
-`storage_insert` (~32%), `storage_find` (~25%), `cache_insert_evict`
-(~15%), `cache_lookup` (~8%), with the Adam update (`optimizer_update_fused`)
-only ~5%:
+For Adam at cache footprint ratio 1.0, the kernels sum to 6.450 ms per
+iteration. Exchange and ready gather overlap for 1.294 ms. Counting
+that overlap once gives 5.156 ms of kernel activity. The mean span
+from the first kernel start to the last kernel end is 5.563 ms, including
+0.408 ms of gaps. Values are rounded independently.
 
-![adam caching cfr=1.0 per-op breakdown](./plots/breakdown_adam_caching_cfr1.0.png)
+The profiled backward includes gradient creation with `torch.ones_like`.
+The timed benchmark reuses a preallocated gradient.
+
+![Adam, cache footprint ratio 1.0](./plots/nsys-adam-1.0.sunburst.png)
+
+The all-HBM SGD trace uses one CUDA stream. Its kernels sum to 1.256 ms
+and the gaps add 0.300 ms for a mean span of 1.556 ms per iteration.
+
+![SGD, all tables in HBM](./plots/nsys-sgd-gpu.sunburst.png)
 
 ## 3.Benchmark distributed EmbeddingCollection (multi-GPU, multi-node)
 

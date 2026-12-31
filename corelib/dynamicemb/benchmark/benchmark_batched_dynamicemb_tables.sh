@@ -1,18 +1,14 @@
 #!/bin/bash
 # Run the dynamicemb benchmark via pytest.
 #
-# The benchmark is organized into three test classes (suites):
-#   TestGpu       -- full table in HBM, gpu_ratio=1.0
-#   TestCaching   -- 10% HBM with LRU caching
-#   TestNoCaching -- 10% HBM without caching (UVM / eviction)
-#
-# Each suite sweeps batch_size x optimizer x pooling_mode (8 configs).
+# TestGpu, TestCaching (two footprint ratios), TestNoCaching and TestNoHbm
+# each run Adam and SGD. DynamicEmbStorage defaults to INDIRECT in this benchmark.
 #
 # Usage:
 #   ./benchmark/benchmark_batched_dynamicemb_tables.sh                       # all suites
 #   ./benchmark/benchmark_batched_dynamicemb_tables.sh -k TestGpu            # gpu only
 #   ./benchmark/benchmark_batched_dynamicemb_tables.sh -k TestCaching        # caching only
-#   ./benchmark/benchmark_batched_dynamicemb_tables.sh -k "adam and sum"     # filter
+#   ./benchmark/benchmark_batched_dynamicemb_tables.sh -k "TestCaching and adam" --value-row-mapping SLOT
 #   ./benchmark/benchmark_batched_dynamicemb_tables.sh --profile torch       # with profiling
 #   ./benchmark/benchmark_batched_dynamicemb_tables.sh --profile ncu-gen --ncu-kernel-regex 'segmented_unique'  # print ncu commands (no tests; regex optional, omit for all kernels in nvtx scope)
 #   ./benchmark/benchmark_batched_dynamicemb_tables.sh --profile ncu         # run all iters (wrap with ncu)

@@ -53,9 +53,10 @@ void select_async(int64_t num_items, bool const *d_flags, T const *d_input,
                              stream);
 }
 
-template <typename T, typename NumSelectedIteratorT>
-void select_index_async(int64_t num_items, bool const *d_flags, T *d_output,
-                        NumSelectedIteratorT *d_num_select,
+template <typename T, typename NumSelectedIteratorT, typename FlagIterator,
+          typename OutputIterator>
+void select_index_async(int64_t num_items, FlagIterator d_flags,
+                        OutputIterator d_output, NumSelectedIteratorT *d_num_select,
                         at::Device const &device, cudaStream_t const &stream) {
   void *d_temp_storage = nullptr;
   size_t temp_storage_bytes = 0;

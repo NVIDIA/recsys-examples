@@ -380,7 +380,6 @@ def test_hybrid_storage_export_scores_and_embeddings(
         local_hbm_budget_scale,
         EmbOptimType.SGD,
     )
-    storage.training = True
 
     batches, expected_freq, batch_key_order = generate_batches_limited_keys(
         rank=rank,
@@ -430,7 +429,7 @@ def test_hybrid_storage_export_scores_and_embeddings(
             founds,
             _out_scores,
             _vals,
-        ) = storage.find(uniq, tids, CopyMode.VALUE, lfu_arg)
+        ) = storage.find(uniq, tids, CopyMode.VALUE, lfu_arg, update_scores=True)
 
         if score_strategy == DynamicEmbScoreStrategy.LFU:
             torch.cuda.synchronize()
@@ -504,7 +503,6 @@ def test_hybrid_incremental_dump_slot_index_tier():
         0.5,
         EmbOptimType.SGD,
     )
-    storage.training = True
 
     # HBM tier per-rank capacity = global capacity / world_size, so a fixed key
     # count is world_size-dependent: on a single GPU (world_size 1) the HBM tier

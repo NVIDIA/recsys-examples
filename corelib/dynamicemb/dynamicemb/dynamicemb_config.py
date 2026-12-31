@@ -179,6 +179,14 @@ class DynamicEmbEvictStrategy(enum.Enum):
     CUSTOMIZED = EvictStrategy.KCustomized
 
 
+class RowMapping(enum.Enum):
+    """How DynamicEmbStorage maps a key's hash slot to its value row."""
+
+    AUTO = "auto"  # Allocate rows only if the storage group can grow.
+    SLOT = "slot"  # Use the table-local hash slot as the row.
+    INDIRECT = "indirect"  # Store a separately allocated row per slot.
+
+
 class EvictedItemMode(enum.Flag):
     """What a *last-tier* table keeps about an item on its way out.
 
@@ -338,6 +346,13 @@ class DynamicEmbTableOptions:
         HBM tier, and without a budget it would be a single bucket whose
         overflow cannot absorb a batch's admitted keys. See
         :func:`normalize_caching_against_hbm_budget`.
+    value_row_mapping : RowMapping, optional
+        Addressing for DynamicEmbStorage, including the backing store under a
+        cache. AUTO uses the table-local hash slot for fixed storage and an
+        independent row map if any table in the group can grow. INDIRECT
+        keeps the value row stable when rehash moves a key to another slot.
+        SLOT requires a fixed group that permits eviction.
+        Cache slots, HybridStorage and external stores keep their own layouts.
     init_capacity : Optional[int], optional
         The initial capacity of the table. If not set, it defaults to max_capacity after sharding.
         If `init_capacity` is provided, it will serve as the initial table capacity on a single GPU.
@@ -392,19 +407,19 @@ class DynamicEmbTableOptions:
         Total host memory (DDR) allocated to the values of the ``DynamicEmbStorage`` tier
         of a caching table, in bytes. Default is 0 (unset). It is only read when
         ``caching=True`` **and** ``external_storage`` is given, and then it selects the
-        cache path (see ``external_storage``). Without an ``external_storage`` the
-        ``DynamicEmbStorage`` always holds the whole table and this is ignored, with a
-        warning if it is set.
+        cache path (see ``external_storage``). Without an external store,
+        DynamicEmb ignores this budget and warns if it is set.
     external_storage: Storage
-        The external storage/ParamterServer which inherits the interface of Storage, and can be configured per table.
-        If not provided, will using DynamicEmbeddingTable as the Storage.
-        Under ``caching=True`` the cache path follows from it:
-            * no ``external_storage``: the **inclusive** path, HBM cache ⊂ ``DynamicEmbStorage``
-              (which holds the whole table). The cache ranks by timestamp only and the
-              storage owns every key's score.
-            * ``external_storage`` and ``global_ddr_for_values > 0``: the **inclusive** path,
-              HBM cache ⊂ ``DynamicEmbStorage`` (sized by ``local_ddr_for_values``) with the
-              ``external_storage`` below it, which receives what the storage evicts.
+        Optional external store implementing the Storage interface.
+        With ``caching=True`` the configuration selects the cache policy.
+
+            * Without an external store, the inclusive HBM cache sits above
+              ``DynamicEmbStorage``. Storage owns the table scores and cache
+              ranks by timestamp. A key evicted from storage can remain in
+              cache. Flush and checkpoint dump do not reinsert such keys.
+            * With an external store and ``global_ddr_for_values > 0``, the
+              inclusive cache sits above ``DynamicEmbStorage`` (sized by
+              ``local_ddr_for_values``). The external store receives evictions.
             * ``external_storage`` and ``global_ddr_for_values`` unset: the **NINE**
               (non-inclusive, non-exclusive) path, HBM cache + ``external_storage``, with no
               ``DynamicEmbStorage``. The store is opaque, so a key may be in both, and the
@@ -614,7 +629,13 @@ class DynamicEmbTableOptions:
     sharded by FBGEMM never see it. Tables differing in it are not grouped onto
     shared storage."""
 
+    value_row_mapping: RowMapping = RowMapping.AUTO
+
     def __post_init__(self):
+        if not isinstance(self.value_row_mapping, RowMapping):
+            raise TypeError(
+                f"value_row_mapping must be a RowMapping, got {self.value_row_mapping!r}"
+            )
         if self.admission_counter is not None:
             warnings.warn(
                 "admission_counter is deprecated and will be removed: pass the "
@@ -763,6 +784,7 @@ class DynamicEmbTableOptions:
         # per-storage choice, so tables differing in it must not share storage.
         grouped_key["evicted_item_mode"] = self.evicted_item_mode
         grouped_key["optimizer_state_dtype"] = self.optimizer_state_dtype
+        grouped_key["value_row_mapping"] = self.value_row_mapping
         return grouped_key
 
     def __hash__(self):

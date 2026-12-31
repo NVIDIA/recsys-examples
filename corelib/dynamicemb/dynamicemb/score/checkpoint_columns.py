@@ -105,10 +105,9 @@ def _fresh_score_block(
     replica that evicts on its own schedule still holds correct embeddings.
     Ask for ``SCORE`` to inherit the source's ranking instead.
 
-    *insert_score* is passed in rather than read off ``state.score``: that field
-    is populated by the forward pass, and replay is the one write path that can
-    run before a target has ever done a forward. The caller owns the table's
-    score bookkeeping and always has a value. *n* is the number of keys.
+    The caller supplies the current module score for replay. Standalone table
+    defaults are independent of the module's STEP counter and queued batches.
+    *n* is the number of keys.
     """
     device = state.device
     num_scores = state.key_index_map.num_scores_
