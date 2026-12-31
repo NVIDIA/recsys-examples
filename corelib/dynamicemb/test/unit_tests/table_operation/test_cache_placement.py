@@ -37,11 +37,17 @@ def test_cache_placement_keeps_batch_hits_in_main_and_overflow(two_table_cache):
     _, original, _ = place(keys, tids, accepted, ~accepted)
     assert (original >= 1024).sum() == 52
 
+    read_only = ScoreArg(name="timestamp", policy=ScorePolicy.CONST)
+    before, _, _ = table.lookup_with_overflow(keys, tids, read_only)
+
     # One new key per table must go to overflow, and the other is rejected.
     incoming = torch.cat((keys, keys.new_tensor([2000, 2000, 2001, 2001])))
     ids = torch.cat((tids, tids[:4]))
     stored = incoming < 1050
     hits, slots, _ = place(incoming, ids, stored, incoming == 2000)
+    # Placement omits the score output but must refresh every hit's timestamp.
+    after, _, _ = table.lookup_with_overflow(keys, tids, read_only)
+    assert (after > before).all()
     torch.testing.assert_close(hits, stored)
     torch.testing.assert_close(slots[: len(keys)], original)
     assert (slots[-4:-2] >= 1024).all() and (slots[-2:] == -1).all()
@@ -59,7 +65,7 @@ def test_cache_placement_keeps_batch_hits_in_main_and_overflow(two_table_cache):
     assert (placed[-4:] < 1024).all()
     assert not torch.isin(victims[-4:], queries[:-4]).any()
     _, present, assigned = table.lookup_with_overflow(
-        queries, ids, ScoreArg(name="timestamp", policy=ScorePolicy.CONST)
+        queries, ids, read_only
     )
     assert present.all()
     torch.testing.assert_close(assigned, placed)

@@ -56,7 +56,6 @@ auto place_cache_keys(const KeyTable &table, const Tensor &keys,
                bucket_sorted_evict::sort_batch_by_bucket(
                    cache.map.table, cache.map.offsets, keys_ptr, tids_ptr, n, true,
                    stream, batch)) {
-      auto scores = at::empty_like(tids);
       const auto buckets = cache.map.table.num_buckets_;
       auto tickets = at::zeros({static_cast<int64_t>(buckets)}, tids.options());
       auto slot_requests = at::zeros({static_cast<int64_t>(buckets)}, sizes.options());
@@ -67,16 +66,11 @@ auto place_cache_keys(const KeyTable &table, const Tensor &keys,
           reinterpret_cast<unsigned long long *>(tickets.data_ptr()),
           victim_slots.data_ptr<int>(),
           reinterpret_cast<ScoreType *>(victim_scores.data_ptr())};
-      constexpr int threads = bucket_sorted_lookup::kThreads;
-      constexpr int warps = threads / 32;
-      bucket_sorted_lookup::warp_lookup<Table, ScorePolicyType::GlobalTimer, true, true>
-          <<<(batch.max_chunks + warps - 1) / warps, threads, 0, stream>>>(
-              cache.map.table, cache.map.offsets, keys_ptr, tids_ptr, hits_ptr,
-              slots_ptr, nullptr, scores.data_ptr<int64_t>(), cache.overflow,
-              cache.overflow_offsets, batch.words(), batch.index_bits,
-              batch.chunk_starts.data_ptr<int>(), batch.num_chunks.data_ptr<int>(),
-              batch.bucket_start.data_ptr<int>(), batch.bucket_keys.data_ptr<int>(),
-              cache.pins);
+      bucket_sorted_lookup::launch_warp_lookup<
+          Table, ScorePolicyType::GlobalTimer, true, true>(
+          batch, cache.map.table, cache.map.offsets, keys_ptr, tids_ptr, hits_ptr,
+          slots_ptr, nullptr, cache.overflow, cache.overflow_offsets, cache.pins,
+          stream);
       count_cache_slot_requests<<<blocks, kBlock, 0, stream>>>(
           cache.map, keys_ptr, tids_ptr, n, hits_ptr, storage_status,
           slot_requests.data_ptr<int>());

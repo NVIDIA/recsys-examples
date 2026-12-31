@@ -27,9 +27,8 @@ All rights reserved. # SPDX-License-Identifier: Apache-2.0
 // micro-benchmark). The warp reads the digests of the bucket once for all the
 // keys it has, and finds each key with a vector compare in registers.
 //
-// What is done to a key once its slot is known is lookup_one, the same code as
-// the plain kernel: the update of its score under the slot's lock, the overflow
-// area, the three outputs.
+// The sorted and scalar kernels use lookup_slot for score updates, overflow
+// and pinning. Cache placement only needs the hit mask and slots.
 //
 // The sort has a cost of its own, which a cache that is not full does not repay
 // (its lookup stops at the first free slot: 0.03 ms for 262k keys). The caller
@@ -129,7 +128,8 @@ __global__ void __launch_bounds__(kThreads) warp_lookup(
     const auto slot = lookup_slot<Table, 1, PolicyType, EnableOverflow, ExclusiveUnique>(
         table, table_bucket_offsets, input_keys[i], hash >= 0 ? table_ids[i] : 0,
         hash, score, ovf_table, ovf_output_offsets, probed_slot, pin_counter);
-    score_output[i] = static_cast<int64_t>(score);
+    if (score_output)
+      score_output[i] = static_cast<int64_t>(score);
     founds[i] = slot >= 0;
     indices[i] = slot;
   }
@@ -154,6 +154,28 @@ bool use_sorted_lookup(const Table &table, int64_t num_keys,
   return prefer_sorted();
 }
 
+// Placement reuses the same sorted chunks for lookup and victim selection.
+template <typename Table, ScorePolicyType PolicyType, bool EnableOverflow,
+          bool ExclusiveUnique>
+void launch_warp_lookup(
+    const bucket_sorted_evict::SortedBatch &batch, const Table &table,
+    const int64_t *table_bucket_offsets, const typename Table::KeyType *keys,
+    const int64_t *table_ids, bool *founds, IndexType *indices,
+    ScoreType *score_input, const Table &ovf_table,
+    const int64_t *ovf_output_offsets, int32_t *pin_counter, cudaStream_t stream,
+    int64_t *score_output = nullptr) {
+  constexpr int kWarpsPerBlock = kThreads / kLanes;
+  warp_lookup<Table, PolicyType, EnableOverflow, ExclusiveUnique>
+      <<<(batch.max_chunks + kWarpsPerBlock - 1) / kWarpsPerBlock, kThreads, 0,
+         stream>>>(table, table_bucket_offsets, keys, table_ids, founds,
+                   indices, score_input, score_output, ovf_table,
+                   ovf_output_offsets, batch.words(), batch.index_bits,
+                   batch.chunk_starts.data_ptr<int>(),
+                   batch.num_chunks.data_ptr<int>(),
+                   batch.bucket_start.data_ptr<int>(),
+                   batch.bucket_keys.data_ptr<int>(), pin_counter);
+}
+
 // The lookup of a batch sorted by bucket, if use_sorted_lookup says so (and the
 // keys can be packed); false when nothing was launched.
 template <typename Table, ScorePolicyType PolicyType, bool EnableOverflow, bool ExclusiveUnique = false>
@@ -171,17 +193,9 @@ bool launch_sorted_lookup(
           table, table_bucket_offsets, keys, table_ids, num_keys,
           /*chunks=*/true, stream, batch))
     return false;
-  constexpr int kBlock = kThreads;
-  constexpr int kWarpsPerBlock = kBlock / kLanes;
-  warp_lookup<Table, PolicyType, EnableOverflow, ExclusiveUnique>
-      <<<(batch.max_chunks + kWarpsPerBlock - 1) / kWarpsPerBlock, kBlock, 0,
-         stream>>>(table, table_bucket_offsets, keys, table_ids, founds,
-                   indices, score_input, score_output, ovf_table,
-                   ovf_output_offsets, batch.words(), batch.index_bits,
-                   batch.chunk_starts.data_ptr<int>(),
-                   batch.num_chunks.data_ptr<int>(),
-                   batch.bucket_start.data_ptr<int>(),
-                   batch.bucket_keys.data_ptr<int>(), pin_counter);
+  launch_warp_lookup<Table, PolicyType, EnableOverflow, ExclusiveUnique>(
+      batch, table, table_bucket_offsets, keys, table_ids, founds, indices,
+      score_input, ovf_table, ovf_output_offsets, pin_counter, stream, score_output);
   return true;
 }
 
