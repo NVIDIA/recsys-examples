@@ -239,24 +239,6 @@ def test_reservation_prefers_reclaimed_before_first_empty(four_lanes):
     assert slots.item() == previous.item() and status.item() == 3
 
 
-@pytest.mark.parametrize("four_lanes", [False, True])
-def test_storage_probability_reserves_only_accepted_misses(four_lanes):
-    table = make_table(torch.int64)
-    keys = torch.arange(65, device="cuda")
-    ids = torch.zeros_like(keys)
-    table.insert(keys[:16], ids[:16], ScoreArg(name="count", value=keys[:16]))
-    decisions = keys.remainder(2) == 0
-    status, _, _ = lookup_insert(
-        table,
-        keys,
-        ids,
-        four_lanes,
-        mask=decisions,
-    )
-    torch.testing.assert_close(status == 1, keys < 16)
-    torch.testing.assert_close(status == 2, decisions & (keys >= 16))
-
-
 @pytest.mark.parametrize(
     "width,n,load_factor,expected",
     [
@@ -420,11 +402,7 @@ def test_fixed_storage_rows_are_table_local(four_lanes):
     torch.testing.assert_close(hits, initial[:128])
 
 
-@pytest.mark.parametrize("four_lanes", [False, True])
-def test_allocate_rows_with_interleaved_tables_and_partial_warp(
-    four_lanes, monkeypatch
-):
-    monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
+def _make_interleaved_storage_batch(num_keys):
     table = get_scored_table(
         capacity=[128] * 3,
         bucket_capacity=128,
@@ -432,31 +410,73 @@ def test_allocate_rows_with_interleaved_tables_and_partial_warp(
         key_type=torch.int64,
         score_specs=[ScoreSpec(name="count", policy=ScorePolicy.ACCUMULATE)],
     )
-    # Mix tables, hits, rejected keys and new rows within the same warp.
-    i = torch.arange(211, device="cuda")
-    ids, keys = i % 3, i // 3
+    i = torch.arange(num_keys, device="cuda")
+    keys, ids = i // 3, i % 3
     hit = i % 5 == 0
+    mixed_mask = i % 7 != 0
+    return table, keys, ids, hit, mixed_mask
 
-    def place(k, t, mask=None):
-        return lookup_insert(table, k, t, four_lanes, mask=mask)
 
-    _, _, initial = place(keys[hit], ids[hit])
-    mask = i % 7 != 0
-    status, slots, rows = place(keys, ids, mask)
-    placed = hit | mask
-    torch.testing.assert_close(status == 1, hit)
-    torch.testing.assert_close(rows[hit], initial)
-    torch.testing.assert_close(rows >= 0, placed)
+# A 128-thread block handles 32 keys with four lanes per key, otherwise 128.
+@pytest.mark.parametrize("four_lanes", [False, True])
+@pytest.mark.parametrize("num_keys", [31, 32, 33, 127, 128, 129])
+@pytest.mark.parametrize("admission", ["all", "none", "mixed"])
+def test_storage_placement_with_admission_mask(
+    four_lanes, num_keys, admission, monkeypatch
+):
+    monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
+    table, keys, ids, hit, mask = _make_interleaved_storage_batch(num_keys)
+    if admission != "mixed":
+        mask.fill_(admission == "all")
+    accepted = ~hit & mask
+    rejected = ~hit & ~mask
+    placed = hit | accepted
+
+    initial_rows, initial_slots = table.insert(
+        keys[hit], ids[hit], ScoreArg(name="count", value=keys[hit]), return_slots=True
+    )
+    before = table.row_counters_.clone()
+    status, slots, rows = lookup_insert(table, keys, ids, four_lanes, mask=mask)
+
+    # All tables have spare capacity and no reclaimed slots.
+    expected_status = torch.zeros_like(status)  # Skipped
+    expected_status[hit] = 1  # Hit, regardless of the mask
+    expected_status[accepted] = 2  # Empty
+    torch.testing.assert_close(status, expected_status)
+    # Placement returns flat slots. Table insert and lookup return table-local slots.
+    slot_bases = table.table_bucket_offsets_[ids] * table.bucket_capacity_
+    torch.testing.assert_close(slots[hit], slot_bases[hit] + initial_slots)
+    torch.testing.assert_close(rows[hit], initial_rows)
+    assert (slots[accepted] >= 0).all() and (rows[accepted] >= 0).all()
+    assert (slots[rejected] == -1).all() and (rows[rejected] == -1).all()
+
+    _, found, lookup_rows, lookup_slots = table.lookup(
+        keys, ids, ScoreArg(name="count", policy=ScorePolicy.CONST), return_slots=True
+    )
+    torch.testing.assert_close(found, placed)
+    torch.testing.assert_close(slots[placed], slot_bases[placed] + lookup_slots[placed])
+    torch.testing.assert_close(lookup_rows[placed], rows[placed])
     torch.testing.assert_close(rows[placed], table.rows_[slots[placed]])
-    for tid in range(3):
-        local = rows[placed & (ids == tid)]
-        assert table.row_counters_[tid] == local.numel()
-        torch.testing.assert_close(local.sort().values, torch.arange(local.numel(), device="cuda"))
+    num_new_rows = torch.bincount(ids[accepted], minlength=table.num_tables_)
+    torch.testing.assert_close(table.row_counters_, before + num_new_rows)
+    for tid in range(table.num_tables_):
+        local_rows = rows[placed & (ids == tid)]
+        torch.testing.assert_close(
+            local_rows.sort().values, torch.arange(local_rows.numel(), device="cuda")
+        )
+
+
+@pytest.mark.parametrize("four_lanes", [False, True])
+def test_storage_placement_reuses_rows_on_replay(four_lanes, monkeypatch):
+    monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
+    table, keys, ids, hit, mask = _make_interleaved_storage_batch(211)
+    lookup_insert(table, keys[hit], ids[hit], four_lanes)
+    _, slots, rows = lookup_insert(table, keys, ids, four_lanes, mask=mask)
 
     # No fresh rows on replay, including a reclaimed slot in the last table.
     before = table.row_counters_.clone()
     table.erase(keys[2:3], ids[2:3])
-    _, new_slots, new_rows = place(keys, ids, mask)
+    _, new_slots, new_rows = lookup_insert(table, keys, ids, four_lanes, mask=mask)
     torch.testing.assert_close(new_slots, slots)
     torch.testing.assert_close(new_rows, rows)
     torch.testing.assert_close(table.row_counters_, before)
