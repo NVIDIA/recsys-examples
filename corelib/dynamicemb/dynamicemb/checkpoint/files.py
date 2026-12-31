@@ -334,6 +334,21 @@ def _tensor_from_bytes(
     return torch.frombuffer(bytearray(buf), dtype=dtype).to(device)
 
 
+def iter_owned_checkpoint_keys(
+    key_files: Iterable[str],
+    ownership: OwnershipRule,
+    shard_index: int,
+    device: torch.device,
+    batch_size: int = 65536,
+) -> Iterator[Tensor]:
+    """Stream the destination shard's keys without reading embeddings or scores."""
+    for path in key_files:
+        with open(path, "rb") as file:
+            while data := file.read(batch_size * KEY_TYPE.itemsize):
+                keys = _tensor_from_bytes(data, KEY_TYPE, device)
+                yield ownership.keep(keys, shard_index)
+
+
 def _iter_batches_from_files(
     emb_key_path: str,
     embedding_file_path: str,

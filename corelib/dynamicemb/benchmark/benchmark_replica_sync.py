@@ -128,7 +128,7 @@ class TableFixture:
             batch = slice(start, start + 8192)
             keys = self.keys[batch]
             score_arg = get_find_score_arg(
-                state, keys.numel(), keys.device, const_lookup=True
+                state, keys.numel(), keys.device, update_scores=False
             )
             _, found, rows = state.key_index_map.lookup(
                 keys, self.ids[batch], score_arg

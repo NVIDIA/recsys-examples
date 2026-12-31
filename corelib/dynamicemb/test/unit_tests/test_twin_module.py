@@ -699,15 +699,16 @@ def test_twin_prefetch_pipeline(case, backend_session, monkeypatch):
     evictions = Counter()
     if case.eviction:
         # Adjacent batches share hot keys while cold keys exceed the cache's capacity.
+        # Inclusive placement reports victims directly through cache metrics.
         def track_evictions(cache):
-            insert = cache.insert_and_evict
+            cache.set_record_cache_metrics(True)
+            record = cache.record_metrics
 
-            def counted(*args, **kwargs):
-                result = insert(*args, **kwargs)
-                evictions[cache] += result[1]
-                return result
+            def counted(metrics):
+                evictions[cache] += metrics.num_evicted
+                record(metrics)
 
-            monkeypatch.setattr(cache, "insert_and_evict", counted)
+            monkeypatch.setattr(cache, "record_metrics", counted)
 
         for mod in ref_modules + modules:
             track_evictions(mod.cache)
@@ -764,7 +765,7 @@ def test_twin_prefetch_pipeline(case, backend_session, monkeypatch):
         assert sum(evictions[mod.cache] for mod in modules) > 0
         assert sum(evictions[mod.cache] for mod in ref_modules) > 0
     for mod, ref in zip(modules, ref_modules):
-        assert not mod._prefetch_states
+        assert mod.runtime.num_queued_batches == 0
         assert mod.cache is not None
         assert torch.count_nonzero(mod.cache._state.key_index_map._ref_counter) == 0
         state, expected = _prefetch_table_state(mod), _prefetch_table_state(ref)

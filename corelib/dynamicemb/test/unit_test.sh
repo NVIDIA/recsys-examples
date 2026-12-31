@@ -17,6 +17,7 @@ FWD_BWD_TEST_FILES=(
     "test/unit_tests/test_lookup_meta.py"
     "test/unit_tests/test_vmm_tensor.py"
     "test/unit_tests/test_mixed_dim_view.py"
+    "test/unit_tests/test_exchange.py"
     "test/unit_tests/test_mixed_dim_buffers.py"
     "test/unit_tests/test_initializer_determinism.py"
     "test/unit_tests/optimizer/test_padded_buffer_optimizer.py"
@@ -34,8 +35,13 @@ FWD_BWD_TEST_FILES=(
     "test/unit_tests/test_int64_weights_channel.py"
     "test/unit_tests/test_frequency_requirements.py"
     "test/unit_tests/test_frequency_counter_guard.py"
+    "test/unit_tests/test_table_runtime.py"
     "test/unit_tests/test_no_grad_slot_lifetime.py"
-    "test/unit_tests/test_cache_refused_insert.py"
+    "test/unit_tests/lookup/test_cache_refused_insert.py"
+    "test/unit_tests/lookup/test_prefetch_placement.py"
+    "test/unit_tests/lookup/test_prefetch_output.py"
+    "test/unit_tests/lookup/test_storage_eviction_under_cache.py"
+    "test/unit_tests/lookup/test_ordered_inclusive_training.py"
     "test/unit_tests/test_pin_counter_concurrency.py"
     "test/unit_tests/per_key_score/test_per_key_score.sh"
     "test/unit_tests/test_planner_plan_cost.py"
@@ -84,9 +90,17 @@ LOAD_DUMP_HIER_FILES=(
     "test/unit_tests/incremental_dump/test_incremental_dump.sh"
 )
 
+# Validate the primary lists once, before starting GPU work. Hierarchical
+# reruns reuse these entries and do not count as independent registrations.
+python3 test/check_registration.py "${FWD_BWD_TEST_FILES[@]}" \
+    "${LOAD_DUMP_TEST_FILES[@]}" "${HIER_TEST_FILES[@]}"
+
 # TEST_FILES run as they are. ON_HIER_DIST then names the groups whose files
 # above run on the hierarchical output dist.
 case "$1" in
+    check_registration)
+        exit 0
+        ;;
     fwd_bwd)
         TEST_FILES=("${FWD_BWD_TEST_FILES[@]}")
         ON_HIER_DIST=()

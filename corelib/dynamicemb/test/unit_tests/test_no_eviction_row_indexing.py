@@ -780,6 +780,7 @@ def test_replacing_half_the_live_set_never_loses_a_live_key(current_device):
         (2000, True),
     ],
 )
+@torch.no_grad()
 def test_load_expands_for_every_key_in_the_checkpoint(
     current_device, num_keys, expect_expansion
 ):
@@ -811,6 +812,7 @@ def test_load_expands_for_every_key_in_the_checkpoint(
     assert_debug_values(lookup(target, keys, device), keys)
 
 
+@torch.no_grad()
 def test_load_reserves_room_only_for_the_keys_this_rank_keeps(current_device):
     """A checkpoint that holds every rank's keys is read whole by each rank, which
     keeps its own share. The table has to be sized for that share: a table that

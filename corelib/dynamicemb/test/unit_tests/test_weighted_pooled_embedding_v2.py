@@ -297,6 +297,30 @@ def test_weighted_sum_misaligned_feature_start_matches_torchrec(current_device):
     _run_against_reference(dims=[2, 4, 2], feature_num=3, dev=dev, seed=4)
 
 
+def test_unpooled_ignores_pooling_weights(current_device):
+    mod = _make_v2([8], pooling_mode=DynamicEmbPoolingMode.SUM, device=current_device)
+    indices = torch.tensor([5, 5, 12], device=current_device)
+    offsets = torch.tensor([0, 3], device=current_device)
+    weights = torch.tensor([0.5, 2.0, 3.0], device=current_device, requires_grad=True)
+    with torch.no_grad():
+        before = mod(indices, offsets, unpooled=True).clone()
+    mod.prefetch(indices, offsets)
+    rows = mod(indices, offsets, unpooled=True, pooling_weights=weights)
+    assert rows.shape == (3, 8)
+    torch.testing.assert_close(rows, before)
+    rows.sum().backward()
+    assert weights.grad is None
+    # The duplicate key gets two gradients. The next call uses SUM again.
+    updated = before - LR * torch.tensor([2, 2, 1], device=current_device)[:, None]
+    with torch.no_grad():
+        mod.eval()
+        torch.testing.assert_close(
+            mod(indices, offsets, unpooled=True, pooling_weights=weights), updated
+        )
+        pooled = mod(indices, offsets, pooling_weights=weights)
+        torch.testing.assert_close(pooled, (updated * weights[:, None]).sum(0, keepdim=True))
+
+
 def test_weighted_errors(current_device):
     device = torch.cuda.current_device()
     indices = torch.tensor([5, 12], dtype=torch.int64, device=device)

@@ -12,7 +12,10 @@ from __future__ import annotations
 
 import pytest
 import torch
-from dynamicemb_extensions import FlatTablesView, PaddedBufferView
+from dynamicemb_extensions import (
+    FlatTablesView,
+    PaddedBufferView,
+)
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 

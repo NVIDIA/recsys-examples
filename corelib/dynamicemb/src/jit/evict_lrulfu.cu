@@ -25,15 +25,19 @@ All rights reserved. # SPDX-License-Identifier: Apache-2.0
 // Evictor> from kernels.cuh with RankedEvictor<Comparator>, so the insert/evict
 // logic is not duplicated. Traits are fixed for LruLfu: KeyType=int64,
 // CompactTileSize=1 (always correct), OutputScore=true (score_output
-// null-checked at runtime), PolicyType=LruLfu. Three entry points:
+// null-checked at runtime), PolicyType=LruLfu. Entry points:
 //   dyn_emb_evict_entry_ovf / _noovf -- insert_and_evict (EnableOverflow on/off)
 //   dyn_emb_insert_entry             -- plain insert (no overflow tier; a full
 //                                       bucket still evicts, but no evicted
 //                                       output is collected)
+//   dyn_emb_insert_collect_entry     -- plain insert retaining victim keys
+//   dyn_emb_placement_victims        -- reserve victims for the placement queue
 
 #include "evict_abi.cuh"
 #include "evict_comparators.cuh"
 #include "table_operation/kernels.cuh"
+#include "table_operation/placement/storage/eviction.cuh"
+#include "table_operation/placement/storage/deterministic_eviction.cuh"
 
 namespace dyn_emb {
 
@@ -137,6 +141,22 @@ __device__ __forceinline__ void run_insert_collect(const EvictParams &p,
 extern "C" __global__ void
 DYN_EMB_EVICT_SYM(dyn_emb_insert_collect_entry)(EvictParams p) {
   run_insert_collect(p, read_globaltimer());
+}
+
+// Placement has its own full-bucket queue. Share the compiled comparator
+// with ordinary inserts without probing or inserting the keys again.
+extern "C" __global__ void
+DYN_EMB_EVICT_SYM(dyn_emb_placement_victims)(PlacementVictims p) {
+  if (p.bucket_capacity == 128)
+    placement::reserve_storage_victims<EvictComparator, true>(p);
+  else
+    placement::reserve_storage_victims<EvictComparator, false>(p);
+}
+
+extern "C" __global__ void
+DYN_EMB_EVICT_SYM(dyn_emb_ordered_victims)(OrderedPlacementVictims p) {
+  if constexpr (std::is_same_v<EvictComparator, UserFnComparator>)
+    placement::ordered::replace_custom_victims(p);
 }
 
 } // namespace dyn_emb

@@ -40,7 +40,7 @@ from dynamicemb.state.extendable_buffer import (
     FixedDeviceBuffer,
     HostExtendableBuffer,
 )
-from dynamicemb.types import CopyMode
+from dynamicemb.types import CopyMode, Storage
 from dynamicemb.utils import encode_table_values
 from dynamicemb_extensions import FlatTablesView, PaddedBufferView
 from dynamicemb_extensions import load_from_flat_table_contiguous as _load_contiguous
@@ -110,6 +110,23 @@ class PaddedBuffer:
         return self.values[:, self.view.max_emb_dim :]
 
 
+def padded_view_for_storage(storage: Storage) -> PaddedBufferView:
+    """The dims of the padded rows ``storage`` hands out, for the whole batch.
+
+    Per-table embedding dims (on the CUDA device) let the padded-buffer kernels place each
+    row's optimizer state at the max_emb_dim offset using the row's own width.
+    ``all_dims_vec4`` must reflect per-table dims, not just max_emb_dim: a vec4 store on a
+    row whose edim % 4 != 0 would run past its m region into v. ``storage.all_dims_vec4()``
+    is the per-table-correct flag used by load/store too.
+    """
+    return PaddedBufferView(
+        storage.embedding_dims(on_device=True),
+        storage.max_embedding_dim(),
+        storage.max_value_dim(),
+        storage.all_dims_vec4(),
+    )
+
+
 def padded_values(rows) -> torch.Tensor:
     """The tensor of what a ``find`` returned: a ``PaddedBuffer`` from our own storages, a
     bare tensor from an external one, whose interface is the tensor."""
@@ -177,6 +194,9 @@ class MixedDimBuffers:
         ]
         self.ptrs = self._base_pointers()
         self._flat_view = self._make_flat_view()
+        self.uniform_dims = (
+            len(set(self.emb_dims_list)) == 1 and len(set(self.value_dims_list)) == 1
+        )
         # Only the dims decide a padded buffer's view, and a growth leaves them alone.
         self._padded_views = {
             mode: self._make_padded_view(mode)
@@ -223,6 +243,13 @@ class MixedDimBuffers:
             self.emb_dims, self.max_emb_dim, max_value_dim, self.all_dims_vec4
         )
 
+    def same_layout_as(self, other: "MixedDimBuffers") -> bool:
+        return (
+            self.value_dims_list == other.value_dims_list
+            and self.emb_dims_list == other.emb_dims_list
+            and self.dtype == other.dtype
+        )
+
     def _base_pointers(self) -> torch.Tensor:
         return torch.tensor(
             [b.tensor().data_ptr() for b in self._buffers],
@@ -230,7 +257,7 @@ class MixedDimBuffers:
             device=self.device,
         )
 
-    def _on_device_rows(self, rows: torch.Tensor) -> torch.Tensor:
+    def row_indices_on_device(self, rows: torch.Tensor) -> torch.Tensor:
         """Row numbers as the kernels take them; a key map hands them back on the
         host after a dump."""
         return rows.to(device=self.device, dtype=torch.int64)
@@ -271,21 +298,30 @@ class MixedDimBuffers:
     # -- rows -----------------------------------------------------------------
 
     def load_to_padded(
-        self, rows: torch.Tensor, table_ids: torch.Tensor, copy_mode: CopyMode
+        self,
+        rows: torch.Tensor,
+        table_ids: torch.Tensor,
+        copy_mode: CopyMode,
+        *,
+        zero_missing: bool = False,
     ) -> torch.Tensor:
         """Rows of the given (row, table) pairs, padded to the widest table: the embedding
         only for ``CopyMode.EMBEDDING`` (``max_emb_dim`` columns), the whole value row
         otherwise (``max_value_dim`` columns). A value row is laid out as the embedding,
         padded to ``max_emb_dim``, followed by the optimizer state; columns a table does
-        not use are uninitialized."""
-        if copy_mode == CopyMode.EMBEDDING:
-            width, kernel = self.max_emb_dim, _load_emb
-        else:
-            width, kernel = self.max_value_dim, _load_value
-        rows = self._on_device_rows(rows)
+        not use are uninitialized. For embedding reads, zero_missing fills
+        unplaced rows before pooling or dtype conversion."""
+        embedding_only = copy_mode == CopyMode.EMBEDDING
+        width = self.max_emb_dim if embedding_only else self.max_value_dim
+        rows = self.row_indices_on_device(rows)
         out = torch.empty(rows.numel(), width, dtype=self.dtype, device=self.device)
         if rows.numel() > 0:
-            kernel(self.flat_tables_view(), rows, table_ids, out)
+            if embedding_only:
+                self.gather_emb_by_entry(
+                    rows, table_ids, None, out, zero_missing=zero_missing
+                )
+            else:
+                _load_value(self.flat_tables_view(), rows, table_ids, out)
         return out
 
     def store_from_padded(
@@ -298,7 +334,7 @@ class MixedDimBuffers:
             values = values.unsqueeze(1)
         _store_value(
             self.flat_tables_view(),
-            self._on_device_rows(rows),
+            self.row_indices_on_device(rows),
             table_ids,
             encode_table_values(values, self.dtype),
         )
@@ -318,7 +354,7 @@ class MixedDimBuffers:
 
     def load(self, table: int, rows: torch.Tensor) -> torch.Tensor:
         """The whole value rows of one table at exactly its width, no padding: ``[n, value_dim]``."""
-        rows = self._on_device_rows(rows)
+        rows = self.row_indices_on_device(rows)
         out = torch.empty(
             rows.numel(),
             self.value_dims_list[table],
@@ -337,7 +373,7 @@ class MixedDimBuffers:
             values = values.unsqueeze(1)
         _store_contiguous(
             self.flat_tables_view(),
-            self._on_device_rows(rows),
+            self.row_indices_on_device(rows),
             table,
             encode_table_values(values, self.dtype),
         )
@@ -346,15 +382,27 @@ class MixedDimBuffers:
         self,
         rows: torch.Tensor,
         table_ids: torch.Tensor,
-        entry_of_row: torch.Tensor,
+        entry_of_row: Optional[torch.Tensor],
         out: torch.Tensor,
         out_rows: Optional[torch.Tensor] = None,
+        *,
+        max_blocks: int = 0,
+        zero_missing: bool = False,
     ) -> None:
-        """Into row ``i`` of ``out`` (``[entry_of_row.numel(), columns]``, of the buffers'
-        dtype; row ``out_rows[i]`` (int32) with ``out_rows``) the embedding of row
-        ``rows[entry_of_row[i]]`` of table ``table_ids[entry_of_row[i]]``. Rows whose
-        index is negative are left as they are.
+        """Read one embedding per entry or expand by entry_of_row.
 
-        This is ``load_to_padded`` (embedding only) followed by ``gather_embedding``
-        over ``entry_of_row``, in one kernel and without the intermediate buffer."""
-        _load_emb(self.flat_tables_view(), rows, table_ids, out, entry_of_row, out_rows)
+        Negative rows preserve earlier writes in a partial gather. Set
+        zero_missing for a complete gather that needs zeros for missing rows.
+        The optional int32 out_rows tensor maps each occurrence to its
+        destination in the communication buffer.
+        """
+        _load_emb(
+            self.flat_tables_view(),
+            rows,
+            table_ids,
+            out,
+            entry_of_row,
+            out_rows,
+            max_blocks,
+            zero_missing,
+        )
