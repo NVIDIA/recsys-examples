@@ -812,60 +812,53 @@ def test_lru_lfu_default_evictor_timestamp_tiebreak(current_device):
     ), "default Lex evictor must break equal-frequency ties by evicting oldest timestamps"
 
 
-def test_lru_lfu_plain_insert_evicts_via_cubin(current_device):
-    """Plain table.insert() (NOT insert_and_evict) on a full LruLfu bucket must
-    evict via the ranked comparator / custom score_function through the cubin, not
-    the single-score DefaultEvictor reduce() (which cannot even read the 2-word
-    layout). Uses _evict_high_freq_first (evict HIGHEST frequency): the default
-    min-frequency reduce() would KEEP the hot keys, so the hot keys being gone
-    proves the plain-insert path drove eviction through the custom cubin."""
-    device = torch.cuda.current_device()
+@pytest.mark.parametrize(
+    "collect_evicted,num_hot",
+    [(False, 10), (True, 1), (True, 10)],
+    ids=["plain", "collect-one", "collect-many"],
+)
+def test_lru_lfu_plain_insert_evicts_via_cubin(current_device, collect_evicted, num_hot):
+    """The custom ranker evicts the hottest keys first on plain insert."""
+    device = current_device
     bc = 128
-    table = make_lru_lfu_table(_evict_high_freq_first, LRU_LFU_TS_FIRST, bucket_capacity=bc)
+    table = make_lru_lfu_table(_evict_high_freq_first, LRU_LFU_TS_FIRST)
     assert table.eviction_policy_.is_custom
 
-    # Fill the single bucket exactly with frequency-1 keys (no eviction yet).
-    n = bc
-    keys = torch.arange(1, 1 + n, dtype=torch.int64, device=device)
-    tids = torch.zeros(n, dtype=torch.int64, device=device)
-    ones = torch.ones(n, dtype=torch.uint64, device=device)
-    idx, _ = _insert(table, keys, tids, ones)  # _insert uses plain table.insert()
+    keys = torch.arange(1, bc + 1, device=device)
+    tids = torch.zeros_like(keys)
+    ones = torch.ones_like(keys, dtype=torch.uint64)
+    slots, _ = _insert(table, keys, tids, ones)
 
-    # Boost a small hot subset to high frequency.
-    n_hot = 10
-    hot = keys[:n_hot]
-    hot_tids = tids[:n_hot]
-    hot_ones = ones[:n_hot]
-    for _ in range(20):
-        table.lookup(
-            hot,
-            hot_tids,
-            ScoreArg(name="frequency", value=hot_ones, policy=ScorePolicy.LRU_LFU),
-        )
-    torch.cuda.synchronize()
-    assert torch.all(
-        table.gather_score_blocks(0, idx[:n_hot])[:, 1] == 21
-    ), "hot keys should be at frequency 1 + 20"
-
-    # Plain insert new keys: the bucket is full, so each insertion evicts a victim.
-    # With _evict_high_freq_first the highest-frequency (hot) keys go first.
-    n_new = 40
-    new_keys = torch.arange(100000, 100000 + n_new, dtype=torch.int64, device=device)
-    new_tids = torch.zeros(n_new, dtype=torch.int64, device=device)
-    new_ones = torch.ones(n_new, dtype=torch.uint64, device=device)
-    table.insert(
-        new_keys,
-        new_tids,
-        ScoreArg(name="frequency", value=new_ones, policy=ScorePolicy.LRU_LFU),
+    hot = keys[:num_hot]
+    table.lookup(
+        hot,
+        tids[:num_hot],
+        ScoreArg(
+            name="frequency", value=torch.full_like(ones[:num_hot], 20), policy=ScorePolicy.LRU_LFU
+        ),
     )
-    torch.cuda.synchronize()
+    assert (table.gather_score_blocks(0, slots[:num_hot])[:, 1] == 21).all()
 
-    _, founds, _ = table.lookup(
-        hot, hot_tids, ScoreArg(name="frequency", value=None, policy=ScorePolicy.CONST)
+    # Keep the larger plain insert. Exactly num_hot replacements give collection
+    # a unique victim set even when the hot keys tie.
+    num_new = num_hot if collect_evicted else 40
+    result = table.insert(
+        keys[:num_new] + bc,
+        tids[:num_new],
+        ScoreArg(name="frequency", value=ones[:num_new], policy=ScorePolicy.LRU_LFU),
+        collect_evicted=collect_evicted,
     )
-    assert not bool(
-        founds.any()
-    ), "plain insert must evict the high-freq keys via the custom cubin (DefaultEvictor would have kept them)"
+    if collect_evicted:
+        _, count, victims, victim_tids = result
+        assert count.item() == num_hot
+        torch.testing.assert_close(victims[:num_hot].sort().values, hot)
+        torch.testing.assert_close(victim_tids[:num_hot], tids[:num_hot])
+
+    _, found, _ = table.lookup(
+        keys, tids, ScoreArg(name="frequency", policy=ScorePolicy.CONST)
+    )
+    assert not found[:num_hot].any()
+    assert found.sum().item() == bc - num_new
 
 
 def test_lru_lfu_insert_after_erase_no_phantom_frequency(current_device):
@@ -1344,19 +1337,3 @@ def test_lru_lfu_erase_reclaimed_slot_is_reused_before_evicting_live_keys(
     blocks = table.gather_score_blocks(0, new_idx)
     assert int(blocks[0, 0].item()) != 0, "new key must carry a fresh timestamp"
     assert int(blocks[0, 1].item()) == 1, "new key frequency must be its own delta"
-
-
-def test_custom_eviction_policy_collects_plain_insert_victim(current_device):
-    table = make_lru_lfu_table(_evict_high_freq_first, LRU_LFU_TS_FIRST)
-    keys = torch.arange(128, device="cuda")
-    ids = torch.zeros_like(keys)
-    _insert(table, keys, ids, keys + 1)
-    _, count, victims, tids = table.insert(
-        keys[:1] + 128,
-        ids[:1],
-        ScoreArg(name="frequency", value=keys[:1] + 1, policy=ScorePolicy.LRU_LFU),
-        collect_evicted=True,
-    )
-    assert count.item() == 1
-    torch.testing.assert_close(victims[:1], keys[-1:])
-    torch.testing.assert_close(tids[:1], ids[:1])
